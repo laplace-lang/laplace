@@ -51,12 +51,10 @@ fn trace(sampler: &Sampler, target: Arc<dyn Target>, seed: u64, chain: u64) -> T
             t.accept.push(info.accept_prob.unwrap());
             t.n_grad.push(info.n_grad);
             t.step_size.push(tuning.step_size.unwrap());
-            t.metric.push(
-                tuning
-                    .inv_metric
-                    .clone()
-                    .unwrap_or_else(|| vec![1.0; st.q.len()]),
-            );
+            t.metric.push(tuning.inv_metric.as_ref().map_or_else(
+                || vec![1.0; st.q.len()],
+                |m| m.diag("test").unwrap().to_vec(),
+            ));
             Ok(())
         },
     )

@@ -51,6 +51,9 @@ pub struct BlockInfo {
 pub struct Adaptable {
     pub step_size: bool,
     pub metric: bool,
+    /// The metric is dense (a `matrix[dim, dim]` @adapt(metric)): adapted
+    /// to the warmup covariance rather than the per-coordinate variance.
+    pub dense_metric: bool,
     /// Why neither, for the error `adapt()` gives.
     pub missing: String,
 }
@@ -60,6 +63,7 @@ impl Adaptable {
         Self {
             step_size: true,
             metric: true,
+            dense_metric: false,
             missing: String::new(),
         }
     }
@@ -67,6 +71,7 @@ impl Adaptable {
         Self {
             step_size: false,
             metric: false,
+            dense_metric: false,
             missing: why.to_string(),
         }
     }
@@ -77,8 +82,32 @@ impl Adaptable {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tuning {
     pub step_size: Option<f64>,
-    /// Diagonal inverse metric (per-coordinate variance scale).
-    pub inv_metric: Option<Vec<f64>>,
+    /// The inverse metric: diagonal (per-coordinate variance scale) or
+    /// dense (a covariance).
+    pub inv_metric: Option<InvMetric>,
+}
+
+/// An inverse metric. The built-in Rust kernels take only [`InvMetric::Diag`];
+/// a `.lapkernel` takes whichever its `@adapt(metric)` declares (E1).
+#[derive(Clone, Debug, PartialEq)]
+pub enum InvMetric {
+    Diag(Vec<f64>),
+    /// Symmetric positive definite, `dim` x `dim`.
+    Dense(nalgebra::DMatrix<f64>),
+}
+
+impl InvMetric {
+    /// The diagonal values, for a kernel that has only a diagonal metric;
+    /// an error naming `kernel` for a dense one.
+    pub fn diag(&self, kernel: &str) -> anyhow::Result<&[f64]> {
+        match self {
+            InvMetric::Diag(v) => Ok(v),
+            InvMetric::Dense(_) => anyhow::bail!(
+                "{kernel} has a diagonal metric only; a dense metric needs a .lapkernel \
+                 that tags a matrix[dim, dim] @adapt(metric)"
+            ),
+        }
+    }
 }
 
 /// Not `Send`: a kernel is built and used inside its own chain's thread

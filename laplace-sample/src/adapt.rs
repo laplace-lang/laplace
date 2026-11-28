@@ -4,13 +4,16 @@
 //! - [`DualAveraging`]: Stan's step-size adaptation toward a target
 //!   acceptance rate (Hoffman & Gelman 2014, with Stan's defaults).
 //! - [`Welford`]: running per-coordinate variance.
+//! - [`WelfordCov`]: running covariance, for a dense metric (E1).
 //! - [`Schedule`]: Stan's windowed warmup (init buffer, doubling slow
 //!   windows, term buffer).
 //! - [`Adapter`]: drives any kernel through its `tuning()` / `set_tuning()`
 //!   hooks during warmup, and **freezes** after warmup: nothing here can
 //!   change a kernel's tuning once `iteration >= warmup`.
 
-use crate::kernel::{Kernel, StepInfo, Tuning};
+use nalgebra::{DMatrix, DVector};
+
+use crate::kernel::{InvMetric, Kernel, StepInfo, Tuning};
 
 /// Stan's dual averaging (`stepsize_adaptation` in Stan, same constants).
 #[derive(Clone, Debug)]
@@ -117,6 +120,51 @@ impl Welford {
     }
 }
 
+/// Running mean and covariance (Welford, outer-product form), for a dense
+/// metric: Stan's `welford_covar_estimator`.
+#[derive(Clone, Debug)]
+pub struct WelfordCov {
+    n: u64,
+    mean: DVector<f64>,
+    m2: DMatrix<f64>,
+}
+
+impl WelfordCov {
+    pub fn new(dim: usize) -> Self {
+        Self {
+            n: 0,
+            mean: DVector::zeros(dim),
+            m2: DMatrix::zeros(dim, dim),
+        }
+    }
+    pub fn add(&mut self, x: &[f64]) {
+        self.n += 1;
+        let x = DVector::from_column_slice(x);
+        let delta = &x - &self.mean;
+        self.mean += &delta / self.n as f64;
+        // m2 += (x - mean_old) (x - mean_new)'
+        self.m2 += &delta * (&x - &self.mean).transpose();
+    }
+    pub fn count(&self) -> u64 {
+        self.n
+    }
+    /// Stan's regularised covariance (`dense_e_metric` adaptation):
+    /// `n/(n+5) * cov + 1e-3 * 5/(n+5) * I`, with `cov` the sample
+    /// covariance. Symmetrised exactly, so a Cholesky factor of it exists
+    /// whenever it is positive definite.
+    pub fn regularized_covariance(&self) -> DMatrix<f64> {
+        let n = self.n as f64;
+        let d = self.mean.len();
+        let cov = &self.m2 / (n - 1.0);
+        let cov = (&cov + cov.transpose()) * 0.5;
+        cov * (n / (n + 5.0)) + DMatrix::identity(d, d) * (1e-3 * (5.0 / (n + 5.0)))
+    }
+    pub fn reset(&mut self) {
+        let d = self.mean.len();
+        *self = Self::new(d);
+    }
+}
+
 /// Stan's warmup windows. Iterations `[0, init_buffer)` adapt the step size
 /// only; slow windows `[init_buffer, warmup - term_buffer)` also collect
 /// draws for the metric, doubling in length, the last one stretched to the
@@ -194,6 +242,8 @@ pub struct AdaptConfig {
     pub target_accept: f64,
     pub step_size: bool,
     pub metric: bool,
+    /// Estimate a dense metric (the covariance) instead of a diagonal one.
+    pub dense_metric: bool,
 }
 
 /// Drives a kernel's tuning during warmup.
@@ -202,6 +252,8 @@ pub struct Adapter {
     pub schedule: Schedule,
     pub da: DualAveraging,
     var: Welford,
+    /// Used instead of `var` for a dense metric.
+    cov: Option<WelfordCov>,
     /// The final averaged step size has been installed.
     finished: bool,
 }
@@ -212,7 +264,8 @@ impl Adapter {
             config,
             schedule: Schedule::stan(warmup),
             da: DualAveraging::new(config.target_accept, initial_step),
-            var: Welford::new(dim),
+            var: Welford::new(if config.dense_metric { 0 } else { dim }),
+            cov: config.dense_metric.then(|| WelfordCov::new(dim)),
             finished: false,
         }
     }
@@ -256,10 +309,23 @@ impl Adapter {
             t.step_size = Some(self.da.update(info.accept_prob.unwrap_or(0.0)));
         }
         if self.config.metric && self.schedule.in_slow_window(iteration) {
-            self.var.add(q);
+            match &mut self.cov {
+                Some(cov) => cov.add(q),
+                None => self.var.add(q),
+            }
             if self.schedule.ends_window(iteration) {
-                t.inv_metric = Some(self.var.regularized_variance());
-                self.var.reset();
+                t.inv_metric = Some(match &mut self.cov {
+                    Some(cov) => {
+                        let m = cov.regularized_covariance();
+                        cov.reset();
+                        InvMetric::Dense(m)
+                    }
+                    None => {
+                        let v = self.var.regularized_variance();
+                        self.var.reset();
+                        InvMetric::Diag(v)
+                    }
+                });
                 if self.config.step_size {
                     // Stan restarts dual averaging around the current step.
                     let current = t.step_size.unwrap_or(self.da.final_step());
@@ -335,6 +401,7 @@ impl Adapt {
                 target_accept: target,
                 step_size: a.step_size,
                 metric: a.metric,
+                dense_metric: a.metric && a.dense_metric,
             },
             inner,
             expected: expected_warmup_steps,
@@ -447,6 +514,53 @@ mod tests {
         }
         assert!(up.final_step() > 1.0);
         assert!(down.final_step() < 1.0);
+    }
+
+    /// E1: the dense estimate is the regularised sample covariance, and its
+    /// diagonal is exactly what the diagonal estimator would regularise.
+    #[test]
+    fn welford_cov_matches_two_pass() {
+        let xs = [
+            [1.0, 10.0],
+            [2.0, 25.0],
+            [4.0, 38.0],
+            [7.0, 71.0],
+            [3.0, 20.0],
+        ];
+        let mut w = WelfordCov::new(2);
+        let mut d = Welford::new(2);
+        for x in &xs {
+            w.add(x);
+            d.add(x);
+        }
+        assert_eq!(w.count(), 5);
+        let n = xs.len() as f64;
+        let mean = |j: usize| xs.iter().map(|x| x[j]).sum::<f64>() / n;
+        let cov = |i: usize, j: usize| {
+            xs.iter()
+                .map(|x| (x[i] - mean(i)) * (x[j] - mean(j)))
+                .sum::<f64>()
+                / (n - 1.0)
+        };
+        let reg = w.regularized_covariance();
+        for i in 0..2 {
+            for j in 0..2 {
+                let want = (n / (n + 5.0)) * cov(i, j)
+                    + if i == j {
+                        1e-3 * (5.0 / (n + 5.0))
+                    } else {
+                        0.0
+                    };
+                assert!((reg[(i, j)] - want).abs() < 1e-12, "({i}, {j})");
+            }
+        }
+        assert_eq!(reg[(0, 1)], reg[(1, 0)]);
+        let diag = d.regularized_variance();
+        for i in 0..2 {
+            assert!((reg[(i, i)] - diag[i]).abs() < 1e-12);
+        }
+        w.reset();
+        assert_eq!(w.count(), 0);
     }
 
     #[test]

@@ -301,7 +301,7 @@ impl Kernel for Nuts {
     fn tuning(&self) -> Tuning {
         Tuning {
             step_size: self.step_size,
-            inv_metric: self.inv_metric.clone(),
+            inv_metric: self.inv_metric.clone().map(crate::kernel::InvMetric::Diag),
         }
     }
 

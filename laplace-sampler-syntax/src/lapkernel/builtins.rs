@@ -158,18 +158,29 @@ impl Registry {
         });
         entries.push(Entry {
             name: "leapfrog",
-            signatures: &["tuple(vector, vector, real, vector) leapfrog(vector q, vector p, real eps, int steps, vector metric)"],
+            signatures: &[
+                "tuple(vector, vector, real, vector) leapfrog(vector q, vector p, real eps, int steps, vector metric)",
+                "tuple(vector, vector, real, vector) leapfrog(vector q, vector p, real eps, int steps, matrix metric)",
+            ],
             doc: LEAPFROG_DOC,
             rng: "none",
             needs_chain: true,
             kind: Kind::Function {
                 sig: |a, _, d| {
-                    let v = Ty::Vector(dim_size(d));
-                    expect(
-                        a,
-                        &[v.clone(), v.clone(), Ty::Real, Ty::Int, v.clone()],
-                        "leapfrog(vector q, vector p, real eps, int steps, vector metric)",
-                    )?;
+                    let n = dim_size(d);
+                    let v = Ty::Vector(n);
+                    let m = Ty::Matrix(n, n);
+                    let lead = [v.clone(), v.clone(), Ty::Real, Ty::Int];
+                    let with = |metric: &Ty| [&lead[..], std::slice::from_ref(metric)].concat();
+                    expect(a, &with(&v), "")
+                        .or_else(|_| expect(a, &with(&m), ""))
+                        .map_err(|_| {
+                            bad_args(
+                                "leapfrog(vector q, vector p, real eps, int steps, vector metric) or \
+                                 leapfrog(..., matrix metric)",
+                                a,
+                            )
+                        })?;
                     Ok(Ty::Tuple(vec![v.clone(), v.clone(), Ty::Real, v]))
                 },
                 terminal: false,
@@ -753,15 +764,18 @@ The number of coordinates this kernel updates: the size of `q`, `grad` and \
 (`rep_vector(1, dim)`).";
 
 const METRIC_DOC: &str = "\
-The diagonal **inverse metric** (a per-coordinate variance), `vector[dim]`: \
-**read-only**.
+The **inverse metric**: **read-only**. A `vector[dim]` (diagonal: a \
+per-coordinate variance), or a `matrix[dim, dim]` (dense: a covariance) when \
+the kernel tags a `matrix[dim, dim]` with `@adapt(metric)`.
 
 - The kernel's `@adapt(metric)` tuning value if it tags one (same value under \
 either name), else all ones.
-- Adapted during warmup to the chain's variance (see `@adapt(metric)`), then \
-frozen.
-- Scale a proposal by `sqrt(metric)`, as in \
-`eps * sqrt(metric) .* std_normal_rng(dim)`; `leapfrog()` takes it as is.";
+- Adapted during warmup to the chain's variance, or its covariance for a \
+matrix (see `@adapt(metric)`), then frozen.
+- Diagonal: scale a proposal by `sqrt(metric)`, as in \
+`eps * sqrt(metric) .* std_normal_rng(dim)`. Dense: by its Cholesky factor, \
+`eps * cholesky_decompose(metric) * std_normal_rng(dim)`. `leapfrog()` takes \
+either as is. *Experimental (dense).*";
 
 const LOG_DENSITY_DOC: &str = "\
 The log density at `x`, same convention as `lp` (`propto`, Jacobian, \
@@ -784,13 +798,15 @@ position (a following `propose(q_new, ...)` reuses it).
 - For a correction that needs the gradient at the proposal: MALA, Barker.";
 
 const LEAPFROG_DOC: &str = "\
-`steps` leapfrog (velocity Verlet) steps of Hamiltonian dynamics with a \
-diagonal inverse metric `metric`; returns `(q, p, lp, grad)` at the end.
+`steps` leapfrog (velocity Verlet) steps of Hamiltonian dynamics with the \
+inverse metric `metric`, a `vector` (diagonal) or a `matrix` (dense); returns \
+`(q, p, lp, grad)` at the end.
 
-Each step: `p += eps/2 * grad`, `q += eps * metric .* p`, then a new gradient \
-and `p += eps/2 * grad`.
+Each step: `p += eps/2 * grad`, `q += eps * metric .* p` (dense: \
+`q += (eps * metric) * p`), then a new gradient and `p += eps/2 * grad`.
 
-- Draw the momentum to match: `p = std_normal_rng(dim) ./ sqrt(metric)`.
+- Draw the momentum to match: `p = std_normal_rng(dim) ./ sqrt(metric)`; \
+dense: `p = cholesky_decompose(inverse(metric)) * std_normal_rng(dim)`.
 - One gradient evaluation per step (plus one at the start, usually cached).
 - Stops early, returning `lp = -inf`, if the density stops being finite; \
 `propose()` then rejects.";

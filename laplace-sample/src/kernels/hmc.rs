@@ -153,7 +153,7 @@ impl Kernel for Hmc {
     fn tuning(&self) -> Tuning {
         Tuning {
             step_size: Some(self.step_size),
-            inv_metric: self.inv_metric.clone(),
+            inv_metric: self.inv_metric.clone().map(crate::kernel::InvMetric::Diag),
         }
     }
 
@@ -163,8 +163,9 @@ impl Kernel for Hmc {
             self.step_size = eps;
         }
         if let Some(m) = &t.inv_metric {
+            let m = m.diag(self.name())?;
             check_metric(m, m.len())?;
-            self.inv_metric = Some(m.clone());
+            self.inv_metric = Some(m.to_vec());
         }
         Ok(())
     }

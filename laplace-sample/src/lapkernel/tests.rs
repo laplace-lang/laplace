@@ -45,7 +45,7 @@ fn call(name: &str, args: &[Value], seed: u64) -> (Value, ChainRng, u64) {
     let mut ev = Evaluator::new(&t);
     let state = ChainState::at(vec![0.2, 0.3, -0.4], &mut ev).unwrap();
     let mut r = rng(seed);
-    let metric = DVector::from_column_slice(&[1.0, 4.0, 0.25]);
+    let metric = Value::Vector(DVector::from_column_slice(&[1.0, 4.0, 0.25]));
     let before = ev.n_grad();
     let out = {
         let mut ctx = Ctx {

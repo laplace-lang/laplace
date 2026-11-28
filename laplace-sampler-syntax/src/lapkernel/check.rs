@@ -11,7 +11,9 @@
 //! - **`@adapt`.** Only on tuning declarations; the tag is `step_size` (on a
 //!   `real`, with the author's `target_accept = <real in (0, 1)>`, which
 //!   is required: the right target depends on the kernel) or `metric` (on a
-//!   `vector[dim]`); at most one of each.
+//!   `vector[dim]` for a diagonal inverse metric, or a `matrix[dim, dim]`
+//!   for a dense one; the context `metric` then has the same type); at most
+//!   one of each.
 //! - **Scopes.** Tuning values are read-only to the kernel (adaptation and
 //!   `--set` change them); context values (`q`, `lp`, ...) are read-only;
 //!   names may not shadow a variable, a function or a reserved built-in
@@ -54,6 +56,9 @@ pub struct Checked {
     pub step_size: Option<usize>,
     /// Index into `tuning` of the `@adapt(metric)` value.
     pub metric: Option<usize>,
+    /// The `@adapt(metric)` value is a `matrix[dim, dim]` (a dense inverse
+    /// metric) rather than a `vector[dim]`.
+    pub metric_dense: bool,
     /// `@adapt(step_size, target_accept = ...)`, if given.
     pub target_accept: Option<f64>,
     /// The kernel reads the built-in `grad` (the gradient at `q`). When it
@@ -94,6 +99,9 @@ struct Checker<'r> {
     ctx: Ctx,
     fun_ret: Option<Ty>,
     uses_grad: bool,
+    /// The kernel tags a `matrix[dim, dim]` @adapt(metric): the context
+    /// `metric` is then that matrix.
+    metric_dense: bool,
     /// Enclosing `for`/`while` loops at the statement being checked, for
     /// `break` and `continue`. Function bodies start again at 0.
     loop_depth: usize,
@@ -117,6 +125,7 @@ pub fn check(
         ctx: Ctx::TuningDefault,
         fun_ret: None,
         uses_grad: false,
+        metric_dense: false,
         loop_depth: 0,
     };
     let checked = c.kernel(k);
@@ -190,7 +199,10 @@ impl<'r> Checker<'r> {
                     step_size = Some(tuning.len());
                     target_accept = self.target_accept(d.adapt.as_ref().unwrap());
                 }
-                Some(AdaptKind::Metric) => metric = Some(tuning.len()),
+                Some(AdaptKind::Metric) => {
+                    metric = Some(tuning.len());
+                    self.metric_dense = matches!(ty, Ty::Matrix(..));
+                }
                 None => {}
             }
             match &d.init {
@@ -199,7 +211,7 @@ impl<'r> Checker<'r> {
                         self.assignable(&ty, &t, e.span, &format!("tuning value `{}`", d.name));
                     }
                 }
-                None if adapt == Some(AdaptKind::Metric) => {} // defaults to all ones
+                None if adapt == Some(AdaptKind::Metric) => {} // all ones, or the identity
                 None => self.err(
                     d.span,
                     format!(
@@ -272,6 +284,7 @@ impl<'r> Checker<'r> {
             tuning,
             step_size,
             metric,
+            metric_dense: self.metric_dense,
             target_accept,
             uses_grad: self.uses_grad,
         }
@@ -315,17 +328,32 @@ impl<'r> Checker<'r> {
                 }
             }
             AdaptKind::Metric => {
-                let ok = match ty {
-                    Ty::Vector(Size::Known(n)) => Some(*n) == self.dim || self.dim.is_none(),
-                    Ty::Vector(Size::Unknown) => {
-                        matches!(&d.ty, TypeExpr::Vector(Some(e)) if e.kind == ExprKind::Var("dim".into()))
+                let is_dim = |e: &Expr| e.kind == ExprKind::Var("dim".into());
+                let sized = |n: &Size| match n {
+                    Size::Known(n) => Some(*n) == self.dim || self.dim.is_none(),
+                    Size::Unknown => false,
+                };
+                let ok = match (ty, &d.ty) {
+                    (Ty::Vector(n), TypeExpr::Vector(e)) => {
+                        sized(n) || e.as_deref().is_some_and(is_dim)
+                    }
+                    (Ty::Matrix(r, c), TypeExpr::Matrix(e)) => {
+                        let (er, ec) = match e {
+                            Some((er, ec)) => (is_dim(er), is_dim(ec)),
+                            None => (false, false),
+                        };
+                        (sized(r) || er) && (sized(c) || ec)
                     }
                     _ => false,
                 };
                 if !ok {
                     self.err(
                         t.span,
-                        format!("@adapt(metric) needs a vector[dim], `{}` is {ty}", d.name),
+                        format!(
+                            "@adapt(metric) needs a vector[dim] (diagonal) or a matrix[dim, dim] \
+                             (dense), `{}` is {ty}",
+                            d.name
+                        ),
                     );
                 }
                 if !t.args.is_empty() {
@@ -790,7 +818,12 @@ impl<'r> Checker<'r> {
                 }
                 match self.reg.get(name).map(|en| (en.needs_chain, &en.kind)) {
                     Some((needs_chain, Kind::Value { ty, .. })) => {
-                        let ty = ty(self.dim);
+                        let ty = if name == "metric" && self.metric_dense {
+                            let n = self.dim.map_or(Size::Unknown, Size::Known);
+                            Ty::Matrix(n, n)
+                        } else {
+                            ty(self.dim)
+                        };
                         if name == "grad" {
                             self.uses_grad = true;
                         }
@@ -1437,6 +1470,34 @@ mod tests {
         );
     }
 
+    /// Extensions A1 (E1): a `matrix[dim, dim]` @adapt(metric) is a dense
+    /// inverse metric, and the context `metric` takes its type.
+    #[test]
+    fn dense_metric_tag() {
+        let src = "kernel k {\n  tuning {\n    real<lower=0> eps = 0.5 @adapt(step_size, target_accept = 0.234);\n    matrix[dim, dim] S = identity_matrix(dim) @adapt(metric);\n  }\n  step {\n    matrix[dim, dim] L = cholesky_decompose(metric);\n    propose(q + eps * L * std_normal_rng(dim), 0);\n  }\n}\n";
+        for dim in [Some(3), None] {
+            let c = run(src, dim).unwrap();
+            assert_eq!(c.metric, Some(1));
+            assert!(c.metric_dense);
+        }
+        // no default: the identity (checked at run time), like all ones for a vector
+        let src = "kernel k {\n  tuning {\n    matrix[dim, dim] S @adapt(metric);\n  }\n  step { move(q); }\n}\n";
+        assert!(run(src, Some(2)).unwrap().metric_dense);
+        // a diagonal tag keeps the vector context
+        let src = "kernel k {\n  tuning {\n    vector[dim] m = rep_vector(1, dim) @adapt(metric);\n  }\n  step { move(q + metric .* q); }\n}\n";
+        assert!(!run(src, Some(2)).unwrap().metric_dense);
+        // ...and the dense context is a matrix: elementwise with a vector is an error
+        let src = "kernel k {\n  tuning {\n    matrix[dim, dim] S = identity_matrix(dim) @adapt(metric);\n  }\n  step { move(q + metric .* q); }\n}\n";
+        let e = one_error(src, Some(2));
+        assert!(e.starts_with("5:"), "{e}");
+        // leapfrog takes either form
+        let lf = |m: &str| {
+            format!("kernel k {{\n  tuning {{\n    {m} @adapt(metric);\n  }}\n  step {{\n    (vector[dim] q1, vector[dim] p1, real lp1, vector[dim] g1) = leapfrog(q, std_normal_rng(dim), 0.1, 3, metric);\n    move(q1);\n  }}\n}}\n")
+        };
+        run(&lf("matrix[dim, dim] S = identity_matrix(dim)"), Some(3)).unwrap();
+        run(&lf("vector[dim] m = rep_vector(1, dim)"), Some(3)).unwrap();
+    }
+
     #[test]
     fn adapt_tag_types() {
         let src = "kernel k {\n  tuning {\n    vector[dim] eps = rep_vector(1, dim) @adapt(step_size, target_accept = 0.5);\n  }\n  step { move(q); }\n}\n";
@@ -1447,7 +1508,12 @@ mod tests {
         let src = "kernel k {\n  tuning {\n    vector[3] m = rep_vector(1, 3) @adapt(metric);\n  }\n  step { move(q); }\n}\n";
         assert_eq!(
             one_error(src, Some(4)),
-            "3:36: @adapt(metric) needs a vector[dim], `m` is vector[3]"
+            "3:36: @adapt(metric) needs a vector[dim] (diagonal) or a matrix[dim, dim] (dense), `m` is vector[3]"
+        );
+        let src = "kernel k {\n  tuning {\n    matrix[dim, 2] m = rep_matrix(0, dim, 2) @adapt(metric);\n  }\n  step { move(q); }\n}\n";
+        assert_eq!(
+            one_error(src, Some(4)),
+            "3:46: @adapt(metric) needs a vector[dim] (diagonal) or a matrix[dim, dim] (dense), `m` is matrix[4, 2]"
         );
         let src = "kernel k {\n  tuning {\n    real a = 1 @adapt(step_size, target_accept = 1.5);\n  }\n  step { move(q); }\n}\n";
         assert_eq!(

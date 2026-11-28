@@ -9,7 +9,7 @@ use super::check::{AdaptKind, Checked};
 use super::interp::{Interp, Outcome};
 use super::natives::Ctx;
 use super::types::Value;
-use crate::kernel::{mh_accept, ChainRng, Cost, Kernel, StepInfo, Tuning};
+use crate::kernel::{mh_accept, ChainRng, Cost, InvMetric, Kernel, StepInfo, Tuning};
 use crate::state::{ChainState, Evaluator};
 
 /// Parsed and checked in laplace-sampler-syntax; re-exported at its old path.
@@ -102,10 +102,9 @@ impl InterpretedKernel {
         }
     }
 
-    fn metric_value(&self) -> Option<DVector<f64>> {
-        self.checked()
-            .metric
-            .and_then(|i| self.tuning[i].as_vector().cloned())
+    /// The `@adapt(metric)` value: a vector, or a matrix for a dense metric.
+    fn metric_value(&self) -> Option<Value> {
+        self.checked().metric.map(|i| self.tuning[i].clone())
     }
 }
 
@@ -130,6 +129,7 @@ impl Kernel for InterpretedKernel {
         crate::kernel::Adaptable {
             step_size,
             metric,
+            dense_metric: self.checked().metric_dense,
             missing: format!(
                 "{} has nothing to adapt: tag its step size @adapt(step_size, target_accept = ...) \
                  and/or its inverse metric @adapt(metric)",
@@ -243,7 +243,11 @@ impl Kernel for InterpretedKernel {
                 .checked()
                 .step_size
                 .and_then(|i| self.tuning[i].as_real()),
-            inv_metric: self.metric_value().map(|m| m.iter().copied().collect()),
+            inv_metric: self.metric_value().and_then(|m| match m {
+                Value::Vector(v) => Some(InvMetric::Diag(v.iter().copied().collect())),
+                Value::Matrix(m) => Some(InvMetric::Dense(m)),
+                _ => None,
+            }),
         }
     }
 
@@ -262,7 +266,18 @@ impl Kernel for InterpretedKernel {
                 .checked()
                 .metric
                 .ok_or_else(|| anyhow::anyhow!("{} has no @adapt(metric) value", self.file.path))?;
-            let v = Value::Vector(DVector::from_column_slice(m));
+            let v = match (m, self.checked().metric_dense) {
+                (InvMetric::Diag(m), false) => Value::Vector(DVector::from_column_slice(m)),
+                (InvMetric::Dense(m), true) => Value::Matrix(m.clone()),
+                (InvMetric::Diag(_), true) => anyhow::bail!(
+                    "{}: its @adapt(metric) is a matrix[dim, dim]; got a diagonal metric",
+                    self.file.path
+                ),
+                (InvMetric::Dense(_), false) => anyhow::bail!(
+                    "{}: its @adapt(metric) is a vector[dim]; got a dense metric",
+                    self.file.path
+                ),
+            };
             self.tuning[i] = self
                 .interp
                 .check_tuning(i, &v, self.dim)
@@ -333,7 +348,9 @@ mod tests {
         let s = Sampler::from_arg(&shipped("mala"), &sets(&["eps=0.05", "adapt=false"])).unwrap();
         let out = run(&s, 30, 20);
         assert!(out.iter().all(|(t, _)| t.step_size == Some(0.05)));
-        assert!(out.iter().all(|(t, _)| t.inv_metric == Some(vec![1.0; 3])));
+        assert!(out
+            .iter()
+            .all(|(t, _)| t.inv_metric == Some(InvMetric::Diag(vec![1.0; 3]))));
         assert!(out
             .iter()
             .all(|(_, i)| i.accept_prob.is_some() && i.n_grad == 1));
@@ -347,7 +364,7 @@ mod tests {
         assert_ne!(first.step_size, Some(1.0), "step size adapted in warmup");
         assert_ne!(
             first.inv_metric,
-            Some(vec![1.0; 3]),
+            Some(InvMetric::Diag(vec![1.0; 3])),
             "metric adapted in warmup"
         );
         assert!(

@@ -28,7 +28,8 @@ pub struct Ctx<'a, 't> {
     pub state: Option<&'a ChainState>,
     pub ev: Option<&'a mut Evaluator<'t>>,
     pub rng: Option<&'a mut ChainRng>,
-    pub metric: Option<&'a DVector<f64>>,
+    /// The `@adapt(metric)` value: a vector (diagonal) or a matrix (dense).
+    pub metric: Option<&'a Value>,
 }
 
 impl<'a, 't> Ctx<'a, 't> {
@@ -104,10 +105,10 @@ impl Natives {
         entries.push((
             "metric",
             Native::Value(|c| {
-                Ok(Value::Vector(match c.metric {
+                Ok(match c.metric {
                     Some(m) => m.clone(),
-                    None => DVector::from_element(c.dim, 1.0),
-                }))
+                    None => Value::Vector(DVector::from_element(c.dim, 1.0)),
+                })
             }),
         ));
 
@@ -579,16 +580,51 @@ fn leapfrog(c: &mut Ctx<'_, '_>, a: &[Value]) -> Result<Value, String> {
     let mut p = vec_arg(&a[1])?.clone();
     let eps = real_arg(&a[2])?;
     let steps = a[3].as_int().ok_or("leapfrog: steps must be an int")?;
-    let m = vec_arg(&a[4])?.clone();
     same_len("leapfrog", &q, &p)?;
-    same_len("leapfrog", &q, &m)?;
+    // A diagonal metric scales each coordinate; a dense one is applied as
+    // (eps * M) * p. For a diagonal matrix that is the same arithmetic,
+    // term for term (the off-diagonal products are exact zeros), so a dense
+    // metric holding a diagonal matrix moves exactly like the vector form.
+    enum Metric {
+        Diag(DVector<f64>),
+        /// eps * M, formed once.
+        ScaledDense(DMatrix<f64>),
+    }
+    let metric = match &a[4] {
+        Value::Matrix(m) => {
+            if m.nrows() != q.len() || m.ncols() != q.len() {
+                return Err(format!(
+                    "leapfrog: the metric is {}x{}, q has {} elements",
+                    m.nrows(),
+                    m.ncols(),
+                    q.len()
+                ));
+            }
+            Metric::ScaledDense(eps * m)
+        }
+        v => {
+            let m = vec_arg(v)?.clone();
+            same_len("leapfrog", &q, &m)?;
+            Metric::Diag(m)
+        }
+    };
     let ev = c.ev()?;
     let (mut lp, g) = ev.eval(q.as_slice()).map_err(|e| e.to_string())?;
     let mut g = DVector::from_vec(g);
     for _ in 0..steps.max(0) {
-        for i in 0..q.len() {
-            p[i] += 0.5 * eps * g[i];
-            q[i] += eps * m[i] * p[i];
+        match &metric {
+            Metric::Diag(m) => {
+                for i in 0..q.len() {
+                    p[i] += 0.5 * eps * g[i];
+                    q[i] += eps * m[i] * p[i];
+                }
+            }
+            Metric::ScaledDense(em) => {
+                for i in 0..q.len() {
+                    p[i] += 0.5 * eps * g[i];
+                }
+                q += em * &p;
+            }
         }
         let (lp_new, g_new) = ev.eval(q.as_slice()).map_err(|e| e.to_string())?;
         lp = lp_new;

@@ -78,7 +78,8 @@ impl Interp {
 
     /// Tuning defaults, in declaration order: initializers evaluated with no
     /// chain (the checker allows only chain-free expressions there); an
-    /// `@adapt(metric)` value without one is all ones.
+    /// `@adapt(metric)` value without one is all ones (the identity for a
+    /// dense one).
     pub fn tuning_defaults(&self, dim: usize) -> Result<Vec<Value>, LapError> {
         let mut ctx = Ctx {
             dim,
@@ -96,7 +97,11 @@ impl Interp {
                     self.conform(&d.ty, v, &mut scopes, &mut ctx, d.span, &d.name)?
                 }
                 None if info.adapt == Some(AdaptKind::Metric) => {
-                    Value::Vector(DVector::from_element(dim, 1.0))
+                    if self.checked.metric_dense {
+                        Value::Matrix(nalgebra::DMatrix::identity(dim, dim))
+                    } else {
+                        Value::Vector(DVector::from_element(dim, 1.0))
+                    }
                 }
                 None => {
                     return Err(

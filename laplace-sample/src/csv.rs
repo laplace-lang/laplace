@@ -15,7 +15,7 @@
 
 use std::io::Write;
 
-use crate::kernel::{StepInfo, Tuning};
+use crate::kernel::{InvMetric, StepInfo, Tuning};
 use crate::sha256_hex;
 
 pub const SAMPLER_COLUMNS: [&str; 9] = [
@@ -109,18 +109,29 @@ impl Header {
 }
 
 /// CmdStan's post-warmup adaptation block (after the column names). cmdstanr
-/// reads the step size and the diagonal inverse metric from it.
+/// reads the step size and the inverse metric from it: CmdStan writes a
+/// diagonal metric as one line, a dense one (`metric=dense_e`) as one line
+/// per row.
 pub fn adaptation_lines(t: &Tuning) -> Vec<String> {
     let mut out = vec!["# Adaptation terminated".to_string()];
     if let Some(eps) = t.step_size {
         out.push(format!("# Step size = {}", num(eps)));
     }
-    if let Some(m) = &t.inv_metric {
-        out.push("# Diagonal elements of inverse mass matrix:".to_string());
-        out.push(format!(
-            "# {}",
-            m.iter().map(|x| num(*x)).collect::<Vec<_>>().join(", ")
-        ));
+    let row = |xs: &mut dyn Iterator<Item = f64>| {
+        format!("# {}", xs.map(num).collect::<Vec<_>>().join(", "))
+    };
+    match &t.inv_metric {
+        Some(InvMetric::Diag(m)) => {
+            out.push("# Diagonal elements of inverse mass matrix:".to_string());
+            out.push(row(&mut m.iter().copied()));
+        }
+        Some(InvMetric::Dense(m)) => {
+            out.push("# Elements of inverse mass matrix:".to_string());
+            for r in m.row_iter() {
+                out.push(row(&mut r.iter().copied()));
+            }
+        }
+        None => {}
     }
     out
 }
@@ -305,6 +316,43 @@ impl<W: Write> Writer<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// E1: CmdStan's layouts. Diagonal: one line. Dense (`metric=dense_e`):
+    /// `# Elements of inverse mass matrix:` and one line per row.
+    #[test]
+    fn adaptation_block_for_both_metrics() {
+        let diag = Tuning {
+            step_size: Some(0.5),
+            inv_metric: Some(InvMetric::Diag(vec![1.0, 2.5])),
+        };
+        assert_eq!(
+            adaptation_lines(&diag),
+            [
+                "# Adaptation terminated",
+                "# Step size = 0.5",
+                "# Diagonal elements of inverse mass matrix:",
+                "# 1, 2.5"
+            ]
+        );
+        let dense = Tuning {
+            step_size: Some(0.5),
+            inv_metric: Some(InvMetric::Dense(nalgebra::DMatrix::from_row_slice(
+                2,
+                2,
+                &[1.0, 0.25, 0.25, 2.5],
+            ))),
+        };
+        assert_eq!(
+            adaptation_lines(&dense),
+            [
+                "# Adaptation terminated",
+                "# Step size = 0.5",
+                "# Elements of inverse mass matrix:",
+                "# 1, 0.25",
+                "# 0.25, 2.5"
+            ]
+        );
+    }
 
     fn header() -> Header {
         Header {

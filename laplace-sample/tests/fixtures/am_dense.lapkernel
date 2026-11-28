@@ -1,0 +1,15 @@
+//@laplace
+//@brief Adaptive Metropolis with a dense metric (extensions A1 fixture)
+//@param eps Step size, adapted toward 0.234 acceptance
+//@param S Dense inverse metric, adapted to the warmup covariance
+// Proposal q + eps * L * z with L L' = S: a random walk shaped like the
+// posterior covariance (Haario et al. 2001, with Stan's windowed estimate).
+kernel am_dense {
+  tuning {
+    real<lower=0> eps = 0.75 @adapt(step_size, target_accept = 0.234);
+    matrix[dim, dim] S = identity_matrix(dim) @adapt(metric);
+  }
+  step {
+    propose(q + (eps * cholesky_decompose(metric)) * std_normal_rng(dim), 0);
+  }
+}
