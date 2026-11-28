@@ -1,0 +1,17 @@
+# How `laplace sampler test` runs the A2 reference kernel
+# (smmala_softabs.lapkernel). Pass it with --config. Format: suite.rs.
+#
+# Eight schools mixes slowly: at 1000 draws R-hat about 1.15 and bulk ESS
+# about 20; at 10000 thinned 1:10, R-hat 1.015 and ESS 464 (alpha 100).
+# Simplified MMALA holds G(q) fixed over the step, and on a hierarchical
+# model G changes fast enough that the reverse density at G(q') rejects
+# long moves, so the step size adapts small. Built-in MALA needs extra
+# draws there too (tests/mala.test.toml), but fewer.
+
+[defaults]
+warmup = 1000
+draws = 1000
+
+[targets.eight_schools_nc]
+draws = 40000
+thin = 40
