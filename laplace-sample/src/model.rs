@@ -56,6 +56,14 @@ impl HessianMode {
         }
     }
 
+    /// The CSV header value (`# laplace_hessian = ...`).
+    pub fn header_value(self) -> &'static str {
+        match self {
+            Self::FiniteDiff => "finite_difference",
+            Self::Autodiff => "autodiff",
+        }
+    }
+
     /// The toolchain fields this mode adds (none for finite differences).
     pub fn key_fields(self) -> Vec<String> {
         match self {
@@ -339,14 +347,17 @@ pub fn prepare_in(stan: &Path, cache: &Path, hessian: HessianMode) -> anyhow::Re
         )?)
     });
     match (built, hessian) {
-        (Err(e), HessianMode::Autodiff) => Err(e.context(
-            "the autodiff-Hessian build (--hessian autodiff) failed. Models with implicit functions \
-             (ODE integrators, algebra solvers) cannot be built with it: drop --hessian autodiff to \
-             use finite differences of the gradient, the default, which works for every model",
-        )),
+        (Err(e), HessianMode::Autodiff) => Err(e.context(AUTODIFF_BUILD_FAILED)),
         (r, _) => r,
     }
 }
+
+/// The context added to a failed `--hessian autodiff` build (A2 review).
+pub const AUTODIFF_BUILD_FAILED: &str =
+    "the autodiff-Hessian build (--hessian autodiff) failed to \
+     compile: the model uses functions without forward-mode autodiff support (typically ODE \
+     integrators or algebra solvers). Drop --hessian autodiff to use finite differences of the \
+     gradient (the default), which work for every model";
 
 /// Check `--hessian` against the sampler: autodiff for a sampler that never
 /// evaluates a Hessian would rebuild the model for nothing.

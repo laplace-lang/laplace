@@ -311,6 +311,49 @@ mod bridgestan {
         }
     }
 
+    /// A2 review fix: a dense run's header says `metric = dense_e`, which is
+    /// what tells cmdstanr to read the adaptation block's rows as a matrix
+    /// (A1 wrote `diag_e` regardless).
+    #[test]
+    #[ignore]
+    fn a_dense_run_says_dense_e() {
+        use laplace_sample::model::HessianMode;
+        use laplace_sample::sample::{sample, SampleArgs};
+        let tmp = tempfile::tempdir().unwrap();
+        let run = |sampler: String| {
+            let args = SampleArgs {
+                model: format!(
+                    "{}/tests/targets/std_normal_10.stan",
+                    env!("CARGO_MANIFEST_DIR")
+                )
+                .into(),
+                data: None,
+                sampler,
+                chains: 1,
+                parallel_chains: None,
+                warmup: Some(200),
+                draws: Some(10),
+                thin: None,
+                seed: Some(1),
+                init: vec![],
+                set: vec![],
+                output_dir: tmp.path().to_path_buf(),
+                hessian: HessianMode::FiniteDiff,
+            };
+            std::fs::read_to_string(&sample(&args).unwrap()[0]).unwrap()
+        };
+        let dense = run(fixture_path("am_dense"));
+        assert!(dense.lines().any(|l| l == "# metric = dense_e"));
+        assert!(dense
+            .lines()
+            .any(|l| l == "# Elements of inverse mass matrix:"));
+        let diag = run(fixture_path("am_diag"));
+        assert!(diag.lines().any(|l| l == "# metric = diag_e"));
+        assert!(diag
+            .lines()
+            .any(|l| l == "# Diagonal elements of inverse mass matrix:"));
+    }
+
     /// The plan's SBC rule: every adaptation mode on at least one kernel.
     /// Dense metric adaptation, on dense Adaptive Metropolis.
     #[test]

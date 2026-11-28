@@ -349,6 +349,18 @@ impl Sampler {
         }
     }
 
+    /// Whether the metric is dense (E1): a `.lapkernel`, or a `.lapsampler`
+    /// kernel, that tags a `matrix[dim, dim]` @adapt(metric). Decides the
+    /// CSV's `# metric = dense_e`.
+    pub fn dense_metric(&self) -> bool {
+        let dense = |f: &LapKernelFile| f.check(None).map(|c| c.metric_dense).unwrap_or(false);
+        match self {
+            Sampler::BuiltIn(_) => false,
+            Sampler::File(f) => dense(&f.file),
+            Sampler::Composite(c) => c.kernels.iter().any(|(_, k)| dense(k)),
+        }
+    }
+
     /// Whether warmup adapts anything (the CSV then records the adapted
     /// step size and metric, as CmdStan does).
     pub fn adapts(&self) -> bool {

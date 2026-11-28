@@ -483,6 +483,36 @@ mod bridgestan_tests {
         );
     }
 
+    /// A2 review item 3: an ODE model cannot be built with the autodiff
+    /// Hessian, and the error says why and what to do; the same model
+    /// builds with finite differences.
+    #[test]
+    #[ignore]
+    fn autodiff_build_of_an_ode_model_fails_with_advice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stan = tmp.path().join("decay.stan");
+        std::fs::write(
+            &stan,
+            "functions {
+  vector rhs(real t, vector y, real k) { return -k * y; }
+}
+parameters { real<lower=0> k; }
+model {
+  array[1] vector[1] y = ode_rk45(rhs, [1.0]', 0.0, {1.0}, k);
+  k ~ lognormal(0, 1);
+  0.5 ~ normal(y[1][1], 0.1);
+}
+",
+        )
+        .unwrap();
+        let cache = tmp.path().join("cache");
+        let e = model::prepare_in(&stan, &cache, HessianMode::Autodiff).unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains(model::AUTODIFF_BUILD_FAILED), "{msg}");
+        assert!(msg.contains("Drop --hessian autodiff"));
+        assert!(model::prepare_in(&stan, &cache, HessianMode::FiniteDiff).is_ok());
+    }
+
     /// `n_hess__` follows `n_logp__` for a Hessian sampler, counts every
     /// call, and is absent otherwise; `--hessian autodiff` without a
     /// Hessian sampler is an error.
@@ -524,12 +554,19 @@ mod bridgestan_tests {
         let p = &sample(&args(&k, HessianMode::FiniteDiff)).unwrap()[0];
         let (h, rows) = header(p);
         assert_eq!(&h[7..10], ["n_grad__", "n_logp__", "n_hess__"]);
+        let text = std::fs::read_to_string(p).unwrap();
+        assert!(text
+            .lines()
+            .any(|l| l == "# laplace_hessian = finite_difference"));
         assert_eq!(rows.len(), 10);
         // two calls per step; a thinned row carries the steps since the last
         assert_eq!(rows[0][9], "2");
         assert!(rows[1..].iter().all(|r| r[9] == "6"), "{rows:?}");
         let p = &sample(&args("mala", HessianMode::FiniteDiff)).unwrap()[0];
         assert!(!header(p).0.contains(&"n_hess__".to_string()));
+        assert!(!std::fs::read_to_string(p)
+            .unwrap()
+            .contains("laplace_hessian"));
         let e = sample(&args("mala", HessianMode::Autodiff)).unwrap_err();
         assert!(
             e.to_string().contains("never calls log_density_hessian"),

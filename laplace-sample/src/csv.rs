@@ -46,6 +46,12 @@ pub struct Header {
     pub settings: String,
     /// One entry per block.
     pub kernels: Vec<KernelLine>,
+    /// A dense `@adapt(metric)` (E1): `# metric = dense_e`, which cmdstanr
+    /// reads to parse the adaptation block's rows; else `diag_e`.
+    pub dense_metric: bool,
+    /// `# laplace_hessian = ...` (E2), written only for a sampler that can
+    /// evaluate a Hessian.
+    pub hessian: Option<crate::model::HessianMode>,
 }
 
 /// One block's kernel in the provenance header.
@@ -84,7 +90,14 @@ impl Header {
             format!("# num_warmup = {}", self.warmup),
             "# save_warmup = false".to_string(),
             format!("# thin = {}", self.thin),
-            "# metric = diag_e".to_string(),
+            format!(
+                "# metric = {}",
+                if self.dense_metric {
+                    "dense_e"
+                } else {
+                    "diag_e"
+                }
+            ),
             format!("# id = {}", self.chain_id),
             format!("# seed = {}", self.seed),
             format!("# laplace_sample_version = {}", crate::VERSION),
@@ -104,6 +117,9 @@ impl Header {
             ));
         }
         out.push(format!("# laplace_settings = {}", self.settings));
+        if let Some(h) = self.hessian {
+            out.push(format!("# laplace_hessian = {}", h.header_value()));
+        }
         out
     }
 }
@@ -370,7 +386,31 @@ mod tests {
                 version: crate::VERSION.into(),
                 source: "fn step() {}".into(),
             }],
+            dense_metric: false,
+            hessian: None,
         }
+    }
+
+    /// E1 review fix and E2 (A2 review item 3): the metric line follows
+    /// the metric, and the Hessian mode is recorded for Hessian samplers.
+    #[test]
+    fn header_records_a_dense_metric_and_the_hessian_mode() {
+        let plain = header().lines();
+        assert!(!plain.iter().any(|l| l.starts_with("# laplace_hessian")));
+        let h = Header {
+            dense_metric: true,
+            hessian: Some(crate::model::HessianMode::FiniteDiff),
+            ..header()
+        };
+        let l = h.lines();
+        assert!(l.iter().any(|x| x == "# metric = dense_e"));
+        assert!(!l.iter().any(|x| x == "# metric = diag_e"));
+        assert_eq!(l.last().unwrap(), "# laplace_hessian = finite_difference");
+        let h = Header {
+            hessian: Some(crate::model::HessianMode::Autodiff),
+            ..header()
+        };
+        assert_eq!(h.lines().last().unwrap(), "# laplace_hessian = autodiff");
     }
 
     #[test]

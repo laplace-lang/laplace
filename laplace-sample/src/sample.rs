@@ -219,6 +219,7 @@ fn run_one_chain(
         _ => Layout::Blocks(built.blocks.clone()),
     };
 
+    let hess = spec.uses_hessian();
     let header = Header {
         model: model_name,
         chain_id,
@@ -229,12 +230,13 @@ fn run_one_chain(
         sampler: spec.name(),
         settings: spec.settings_text(),
         kernels: built.lines,
+        dense_metric: spec.dense_metric(),
+        hessian: hess.then_some(args.hessian),
     };
     let path = args.output_dir.join(format!("{stem}-{chain_id}.csv"));
     let file = std::io::BufWriter::new(std::fs::File::create(&path)?);
     // E2: `n_hess__` right after the standard columns, only for a sampler
     // that can evaluate a Hessian (every other CSV keeps its columns).
-    let hess = spec.uses_hessian();
     let mut block_cols = if hess {
         vec!["n_hess__".to_string()]
     } else {
