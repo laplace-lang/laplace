@@ -1,0 +1,40 @@
+//@laplace
+//@brief Generalized HMC with partial momentum refreshment (extensions A3 fixture)
+//@param eps Leapfrog step size, adapted toward 0.65 acceptance through stat("accept", a)
+//@param steps Leapfrog steps per iteration
+//@param alpha Momentum persistence: p is refreshed to alpha * p + sqrt(1 - alpha^2) * z
+// Horowitz (1991). The momentum lives in `state` across iterations, so the
+// kernel does its own Metropolis-Hastings on (q, p) and ends in move():
+// accept moves to (q1, p1), reject stays at q and flips the momentum, which
+// keeps the joint distribution invariant. move() reports no acceptance, so
+// the step reports it with stat("accept", a) for @adapt(step_size) (A3).
+kernel ghmc {
+  tuning {
+    real<lower=0> eps = 0.2 @adapt(step_size, target_accept = 0.65);
+    int<lower=1> steps = 5;
+    real<lower=0, upper=1> alpha = 0.8;
+    vector<lower=0>[dim] m = rep_vector(1, dim) @adapt(metric);
+  }
+  state {
+    vector[dim] p = std_normal_rng(dim);
+  }
+  step {
+    // momentum ~ N(0, metric^-1)
+    vector[dim] pt = alpha * p + sqrt(1 - alpha ^ 2) * (std_normal_rng(dim) ./ sqrt(metric));
+    (vector[dim] q1, vector[dim] p1, real lp1, vector[dim] g1) = leapfrog(q, pt, eps, steps, metric);
+    real a = 0;
+    if (is_inf(lp1) == 0) {
+      real h0 = -lp + 0.5 * dot_product(pt, metric .* pt);
+      real h1 = -lp1 + 0.5 * dot_product(p1, metric .* p1);
+      a = fmin(1, exp(h0 - h1));
+    }
+    stat("accept", a);
+    if (uniform_rng(0, 1) < a) {
+      p = p1;
+      move(q1);
+    } else {
+      p = -pt;
+      move(q);
+    }
+  }
+}
