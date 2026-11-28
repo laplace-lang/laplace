@@ -369,6 +369,81 @@ mod bridgestan_tests {
         }
     }
 
+    /// A2 review item 1, without circularity: both builds against the
+    /// *exact* Hessians, `-I` for the standard normal and `-Sigma^-1` for
+    /// the correlated Gaussian (Sigma from its data file); and, where there
+    /// is no closed form, the two builds against each other on eight
+    /// schools.
+    #[test]
+    #[ignore]
+    fn both_builds_match_the_exact_gaussian_hessians() {
+        let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(11);
+        let by_name = |n: &str| suite::targets().into_iter().find(|t| t.name == n).unwrap();
+        let exact = |name: &str| -> nalgebra::DMatrix<f64> {
+            match name {
+                "std_normal_10" => -nalgebra::DMatrix::<f64>::identity(10, 10),
+                "corr_gauss_10" => {
+                    let d: serde_json::Value =
+                        serde_json::from_str(by_name(name).data.unwrap()).unwrap();
+                    let rows: Vec<Vec<f64>> = serde_json::from_value(d["Sigma"].clone()).unwrap();
+                    let sigma = nalgebra::DMatrix::from_fn(10, 10, |i, j| rows[i][j]);
+                    -sigma.try_inverse().unwrap()
+                }
+                _ => unreachable!(),
+            }
+        };
+        let points = |n: usize, rng: &mut rand::rngs::ChaCha8Rng| -> Vec<Vec<f64>> {
+            (0..20)
+                .map(|_| (0..n).map(|_| rng.random_range(-3.0..3.0)).collect())
+                .collect()
+        };
+        let hess = |t: &BridgeStanTarget, q: &[f64]| {
+            let n = q.len();
+            let (mut g, mut h) = (vec![0.0; n], vec![0.0; n * n]);
+            t.log_density_hessian(q, &mut g, &mut h).unwrap();
+            h
+        };
+        for name in ["std_normal_10", "corr_gauss_10"] {
+            let t = by_name(name);
+            let want: Vec<f64> = exact(name).transpose().iter().copied().collect(); // row-major
+            for mode in [HessianMode::FiniteDiff, HessianMode::Autodiff] {
+                let b = target(&suite::compile_for(&t, mode).unwrap());
+                let (mut abs, mut rel_err) = (0.0f64, 0.0f64);
+                for q in points(10, &mut rng) {
+                    let h = hess(&b, &q);
+                    for (x, y) in h.iter().zip(&want) {
+                        abs = abs.max((x - y).abs());
+                    }
+                    rel_err = rel_err.max(rel(&h, &want));
+                }
+                println!(
+                    "{name:<14} {mode:?}: max |H - H_exact| {abs:.1e} (relative {rel_err:.1e})"
+                );
+                let bound = if mode == HessianMode::Autodiff {
+                    1e-12
+                } else {
+                    1e-8
+                };
+                assert!(rel_err < bound, "{name} {mode:?}: {rel_err}");
+            }
+        }
+        let t = by_name("eight_schools_nc");
+        let fd = target(&suite::compile_for(&t, HessianMode::FiniteDiff).unwrap());
+        let ad = target(&suite::compile_for(&t, HessianMode::Autodiff).unwrap());
+        let (mut abs, mut rel_err) = (0.0f64, 0.0f64);
+        for q in points(10, &mut rng) {
+            let (hf, ha) = (hess(&fd, &q), hess(&ad, &q));
+            for (x, y) in hf.iter().zip(&ha) {
+                abs = abs.max((x - y).abs());
+            }
+            rel_err = rel_err.max(rel(&hf, &ha));
+        }
+        println!(
+            "eight_schools_nc finite-diff vs autodiff: max abs {abs:.1e} (relative {rel_err:.1e})"
+        );
+        assert!(rel_err < 1e-8);
+    }
+
     /// A2.1 check: a model built without the flag is rebuilt, once, the
     /// first time an autodiff-Hessian run asks for it; the ordinary build
     /// stays. A fresh cache, so both builds really happen.
