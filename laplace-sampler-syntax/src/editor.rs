@@ -211,6 +211,57 @@ mod tests {
         assert_eq!(lf.signatures.len(), 2, "vector and matrix metric");
     }
 
+    /// Extensions A2: `log_density_hessian` and `hessian_vector` are listed,
+    /// documented as experimental, and diagnosed like any context function.
+    #[test]
+    fn hessian_functions_in_the_editor() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../laplace-sample/tests/fixtures"
+        );
+        let src = std::fs::read_to_string(format!("{dir}/smmala_softabs.lapkernel")).unwrap();
+        assert_eq!(
+            check_lapkernel("smmala_softabs.lapkernel", &src, None),
+            vec![]
+        );
+        let b = builtins();
+        for (name, sig) in [
+            (
+                "log_density_hessian",
+                "tuple(real, vector[dim], matrix[dim, dim]) log_density_hessian(vector[dim] x)",
+            ),
+            (
+                "hessian_vector",
+                "tuple(real, vector[dim]) hessian_vector(vector[dim] x, vector[dim] v)",
+            ),
+        ] {
+            let e = b.iter().find(|b| b.name == name).expect(name);
+            assert_eq!(e.signatures, [sig]);
+            assert_eq!(e.kind, BuiltinKind::Function);
+            assert!(e.needs_chain && e.rng == "none");
+            assert!(
+                e.doc.contains("Experimental") && e.doc.contains("n_hess__"),
+                "{name}"
+            );
+        }
+        // wrong arity, wrong destructuring, and use in a tuning default
+        let ds = check_lapkernel(
+            "k.lapkernel",
+            "kernel k {\n  tuning {\n    real x = hessian_vector(rep_vector(0, dim), rep_vector(0, dim)).1;\n  }\n  step {\n    (real a, vector[dim] g) = log_density_hessian(q);\n    (real b, vector[dim] w) = hessian_vector(q);\n    move(q);\n  }\n}\n",
+            Some(2),
+        );
+        let at: Vec<usize> = ds.iter().map(|d| d.line).collect();
+        assert!(
+            at.contains(&3) && at.contains(&6) && at.contains(&7),
+            "{ds:#?}"
+        );
+        assert!(
+            ds.iter()
+                .any(|d| d.message.contains("needs a running chain")),
+            "{ds:#?}"
+        );
+    }
+
     #[test]
     fn sampler_diagnostics_need_no_model() {
         // The shipped kernels are in laplace-sample/kernels.
