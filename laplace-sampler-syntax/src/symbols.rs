@@ -107,18 +107,33 @@ pub fn adapt_tags() -> &'static [AdaptTag] {
             signature: "real<lower=0> eps = 0.5 @adapt(step_size, target_accept = 0.574);",
             doc: "\
 Adapts a `real` step size by **dual averaging** (Hoffman & Gelman 2014, Stan's \
-constants: gamma 0.05, kappa 0.75, t0 10) so that the mean acceptance \
-statistic of `propose()` approaches `target_accept`.
+constants: gamma 0.05, kappa 0.75, t0 10) toward the kernel's objective:
 
-- `target_accept` (required, strictly between 0 and 1) is the kernel's \
-default. Good targets depend on the kernel: about 0.234 for random-walk \
-Metropolis, 0.574 for MALA, about 0.4 for Barker. `--set target_accept=...` \
-or `adapt(k, target_accept = ...)` overrides it.
+```lapkernel
+@adapt(step_size, target_accept = 0.574)
+@adapt(step_size, stat = \"name\", target = x, increases = true|false)
+```
+
+- **`target_accept = x`** (strictly between 0 and 1): the mean acceptance \
+statistic approaches `x`. Good targets depend on the kernel: about 0.234 for \
+random-walk Metropolis, 0.574 for MALA, about 0.4 for Barker. \
+`--set target_accept=...` or `adapt(k, target_accept = ...)` overrides it. \
+The statistic is `min(1, exp(log_alpha))` from `propose()`. A kernel ending \
+in `move()` must report its own with `stat(\"accept\", a)`; without it the \
+tag is a check error.
+- **`stat = \"name\", target = x, increases = ...`** *(experimental, \
+sampler extensions A3)*: any statistic the step reports with \
+`stat(\"name\", v)`. `increases = true` for one that grows with the step \
+size (an energy error), `false` for one that falls. `target_accept = x` is \
+shorthand for `stat = \"accept\", target = x` and behaves identically. \
+Another statistic must be `>= 0`, `target` must be positive, and the error fed \
+to dual averaging is `clamp(ln(stat / target), -1, 1)` (negated when \
+`increases = false`), so a target of 5e-4 adapts as readily as one of 0.8. A \
+statistic that is not finite counts as \"step much too large\". A warmup step \
+that does not report it stops the run.
 - Updated after every warmup step; the step size used after warmup is the \
 running average, not the last iterate.
-- Restarted around the current value each time the metric is updated.
-- The statistic is `min(1, exp(log_alpha))` from `propose()`. A step that ends \
-in `move()` reports none, which counts as 0 and drives the step size down.",
+- Restarted around the current value each time the metric is updated.",
         },
         AdaptTag {
             name: "metric",

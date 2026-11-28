@@ -211,6 +211,63 @@ mod tests {
         assert_eq!(lf.signatures.len(), 2, "vector and matrix metric");
     }
 
+    /// Extensions A3: `stat()`, string literals and the generalized
+    /// `@adapt(step_size, ...)` reach the editor: listed, documented, and
+    /// diagnosed at the right place.
+    #[test]
+    fn adapt_objectives_and_stat_in_the_editor() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../laplace-sample/tests/fixtures"
+        );
+        for f in ["ghmc.lapkernel", "hmc_energy.lapkernel"] {
+            let src = std::fs::read_to_string(format!("{dir}/{f}")).unwrap();
+            assert_eq!(check_lapkernel(f, &src, None), vec![], "{f}");
+        }
+        let ok = "kernel k {\n  tuning {\n    real<lower=0> h = 0.5 @adapt(step_size, stat = \"err\", target = 0.1, increases = true);\n  }\n  step {\n    stat(\"err\", h);\n    propose(q + h * std_normal_rng(dim), 0);\n  }\n}\n";
+        assert_eq!(check_lapkernel("k.lapkernel", ok, None), vec![]);
+        // Q24: a move() kernel adapting toward an acceptance it never reports.
+        let ds = check_lapkernel(
+            "k.lapkernel",
+            "kernel k {\n  tuning {\n    real<lower=0> h = 0.5 @adapt(step_size, target_accept = 0.6);\n  }\n  step {\n    move(q);\n  }\n}\n",
+            None,
+        );
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!((ds[0].line, ds[0].column), (3, 27), "on the tag");
+        assert!(ds[0].message.contains("stat(\"accept\", a)"));
+        // The tagged statistic is never reported: the error is on the tag.
+        let ds = check_lapkernel("k.lapkernel", &ok.replace("stat(\"err\", h);", ""), None);
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!(ds[0].line, 3);
+        assert!(ds[0].message.contains("never reports stat(\"err\", ...)"));
+        // A malformed string: a syntax error, not a crash.
+        let ds = check_lapkernel(
+            "k.lapkernel",
+            &ok.replace("stat(\"err\", h)", "stat(\"err, h)"),
+            None,
+        );
+        assert!(
+            ds.iter()
+                .any(|d| d.message.starts_with("syntax error") && d.line == 6),
+            "{ds:#?}"
+        );
+        // Listed and documented.
+        let b = builtins();
+        let e = b.iter().find(|b| b.name == "stat").expect("stat is listed");
+        assert_eq!(e.signatures, ["void stat(string name, real value)"]);
+        assert_eq!(e.kind, BuiltinKind::Function);
+        assert!(e.needs_chain && e.rng == "none");
+        assert!(e.doc.contains("Experimental") && e.doc.contains("increases"));
+        let tag = crate::symbols::adapt_tags()
+            .iter()
+            .find(|t| t.name == "step_size")
+            .unwrap();
+        assert!(tag
+            .doc
+            .contains("stat = \"name\", target = x, increases = true|false"));
+        assert!(tag.doc.contains("shorthand"));
+    }
+
     /// Extensions A2: `log_density_hessian` and `hessian_vector` are listed,
     /// documented as experimental, and diagnosed like any context function.
     #[test]
