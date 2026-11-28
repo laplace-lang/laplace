@@ -56,6 +56,41 @@ a few thousand).
 shrinkage ≥ diagonal on every seed). Option 3 would make laplace's dense
 metric differ from CmdStan's, which the docs currently say it equals.
 
+### Q29 — Where `hessian = autodiff` is written (extensions A2)
+Q22 settled *what*: finite differences by default, autodiff opt-in under
+its own cache key. A2 implemented the opt-in as a command-line flag,
+`--hessian finite-diff|autodiff`, on `laplace sample` and
+`laplace sampler test` (both suite and `--sbc`). Whether to use autodiff
+depends on the *model* (ODE and algebra-solver models cannot build it),
+not on the kernel, so the flag sits where the model is chosen.
+- (a) Flag only (current).
+- (b) Also a `.lapsampler` setting, e.g. `hessian = autodiff;` at sampler
+  level. That is new sampler syntax, with editor coverage; it fits beside
+  the sampler-level `init { }` that B1 adds.
+- (c) A kernel annotation. Rejected: the kernel cannot know the model.
+
+**Recommendation:** (a) now, (b) together with B1's sampler-level syntax,
+if a sampler file should pin it.
+
+### Q30 — Reusing the Hessian at the accepted point (extensions A2)
+A Hessian kernel that ends in `propose()` does not learn whether its
+proposal was accepted, so it cannot keep `H(q')` for the next step. The
+SoftAbs reference kernel therefore pays two Hessians per step instead of
+one. Hessians are never cached by the runtime: at `dim`² values each, they
+are too large for the evaluator's position cache.
+- (a) Leave it. A kernel that cares does its own accept test, ends in
+  `move()`, and keeps `H` in `state`. That works today, but then
+  `@adapt(step_size)` needs E3's `stat()` (Q24).
+- (b) A context value `accepted` (int, the previous step's `propose()`
+  outcome), readable at the start of the next step.
+- (c) Cache the last Hessian in the evaluator, keyed by position like
+  gradients (one entry).
+
+**Recommendation:** (c). It is invisible to kernels, its memory is
+bounded (one `dim` x `dim` matrix), and it halves the reference kernel's
+cost. It needs the cache tests extended to Hessians. Not in A2: no
+feature creep.
+
 ## Answered
 
 ### Q22 — E2: finite-difference or autodiff Hessian by default (extensions Phase 0.2)
