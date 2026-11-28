@@ -268,19 +268,46 @@ kernel am_dense {
 (real lp_x, vector[dim] hv) = hessian_vector(x, v);
 ```
 
+**When to use it.** Hessian kernels are for *small, strongly curved*
+models, where local curvature changes so much that no fixed metric fits.
+They are not a general improvement over MALA or NUTS. Per step they pay:
+- **O(d) gradients for the Hessian.** By default it is finite differences
+  of the gradient, about `2d` gradient evaluations (20 at d = 10, 2000 at
+  d = 1000).
+- **O(d³) for the factorization.** Anything that turns `H` into a metric
+  (`eigendecompose_sym`, `cholesky_decompose`, `inverse`) costs this, and
+  the O(d²) Hessian itself must be stored.
+
+On the eight-schools reference model (d = 10) the SoftAbs example below
+reaches a bulk ESS of 1663 at 117 ESS/s. It needs 40000 draws thinned
+1:40 and 160000 Hessians. Plain MALA on the same suite reaches 1542 at
+about 50000 ESS/s from 5000 draws thinned 1:5. That is roughly 400×
+slower per second. Use a Hessian kernel when the cheaper samplers fail,
+not to speed up ones that work.
+
 - `H` is the Hessian of the log density: negative definite near a mode. A
   metric built from it is `-H`, made positive definite where the target is
   not log-concave (SoftAbs, below).
-- **Cost.** By default BridgeStan computes both by finite differences of
-  the autodiff gradient: a Hessian is about `2 * dim` gradients, a product
-  about 2. That needs no rebuild and works for every model, and it is
-  accurate to about 1e-10. `--hessian autodiff` (on `laplace sample` and
-  `laplace sampler test`) rebuilds the model with nested autodiff, once,
-  under its own cache key. That build fails for models with ODE
-  integrators or algebra solvers, and the error says so.
-- The CSV gets an `n_hess__` column (after `n_logp__`) counting both calls.
-  It exists only for samplers that can make them, so other CSVs are
-  unchanged. Hessian calls are not cached and not counted in `n_grad__`.
+- **Accuracy.** The default finite-difference Hessian (BridgeStan's,
+  differences of the autodiff gradient) matches the exact Hessian to
+  about 1e-11. On the standard normal (`-I`) and the correlated Gaussian
+  (`-Sigma^-1`), the worst relative error over 20 random points was
+  1.8e-11 and 4.0e-11. It needs no rebuild and works for every model.
+- **`--hessian autodiff`** (on `laplace sample` and `laplace sampler test`)
+  rebuilds the model with nested autodiff, once, under its own cache key.
+  It is exact to rounding: 0 and 7e-16 on the same two targets. A model
+  using functions without forward-mode support (ODE integrators, algebra
+  solvers) fails to build that way, and the error says so and suggests
+  dropping the flag. The CSV header records the mode
+  (`# laplace_hessian = finite_difference` or `autodiff`).
+- **`n_hess__`.** The CSV gets an `n_hess__` column after `n_logp__`,
+  counting real Hessian and Hessian-vector evaluations. It exists only
+  for samplers that can make them, so other CSVs are unchanged. These
+  calls are not counted in `n_grad__`.
+- **Caching.** The last two Hessians are cached by exact position: the
+  current point and the last proposal. A step that needs `H(q)` and
+  `H(q')` therefore computes one new Hessian, whether the proposal was
+  accepted or rejected. `hessian_vector` is not cached.
 - Under a block in a `.lapsampler`: the block's Hessian, with the other
   coordinates held fixed.
 - When `lp_x` is `-inf`, `g` and `H` are unspecified: test `is_inf(lp_x)`
@@ -292,5 +319,4 @@ Example: simplified manifold MALA with the SoftAbs metric
   `G = SoftAbs(-H)` computed from `eigendecompose_sym`;
 - Metropolis–Hastings uses the reverse density at `G(q')`.
 
-On the reference suite it is accurate but not fast: on eight schools it
-needs about 10× the draws plain MALA does.
+It passes the reference suite and SBC, slowly (above).

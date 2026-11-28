@@ -41,12 +41,20 @@ and `leapfrog` accepts the matrix. See
 The built-in kernels keep a diagonal metric.
 
 **Hessian (experimental, sampler extensions A2).** A `.lapkernel` can call
-`log_density_hessian(x)` and `hessian_vector(x, v)`. By default BridgeStan
-computes them by finite differences of the autodiff gradient: no rebuild,
-and it works for every model. `--hessian autodiff` (on `sample` and
+`log_density_hessian(x)` and `hessian_vector(x, v)`. They are for *small,
+strongly curved* models, not a general improvement over MALA:
+- a finite-difference Hessian costs about `2 * dim` gradients;
+- turning it into a metric costs O(dim³);
+- on eight schools the reference Hessian kernel was roughly 400× slower
+  per second than plain MALA.
+
+By default BridgeStan computes both by finite differences of the
+autodiff gradient: about 1e-11 from the exact Hessian, no rebuild, and
+it works for every model. `--hessian autodiff` (on `sample` and
 `sampler test`) builds the model a second time with nested autodiff,
-cached separately; that build fails for models with ODE or algebra
-solvers. See
+cached separately. That build fails for models whose functions lack
+forward-mode support (ODE integrators, algebra solvers). The CSV header
+records the mode (`# laplace_hessian = ...`). See
 [Level 3, "Hessian"](../docs/sampler/wiki/Level-3-Write-kernels.md#hessian-experimental).
 
 ## When to use it, and when not
@@ -103,7 +111,8 @@ A run writes `<model>-<chain>.csv` in the format CmdStan writes:
   - `n_grad__`: gradient evaluations;
   - `n_logp__`: density-only evaluations (`rwm`, and `propose()`/`move()`
     in a kernel that never reads `grad`);
-  - `n_hess__` (*experimental*): Hessian and Hessian-vector evaluations.
+  - `n_hess__` (*experimental*): real Hessian and Hessian-vector evaluations
+    (cache hits are free).
     The column exists only for a sampler whose kernels call
     `log_density_hessian` or `hessian_vector`.
 

@@ -842,13 +842,19 @@ Hessian (second derivatives, symmetric) at `x`:
 (real lp_x, vector[dim] g, matrix[dim, dim] H) = log_density_hessian(q);
 ```
 
+- **For small, strongly curved models**, not a general improvement over \
+MALA. A Hessian costs about `2 * dim` gradients by default, and turning it \
+into a metric (`eigendecompose_sym`, `cholesky_decompose`) costs O(dim^3).
 - Same convention as `lp` and `grad`. Under a block, the block's Hessian \
 (the other coordinates held fixed).
-- **Cost:** about `2 * dim` gradients by default: BridgeStan's finite \
-differences of the autodiff gradient (accurate to about 1e-10, and it works \
-for every model). `--hessian autodiff` rebuilds the model with nested \
-autodiff instead; that build fails for models with ODE or algebra solvers.
-- Counted in the `n_hess__` column, never cached.
+- By default it is BridgeStan's finite differences of the autodiff \
+gradient: about 1e-11 from the exact Hessian, and it works for every model. \
+`--hessian autodiff` rebuilds the model with nested autodiff instead. That \
+build fails for models whose functions lack forward-mode support (ODE \
+integrators, algebra solvers).
+- Counted in the `n_hess__` column. The last two positions' Hessians are \
+cached, so evaluating at `q` and at a proposal costs one new Hessian per \
+step whether the proposal is accepted or not.
 - `H` is the Hessian of the log density, so it is negative definite near a \
 mode; a metric is `-H`, regularised (e.g. SoftAbs) where it is not positive \
 definite. When `lp_x` is `-inf` the gradient and Hessian are unspecified.";
