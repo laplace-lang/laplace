@@ -135,6 +135,90 @@ fn a_block_view_sees_the_blocks_sub_matrix_and_counts_every_call() {
     assert_eq!(h, [-3.0, 0.3, 0.3, -1.0]);
 }
 
+/// Q30: the Hessian cache holds the current position and the last
+/// proposal, so a step evaluating both pays one new Hessian on either
+/// path; keyed by the full position; cleared by `invalidate`.
+#[test]
+fn the_hessian_cache_keeps_the_current_point_and_the_last_proposal() {
+    let t = gaussian();
+    let mut ev = Evaluator::new(&t);
+    let (a, b, c, d) = ([0.1; 3], [0.2; 3], [0.3; 3], [0.4; 3]);
+    let first = ev.eval_hessian(&a).unwrap();
+    ev.eval_hessian(&b).unwrap();
+    assert_eq!(ev.n_hess(), 2);
+    // reject b: the next step starts at a again (a hit) and proposes c
+    assert_eq!(ev.eval_hessian(&a).unwrap(), first);
+    ev.eval_hessian(&c).unwrap();
+    assert_eq!(ev.n_hess(), 3);
+    // accept c: the next step starts at c (a hit) and proposes d
+    ev.eval_hessian(&c).unwrap();
+    ev.eval_hessian(&d).unwrap();
+    assert_eq!(ev.n_hess(), 4);
+    // two entries only: a is gone
+    ev.eval_hessian(&a).unwrap();
+    assert_eq!(ev.n_hess(), 5);
+    ev.invalidate();
+    ev.eval_hessian(&a).unwrap();
+    assert_eq!(ev.n_hess(), 6, "invalidate clears the Hessian cache");
+    // under a view the key is the full position: another block moving
+    // makes the same block point a miss
+    let mut ev = Evaluator::new(&t);
+    let view = |x1: f64| View {
+        indices: vec![0, 2],
+        base: vec![0.0, x1, 0.0],
+    };
+    ev.set_view(Some(view(0.4)));
+    ev.eval_hessian(&[0.5, -0.2]).unwrap();
+    ev.eval_hessian(&[0.5, -0.2]).unwrap();
+    assert_eq!(ev.n_hess(), 1);
+    ev.set_view(Some(view(0.9)));
+    ev.eval_hessian(&[0.5, -0.2]).unwrap();
+    assert_eq!(ev.n_hess(), 2);
+}
+
+/// Q30, through a real kernel: after the first step, simplified MMALA
+/// pays exactly one new Hessian per step, on accepted and rejected steps
+/// alike (the next step's start is the proposal or the old point, and
+/// both are cached).
+#[test]
+fn smmala_pays_one_hessian_per_step_on_both_paths() {
+    let file = Arc::new(
+        LapKernelFile::load(std::path::Path::new(&fixture("smmala_softabs.lapkernel"))).unwrap(),
+    );
+    // a large step so that both paths occur
+    let mut k = InterpretedKernel::new(file, 3, &[("eps".into(), 1.5)]).unwrap();
+    let t = DiagGaussian {
+        mu: vec![0.0, 1.0, -1.0],
+        sd: vec![1.0, 0.5, 2.0],
+    };
+    let mut steps = vec![];
+    let mut last: Option<Vec<f64>> = None;
+    run_chain(
+        &t,
+        &mut k,
+        &Init::Radius(2.0),
+        0,
+        200,
+        &mut chain_rng(3, 1),
+        |_| Ok(()),
+        |s, i, _| {
+            let moved = last.as_ref() != Some(&s.q);
+            steps.push((moved, i.n_hess));
+            last = Some(s.q.clone());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(steps[0].1, 2, "the first step evaluates both points");
+    let rest = &steps[1..];
+    assert!(rest.iter().all(|&(_, h)| h == 1), "{rest:?}");
+    let accepted = rest.iter().filter(|s| s.0).count();
+    assert!(
+        accepted > 20 && accepted < rest.len() - 20,
+        "both paths: {accepted} accepted"
+    );
+}
+
 /// The probe kernel makes two Hessian calls per step (one of each kind),
 /// and the runner sees them in `StepInfo::n_hess`.
 #[test]
