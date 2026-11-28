@@ -53,15 +53,22 @@ impl DualAveraging {
     }
 
     /// Feed one acceptance statistic; returns the next step size to use.
+    /// Stan's error `target - accept`, exactly.
     pub fn update(&mut self, accept: f64) -> f64 {
         let accept = if accept.is_nan() {
             0.0
         } else {
             accept.clamp(0.0, 1.0)
         };
+        self.update_error(self.target - accept)
+    }
+
+    /// Feed one error signal: positive means "the step is too large" (E3).
+    /// Returns the next step size to use.
+    pub fn update_error(&mut self, error: f64) -> f64 {
         self.counter += 1.0;
         let eta = 1.0 / (self.counter + self.t0);
-        self.s_bar = (1.0 - eta) * self.s_bar + eta * (self.target - accept);
+        self.s_bar = (1.0 - eta) * self.s_bar + eta * error;
         let x = self.mu - self.s_bar * self.counter.sqrt() / self.gamma;
         let x_eta = self.counter.powf(-self.kappa);
         self.x_bar = (1.0 - x_eta) * self.x_bar + x_eta * x;
@@ -236,10 +243,64 @@ impl Schedule {
     }
 }
 
+/// What dual averaging steers the step size toward (E3).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Objective {
+    /// The acceptance probability (`accept_stat__`), on Stan's error
+    /// `target - accept`: today's path, unchanged.
+    Accept { target: f64 },
+    /// A `stat("name", v)` value `>= 0` the step reports, on the scale-free
+    /// error `clamp(ln(v / target), -1, 1)`, negated when the statistic
+    /// falls as the step grows (Q23).
+    Stat {
+        name: String,
+        target: f64,
+        increases: bool,
+    },
+}
+
+impl Objective {
+    pub fn target(&self) -> f64 {
+        match self {
+            Objective::Accept { target } | Objective::Stat { target, .. } => *target,
+        }
+    }
+
+    /// A `.lapkernel` tag's objective.
+    pub fn from_tag(o: &crate::lapkernel::check::StepObjective) -> Self {
+        if o.is_accept() {
+            Objective::Accept { target: o.target }
+        } else {
+            Objective::Stat {
+                name: o.stat.clone(),
+                target: o.target,
+                increases: o.increases,
+            }
+        }
+    }
+}
+
+/// The dual-averaging error for a reported statistic `v` (Q23): positive
+/// means the step is too large. Not finite counts as much too large;
+/// negative is an error (the log needs `v >= 0`).
+pub fn stat_error(v: f64, target: f64, increases: bool) -> Result<f64, String> {
+    if !v.is_finite() {
+        return Ok(1.0);
+    }
+    if v < 0.0 {
+        return Err(format!(
+            "is {v}: a statistic adapted on ln(stat / target) must be >= 0 (report |x| or x^2)"
+        ));
+    }
+    let r = (v / target).ln();
+    Ok((if increases { r } else { -r }).clamp(-1.0, 1.0))
+}
+
 /// Which tuning values to adapt.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AdaptConfig {
-    pub target_accept: f64,
+    /// What the step size aims for (unused without `step_size`).
+    pub objective: Objective,
     pub step_size: bool,
     pub metric: bool,
     /// Estimate a dense metric (the covariance) instead of a diagonal one.
@@ -261,12 +322,12 @@ pub struct Adapter {
 impl Adapter {
     pub fn new(config: AdaptConfig, warmup: u64, dim: usize, initial_step: f64) -> Self {
         Self {
-            config,
             schedule: Schedule::stan(warmup),
-            da: DualAveraging::new(config.target_accept, initial_step),
+            da: DualAveraging::new(config.objective.target(), initial_step),
             var: Welford::new(if config.dense_metric { 0 } else { dim }),
             cov: config.dense_metric.then(|| WelfordCov::new(dim)),
             finished: false,
+            config,
         }
     }
 
@@ -306,7 +367,38 @@ impl Adapter {
             inv_metric: None,
         };
         if self.config.step_size {
-            t.step_size = Some(self.da.update(info.accept_prob.unwrap_or(0.0)));
+            t.step_size = Some(match &self.config.objective {
+                Objective::Accept { .. } => {
+                    let a = info.accept_prob.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "the step reported no acceptance probability, which \
+                             @adapt(step_size) needs on every warmup step: a step ending in \
+                             move() reports one with stat(\"accept\", a)"
+                        )
+                    })?;
+                    self.da.update(a)
+                }
+                Objective::Stat {
+                    name,
+                    target,
+                    increases,
+                } => {
+                    let v = info
+                        .stats
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, v)| *v)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "the step did not report stat(\"{name}\", ...), which \
+                                 @adapt(step_size, stat = \"{name}\") needs on every warmup step"
+                            )
+                        })?;
+                    let e = stat_error(v, *target, *increases)
+                        .map_err(|m| anyhow::anyhow!("stat(\"{name}\") {m}"))?;
+                    self.da.update_error(e)
+                }
+            });
         }
         if self.config.metric && self.schedule.in_slow_window(iteration) {
             match &mut self.cov {
@@ -382,23 +474,36 @@ impl Adapt {
             inner.name(),
             a.missing
         );
-        let target = match (target_accept, a.step_size) {
-            (Some(t), _) => t,
-            (None, true) => inner.default_target_accept().ok_or_else(|| {
+        let objective = match (target_accept, a.step_size) {
+            (Some(t), true) => {
+                if let Some(Objective::Stat { name, .. }) = inner.adapt_objective() {
+                    anyhow::bail!(
+                        "adapt({0}): target_accept does not apply: {0} adapts its step size \
+                         toward stat(\"{name}\"), not the acceptance rate; its target is set by \
+                         the kernel's @adapt(step_size, ...) tag",
+                        inner.name()
+                    );
+                }
+                Objective::Accept { target: t }
+            }
+            (Some(t), false) => Objective::Accept { target: t },
+            (None, true) => inner.adapt_objective().ok_or_else(|| {
                 anyhow::anyhow!(
                     "adapt({}): no target_accept given and the kernel has no default",
                     inner.name()
                 )
             })?,
-            (None, false) => 0.5, // metric only: no step size to aim
+            (None, false) => Objective::Accept { target: 0.5 }, // metric only: no step size to aim
         };
-        anyhow::ensure!(
-            target > 0.0 && target < 1.0,
-            "target_accept must be in (0, 1), got {target}"
-        );
+        if let Objective::Accept { target } = objective {
+            anyhow::ensure!(
+                target > 0.0 && target < 1.0,
+                "target_accept must be in (0, 1), got {target}"
+            );
+        }
         Ok(Self {
             config: AdaptConfig {
-                target_accept: target,
+                objective,
                 step_size: a.step_size,
                 metric: a.metric,
                 dense_metric: a.metric && a.dense_metric,
@@ -411,8 +516,13 @@ impl Adapt {
         })
     }
 
+    /// The objective's target (the acceptance rate for `target_accept`).
     pub fn target_accept(&self) -> f64 {
-        self.config.target_accept
+        self.config.objective.target()
+    }
+
+    pub fn objective(&self) -> &Objective {
+        &self.config.objective
     }
 }
 
@@ -435,7 +545,7 @@ impl Kernel for Adapt {
         self.inner.init(state, ev, rng)?;
         let initial = self.inner.tuning().step_size.unwrap_or(1.0);
         self.adapter = Some(Adapter::new(
-            self.config,
+            self.config.clone(),
             self.expected,
             state.q.len(),
             initial,
@@ -450,8 +560,10 @@ impl Kernel for Adapt {
     ) -> anyhow::Result<StepInfo> {
         let info = self.inner.step(state, ev, rng)?;
         if self.warm {
+            let name = self.inner.name();
             let a = self.adapter.as_mut().expect("init before step");
-            a.after_step(self.count, &state.q, &info, self.inner.as_mut())?;
+            a.after_step(self.count, &state.q, &info, self.inner.as_mut())
+                .map_err(|e| e.context(format!("{name}: warmup iteration {}", self.count + 1)))?;
             self.count += 1;
         }
         Ok(info)
@@ -695,5 +807,191 @@ mod adapt_combinator_tests {
             k.step(&mut st, &mut ev, &mut rng).unwrap();
             assert_eq!(k.tunings(), frozen, "tuning changed after warmup");
         }
+    }
+}
+
+/// E3: generalized adaptation targets.
+#[cfg(test)]
+mod objective_tests {
+    use super::*;
+    use crate::lapkernel::kernel::{InterpretedKernel, LapKernelFile};
+    use crate::runner::{chain_rng, run_chain, Init};
+    use crate::target::analytic::DiagGaussian;
+    use std::sync::Arc;
+
+    fn file(name: &str, src: &str) -> Arc<LapKernelFile> {
+        Arc::new(LapKernelFile::from_source(name, src.into()).unwrap())
+    }
+
+    /// Every draw and the step size it used, for one adapted chain.
+    fn trace(f: Arc<LapKernelFile>, seed: u64) -> anyhow::Result<Vec<(Vec<f64>, Option<f64>)>> {
+        let t = DiagGaussian::std_normal(5);
+        let inner = InterpretedKernel::new(f, 5, &[])?;
+        let mut k = Adapt::new(Box::new(inner), None, 300)?;
+        let mut out = vec![];
+        run_chain(
+            &t,
+            &mut k,
+            &Init::Radius(2.0),
+            300,
+            200,
+            &mut chain_rng(seed, 1),
+            |_| Ok(()),
+            |s, _, tu| {
+                out.push((s.q.clone(), tu.step_size));
+                Ok(())
+            },
+        )?;
+        Ok(out)
+    }
+
+    #[test]
+    fn the_error_signal() {
+        // Stan's path is update_error(target - accept), bit for bit.
+        let (mut a, mut b) = (DualAveraging::new(0.8, 0.3), DualAveraging::new(0.8, 0.3));
+        for x in [0.1, 0.95, 0.5, 1.7, f64::NAN, 0.81] {
+            let c = if x.is_nan() {
+                0.0
+            } else {
+                f64::clamp(x, 0.0, 1.0)
+            };
+            assert_eq!(a.update(x).to_bits(), b.update_error(0.8 - c).to_bits());
+        }
+        assert_eq!(a.final_step().to_bits(), b.final_step().to_bits());
+        // Q23: clamp(ln(stat / target), -1, 1), signed by `increases`.
+        assert_eq!(stat_error(2.0, 1.0, true), Ok(2f64.ln()));
+        assert_eq!(stat_error(2.0, 1.0, false), Ok(-(2f64.ln())));
+        assert_eq!(stat_error(1e3, 1.0, true), Ok(1.0));
+        assert_eq!(stat_error(1e-3, 1.0, true), Ok(-1.0));
+        assert_eq!(
+            stat_error(0.0, 1.0, true),
+            Ok(-1.0),
+            "no error: step too small"
+        );
+        assert_eq!(
+            stat_error(0.0, 1.0, false),
+            Ok(1.0),
+            "nothing accepted: too large"
+        );
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(stat_error(bad, 1.0, true), Ok(1.0));
+            assert_eq!(stat_error(bad, 1.0, false), Ok(1.0));
+        }
+        assert!(stat_error(-0.5, 1.0, true)
+            .unwrap_err()
+            .contains("must be >= 0"));
+    }
+
+    /// `target_accept = x` is shorthand for `stat = "accept", target = x`:
+    /// the same draws and step sizes, bit for bit.
+    #[test]
+    fn target_accept_is_shorthand_for_the_accept_statistic() {
+        let src = std::fs::read_to_string(format!(
+            "{}/kernels/mala.lapkernel",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let long = src.replace(
+            "target_accept = 0.574",
+            "stat = \"accept\", target = 0.574, increases = false",
+        );
+        assert_ne!(src, long);
+        for seed in [1, 2, 3] {
+            let a = trace(file("short.lapkernel", &src), seed).unwrap();
+            let b = trace(file("long.lapkernel", &long), seed).unwrap();
+            assert_eq!(a, b, "seed {seed}");
+        }
+    }
+
+    const STAT_ON_SOME_STEPS: &str = "kernel k {
+  tuning { real<lower=0> h = 0.5 @adapt(step_size, stat = \"err\", target = 0.3, increases = true); }
+  step {
+    vector[dim] y = q + h * std_normal_rng(dim);
+    if (uniform_rng(0, 1) < 0.9) { stat(\"err\", h); }
+    propose(y, 0);
+  }
+}";
+
+    /// The plan's check: a step that does not report the statistic during
+    /// warmup stops the run with a message naming it and the iteration.
+    #[test]
+    fn a_missing_stat_during_warmup_is_a_clear_error() {
+        let e = trace(file("k.lapkernel", STAT_ON_SOME_STEPS), 1).unwrap_err();
+        let m = format!("{e:#}");
+        assert!(m.contains("k: warmup iteration "), "{m}");
+        assert!(
+            m.contains(
+                "the step did not report stat(\"err\", ...), which @adapt(step_size, stat = \"err\") \
+                 needs on every warmup step"
+            ),
+            "{m}"
+        );
+        let neg = STAT_ON_SOME_STEPS
+            .replace("uniform_rng(0, 1) < 0.9", "1")
+            .replace("stat(\"err\", h)", "stat(\"err\", -h)");
+        let m = format!("{:#}", trace(file("k.lapkernel", &neg), 1).unwrap_err());
+        assert!(m.contains("warmup iteration 1: stat(\"err\") is -0.5: a statistic adapted on ln(stat / target) must be >= 0"), "{m}");
+    }
+
+    /// `--set target_accept` and `adapt(k, target_accept = ...)` do not
+    /// apply to a kernel adapting toward another statistic.
+    #[test]
+    fn target_accept_does_not_override_another_statistic() {
+        let src = STAT_ON_SOME_STEPS.replace("uniform_rng(0, 1) < 0.9", "1");
+        let inner = InterpretedKernel::new(file("k.lapkernel", &src), 2, &[]).unwrap();
+        let e = Adapt::new(Box::new(inner), Some(0.6), 10).err().unwrap();
+        assert!(
+            e.to_string().contains(
+                "target_accept does not apply: k adapts its step size toward stat(\"err\")"
+            ),
+            "{e}"
+        );
+        let inner = InterpretedKernel::new(file("k.lapkernel", &src), 2, &[]).unwrap();
+        let k = Adapt::new(Box::new(inner), None, 10).unwrap();
+        assert_eq!(
+            k.objective(),
+            &Objective::Stat {
+                name: "err".into(),
+                target: 0.3,
+                increases: true
+            }
+        );
+    }
+
+    /// A move() kernel's `stat("accept", a)` is its acceptance: what
+    /// `accept_stat__` shows and what target_accept adapts toward.
+    #[test]
+    fn a_move_kernel_reports_its_own_acceptance() {
+        let src = "kernel k {
+  tuning { real<lower=0> h = 0.5 @adapt(step_size, target_accept = 0.4); }
+  step {
+    vector[dim] y = q + h * std_normal_rng(dim);
+    real a = fmin(1, exp(log_density(y) - lp));
+    stat(\"accept\", a);
+    if (uniform_rng(0, 1) < a) { move(y); } else { move(q); }
+  }
+}";
+        let t = DiagGaussian::std_normal(5);
+        let inner = InterpretedKernel::new(file("k.lapkernel", src), 5, &[]).unwrap();
+        let mut k = Adapt::new(Box::new(inner), None, 500).unwrap();
+        let mut acc = vec![];
+        run_chain(
+            &t,
+            &mut k,
+            &Init::Radius(2.0),
+            500,
+            1000,
+            &mut chain_rng(9, 1),
+            |_| Ok(()),
+            |_, i, _| {
+                assert_eq!(i.stats.len(), 1);
+                assert_eq!(i.accept_prob, Some(i.stats[0].1));
+                acc.push(i.accept_prob.unwrap());
+                Ok(())
+            },
+        )
+        .unwrap();
+        let m = acc.iter().sum::<f64>() / acc.len() as f64;
+        assert!((m - 0.4).abs() < 0.15, "mean acceptance {m}");
     }
 }

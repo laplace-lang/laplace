@@ -865,6 +865,8 @@ mod tests {
                     Some(Native::Function(_)),
                 ) => {}
                 (Kind::Function { terminal: true, .. }, None) => {}
+                // E3: the interpreter records stat() itself, like a terminal.
+                (Kind::Function { .. }, None) if e.name == "stat" => {}
                 (_, got) => panic!(
                     "`{}`: registry kind and implementation disagree (implementation present: {})",
                     e.name,

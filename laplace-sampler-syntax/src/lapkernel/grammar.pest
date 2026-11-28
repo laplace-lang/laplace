@@ -99,7 +99,7 @@ postfix   = _{ index | tuple_idx }
 index     = { "[" ~ expr ~ ("," ~ expr)* ~ "]" }
 tuple_idx = ${ "." ~ ASCII_DIGIT+ }
 
-primary  = _{ real_lit | int_lit | call | ident | tuple_lit | "(" ~ expr ~ ")" }
+primary  = _{ string_lit | real_lit | int_lit | call | ident | tuple_lit | "(" ~ expr ~ ")" }
 tuple_lit = { "(" ~ expr ~ ("," ~ expr)+ ~ ")" }
 call     = { ident ~ "(" ~ args? ~ ")" }
 args     = { expr ~ (cond_bar ~ expr)? ~ ("," ~ expr)* }
@@ -112,6 +112,11 @@ real_lit = @{
     | ASCII_DIGIT+ ~ exponent )
 }
 exponent = @{ ^"e" ~ ("+" | "-")? ~ ASCII_DIGIT+ }
+
+// E3: a statistic's name, in stat("name", v) and @adapt(..., stat = "name").
+// No escapes and no newlines: it is a name, not text.
+string_lit = ${ "\"" ~ string_body ~ "\"" }
+string_body = @{ (!("\"" | "\n") ~ ANY)* }
 
 // ---- identifiers and keywords --------------------------------------------
 ident_char = _{ ASCII_ALPHANUMERIC | "_" }

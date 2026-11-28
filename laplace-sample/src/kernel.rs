@@ -34,6 +34,9 @@ pub struct StepInfo {
     pub treedepth: Option<u64>,
     pub n_leapfrog: Option<u64>,
     pub extra: Vec<(&'static str, f64)>,
+    /// `stat("name", v)` values a `.lapkernel` step reported (E3), in first-
+    /// report order, one per name (the last value reported).
+    pub stats: Vec<(String, f64)>,
     /// Per-block statistics of a composite step (Phase 3), in the order the
     /// blocks were updated; empty for a kernel on the whole model.
     pub blocks: Vec<BlockInfo>,
@@ -168,6 +171,14 @@ pub trait Kernel {
     /// The acceptance rate `adapt()` aims for when the sampler gives none.
     fn default_target_accept(&self) -> Option<f64> {
         None
+    }
+
+    /// What `adapt()` steers the step size toward when the sampler gives
+    /// no target (E3). Default: the acceptance rate, at
+    /// [`Kernel::default_target_accept`].
+    fn adapt_objective(&self) -> Option<crate::adapt::Objective> {
+        self.default_target_accept()
+            .map(|target| crate::adapt::Objective::Accept { target })
     }
 
     /// Called exactly once, after the last warmup step and before the first

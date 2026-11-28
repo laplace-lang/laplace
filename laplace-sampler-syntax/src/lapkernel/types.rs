@@ -46,6 +46,9 @@ pub enum Ty {
     Vector(Size),
     Matrix(Size, Size),
     Tuple(Vec<Ty>),
+    /// A string literal (E3): only a statistic's name in `stat()`. No
+    /// variable, parameter or return value can have this type.
+    Str,
 }
 
 impl Ty {
@@ -74,6 +77,7 @@ impl fmt::Display for Ty {
             Ty::Void => f.write_str("void"),
             Ty::Int => f.write_str("int"),
             Ty::Real => f.write_str("real"),
+            Ty::Str => f.write_str("string"),
             Ty::Vector(Size::Unknown) => f.write_str("vector"),
             Ty::Vector(n) => write!(f, "vector[{n}]"),
             Ty::Matrix(Size::Unknown, Size::Unknown) => f.write_str("matrix"),

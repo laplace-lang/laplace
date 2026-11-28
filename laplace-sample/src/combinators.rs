@@ -17,7 +17,7 @@ use crate::kernel::{BlockInfo, ChainRng, Cost, Kernel, StepInfo, Tuning};
 use crate::state::{ChainState, Evaluator, View};
 
 /// Statistics of several steps folded into one: gradients and leapfrog
-/// steps add up, acceptance is the mean, a divergence anywhere counts, tree
+/// steps add up, acceptance (and each `stat()`) is the mean, a divergence anywhere counts, tree
 /// depth is the largest, energy is the last.
 pub fn fold(infos: &[StepInfo]) -> StepInfo {
     let mean = |xs: Vec<f64>| (!xs.is_empty()).then(|| xs.iter().sum::<f64>() / xs.len() as f64);
@@ -35,8 +35,25 @@ pub fn fold(infos: &[StepInfo]) -> StepInfo {
         treedepth: infos.iter().filter_map(|i| i.treedepth).max(),
         n_leapfrog: sum_u(infos.iter().filter_map(|i| i.n_leapfrog).collect()),
         extra: vec![],
+        stats: fold_stats(infos),
         blocks: infos.iter().flat_map(|i| i.blocks.clone()).collect(),
     }
+}
+
+/// `stat()` values over several steps (E3): per name, the mean over the
+/// steps that reported it, like acceptance.
+fn fold_stats(infos: &[StepInfo]) -> Vec<(String, f64)> {
+    let mut sums: Vec<(String, f64, f64)> = vec![];
+    for (n, v) in infos.iter().flat_map(|i| &i.stats) {
+        match sums.iter_mut().find(|(m, _, _)| m == n) {
+            Some(s) => {
+                s.1 += v;
+                s.2 += 1.0;
+            }
+            None => sums.push((n.clone(), *v, 1.0)),
+        }
+    }
+    sums.into_iter().map(|(n, s, c)| (n, s / c)).collect()
 }
 
 fn no_tuning() -> Tuning {

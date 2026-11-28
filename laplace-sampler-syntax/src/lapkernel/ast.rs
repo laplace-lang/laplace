@@ -247,6 +247,8 @@ pub enum UnOp {
 pub enum ExprKind {
     Int(i64),
     Real(f64),
+    /// `"name"` (E3): only a statistic's name, in `stat()` and `@adapt`.
+    Str(String),
     Var(String),
     /// `f(a, b)`, or `f(a | b, c)` with `conditional = true` (Stan's
     /// density-call syntax; the bar is a separator like a comma).

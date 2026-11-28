@@ -9,8 +9,13 @@
 //!   no statement may run after one, and none may sit inside a loop (the
 //!   count would depend on the data). They are only allowed in `step`.
 //! - **`@adapt`.** Only on tuning declarations; the tag is `step_size` (on a
-//!   `real`, with the author's `target_accept = <real in (0, 1)>`, which
-//!   is required: the right target depends on the kernel) or `metric` (on a
+//!   `real`, with the author's objective, which is required because the
+//!   right target depends on the kernel: `target_accept = <real in (0, 1)>`,
+//!   or (E3) `stat = "name", target = <real > 0>, increases = true|false`
+//!   for a statistic the step reports with `stat("name", v)`;
+//!   `target_accept = x` is shorthand for `stat = "accept", target = x`, and
+//!   a kernel ending in `move()` must report `stat("accept", a)` to use it,
+//!   Q24) or `metric` (on a
 //!   `vector[dim]` for a diagonal inverse metric, or a `matrix[dim, dim]`
 //!   for a dense one; the context `metric` then has the same type); at most
 //!   one of each.
@@ -59,8 +64,13 @@ pub struct Checked {
     /// The `@adapt(metric)` value is a `matrix[dim, dim]` (a dense inverse
     /// metric) rather than a `vector[dim]`.
     pub metric_dense: bool,
-    /// `@adapt(step_size, target_accept = ...)`, if given.
+    /// `@adapt(step_size, target_accept = ...)`, if given; also set for the
+    /// long form with `stat = "accept"`.
     pub target_accept: Option<f64>,
+    /// What `@adapt(step_size, ...)` adapts toward (E3), if tagged.
+    pub step_objective: Option<StepObjective>,
+    /// The names the step reports with `stat("name", v)`, sorted.
+    pub stats: Vec<String>,
     /// The kernel reads the built-in `grad` (the gradient at `q`). When it
     /// does not, the chain never pays for a gradient on its behalf.
     pub uses_grad: bool,
@@ -68,6 +78,27 @@ pub struct Checked {
     /// CSV then has an `n_hess__` column, and `--hessian autodiff` applies.
     pub uses_hessian: bool,
 }
+
+/// What dual averaging steers the step size toward (E3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepObjective {
+    /// `"accept"` for the acceptance probability (`target_accept = x` is
+    /// shorthand for it), else a name the step reports with `stat()`.
+    pub stat: String,
+    pub target: f64,
+    /// The statistic grows with the step size (an energy error); `false`
+    /// for one that falls (an acceptance probability).
+    pub increases: bool,
+}
+
+impl StepObjective {
+    pub fn is_accept(&self) -> bool {
+        self.stat == ACCEPT_STAT
+    }
+}
+
+/// The statistic `target_accept` is shorthand for.
+pub const ACCEPT_STAT: &str = "accept";
 
 /// The context functions that evaluate the Hessian (E2).
 pub const HESSIAN_FUNCTIONS: [&str; 2] = ["log_density_hessian", "hessian_vector"];
@@ -112,6 +143,11 @@ struct Checker<'r> {
     /// Enclosing `for`/`while` loops at the statement being checked, for
     /// `break` and `continue`. Function bodies start again at 0.
     loop_depth: usize,
+    /// `stat("name", v)` calls in step, with their spans (E3).
+    stats: Vec<(String, Span)>,
+    /// The step calls `propose()` / `move()` somewhere.
+    has_propose: bool,
+    has_move: bool,
 }
 
 /// Check a parsed kernel. `dim` is the size of the block it will update,
@@ -135,6 +171,9 @@ pub fn check(
         uses_hessian: false,
         metric_dense: false,
         loop_depth: 0,
+        stats: vec![],
+        has_propose: false,
+        has_move: false,
     };
     let checked = c.kernel(k);
     if c.errors.is_empty() {
@@ -188,7 +227,8 @@ impl<'r> Checker<'r> {
 
         // Tuning.
         let mut tuning = vec![];
-        let (mut step_size, mut metric, mut target_accept) = (None, None, None);
+        let (mut step_size, mut metric) = (None, None);
+        let mut objective: Option<(StepObjective, Span)> = None;
         for d in &k.tuning {
             self.ctx = Ctx::TuningDefault;
             let ty = self.declared_ty(&d.ty, d.span);
@@ -205,7 +245,8 @@ impl<'r> Checker<'r> {
                 ),
                 Some(AdaptKind::StepSize) => {
                     step_size = Some(tuning.len());
-                    target_accept = self.target_accept(d.adapt.as_ref().unwrap());
+                    let tag = d.adapt.as_ref().unwrap();
+                    objective = self.step_objective(tag).map(|o| (o, tag.span));
                 }
                 Some(AdaptKind::Metric) => {
                     metric = Some(tuning.len());
@@ -285,6 +326,14 @@ impl<'r> Checker<'r> {
                 self.err(b.span, msg);
             }
         }
+        self.stat_rules(objective.as_ref());
+        let target_accept = objective
+            .as_ref()
+            .filter(|(o, _)| o.is_accept())
+            .map(|(o, _)| o.target);
+        let mut stats: Vec<String> = self.stats.iter().map(|(n, _)| n.clone()).collect();
+        stats.sort();
+        stats.dedup();
 
         Checked {
             file: self.file.clone(),
@@ -294,6 +343,8 @@ impl<'r> Checker<'r> {
             metric,
             metric_dense: self.metric_dense,
             target_accept,
+            step_objective: objective.map(|(o, _)| o),
+            stats,
             uses_grad: self.uses_grad,
             uses_hessian: self.uses_hessian,
         }
@@ -317,22 +368,6 @@ impl<'r> Checker<'r> {
                     self.err(
                         t.span,
                         format!("@adapt(step_size) needs a real, `{}` is {ty}", d.name),
-                    );
-                }
-                for (n, _) in &t.args {
-                    if n != "target_accept" {
-                        self.err(
-                            t.span,
-                            format!("@adapt(step_size) takes only target_accept, not `{n}`"),
-                        );
-                    }
-                }
-                if !t.args.iter().any(|(n, _)| n == "target_accept") {
-                    self.err(
-                        t.span,
-                        "@adapt(step_size) needs the kernel's default acceptance target, e.g. \
-                         @adapt(step_size, target_accept = 0.574); adapt(k, target_accept = ...) \
-                         in a .lapsampler can override it",
                     );
                 }
             }
@@ -373,22 +408,207 @@ impl<'r> Checker<'r> {
         Some(kind)
     }
 
-    fn target_accept(&mut self, t: &AdaptTag) -> Option<f64> {
-        let (_, e) = t.args.iter().find(|(n, _)| n == "target_accept")?;
-        let v = match &e.kind {
-            ExprKind::Real(x) => Some(*x),
-            ExprKind::Int(i) => Some(*i as f64),
-            _ => None,
+    /// The objective of `@adapt(step_size, ...)` (E3): `target_accept = x`,
+    /// or `stat = "name", target = x, increases = true|false`.
+    fn step_objective(&mut self, t: &AdaptTag) -> Option<StepObjective> {
+        const ARGS: [&str; 4] = ["target_accept", "stat", "target", "increases"];
+        let mut ok = true;
+        for (i, (n, e)) in t.args.iter().enumerate() {
+            if !ARGS.contains(&n.as_str()) {
+                self.err(
+                    e.span,
+                    format!(
+                        "@adapt(step_size) takes target_accept, or stat, target and increases; \
+                         not `{n}`"
+                    ),
+                );
+                ok = false;
+            } else if t.args[..i].iter().any(|(m, _)| m == n) {
+                self.err(e.span, format!("`{n}` is given twice"));
+                ok = false;
+            }
+        }
+        if !ok {
+            return None;
+        }
+        let arg = |n: &str| t.args.iter().find(|(m, _)| m == n).map(|(_, e)| e);
+        let (ta, stat, target, increases) = (
+            arg("target_accept"),
+            arg("stat"),
+            arg("target"),
+            arg("increases"),
+        );
+        if let Some(e) = ta {
+            if let Some(o) = stat.or(target).or(increases) {
+                self.err(
+                    o.span,
+                    "write either target_accept = x or stat = ..., target = ...: target_accept = x \
+                     is shorthand for stat = \"accept\", target = x",
+                );
+                return None;
+            }
+            let x = self.probability(e, "target_accept")?;
+            return Some(StepObjective {
+                stat: ACCEPT_STAT.into(),
+                target: x,
+                increases: false,
+            });
+        }
+        let Some(stat) = stat else {
+            let at = target.or(increases).map_or(t.span, |e| e.span);
+            self.err(
+                at,
+                "@adapt(step_size) needs the kernel's objective: a default acceptance target, \
+                 e.g. @adapt(step_size, target_accept = 0.574) (adapt(k, target_accept = ...) in \
+                 a .lapsampler can override it), or a statistic the step reports, \
+                 @adapt(step_size, stat = \"name\", target = x, increases = true|false)",
+            );
+            return None;
         };
-        match v {
+        let name = match &stat.kind {
+            ExprKind::Str(s) if valid_stat_name(s) => s.clone(),
+            ExprKind::Str(s) => {
+                self.err(
+                    stat.span,
+                    format!("`\"{s}\"` is not a statistic name: use letters, digits and `_`"),
+                );
+                return None;
+            }
+            _ => {
+                self.err(
+                    stat.span,
+                    "stat takes the statistic's name in quotes, e.g. stat = \"energy\"",
+                );
+                return None;
+            }
+        };
+        let accept = name == ACCEPT_STAT;
+        let Some(target) = target else {
+            self.err(
+                stat.span,
+                format!(
+                    "@adapt(step_size, stat = \"{name}\") needs target = <the value to aim for>"
+                ),
+            );
+            return None;
+        };
+        let target = if accept {
+            self.probability(target, "target")?
+        } else {
+            match literal(target) {
+                Some(x) if x > 0.0 && x.is_finite() => x,
+                _ => {
+                    self.err(
+                        target.span,
+                        "target must be a positive number: the error is scale-free, \
+                         ln(stat / target)",
+                    );
+                    return None;
+                }
+            }
+        };
+        let increases = match increases.map(|e| (&e.kind, e.span)) {
+            None if accept => false,
+            None => {
+                self.err(
+                    stat.span,
+                    format!(
+                        "@adapt(step_size, stat = \"{name}\") needs increases = true (the \
+                         statistic grows with the step size, like an energy error) or \
+                         increases = false (it falls, like an acceptance rate)"
+                    ),
+                );
+                return None;
+            }
+            Some((ExprKind::Var(v), sp)) => match v.as_str() {
+                "true" if accept => {
+                    self.err(
+                        sp,
+                        "the acceptance probability falls as the step size grows: \
+                         increases = false, or leave it out",
+                    );
+                    return None;
+                }
+                "true" => true,
+                "false" => false,
+                _ => {
+                    self.err(sp, "increases must be true or false");
+                    return None;
+                }
+            },
+            Some((_, sp)) => {
+                self.err(sp, "increases must be true or false");
+                return None;
+            }
+        };
+        Some(StepObjective {
+            stat: name,
+            target,
+            increases,
+        })
+    }
+
+    fn probability(&mut self, e: &Expr, what: &str) -> Option<f64> {
+        match literal(e) {
             Some(x) if x > 0.0 && x < 1.0 => Some(x),
             _ => {
                 self.err(
                     e.span,
-                    "target_accept must be a number strictly between 0 and 1",
+                    format!("{what} must be a number strictly between 0 and 1"),
                 );
                 None
             }
+        }
+    }
+
+    /// E3 rules that need the whole step: the tagged statistic is reported,
+    /// a `move()` kernel reports its own acceptance (Q24), and `"accept"` is
+    /// not reported where `propose()` already reports it.
+    fn stat_rules(&mut self, objective: Option<&(StepObjective, Span)>) {
+        if self.has_propose {
+            let dup: Vec<Span> = self
+                .stats
+                .iter()
+                .filter(|(n, _)| n == ACCEPT_STAT)
+                .map(|(_, s)| *s)
+                .collect();
+            for sp in dup {
+                self.err(
+                    sp,
+                    "propose() already reports the acceptance probability as \"accept\"; give \
+                     this statistic another name",
+                );
+            }
+        }
+        let Some((o, span)) = objective else { return };
+        let reported = self.stats.iter().any(|(n, _)| *n == o.stat);
+        if o.is_accept() {
+            if self.has_move && !reported && !self.has_propose {
+                self.err(
+                    *span,
+                    "this kernel ends in move(), which reports no acceptance probability, so \
+                     @adapt(step_size) would shrink the step size to 0: report one with \
+                     stat(\"accept\", a) before move(), or adapt toward another statistic the \
+                     step reports (stat = \"name\", target = x, increases = ...)",
+                );
+            } else if self.has_move && self.has_propose {
+                self.err(
+                    *span,
+                    "this kernel ends in move() on some paths and propose() on others; only \
+                     propose() reports an acceptance probability, so @adapt(step_size) toward \
+                     target_accept would see none on the move() paths: adapt toward a \
+                     statistic every path reports with stat(\"name\", v)",
+                );
+            }
+        } else if !reported {
+            self.err(
+                *span,
+                format!(
+                    "@adapt(step_size, stat = \"{0}\"): step {{ }} never reports \
+                     stat(\"{0}\", ...)",
+                    o.stat
+                ),
+            );
         }
     }
 
@@ -821,6 +1041,7 @@ impl<'r> Checker<'r> {
         match &e.kind {
             ExprKind::Int(_) => Some(Ty::Int),
             ExprKind::Real(_) => Some(Ty::Real),
+            ExprKind::Str(_) => Some(Ty::Str),
             ExprKind::Var(name) => {
                 if let Some(v) = self.lookup(name) {
                     return Some(v.ty.clone());
@@ -966,6 +1187,16 @@ impl<'r> Checker<'r> {
         if HESSIAN_FUNCTIONS.contains(&name) {
             self.uses_hessian = true;
         }
+        if self.ctx == Ctx::Step {
+            match name {
+                "propose" => self.has_propose = true,
+                "move" => self.has_move = true,
+                _ => {}
+            }
+        }
+        if name == "stat" {
+            self.stat_call(args, span);
+        }
         if terminal && self.ctx != Ctx::Step {
             self.err(
                 span,
@@ -983,6 +1214,36 @@ impl<'r> Checker<'r> {
                 self.err(span, format!("{name}: {m}"));
                 None
             }
+        }
+    }
+
+    /// `stat("name", v)` (E3): only in step, with a literal, well-formed
+    /// name. The types are the registry's rule.
+    fn stat_call(&mut self, args: &[Expr], span: Span) {
+        if self.ctx != Ctx::Step {
+            self.err(
+                span,
+                "stat() reports a statistic of the step and is only allowed in step { }",
+            );
+        }
+        if let Some(Expr {
+            kind: ExprKind::Str(n),
+            span: nsp,
+        }) = args.first()
+        {
+            if valid_stat_name(n) {
+                self.stats.push((n.clone(), span));
+            } else {
+                self.err(
+                    *nsp,
+                    format!("`\"{n}\"` is not a statistic name: use letters, digits and `_`"),
+                );
+            }
+        } else if let Some(e) = args.first() {
+            self.err(
+                e.span,
+                "stat() takes the statistic's name as a string literal, e.g. stat(\"accept\", a)",
+            );
         }
     }
 
@@ -1107,6 +1368,24 @@ fn always_returns(stmts: &[Stmt]) -> bool {
     })
 }
 
+/// A statistic's name: letters, digits and `_`, not starting with a digit.
+fn valid_stat_name(s: &str) -> bool {
+    let mut c = s.chars();
+    c.next()
+        .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+        && c.all(|x| x.is_ascii_alphanumeric() || x == '_')
+}
+
+/// A numeric literal in a tag, possibly negated.
+fn literal(e: &Expr) -> Option<f64> {
+    match &e.kind {
+        ExprKind::Real(x) => Some(*x),
+        ExprKind::Int(i) => Some(*i as f64),
+        ExprKind::Unary(UnOp::Neg, x) => literal(x).map(|v| -v),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::parse::parse;
@@ -1126,7 +1405,7 @@ mod tests {
     }
 
     fn kernel(step: &str) -> String {
-        format!("kernel k {{\n  tuning {{\n    real<lower=0> eps = 0.5 @adapt(step_size, target_accept = 0.5);\n  }}\n  step {{\n{step}\n  }}\n}}\n")
+        format!("kernel k {{\n  tuning {{\n    real<lower=0> eps = 0.5;\n  }}\n  step {{\n{step}\n  }}\n}}\n")
     }
 
     const MALA: &str = r#"kernel mala {
@@ -1468,9 +1747,146 @@ mod tests {
         let src = "kernel k {\n  tuning {\n    real eps = 1 @adapt(step_size);\n  }\n  step { move(q); }\n}\n";
         let e = one_error(src, None);
         assert!(
-            e.starts_with("3:18: @adapt(step_size) needs the kernel's default acceptance target"),
+            e.starts_with(
+                "3:18: @adapt(step_size) needs the kernel's objective: a default acceptance target"
+            ),
             "{e}"
         );
+        assert!(e.contains("stat = \"name\", target = x, increases = true|false"));
+    }
+
+    fn adapt_kernel(tag: &str, step: &str) -> String {
+        format!(
+            "kernel k {{\n  tuning {{\n    real<lower=0> eps = 0.5 @adapt(step_size{tag});\n  }}\n  step {{\n{step}\n  }}\n}}\n"
+        )
+    }
+
+    /// E3: the long form, and `target_accept` as its shorthand.
+    #[test]
+    fn step_size_objectives() {
+        let obj = |tag: &str, step: &str| {
+            let src = adapt_kernel(tag, step);
+            let k = super::super::parse::parse("k.lapkernel", &src).unwrap();
+            let c = check("k.lapkernel", &k, None, &Registry::standard()).unwrap();
+            (c.step_objective.unwrap(), c.target_accept, c.stats)
+        };
+        let accept = StepObjective {
+            stat: "accept".into(),
+            target: 0.6,
+            increases: false,
+        };
+        // Shorthand and long form are the same objective.
+        assert_eq!(
+            obj(", target_accept = 0.6", "    propose(q, 0);"),
+            (accept.clone(), Some(0.6), vec![])
+        );
+        assert_eq!(
+            obj(", stat = \"accept\", target = 0.6", "    propose(q, 0);"),
+            (accept.clone(), Some(0.6), vec![])
+        );
+        // move() reporting its own acceptance (Q24's way out).
+        assert_eq!(
+            obj(
+                ", target_accept = 0.6",
+                "    stat(\"accept\", 0.5);\n    move(q);"
+            ),
+            (accept, Some(0.6), vec!["accept".into()])
+        );
+        // An increasing statistic, reported more than once.
+        let (o, ta, stats) = obj(
+            ", stat = \"energy_err\", target = 5e-4, increases = true",
+            "    stat(\"energy_err\", 1);\n    stat(\"energy_err\", 2);\n    stat(\"other\", 0);\n    move(q);",
+        );
+        assert_eq!(
+            o,
+            StepObjective {
+                stat: "energy_err".into(),
+                target: 5e-4,
+                increases: true
+            }
+        );
+        assert_eq!(ta, None, "not an acceptance target");
+        assert_eq!(stats, ["energy_err", "other"]);
+    }
+
+    #[test]
+    fn step_size_objective_errors() {
+        let e = |tag: &str, step: &str| one_error(&adapt_kernel(tag, step), None);
+        let p = "    propose(q, 0);";
+        // Q24: move() with an acceptance target and no stat("accept").
+        let m = e(", target_accept = 0.6", "    move(q);");
+        assert!(
+            m.starts_with(
+                "3:29: this kernel ends in move(), which reports no acceptance probability"
+            ),
+            "{m}"
+        );
+        assert!(m.contains("stat(\"accept\", a)"));
+        let m = e(
+            ", target_accept = 0.6",
+            "    if (lp > 0) { propose(q, 0); } else { stat(\"x\", 1); move(q); }",
+        );
+        assert!(
+            m.contains("move() on some paths and propose() on others"),
+            "{m}"
+        );
+        // The named statistic must be reported.
+        assert_eq!(
+            e(", stat = \"energy\", target = 1, increases = true", p),
+            "3:29: @adapt(step_size, stat = \"energy\"): step { } never reports stat(\"energy\", ...)"
+        );
+        // propose() already reports "accept".
+        assert_eq!(
+            e(", target_accept = 0.6", "    stat(\"accept\", 1);\n    propose(q, 0);"),
+            "6:5: propose() already reports the acceptance probability as \"accept\"; give this statistic another name"
+        );
+        // Argument shapes.
+        let m = e(", target_accept = 0.6, target = 0.5", p);
+        assert!(
+            m.starts_with("3:") && m.contains("write either target_accept = x or stat"),
+            "{m}"
+        );
+        assert!(e(", stat = \"e\", increases = true", p)
+            .contains("needs target = <the value to aim for>"));
+        assert!(e(
+            ", stat = \"e\", target = 1",
+            "    stat(\"e\", 1);\n    propose(q, 0);"
+        )
+        .contains("needs increases = true"));
+        assert!(e(
+            ", stat = \"e\", target = 0, increases = true",
+            "    stat(\"e\", 1);\n    propose(q, 0);"
+        )
+        .contains("target must be a positive number"));
+        assert!(e(", stat = \"accept\", target = 2", p)
+            .contains("target must be a number strictly between 0 and 1"));
+        assert!(e(", stat = \"accept\", target = 0.5, increases = true", p)
+            .contains("falls as the step size grows"));
+        assert!(e(
+            ", stat = \"e\", target = 1, increases = yes",
+            "    stat(\"e\", 1);\n    propose(q, 0);"
+        )
+        .contains("increases must be true or false"));
+        assert!(e(", stat = energy, target = 1, increases = true", p).contains("name in quotes"));
+        assert!(e(", stat = \"a b\", target = 1, increases = true", p)
+            .contains("is not a statistic name"));
+        assert!(e(", goal = 1", p).contains("not `goal`"));
+        assert!(e(", target_accept = 0.5, target_accept = 0.6", p).contains("given twice"));
+    }
+
+    #[test]
+    fn stat_calls() {
+        let e = |src: &str| one_error(src, None);
+        // Only in step.
+        let src = "kernel k {\n  functions {\n    void f() { stat(\"x\", 1); }\n  }\n  step { propose(q, 0); }\n}\n";
+        assert!(e(src).contains("only allowed in step { }"), "{}", e(src));
+        // A literal name, a real value.
+        assert!(e(&kernel("    stat(\"x\", q);\n    propose(q, 0);",))
+            .contains("stat: expected stat(\"name\", real value)"));
+        assert!(e(&kernel("    stat(\"1x\", 1);\n    propose(q, 0);"))
+            .contains("is not a statistic name"));
+        // A string is nothing but a name.
+        assert!(e(&kernel("    real x = \"a\";\n    propose(q, 0);")).contains("string"));
     }
 
     #[test]
@@ -1512,7 +1928,7 @@ mod tests {
 
     #[test]
     fn adapt_tag_types() {
-        let src = "kernel k {\n  tuning {\n    vector[dim] eps = rep_vector(1, dim) @adapt(step_size, target_accept = 0.5);\n  }\n  step { move(q); }\n}\n";
+        let src = "kernel k {\n  tuning {\n    vector[dim] eps = rep_vector(1, dim) @adapt(step_size, target_accept = 0.5);\n  }\n  step { propose(q, 0); }\n}\n";
         assert_eq!(
             one_error(src, Some(4)),
             "3:42: @adapt(step_size) needs a real, `eps` is vector[4]"
@@ -1532,7 +1948,7 @@ mod tests {
             one_error(src, None),
             "3:50: target_accept must be a number strictly between 0 and 1"
         );
-        let src = "kernel k {\n  tuning {\n    real a = 1 @adapt(step_size, target_accept = 0.5);\n    real b = 1 @adapt(step_size, target_accept = 0.5);\n  }\n  step { move(q); }\n}\n";
+        let src = "kernel k {\n  tuning {\n    real a = 1 @adapt(step_size, target_accept = 0.5);\n    real b = 1 @adapt(step_size, target_accept = 0.5);\n  }\n  step { propose(q, 0); }\n}\n";
         assert_eq!(
             one_error(src, None),
             "4:16: only one tuning value may be tagged @adapt(step_size)"

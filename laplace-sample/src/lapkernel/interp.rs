@@ -53,6 +53,8 @@ pub struct Interp {
     natives: Natives,
     /// Function name -> index in `checked.kernel.functions`.
     funs: HashMap<String, usize>,
+    /// `stat()` values reported by the step running now (E3).
+    stats: std::cell::RefCell<Vec<(String, f64)>>,
 }
 
 impl Interp {
@@ -69,6 +71,7 @@ impl Interp {
             reg: Registry::standard(),
             natives: Natives::standard(),
             funs,
+            stats: Default::default(),
         }
     }
 
@@ -202,12 +205,18 @@ impl Interp {
         let k = &self.checked.kernel;
         let step = k.step.as_ref().expect("checked: has step");
         let mut scopes = self.base_scopes(tuning, state);
+        self.stats.borrow_mut().clear();
         let flow = self.block(step, &mut scopes, ctx)?;
         self.save_state(&scopes, state);
         match flow {
             Flow::End(o) => Ok(o),
             _ => Err(self.err(step.span, "step finished without propose() or move()")),
         }
+    }
+
+    /// The `stat()` values the last [`Interp::step`] reported.
+    pub fn take_stats(&self) -> Vec<(String, f64)> {
+        std::mem::take(&mut *self.stats.borrow_mut())
     }
 
     // ---- statements ------------------------------------------------------------
@@ -273,6 +282,19 @@ impl Interp {
             Stmt::Block(b) => self.block(b, scopes, ctx),
             Stmt::Expr(e) => {
                 if let ExprKind::Call { name, args, .. } = &e.kind {
+                    if name == "stat" {
+                        // Checked: stat("literal name", real).
+                        let ExprKind::Str(stat) = &args[0].kind else {
+                            return Err(self.err(e.span, "stat(): the name must be a string"));
+                        };
+                        let v = self.real(&args[1], scopes, ctx)?;
+                        let mut stats = self.stats.borrow_mut();
+                        match stats.iter_mut().find(|(n, _)| n == stat) {
+                            Some(slot) => slot.1 = v,
+                            None => stats.push((stat.clone(), v)),
+                        }
+                        return Ok(Flow::Normal);
+                    }
                     if let Some(entry) = self.reg.get(name) {
                         if matches!(entry.kind, Kind::Function { terminal: true, .. }) {
                             let vals = self.args(args, scopes, ctx)?;
@@ -680,6 +702,10 @@ impl Interp {
         match &e.kind {
             ExprKind::Int(i) => Ok(Value::Int(*i)),
             ExprKind::Real(x) => Ok(Value::Real(*x)),
+            ExprKind::Str(_) => Err(self.err(
+                e.span,
+                "a string is only a statistic's name in stat(\"name\", v)",
+            )),
             ExprKind::Var(name) => self.lookup(name, scopes, ctx, e.span),
             ExprKind::Tuple(es) => Ok(Value::Tuple(self.args(es, scopes, ctx)?)),
             ExprKind::TupleIndex(b, n) => match self.eval(b, scopes, ctx)? {

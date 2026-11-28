@@ -369,7 +369,7 @@ fn a_kernel_without_target_accept_is_a_check_error() {
     );
     assert!(
         all.contains(
-            "k.lapkernel:2:25: @adapt(step_size) needs the kernel's default acceptance target"
+            "k.lapkernel:2:25: @adapt(step_size) needs the kernel's objective: a default acceptance target"
         ),
         "{all}"
     );

@@ -550,6 +550,14 @@ fn build_primary(p: Pair<Rule>) -> Expr {
             kind: ExprKind::Int(p.as_str().parse().expect("int")),
             span: sp,
         },
+        Rule::string_lit => Expr {
+            kind: ExprKind::Str(
+                p.into_inner()
+                    .next()
+                    .map_or(String::new(), |b| b.as_str().to_string()),
+            ),
+            span: sp,
+        },
         Rule::real_lit => Expr {
             kind: ExprKind::Real(p.as_str().parse().expect("real")),
             span: sp,

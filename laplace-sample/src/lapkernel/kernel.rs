@@ -142,6 +142,13 @@ impl Kernel for InterpretedKernel {
         self.target_accept()
     }
 
+    fn adapt_objective(&self) -> Option<crate::adapt::Objective> {
+        self.checked()
+            .step_objective
+            .as_ref()
+            .map(crate::adapt::Objective::from_tag)
+    }
+
     fn init(
         &mut self,
         state: &ChainState,
@@ -190,6 +197,7 @@ impl Kernel for InterpretedKernel {
                 .step(&mut ctx, &self.tuning, &mut self.state)
                 .map_err(|e| anyhow::anyhow!("{e}"))?
         };
+        let stats = self.interp.take_stats();
         let accept_prob = match outcome {
             Outcome::Propose {
                 q_new,
@@ -228,11 +236,16 @@ impl Kernel for InterpretedKernel {
                     lp: lp_new,
                     grad: None,
                 };
-                None
+                // E3: a move() kernel's own acceptance, if it reports one.
+                stats
+                    .iter()
+                    .find(|(n, _)| n == super::check::ACCEPT_STAT)
+                    .map(|(_, a)| *a)
             }
         };
         Ok(StepInfo {
             accept_prob,
+            stats,
             ..before.since(ev)
         })
     }

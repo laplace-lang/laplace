@@ -258,6 +258,22 @@ impl Registry {
             },
         });
 
+        // ---- statistics (E3) ----------------------------------------------
+        entries.push(Entry {
+            name: "stat",
+            signatures: &["void stat(string name, real value)"],
+            doc: STAT_DOC,
+            rng: "none",
+            needs_chain: true,
+            kind: Kind::Function {
+                sig: |a, _, _| {
+                    expect(a, &[Ty::Str, Ty::Real], "stat(\"name\", real value)")?;
+                    Ok(Ty::Void)
+                },
+                terminal: false,
+            },
+        });
+
         // ---- random numbers ----------------------------------------------
         entries.push(Entry {
             name: "std_normal_rng",
@@ -911,6 +927,23 @@ steers toward `target_accept`.
 - Every path through `step { }` ends in exactly one `propose()` or `move()`, \
 never inside a loop.";
 
+const STAT_DOC: &str = "\
+*Experimental (sampler extensions A3).* Reports a statistic of this step, \
+for `@adapt(step_size, stat = \"name\", target = x, increases = true|false)` \
+to adapt toward.
+
+- `name` is a string literal: letters, digits and `_`. Only `step { }` may \
+call `stat()`. If a step reports the same name twice, the last value counts.
+- `stat(\"accept\", a)` is the acceptance probability of a kernel ending in \
+`move()`, which does its own accept/reject. It is what \
+`target_accept = ...` adapts toward and what `accept_stat__` shows. A kernel \
+that calls `propose()` may not report `\"accept\"`: `propose()` already does.
+- Any other name: a statistic `>= 0`, adapted on the scale-free error \
+`clamp(ln(stat / target), -1, 1)` (sign from `increases`). Not finite \
+counts as \"step much too large\"; negative is a run-time error.
+- Warmup stops with an error on a step that does not report the statistic \
+its tag names.";
+
 const MOVE_DOC: &str = "\
 Moves the chain to `q_new` unconditionally. Ends the step.
 
@@ -921,9 +954,10 @@ accept/reject with `uniform_rng` and moves to the winner.
 - The runtime evaluates `lp(q_new)` (free if the step already did) and **stops \
 the run** if it is not finite: a `move()` outside the support is an error, not a \
 rejection. Use `propose()` when `q_new` can leave the support.
-- `move()` reports no acceptance statistic. `@adapt(step_size)` reads that as \
-0 and keeps shrinking the step size, so a kernel that adapts its step size \
-should end in `propose()`.
+- `move()` reports no acceptance statistic of its own. A kernel ending in \
+`move()` that tags `@adapt(step_size, target_accept = ...)` must report one \
+with `stat(\"accept\", a)` before the `move()` (a check error otherwise), or \
+adapt toward another statistic it reports (`stat = \"name\"`).
 - Every path through `step { }` ends in exactly one `propose()` or `move()`, \
 never inside a loop.";
 
@@ -956,6 +990,7 @@ mod tests {
                 "real" => Ty::Real,
                 "vector" => Ty::Vector(Size::Unknown),
                 "matrix" => Ty::Matrix(Size::Unknown, Size::Unknown),
+                "string" => Ty::Str,
                 other => panic!("unknown type `{other}` in a signature"),
             })
             .collect()
