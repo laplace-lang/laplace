@@ -1,0 +1,25 @@
+# laplace-sample sample, 2 chains x (300 warmup + 200 draws), seed 7: A2 tip (867d180) vs A3 tip, byte for byte
+# run mala      $T/std_normal_10.stan --sampler laplace-sample/kernels/mala.lapkernel
+# run rwm       $T/std_normal_10.stan --sampler laplace-sample/kernels/rwm.lapkernel
+# run mala_set  $T/std_normal_10.stan --sampler laplace-sample/kernels/mala.lapkernel --set target_accept=0.7
+# run nuts      $T/eight_schools_nc.stan --data $T/eight_schools_nc.json --sampler nuts
+# run am_dense  $T/corr_gauss_10.stan --data $T/corr_gauss_10.json --sampler $F/am_dense.lapkernel
+# run hmc_jit   $T/corr_gauss_10.stan --data $T/corr_gauss_10.json --sampler $F/hmc_diag_jitter.lapkernel
+# run smmala    $T/std_normal_10.stan --sampler $F/smmala_softabs.lapkernel
+# run hybrid    $T/corr_gauss_split.stan --data $T/corr_gauss_split.json --sampler $T/hybrid_corr.lapsampler
+identical ./am_dense/corr_gauss_10-1.csv
+identical ./am_dense/corr_gauss_10-2.csv
+identical ./hmc_jit/corr_gauss_10-1.csv
+identical ./hmc_jit/corr_gauss_10-2.csv
+identical ./hybrid/corr_gauss_split-1.csv
+identical ./hybrid/corr_gauss_split-2.csv
+identical ./mala_set/std_normal_10-1.csv
+identical ./mala_set/std_normal_10-2.csv
+identical ./mala/std_normal_10-1.csv
+identical ./mala/std_normal_10-2.csv
+identical ./nuts/eight_schools_nc-1.csv
+identical ./nuts/eight_schools_nc-2.csv
+identical ./rwm/std_normal_10-1.csv
+identical ./rwm/std_normal_10-2.csv
+identical ./smmala/std_normal_10-1.csv
+identical ./smmala/std_normal_10-2.csv
