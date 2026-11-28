@@ -152,6 +152,65 @@ mod tests {
         );
     }
 
+    /// Extensions A1: the dense metric and `eigendecompose_sym` are covered
+    /// by the editor's diagnostics and built-in list.
+    #[test]
+    fn dense_metric_and_eigendecompose_in_the_editor() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../laplace-sample/tests/fixtures"
+        );
+        for f in ["am_dense", "hmc_dense"] {
+            let src = std::fs::read_to_string(format!("{dir}/{f}.lapkernel")).unwrap();
+            assert_eq!(
+                check_lapkernel(&format!("{f}.lapkernel"), &src, None),
+                vec![],
+                "{f}"
+            );
+        }
+        // a non-square dense metric, and the dense context used as a vector
+        let ds = check_lapkernel(
+            "k.lapkernel",
+            "kernel k {\n  tuning {\n    matrix[dim, 3] S = rep_matrix(0, dim, 3) @adapt(metric);\n  }\n  step {\n    move(q);\n  }\n}\n",
+            Some(4),
+        );
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!((ds[0].line, ds[0].column), (3, 46));
+        assert!(
+            ds[0].message.contains("a matrix[dim, dim] (dense)"),
+            "{}",
+            ds[0].message
+        );
+        let ds = check_lapkernel(
+            "k.lapkernel",
+            "kernel k {\n  tuning {\n    matrix[dim, dim] S @adapt(metric);\n  }\n  step {\n    move(q + metric .* q);\n  }\n}\n",
+            Some(2),
+        );
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!(ds[0].line, 6);
+        // eigendecompose_sym: listed with its signature, and type-checked
+        let b = builtins();
+        let e = b
+            .iter()
+            .find(|b| b.name == "eigendecompose_sym")
+            .expect("listed");
+        assert_eq!(
+            e.signatures,
+            ["tuple(matrix, vector) eigendecompose_sym(matrix m)"]
+        );
+        let ds = check_lapkernel(
+            "k.lapkernel",
+            "kernel k {\n  step {\n    (matrix[dim, dim] V, vector[dim] l) = eigendecompose_sym(identity_matrix(dim));\n    (vector[dim] w, matrix[dim, dim] U) = eigendecompose_sym(identity_matrix(dim));\n    move(q);\n  }\n}\n",
+            Some(2),
+        );
+        assert!(
+            !ds.is_empty() && ds.iter().all(|d| d.line == 4),
+            "only the swapped destructuring: {ds:#?}"
+        );
+        let lf = b.iter().find(|b| b.name == "leapfrog").unwrap();
+        assert_eq!(lf.signatures.len(), 2, "vector and matrix metric");
+    }
+
     #[test]
     fn sampler_diagnostics_need_no_model() {
         // The shipped kernels are in laplace-sample/kernels.

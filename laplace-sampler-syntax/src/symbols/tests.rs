@@ -417,6 +417,15 @@ fn a_built_ins_source_is_its_implementation() {
 fn adapt_tags_are_the_checkers() {
     let names: Vec<_> = adapt_tags().iter().map(|t| t.name).collect();
     assert_eq!(names, ["step_size", "metric"]);
+    // E1: the metric tag's dense form checks too.
+    let dense = "matrix[dim, dim] S = identity_matrix(dim) @adapt(metric);";
+    for sig in adapt_tags().iter().map(|t| t.signature).chain([dense]) {
+        let src = format!(
+            "kernel k {{\n  tuning {{\n    {sig}\n  }}\n  step {{\n    propose(q, 0);\n  }}\n}}\n"
+        );
+        let ds = crate::editor::check_lapkernel("k.lapkernel", &src, None);
+        assert!(ds.is_empty(), "{sig}: {ds:?}");
+    }
     for t in adapt_tags() {
         let src = format!(
             "kernel k {{\n  tuning {{\n    {}\n  }}\n  step {{\n    propose(q, 0);\n  }}\n}}\n",

@@ -86,7 +86,8 @@ come from a fixed kernel.
 - **Starting values.** The declared default, or `--set name=...` / \
 `k(name = ...)`, is where adaptation starts.
 - **Rules.** Only in `tuning { }`; at most one `step_size` (on a `real`) and \
-one `metric` (on a `vector[dim]`) per kernel.";
+one `metric` (on a `vector[dim]`, or a `matrix[dim, dim]` for a dense metric) \
+per kernel.";
 
 /// One tag that `@adapt(...)` accepts.
 #[derive(Clone, Debug, PartialEq)]
@@ -123,8 +124,10 @@ in `move()` reports none, which counts as 0 and drives the step size down.",
             name: "metric",
             signature: "vector<lower=0>[dim] m = rep_vector(1, dim) @adapt(metric);",
             doc: "\
-Adapts a `vector[dim]` **diagonal inverse metric**: the per-coordinate \
-variance of the chain, estimated in Stan's warmup windows.
+Adapts the **inverse metric** in Stan's warmup windows: on a `vector[dim]`, \
+a diagonal one (the chain's per-coordinate variance); on a `matrix[dim, dim]`, \
+a dense one (the chain's covariance, as Stan's `metric=dense_e`). \
+*Dense: experimental.*
 
 - Schedule: an initial buffer (75 iterations by default) adapts the step size \
 only; then slow windows of 25, 50, 100, ... iterations each collect draws of \
@@ -132,11 +135,19 @@ only; then slow windows of 25, 50, 100, ... iterations each collect draws of \
 only. Short warmups shrink these to 15% / 75% / 10% of warmup, and a warmup \
 under 20 iterations adapts no metric.
 - Each window sets `n/(n+5) * var + 1e-3 * 5/(n+5)` (Stan's regularisation \
-toward 1e-3), so a variance is never 0.
+toward 1e-3), so a variance is never 0; a dense metric gets \
+`n/(n+5) * cov + 1e-3 * 5/(n+5) * I`, so it stays positive definite.
 - The value is a variance (a scale squared): scale proposals by `sqrt(m)`, as \
-in `eps * sqrt(m) .* std_normal_rng(dim)`.
-- Inside the kernel the same value is also readable as the built-in `metric`. \
-With no default it starts at all ones.
+in `eps * sqrt(m) .* std_normal_rng(dim)`; a dense one by its Cholesky \
+factor, `eps * cholesky_decompose(S) * std_normal_rng(dim)`.
+- Inside the kernel the same value is also readable as the built-in `metric`, \
+with the same type. With no default it starts at all ones (dense: the \
+identity).
+- Any positive-definite metric leaves the sampler exact: after warmup the \
+kernel is a fixed one. A poorly estimated dense metric costs *efficiency*, \
+not correctness, and can be slower than a diagonal one. HMC estimates a \
+covariance well in a normal warmup; a random walk needs a long one to \
+benefit. With HMC, jitter the number of leapfrog steps.
 - Takes no arguments.",
         },
     ]
