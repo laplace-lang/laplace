@@ -23,6 +23,63 @@ addition. **Not in v1**, recorded as candidates:
 
 **Recommendation:** add them only when a kernel needs one, each with
 registry unit tests (value and RNG use) like the v1 entries.
+(`laplace_sampler_extensions.md` schedules all four: Hessians in A2,
+`is_warmup` and `iteration` in A4.)
+
+### Q22 — E2: finite-difference or autodiff Hessian by default (extensions Phase 0.2)
+BridgeStan's default Hessian (finite differences of the autodiff gradient)
+was accurate to 1.2e-11. On eight schools (dim 10) it was faster than the
+`BRIDGESTAN_AD_HESSIAN=true` build: 17.4 vs 25.9 µs. The autodiff build
+cannot compile models with ODE or algebra solvers.
+- (a) E2 as written: rebuild with autodiff whenever a sampler uses a Hessian.
+- (b) Finite differences by default. `hessian = autodiff` opts in and
+  rebuilds under its own cache key.
+- (c) (a), falling back to FD when the autodiff build fails.
+
+**Recommendation:** (b).
+
+### Q23 — E3: the error signal for a statistic that is not an acceptance rate
+Stan's dual-averaging gains assume `target − stat` is of order 1. For an
+energy-variance target of 5e-4 it is not.
+- (a) Feed `target − stat` unchanged.
+- (b) Feed `clamp(ln(stat / target), −1, 1)`, signed by `increases`; NaN
+  or ∞ counts as "step much too large".
+- (c) Feed `(stat − target) / target`, clamped.
+
+`target_accept` keeps today's exact path in every option, so existing
+output is byte-identical. **Recommendation:** (b).
+
+### Q24 — `@adapt(step_size)` on a kernel that ends in `move()`
+Today it passes `sampler check`, and warmup drives the step size to 0. A
+missing acceptance counts as 0: 1.3e-103 after 300 iterations
+(`ext-phase-0/move-adapt-bug.txt`). **Recommendation:** in A3, make it a
+check error unless the kernel reports the objective's statistic with
+`stat()`. This turns a silently broken file into an error.
+
+### Q25 — A1 built-in names
+`cholesky_decompose`, `mdivide_left_tri_low`, `identity_matrix` and
+matrix × vector already exist. Eigendecomposition exists as
+`eigenvalues_sym` + `eigenvectors_sym`, and `discrete_range_rng` does
+what `uniform_int_rng` would. **Recommendation:** add only
+`eigendecompose_sym` (Stan's own tuple form), and no `uniform_int_rng`
+alias.
+
+### Q26 — "Package-level shared functions"
+Section 1 of the extensions plan says they were added. No branch has
+them: a `functions {}` block is local to its `.lapkernel` file.
+**Recommendation:** treat it as not present. If it is wanted, it is a
+separate feature, outside this plan.
+
+### Q27 — E5: a failed optimization start, and `optimize` with populations
+`starts` equals the number of chains, so a failed L-BFGS run cannot just
+be dropped.
+- (a) An error naming the start and the reason.
+- (b) Redraw the start from the same stream, up to N times, behind an
+  `on_failure = restart` option, otherwise (a).
+
+`init { optimize }` together with `population {}` is undefined in the
+plan. **Recommendation:** (b), and a check error for the combination in
+this round.
 
 ## Answered
 

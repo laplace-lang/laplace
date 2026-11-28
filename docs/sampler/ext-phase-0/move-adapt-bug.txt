@@ -1,0 +1,15 @@
+# Phase 0.1 finding: @adapt(step_size) on a kernel that ends in move() passes the checker,
+# and warmup drives the step size to zero (Adapter feeds accept_prob.unwrap_or(0.0)).
+$ cat movek.lapkernel
+kernel movek {
+  tuning {
+    real<lower=0> eps = 0.5 @adapt(step_size, target_accept = 0.8);
+  }
+  step {
+    move(q + eps * std_normal_rng(dim));
+  }
+}
+$ laplace-sample sampler check movek.lapkernel
+ok: movek.lapkernel (kernel `movek`; 1 tuning value(s); adapted: eps (step size))
+$ laplace-sample sample tests/targets/std_normal_10.stan --sampler movek.lapkernel --chains 1 --warmup 300 --draws 50 --seed 1
+# Step size = 0.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000013286376197270247

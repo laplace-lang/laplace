@@ -1,0 +1,70 @@
+settings: defaults (no k/../tests/dr_metropolis.test.toml); seed 20261123
+running std_normal_10 ...
+running corr_gauss_10 ...
+running eight_schools_nc ...
+running funnel_10 ...
+running banana_2 ...
+running mixture_2 ...
+laplace sampler test: k/dr_metropolis.lapkernel
+
+target            tier         verdict           max|z|   R-hat min ESS      grads      logps  ESS/grad     ESS/s  vs NUTS  (per s)
+std_normal_10     must pass    did-not-converge   20.24 212629625700339.6875       4          0       8000       n/a        46      n/a      n/a
+corr_gauss_10     must pass    did-not-converge  379.41 212629625700339.6875       4          0       8000       n/a        59      n/a      n/a
+eight_schools_nc  must pass    did-not-converge  110.24 212629625700339.6875       4          0       8000       n/a        81      n/a      n/a
+funnel_10         report only  did-not-converge   12.17 212629625700339.6875       4          0       8000       n/a       122      n/a      n/a
+banana_2          report only  did-not-converge    5.79 212629625700339.6875       4          0       8000       n/a       144      n/a      n/a
+mixture_2         report only  did-not-converge    1.16 174156544113829.6250       4          0       8000       n/a        33      n/a      n/a
+
+ESS = minimum bulk ESS over the checked quantities; grads and logps = gradient and density-only evaluations while sampling; ESS/s = per second of sampling, summed over chains; vs NUTS = ESS/grad ratio to plain NUTS on the same target (then ESS/s). Ratios are information, never a threshold.
+
+std_normal_10 did not converge (4 chains x 1000 draws, thin 1): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.std_normal_10]
+  draws = 10000
+  thin = 10
+  E[x.1]: estimate 0.7631, truth 0.0000, z 1.38, R-hat 212629625700339.6875, bulk ESS 4
+  E[x.1^2]: estimate 1.8093, truth 1.0000, z 1.37, R-hat 199493977337605.1562, bulk ESS 4
+  E[x.2]: estimate 0.1399, truth 0.0000, z 0.24, R-hat 212629625700339.6250, bulk ESS 4
+  E[x.2^2]: estimate 1.3826, truth 1.0000, z 1.19, R-hat 199493977337605.1562, bulk ESS 4
+
+corr_gauss_10 did not converge (4 chains x 1000 draws, thin 1): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.corr_gauss_10]
+  draws = 10000
+  thin = 10
+  E[x.1]: estimate 0.7631, truth 0.0000, z 1.38, R-hat 212629625700339.6875, bulk ESS 4
+  E[x.1^2]: estimate 1.8093, truth 35.1646, z -56.46, R-hat 199493977337605.1562, bulk ESS 4
+  E[x.2]: estimate 0.1399, truth 0.0000, z 0.24, R-hat 212629625700339.6250, bulk ESS 4
+  E[x.2^2]: estimate 1.3826, truth 25.6175, z -75.17, R-hat 199493977337605.1562, bulk ESS 4
+
+eight_schools_nc did not converge (4 chains x 1000 draws, thin 1): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.eight_schools_nc]
+  draws = 10000
+  thin = 10
+  E[mu]: estimate 0.7631, truth 4.4007, z -6.59, R-hat 212629625700339.6875, bulk ESS 4
+  E[mu^2]: estimate 1.8093, truth 30.2444, z -47.39, R-hat 199493977337605.1562, bulk ESS 4
+  E[tau]: estimate 1.9786, truth 3.5957, z -2.06, R-hat 199493977337605.1562, bulk ESS 4
+  E[tau^2]: estimate 6.3990, truth 23.1980, z -5.41, R-hat 199493977337605.1562, bulk ESS 4
+
+funnel_10 did not converge (4 chains x 1000 draws, thin 1): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.funnel_10]
+  draws = 10000
+  thin = 10
+  E[v]: estimate 0.7631, truth 0.0000, z 1.38, R-hat 212629625700339.6875, bulk ESS 4
+  E[v^2]: estimate 1.8093, truth 9.0000, z -12.17, R-hat 199493977337605.1562, bulk ESS 4
+
+banana_2 did not converge (4 chains x 1000 draws, thin 1): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.banana_2]
+  draws = 10000
+  thin = 10
+  E[x1]: estimate 0.7631, truth 0.0000, z 1.38, R-hat 212629625700339.6875, bulk ESS 4
+  E[x1^2]: estimate 1.8093, truth 1.0000, z 1.37, R-hat 199493977337605.1562, bulk ESS 4
+  E[x2]: estimate 0.1399, truth 1.0000, z -1.48, R-hat 212629625700339.6250, bulk ESS 4
+  E[x2^2]: estimate 1.3826, truth 3.2500, z -5.79, R-hat 199493977337605.1562, bulk ESS 4
+
+mixture_2 did not converge (4 chains x 1000 draws, thin 1): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.mixture_2]
+  draws = 10000
+  thin = 10
+  P[x.1 + x.2 > 0]: estimate 0.7500, truth 0.5000, z 1.16, R-hat 174156544113829.6250, bulk ESS 4
+
+result: a must-pass target did not pass (or the sampler runs on none of them: test its kernels instead)
+exit=1 wall=47s

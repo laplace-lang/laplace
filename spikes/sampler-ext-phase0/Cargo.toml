@@ -1,0 +1,7 @@
+[package]
+name = "sampler-ext-phase0-hessian"
+version = "0.0.0"
+edition = "2021"
+[workspace]
+[dependencies]
+bridgestan = "=2.9.0"

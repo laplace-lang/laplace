@@ -1,0 +1,11 @@
+# Phase 0.2: BridgeStan 2.9.0 Hessian, eight_schools_nc (dim 10), clang++ from CmdStan 2.39.0, 16 cores.
+# spikes/sampler-ext-phase0 (src/main.rs): 2000 calls each at a fixed point; reference = central differences
+# of the gradient (h = 1e-5). "plain" = STAN_THREADS=true; "ad" = also BRIDGESTAN_AD_HESSIAN=true.
+plain: dim=10 info_adhess=false grad=0.77us hess=17.42us (22.6x grad) hvp=1.94us (2.5x grad) maxrel(H vs FD-of-grad)=1.2e-11 maxrel(Hv vs H*v)=5.8e-9
+ad: dim=10 info_adhess=true grad=0.81us hess=25.90us (31.9x grad) hvp=2.66us (3.3x grad) maxrel(H vs FD-of-grad)=9.1e-12 maxrel(Hv vs H*v)=3.2e-16
+
+# Build timing (spikes/sampler-ext-phase0/build-timing.sh, on a scratch copy of ~/.laplace/bridgestan, make -j16), seconds:
+plain (threads, object cached): 16.26
+adhessian first model (incl. bridgestan_threads_adhessian.o): 24.91
+adhessian second model: 18.43
+# .so size: 875512 bytes plain, 953104 bytes adhessian.
