@@ -40,6 +40,15 @@ and `leapfrog` accepts the matrix. See
 [Level 3, "Dense metric"](../docs/sampler/wiki/Level-3-Write-kernels.md#dense-metric-experimental).
 The built-in kernels keep a diagonal metric.
 
+**Hessian (experimental, sampler extensions A2).** A `.lapkernel` can call
+`log_density_hessian(x)` and `hessian_vector(x, v)`. By default BridgeStan
+computes them by finite differences of the autodiff gradient: no rebuild,
+and it works for every model. `--hessian autodiff` (on `sample` and
+`sampler test`) builds the model a second time with nested autodiff,
+cached separately; that build fails for models with ODE or algebra
+solvers. See
+[Level 3, "Hessian"](../docs/sampler/wiki/Level-3-Write-kernels.md#hessian-experimental).
+
 ## When to use it, and when not
 
 **Use plain NUTS unless you have a reason not to.** Composing kernels is a
@@ -93,7 +102,10 @@ A run writes `<model>-<chain>.csv` in the format CmdStan writes:
 - **Cost columns:**
   - `n_grad__`: gradient evaluations;
   - `n_logp__`: density-only evaluations (`rwm`, and `propose()`/`move()`
-    in a kernel that never reads `grad`).
+    in a kernel that never reads `grad`);
+  - `n_hess__` (*experimental*): Hessian and Hessian-vector evaluations.
+    The column exists only for a sampler whose kernels call
+    `log_density_hessian` or `hessian_vector`.
 
   With `--thin`, a saved row counts every iteration since the previous
   saved row, so the column sums to the run's cost.

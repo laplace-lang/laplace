@@ -86,6 +86,8 @@ kernel mala {
 | `metric` | the kernel's `@adapt(metric)` value, else all ones; a `matrix[dim, dim]` (identity by default) when the tag is dense |
 | `log_density(x)` | log density at `x` |
 | `log_density_grad(x)` | `(log density, gradient)` at `x` |
+| `log_density_hessian(x)` | *experimental*: `(log density, gradient, Hessian)` at `x`; see "Hessian" below |
+| `hessian_vector(x, v)` | *experimental*: `(log density, H v)` at `x`, without forming `H` |
 | `leapfrog(q, p, eps, steps, m)` | `steps` leapfrog steps with inverse metric `m`, a `vector` (diagonal) or a `matrix` (dense, *experimental*): `(q, p, lp, grad)` |
 | `std_normal_rng()`, `std_normal_rng(n)`, `normal_rng(mu, sigma)`, `uniform_rng(a, b)` | random numbers from the chain's stream |
 | `normal_lpdf(y \| mu, sigma)`, `std_normal_lpdf(y)` | log densities, with constants |
@@ -256,3 +258,39 @@ kernel am_dense {
   second. HMC needs no more than the usual warmup.
 - The built-in Rust kernels (`rwm`, `mala`, `hmc`, `nuts`) keep a diagonal
   metric.
+
+## Hessian (experimental)
+
+*New in the sampler extensions, Phase A2; the names and the flag may change.*
+
+```stan
+(real lp_x, vector[dim] g, matrix[dim, dim] H) = log_density_hessian(x);
+(real lp_x, vector[dim] hv) = hessian_vector(x, v);
+```
+
+- `H` is the Hessian of the log density: negative definite near a mode. A
+  metric built from it is `-H`, made positive definite where the target is
+  not log-concave (SoftAbs, below).
+- **Cost.** By default BridgeStan computes both by finite differences of
+  the autodiff gradient: a Hessian is about `2 * dim` gradients, a product
+  about 2. That needs no rebuild and works for every model, and it is
+  accurate to about 1e-10. `--hessian autodiff` (on `laplace sample` and
+  `laplace sampler test`) rebuilds the model with nested autodiff, once,
+  under its own cache key. That build fails for models with ODE
+  integrators or algebra solvers, and the error says so.
+- The CSV gets an `n_hess__` column (after `n_logp__`) counting both calls.
+  It exists only for samplers that can make them, so other CSVs are
+  unchanged. Hessian calls are not cached and not counted in `n_grad__`.
+- Under a block in a `.lapsampler`: the block's Hessian, with the other
+  coordinates held fixed.
+- When `lp_x` is `-inf`, `g` and `H` are unspecified: test `is_inf(lp_x)`
+  before using them.
+
+Example: simplified manifold MALA with the SoftAbs metric
+(`laplace-sample/tests/fixtures/smmala_softabs.lapkernel`):
+- the proposal is `q' ~ N(q + eps²/2 G⁻¹ g, eps² G⁻¹)`, with
+  `G = SoftAbs(-H)` computed from `eigendecompose_sym`;
+- Metropolis–Hastings uses the reverse density at `G(q')`.
+
+On the reference suite it is accurate but not fast: on eight schools it
+needs about 10× the draws plain MALA does.

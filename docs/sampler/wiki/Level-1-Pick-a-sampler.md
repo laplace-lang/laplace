@@ -52,7 +52,8 @@ tuning that is still moving.
   says which apply.
 - **Cost columns:** `n_grad__` (gradient evaluations) and `n_logp__`
   (density-only evaluations, e.g. by `rwm`). Use them to compare
-  efficiency, together with the run time printed per chain.
+  efficiency, together with the run time printed per chain. A kernel that
+  uses the Hessian adds `n_hess__` (*experimental*).
 - **Provenance comments:** what produced the run.
 
   ```text
