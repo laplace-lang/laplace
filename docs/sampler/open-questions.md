@@ -56,6 +56,8 @@ a few thousand).
 shrinkage ≥ diagonal on every seed). Option 3 would make laplace's dense
 metric differ from CmdStan's, which the docs currently say it equals.
 
+## Answered
+
 ### Q29 — Where `hessian = autodiff` is written (extensions A2)
 Q22 settled *what*: finite differences by default, autodiff opt-in under
 its own cache key. A2 implemented the opt-in as a command-line flag,
@@ -71,6 +73,20 @@ not on the kernel, so the flag sits where the model is chosen.
 
 **Recommendation:** (a) now, (b) together with B1's sampler-level syntax,
 if a sampler file should pin it.
+**Answer (A2 review):**
+- (a) now, plus the mode in the CSV header (`# laplace_hessian =
+  finite_difference|autodiff`, written for Hessian samplers; done).
+- (b) is planned for B1: a sampler-level `hessian = autodiff;` in the
+  `.lapsampler`, beside `init { }`, with precedence **CLI > file >
+  default**.
+  - For that, the CLI flag must stop having a clap default (`Option`), so
+    that "not given" can be told from "given as finite-diff".
+  - The suite and SBC paths must take the file's value when no flag is
+    given.
+  - Editor coverage for the new statement.
+- A failed autodiff build says the model uses functions without
+  forward-mode support and suggests dropping the flag. This is done and
+  tested with an `ode_rk45` model, which indeed fails to build.
 
 ### Q30 — Reusing the Hessian at the accepted point (extensions A2)
 A Hessian kernel that ends in `propose()` does not learn whether its
@@ -90,8 +106,10 @@ are too large for the evaluator's position cache.
 bounded (one `dim` x `dim` matrix), and it halves the reference kernel's
 cost. It needs the cache tests extended to Hessians. Not in A2: no
 feature creep.
-
-## Answered
+**Answer (A2 review):** (c), with two entries, the current position and
+the last proposal, keyed by the full position like the gradient cache.
+Done in the A2 follow-up. The SoftAbs kernel now pays exactly one new
+Hessian per step on both paths (tested); `hessian_vector` stays uncached.
 
 ### Q22 — E2: finite-difference or autodiff Hessian by default (extensions Phase 0.2)
 BridgeStan's default Hessian (finite differences of the autodiff gradient)

@@ -24,7 +24,7 @@ and autodiff is an opt-in with its own cache key. This replaces E2's
   - `Target` gains `log_density_hessian` and `hessian_vector`. The defaults are central finite differences of the gradient, symmetrised, so every existing target keeps compiling.
   - Overrides: BridgeStan's own calls, exact closed forms for the analytic Gaussians, and the full Hessian's sub-matrix for `BlockTarget`.
   - `Evaluator::eval_hessian` and `eval_hessian_vector` handle block views: the block's sub-matrix, and `v` embedded with zeros on the other coordinates. They count `n_hess`.
-  - **Hessians are never cached** (Q30).
+  - Hessians were not cached in the first version; the review added a two-entry cache (§9).
 - **`n_hess__`.**
   - A CSV column right after `n_logp__`, **only when the sampler can evaluate a Hessian**, so every other CSV keeps its exact columns.
   - Thinned rows carry the cost of the iterations they skip, like `n_grad__`.
@@ -96,7 +96,7 @@ The report-only targets (funnel, banana, mixture) do not converge at the default
    - Eight schools, at 10000 draws thinned 1:10: ESS 852 at `alpha = 10`, 464 at 100, 110 at 1e4.
    - Default 100, documented in the fixture.
 2. **On eight schools it is about 10× less efficient than plain MALA.** It needs 40000 draws thinned 1:40 against MALA's 5000 thinned 1:5. The likely cause, not verified: the simplified scheme ignores how fast `G` changes, so long moves fail the reverse-density test and the step size adapts small (0.2–0.4, acceptance 0.51–0.78 across chains). The full Riemannian scheme, or HMC on the same metric, would address it.
-3. **Two Hessians per step where one would do.** `propose()` hides the accept outcome, so `H(q')` cannot be reused when the proposal is accepted (Q30).
+3. ~~Two Hessians per step where one would do~~: fixed in the review, one per step (§9).
 
 ## 3. Editor coverage
 
@@ -116,7 +116,7 @@ The report-only targets (funnel, banana, mixture) do not converge at the default
 
 ## 5. Verification
 
-- `cargo test --workspace`: all pass (count in §6); ignored BridgeStan tests: `tests/hessian.rs` 5/5 and `tests/smmala_softabs.rs` 2/2.
+- `cargo test --workspace`: 1062 passed, 0 failed (before the review follow-up); ignored BridgeStan tests: `tests/hessian.rs` 5/5 and `tests/smmala_softabs.rs` 2/2.
 - `cargo fmt --all --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` are clean.
 - **`laplace build` output is byte-identical**: the compiler crate is untouched.
 - **Existing samplers are unchanged.** Their CSVs keep their columns (no `n_hess__`), their cached models keep their keys, and the full existing test suite passes.
@@ -147,4 +147,53 @@ One per step, each verified alone (build, tests, fmt, clippy on the exported tre
 
 No new keywords or annotations. `n_hess__` and `--hessian` are a CSV column and a CLI flag, not source syntax.
 
-**STOP. Waiting for "go" before Phase A3.**
+## 9. Review follow-up
+
+Follow-up commits on `sampler-ext/phase-a2`, each verified alone.
+
+**(1) Accuracy without circularity.** Both builds against the *exact* Hessians, over 20 random points in uniform(−3, 3) (`ext-phase-a2/hessian-exact.txt`, test `both_builds_match_the_exact_gaussian_hessians`):
+
+| target | exact Hessian | finite differences | autodiff |
+| --- | --- | --- | --- |
+| std_normal_10 | `-I` | 1.8e-11 | 0 |
+| corr_gauss_10 | `-Sigma^-1` | 4.0e-11 | 6.9e-16 |
+| eight_schools_nc | (none) | finite-diff vs autodiff: 3.2e-8 absolute, 3.7e-10 relative | |
+
+The docs (wiki, hover doc, README) now state the finite-difference accuracy as about 1e-11 against the exact Hessian.
+
+**(2) Q30, Hessian cache.**
+- `Evaluator` keeps two Hessians (current position and last proposal), keyed by the full position's bit pattern like the gradient cache, LRU, cleared by `invalidate`. A real evaluation counts in `n_hess__`; a hit is free. `hessian_vector` is not cached.
+- Tests:
+  - the reject path (`q` again) and the accept path (`q'`) each cost one new Hessian;
+  - eviction after two entries;
+  - `invalidate`;
+  - a block view keyed by the full position;
+  - through the SoftAbs kernel: 200 steps, both paths taken (accepted steps strictly between 20 and 179), and exactly 1 Hessian on every step after the first.
+- `hessian_probe.lapkernel` now uses `hessian_vector` only, so the `n_hess__` accounting test still sees a fixed 2 per step.
+
+SoftAbs SMMALA re-run, same suite config and seed (`ext-phase-a2/suite-smmala.txt`):
+
+| target | Hessians before → after | ESS/s before → after | draws |
+| --- | --- | --- | --- |
+| std_normal_10 | 8000 → 4000 | 3321 → 3728 (+12%) | identical |
+| corr_gauss_10 | 8000 → 4000 | 1439 → 1887 (+31%) | identical |
+| eight_schools_nc | 320000 → 160000 | 93 → 117 (+26%) | identical |
+
+- **Identical draws.** Same ESS, same z, same verdicts: the cache returns exactly the value it would have computed.
+- **The speed-up is well below 2×.** So the Hessian is not most of the step's cost at d = 10. The rest is presumably the interpreted eigendecomposition and matrix arithmetic. Not profiled. Single timing runs.
+
+**(3) Q29.**
+- `# laplace_hessian = finite_difference|autodiff` is written in the CSV header for Hessian samplers only. Other CSVs are unchanged.
+- The sampler-level `hessian = autodiff` is planned for B1 with precedence CLI > file > default, recorded in Q29's answer. It needs the clap flag to become optional.
+- A failed autodiff build now says the model uses functions without forward-mode autodiff support and suggests dropping the flag. A real `ode_rk45` model fails to build with autodiff and builds with finite differences (test `autodiff_build_of_an_ode_model_fails_with_advice`).
+- **Also fixed: an A1 bug found here.** The header always said `# metric = diag_e`. cmdstanr reads that line to decide how to parse the inverse metric, so a dense run's matrix block would have been misread. A `.lapkernel` (or `.lapsampler` kernel) with a dense tag now writes `dense_e` (tests: `header_records_a_dense_metric_and_the_hessian_mode`, and `a_dense_run_says_dense_e` end to end).
+
+**(4) Docs.** The wiki section opens with "When to use it":
+- small, strongly curved models;
+- O(d) gradients per finite-difference Hessian (about 2d);
+- O(d³) to factor it into a metric, plus O(d²) storage;
+- not a general improvement over MALA.
+
+The eight-schools numbers back it: SMMALA ESS 1663 at 117 ESS/s, from 40000 draws thinned 1:40 and 160000 Hessians, against MALA's ESS 1542 at about 50000 ESS/s, roughly 400× slower per second. The README and the hover doc say the same in short.
+
+**STOP. A3 follows on the user's go (given in the review).**
