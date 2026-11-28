@@ -25,6 +25,9 @@ pub struct StepInfo {
     pub n_grad: u64,
     /// Real density-only evaluations this step (`n_logp__`).
     pub n_logp: u64,
+    /// Hessian and Hessian-vector evaluations this step (`n_hess__`, a
+    /// column only for samplers that can make them).
+    pub n_hess: u64,
     pub divergent: Option<bool>,
     /// Hamiltonian at the returned state (`energy__`).
     pub energy: Option<f64>,
@@ -233,6 +236,7 @@ mod tests {
 pub struct Cost {
     n_grad: u64,
     n_logp: u64,
+    n_hess: u64,
 }
 
 impl Cost {
@@ -240,6 +244,7 @@ impl Cost {
         Self {
             n_grad: ev.n_grad(),
             n_logp: ev.n_logp(),
+            n_hess: ev.n_hess(),
         }
     }
 
@@ -248,6 +253,7 @@ impl Cost {
         StepInfo {
             n_grad: ev.n_grad() - self.n_grad,
             n_logp: ev.n_logp() - self.n_logp,
+            n_hess: ev.n_hess() - self.n_hess,
             ..Default::default()
         }
     }

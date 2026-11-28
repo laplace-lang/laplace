@@ -133,6 +133,36 @@ impl Natives {
                 ]))
             }),
         ));
+        entries.push((
+            "log_density_hessian",
+            Native::Function(|c, a| {
+                let x = vec_arg(&a[0])?;
+                let n = x.len();
+                let (lp, g, h) = c
+                    .ev()?
+                    .eval_hessian(x.as_slice())
+                    .map_err(|e| e.to_string())?;
+                Ok(Value::Tuple(vec![
+                    Value::Real(lp),
+                    Value::Vector(DVector::from_vec(g)),
+                    Value::Matrix(DMatrix::from_row_slice(n, n, &h)),
+                ]))
+            }),
+        ));
+        entries.push((
+            "hessian_vector",
+            Native::Function(|c, a| {
+                let (x, v) = (vec_arg(&a[0])?, vec_arg(&a[1])?);
+                let (lp, hv) = c
+                    .ev()?
+                    .eval_hessian_vector(x.as_slice(), v.as_slice())
+                    .map_err(|e| e.to_string())?;
+                Ok(Value::Tuple(vec![
+                    Value::Real(lp),
+                    Value::Vector(DVector::from_vec(hv)),
+                ]))
+            }),
+        ));
         entries.push(("leapfrog", Native::Function(leapfrog)));
 
         // ---- random numbers ----------------------------------------------

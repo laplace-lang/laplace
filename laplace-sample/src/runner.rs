@@ -105,6 +105,9 @@ pub struct ChainSummary {
     /// Density-only evaluations (cost accounting, Phase 4).
     pub warmup_logps: u64,
     pub draw_logps: u64,
+    /// Hessian and Hessian-vector evaluations (E2).
+    pub warmup_hess: u64,
+    pub draw_hess: u64,
 }
 
 /// Run one chain: `warmup` adapted iterations, then `draws` saved ones.
@@ -126,6 +129,7 @@ pub fn run_chain(
     kernel.init(&state, &mut ev, rng)?;
     let (mut warmup_grads, mut draw_grads) = (0, 0);
     let (mut warmup_logps, mut draw_logps) = (0, 0);
+    let (mut warmup_hess, mut draw_hess) = (0, 0);
     for it in 0..warmup + draws {
         if it == warmup {
             kernel.end_warmup()?;
@@ -136,9 +140,11 @@ pub fn run_chain(
         if it < warmup {
             warmup_grads += info.n_grad;
             warmup_logps += info.n_logp;
+            warmup_hess += info.n_hess;
         } else {
             draw_grads += info.n_grad;
             draw_logps += info.n_logp;
+            draw_hess += info.n_hess;
             on_draw(&state, &info, &tuning)?;
         }
     }
@@ -152,6 +158,8 @@ pub fn run_chain(
         draw_grads,
         warmup_logps,
         draw_logps,
+        warmup_hess,
+        draw_hess,
     })
 }
 
@@ -328,6 +336,17 @@ impl Sampler {
             }
         }
         Ok(Sampler::File(fs))
+    }
+
+    /// Whether a kernel can evaluate the Hessian (E2): the CSV then has an
+    /// `n_hess__` column, and `--hessian autodiff` applies. The built-in
+    /// Rust kernels never do.
+    pub fn uses_hessian(&self) -> bool {
+        match self {
+            Sampler::BuiltIn(_) => false,
+            Sampler::File(f) => f.file.uses_hessian(),
+            Sampler::Composite(c) => c.uses_hessian(),
+        }
     }
 
     /// Whether warmup adapts anything (the CSV then records the adapted

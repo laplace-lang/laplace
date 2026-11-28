@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use laplace_sample::authoring;
+use laplace_sample::model::HessianMode;
 use laplace_sample::runner::Sampler;
 use laplace_sample::sample::{check_sampler, display, sample, SampleArgs};
 
@@ -73,6 +74,13 @@ enum Command {
         /// Directory for the CSV files (`<model>-<chain>.csv`)
         #[arg(long, default_value = ".")]
         output_dir: PathBuf,
+        /// How a kernel's log_density_hessian / hessian_vector are computed:
+        /// finite-diff (finite differences of the gradient; no rebuild,
+        /// every model) or autodiff (rebuilds the model with nested
+        /// autodiff, cached separately; not for ODE or algebra-solver
+        /// models). Experimental
+        #[arg(long, default_value = "finite-diff", value_parser = ["finite-diff", "autodiff"])]
+        hessian: String,
     },
     /// Work with .lapsampler files and kernels
     Sampler {
@@ -165,6 +173,9 @@ enum SamplerAction {
         /// SBC: iterations per kept draw (99 kept draws per replicate)
         #[arg(long, default_value_t = 4)]
         sbc_thin: u64,
+        /// As `laplace sample --hessian`: finite-diff or autodiff
+        #[arg(long, default_value = "finite-diff", value_parser = ["finite-diff", "autodiff"])]
+        hessian: String,
     },
 }
 
@@ -208,26 +219,35 @@ fn main() -> ExitCode {
                     sbc,
                     sbc_warmup,
                     sbc_thin,
+                    hessian,
                 },
-        } => match sbc {
-            Some(n) => sampler_sbc(
-                &sampler,
-                config.as_deref(),
-                &set,
-                seed,
-                n,
-                sbc_warmup,
-                sbc_thin,
-            ),
-            None => sampler_test(
-                &sampler,
-                config.as_deref(),
-                &set,
-                tier.as_deref(),
-                seed,
-                !no_compare,
-            ),
-        },
+        } => {
+            let hessian = HessianMode::parse(&hessian).expect("clap checked it");
+            match sbc {
+                Some(n) => sampler_sbc(
+                    &sampler,
+                    config.as_deref(),
+                    &set,
+                    laplace_sample::sbc::SbcSettings {
+                        replicates: n,
+                        warmup: sbc_warmup,
+                        thin: sbc_thin,
+                        seed,
+                        hessian,
+                        ..Default::default()
+                    },
+                ),
+                None => sampler_test(
+                    &sampler,
+                    config.as_deref(),
+                    &set,
+                    tier.as_deref(),
+                    seed,
+                    !no_compare,
+                    hessian,
+                ),
+            }
+        }
         Command::New {
             what:
                 NewWhat::Kernel {
@@ -275,6 +295,7 @@ fn main() -> ExitCode {
             init,
             set,
             output_dir,
+            hessian,
         } => {
             let args = SampleArgs {
                 model,
@@ -289,6 +310,7 @@ fn main() -> ExitCode {
                 init,
                 set,
                 output_dir,
+                hessian: HessianMode::parse(&hessian).expect("clap checked it"),
             };
             // Fail on a bad --sampler (or a .lapkernel / .lapsampler that
             // does not parse or check) before compiling anything.
@@ -320,6 +342,7 @@ fn sampler_test(
     tier: Option<&str>,
     seed: u64,
     compare: bool,
+    hessian: HessianMode,
 ) -> ExitCode {
     use laplace_sample::suite;
     let project = laplace_sample::libraries::Project::current();
@@ -343,6 +366,7 @@ fn sampler_test(
         }),
         seed,
         compare,
+        hessian,
     };
     match suite::run_suite(&req, |t| eprintln!("running {t} ...")) {
         Ok(rows) => {
@@ -370,11 +394,9 @@ fn sampler_sbc(
     spec: &str,
     config: Option<&std::path::Path>,
     sets: &[String],
-    seed: u64,
-    replicates: usize,
-    warmup: u64,
-    thin: u64,
+    settings: laplace_sample::sbc::SbcSettings,
 ) -> ExitCode {
+    let replicates = settings.replicates;
     use laplace_sample::{sbc, suite};
     let project = laplace_sample::libraries::Project::current();
     let prepared = match suite::prepare(spec, sets, config, &project) {
@@ -384,17 +406,10 @@ fn sampler_sbc(
             return ExitCode::FAILURE;
         }
     };
-    if replicates < 10 || thin < 1 {
+    if replicates < 10 || settings.thin < 1 {
         eprintln!("error: --sbc needs at least 10 replicates and --sbc-thin at least 1");
         return ExitCode::FAILURE;
     }
-    let settings = sbc::SbcSettings {
-        replicates,
-        warmup,
-        thin,
-        seed,
-        ..Default::default()
-    };
     let done = std::sync::atomic::AtomicUsize::new(0);
     let result = sbc::run_sbc(&prepared.sampler, settings, |_| {
         let d = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;

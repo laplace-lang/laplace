@@ -358,6 +358,8 @@ pub fn conventional_config(kernel_file: &Path) -> PathBuf {
 pub struct Cost {
     pub grads: u64,
     pub logps: u64,
+    /// Hessian and Hessian-vector evaluations (E2).
+    pub hess: u64,
     pub secs: f64,
 }
 
@@ -377,6 +379,14 @@ pub struct Compiled {
 
 /// Write a shipped target to the cache and compile it (cached by content).
 pub fn compile(t: &SuiteTarget) -> anyhow::Result<Compiled> {
+    compile_for(t, crate::model::HessianMode::FiniteDiff)
+}
+
+/// [`compile`] with a Hessian mode (E2).
+pub fn compile_for(
+    t: &SuiteTarget,
+    hessian: crate::model::HessianMode,
+) -> anyhow::Result<Compiled> {
     let dir = crate::model::cache_root()?.join("suite");
     std::fs::create_dir_all(&dir)?;
     let write = |file: &str, text: &str| -> anyhow::Result<PathBuf> {
@@ -391,7 +401,7 @@ pub fn compile(t: &SuiteTarget) -> anyhow::Result<Compiled> {
         .data
         .map(|d| write(&format!("{}.json", t.name), d))
         .transpose()?;
-    let prepared = crate::model::prepare(&stan)?;
+    let prepared = crate::model::prepare_for(&stan, hessian)?;
     Ok(Compiled {
         lib: Arc::new(bridgestan::open_library(&prepared.library)?),
         data,
@@ -442,6 +452,7 @@ pub fn run(m: &Compiled, sampler: &Sampler, n: Counts, seed: u64) -> anyhow::Res
                         |st, info, _| {
                             cost.grads += info.n_grad;
                             cost.logps += info.n_logp;
+                            cost.hess += info.n_hess;
                             if i.is_multiple_of(n.thin) {
                                 target.model.param_constrain::<&StanLibrary>(
                                     &st.q, true, false, &mut out, None,
@@ -470,6 +481,7 @@ pub fn run(m: &Compiled, sampler: &Sampler, n: Counts, seed: u64) -> anyhow::Res
         draws.push(d);
         cost.grads += c.grads;
         cost.logps += c.logps;
+        cost.hess += c.hess;
         cost.secs += c.secs;
     }
     Ok(Draws { names, draws, cost })
@@ -585,10 +597,13 @@ pub struct Request<'a> {
     pub seed: u64,
     /// Also run plain NUTS on each target for the ratios.
     pub compare: bool,
+    /// How the targets' Hessians are computed (E2).
+    pub hessian: crate::model::HessianMode,
 }
 
 /// Run the suite. `progress` hears about each target as it starts.
 pub fn run_suite(req: &Request, mut progress: impl FnMut(&str)) -> anyhow::Result<Vec<Row>> {
+    crate::model::check_hessian_mode(req.hessian, req.sampler.uses_hessian(), &req.sampler.name())?;
     let nuts = Sampler::from_arg("nuts", &[])?;
     let nuts_config = builtin_config(BuiltIn::Nuts);
     let mut rows = vec![];
@@ -598,7 +613,7 @@ pub fn run_suite(req: &Request, mut progress: impl FnMut(&str)) -> anyhow::Resul
         }
         progress(t.name);
         let counts = req.config.counts(t.name);
-        let m = compile(&t)?;
+        let m = compile_for(&t, req.hessian)?;
         let outcome = match run(&m, req.sampler, counts, req.seed) {
             // A .lapsampler written for one model names parameters the other
             // targets lack: not applicable there (first reason, one line).
@@ -774,6 +789,20 @@ pub fn render(name: &str, rows: &[Row]) -> String {
             density-only evaluations while sampling; ESS/s = per second of sampling, summed over chains; \
             vs NUTS = ESS/grad ratio to plain NUTS on the same target (then ESS/s). Ratios are \
             information, never a threshold.\n";
+    // E2: Hessian calls are their own cost, not in `grads` (each is about
+    // 2 * dim gradients with finite differences).
+    let hess: Vec<String> = rows
+        .iter()
+        .filter_map(|r| r.outcome.as_ref().ok().map(|o| (r.target, o.cost.hess)))
+        .filter(|(_, h)| *h > 0)
+        .map(|(t, h)| format!("{t} {h}"))
+        .collect();
+    if !hess.is_empty() {
+        out += &format!(
+            "Hessian and Hessian-vector evaluations while sampling (not counted in grads): {}.\n",
+            hess.join(", ")
+        );
+    }
     for r in rows {
         let Ok(o) = &r.outcome else { continue };
         let c = r.counts;
@@ -890,6 +919,36 @@ mod tests {
             conventional_config(&tmp.path().join("k/kernels/k.lapkernel")),
             tmp.path().join("k/kernels/../tests/k.test.toml")
         );
+    }
+
+    /// E2: Hessian calls are reported under the table, only when made.
+    #[test]
+    fn render_lists_hessian_calls_only_when_made() {
+        let row = |target, hess| Row {
+            target,
+            tier: Tier::MustPass,
+            counts: Counts::default(),
+            outcome: Ok(Outcome {
+                verdict: Verdict::Pass,
+                max_abs_z: 0.0,
+                max_rhat: 1.0,
+                min_ess: 500.0,
+                cost: Cost {
+                    grads: 10,
+                    logps: 0,
+                    hess,
+                    secs: 1.0,
+                },
+                nuts: None,
+                notes: vec![],
+            }),
+        };
+        let out = render("k", &[row("a", 0), row("b", 8000)]);
+        assert!(
+            out.contains("Hessian and Hessian-vector evaluations while sampling (not counted in grads): b 8000.\n"),
+            "{out}"
+        );
+        assert!(!render("k", &[row("a", 0)]).contains("Hessian"));
     }
 
     #[test]

@@ -14,7 +14,8 @@
 //! Adding a built-in is one `entries.push(...)` in [`Registry::standard`]
 //! plus its implementation in `natives`.
 //! Candidates recorded for after v1 (`docs/sampler/open-questions.md`):
-//! Hessian, Hessian-vector product, `is_warmup`, `iteration`.
+//! `is_warmup`, `iteration` (extensions A4). The Hessian and the
+//! Hessian-vector product arrived in extensions A2.
 //!
 //! Elementwise arithmetic (`+ - * / .* ./ ^`, unary `-`) is built into the
 //! interpreter, not this table.
@@ -152,6 +153,42 @@ impl Registry {
                         "log_density_grad(vector[dim] x)",
                     )?;
                     Ok(Ty::Tuple(vec![Ty::Real, Ty::Vector(dim_size(d))]))
+                },
+                terminal: false,
+            },
+        });
+        entries.push(Entry {
+            name: "log_density_hessian",
+            signatures: &[
+                "tuple(real, vector[dim], matrix[dim, dim]) log_density_hessian(vector[dim] x)",
+            ],
+            doc: LOG_DENSITY_HESSIAN_DOC,
+            rng: "none",
+            needs_chain: true,
+            kind: Kind::Function {
+                sig: |a, _, d| {
+                    let n = dim_size(d);
+                    expect(a, &[Ty::Vector(n)], "log_density_hessian(vector[dim] x)")?;
+                    Ok(Ty::Tuple(vec![Ty::Real, Ty::Vector(n), Ty::Matrix(n, n)]))
+                },
+                terminal: false,
+            },
+        });
+        entries.push(Entry {
+            name: "hessian_vector",
+            signatures: &["tuple(real, vector[dim]) hessian_vector(vector[dim] x, vector[dim] v)"],
+            doc: HESSIAN_VECTOR_DOC,
+            rng: "none",
+            needs_chain: true,
+            kind: Kind::Function {
+                sig: |a, _, d| {
+                    let n = dim_size(d);
+                    expect(
+                        a,
+                        &[Ty::Vector(n), Ty::Vector(n)],
+                        "hessian_vector(vector[dim] x, vector[dim] v)",
+                    )?;
+                    Ok(Ty::Tuple(vec![Ty::Real, Ty::Vector(n)]))
                 },
                 terminal: false,
             },
@@ -796,6 +833,38 @@ The log density and its gradient at `x`, as a tuple:
 - Same convention as `lp` and `grad`; one gradient evaluation, cached by \
 position (a following `propose(q_new, ...)` reuses it).
 - For a correction that needs the gradient at the proposal: MALA, Barker.";
+
+const LOG_DENSITY_HESSIAN_DOC: &str = "\
+*Experimental (extensions A2).* The log density, its gradient and its \
+Hessian (second derivatives, symmetric) at `x`:
+
+```lapkernel
+(real lp_x, vector[dim] g, matrix[dim, dim] H) = log_density_hessian(q);
+```
+
+- Same convention as `lp` and `grad`. Under a block, the block's Hessian \
+(the other coordinates held fixed).
+- **Cost:** about `2 * dim` gradients by default: BridgeStan's finite \
+differences of the autodiff gradient (accurate to about 1e-10, and it works \
+for every model). `--hessian autodiff` rebuilds the model with nested \
+autodiff instead; that build fails for models with ODE or algebra solvers.
+- Counted in the `n_hess__` column, never cached.
+- `H` is the Hessian of the log density, so it is negative definite near a \
+mode; a metric is `-H`, regularised (e.g. SoftAbs) where it is not positive \
+definite. When `lp_x` is `-inf` the gradient and Hessian are unspecified.";
+
+const HESSIAN_VECTOR_DOC: &str = "\
+*Experimental (extensions A2).* The log density at `x` and the Hessian at \
+`x` times `v`, without forming the Hessian:
+
+```lapkernel
+(real lp_x, vector[dim] hv) = hessian_vector(q, v);
+```
+
+- About two gradients by default (finite differences along `v`); \
+`--hessian autodiff` uses nested autodiff.
+- Counted in `n_hess__`. Under a block, `v` and the product are the \
+block's.";
 
 const LEAPFROG_DOC: &str = "\
 `steps` leapfrog (velocity Verlet) steps of Hamiltonian dynamics with the \

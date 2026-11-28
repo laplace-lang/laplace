@@ -72,6 +72,8 @@ pub struct SbcSettings {
     /// Family-wise level of the uniformity test.
     pub alpha: f64,
     pub seed: u64,
+    /// How the model's Hessian is computed (E2).
+    pub hessian: crate::model::HessianMode,
 }
 
 impl Default for SbcSettings {
@@ -82,6 +84,7 @@ impl Default for SbcSettings {
             thin: 4,
             alpha: 0.01,
             seed: 20261123,
+            hessian: crate::model::HessianMode::FiniteDiff,
         }
     }
 }
@@ -284,7 +287,8 @@ pub fn run_sbc(
     if std::fs::read_to_string(&stan).ok().as_deref() != Some(SBC_MODEL) {
         std::fs::write(&stan, SBC_MODEL)?;
     }
-    let prepared = crate::model::prepare(&stan)?;
+    crate::model::check_hessian_mode(s.hessian, sampler.uses_hessian(), &sampler.name())?;
+    let prepared = crate::model::prepare_for(&stan, s.hessian)?;
     let lib = Arc::new(bridgestan::open_library(&prepared.library)?);
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
     let next = std::sync::atomic::AtomicUsize::new(0);

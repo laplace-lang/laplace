@@ -26,6 +26,7 @@ pub fn fold(infos: &[StepInfo]) -> StepInfo {
         accept_prob: mean(infos.iter().filter_map(|i| i.accept_prob).collect()),
         n_grad: infos.iter().map(|i| i.n_grad).sum(),
         n_logp: infos.iter().map(|i| i.n_logp).sum(),
+        n_hess: infos.iter().map(|i| i.n_hess).sum(),
         divergent: infos
             .iter()
             .filter_map(|i| i.divergent)
@@ -137,6 +138,7 @@ impl Kernel for On {
             let c = before.since(ev);
             info.n_grad += c.n_grad;
             info.n_logp += c.n_logp;
+            info.n_hess += c.n_hess;
         }
         let mut flat = info.clone();
         flat.blocks.clear();

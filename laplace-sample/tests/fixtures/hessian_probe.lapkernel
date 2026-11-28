@@ -1,0 +1,14 @@
+//@laplace
+//@brief A random walk that also evaluates the Hessian (extensions A2 fixture)
+// Two Hessian calls per step, one of each kind, whose results do not change
+// the walk: for the n_hess__ accounting tests.
+kernel hessian_probe {
+  tuning {
+    real<lower=0> eps = 0.5;
+  }
+  step {
+    (real a, vector[dim] g, matrix[dim, dim] h) = log_density_hessian(q);
+    (real b, vector[dim] hv) = hessian_vector(q, g);
+    propose(q + eps * std_normal_rng(dim), 0);
+  }
+}

@@ -37,6 +37,8 @@ pub struct SampleArgs {
     pub init: Vec<String>,
     pub set: Vec<String>,
     pub output_dir: PathBuf,
+    /// `--hessian`: how the model's Hessian is computed (E2).
+    pub hessian: model::HessianMode,
 }
 
 /// Where each chain's inits come from.
@@ -114,7 +116,8 @@ pub fn sample(args: &SampleArgs) -> anyhow::Result<Vec<PathBuf>> {
     }
 
     let stan = model::stan_file_for(&args.model)?;
-    let prepared = model::prepare(&stan)?;
+    model::check_hessian_mode(args.hessian, spec.uses_hessian(), &args.sampler)?;
+    let prepared = model::prepare_for(&stan, args.hessian)?;
     if prepared.cache_hit {
         eprintln!("Using cached model build {}", prepared.library.display());
     }
@@ -229,10 +232,17 @@ fn run_one_chain(
     };
     let path = args.output_dir.join(format!("{stem}-{chain_id}.csv"));
     let file = std::io::BufWriter::new(std::fs::File::create(&path)?);
-    let block_cols = match &layout {
-        Layout::Blocks(labels) => block_columns(labels),
-        _ => vec![],
+    // E2: `n_hess__` right after the standard columns, only for a sampler
+    // that can evaluate a Hessian (every other CSV keeps its columns).
+    let hess = spec.uses_hessian();
+    let mut block_cols = if hess {
+        vec!["n_hess__".to_string()]
+    } else {
+        vec![]
     };
+    if let Layout::Blocks(labels) = &layout {
+        block_cols.extend(block_columns(labels));
+    }
     let w = std::cell::RefCell::new(Writer::with_block_columns(
         file,
         &header,
@@ -247,7 +257,7 @@ fn run_one_chain(
     let started = std::time::Instant::now();
     let warmup_done = std::cell::Cell::new(None);
     let mut i = 0u64;
-    let mut since = (0, 0);
+    let mut since = (0, 0, 0);
     let summary = run_chain(
         target.as_ref(),
         kernel.as_mut(),
@@ -282,15 +292,17 @@ fn run_one_chain(
                 target
                     .model
                     .param_constrain(&state.q, true, true, &mut out, Some(&mut gq_rng))?;
-                let cols = match &layout {
+                let mut cols = match &layout {
                     Layout::Whole => sampler_values(state.lp, info, tuning),
                     Layout::SingleBlock => single_block_values(state.lp, info),
-                    Layout::Blocks(labels) => {
-                        let mut v = composite_values(state.lp, info);
-                        v.extend(block_values(info, labels));
-                        v
-                    }
+                    Layout::Blocks(_) => composite_values(state.lp, info),
                 };
+                if hess {
+                    cols.push(info.n_hess.to_string());
+                }
+                if let Layout::Blocks(labels) = &layout {
+                    cols.extend(block_values(info, labels));
+                }
                 w.borrow_mut().row(&cols, &out)?;
             }
             Ok(())
@@ -308,6 +320,14 @@ fn run_one_chain(
         )
     } else {
         String::new()
+    };
+    let logps = if hess {
+        format!(
+            "{logps}, {} + {} Hessian",
+            summary.warmup_hess, summary.draw_hess
+        )
+    } else {
+        logps
     };
     eprintln!(
         "chain {chain_id}: {} warmup + {} draws, {} + {} gradient evaluations{logps}; \
@@ -386,17 +406,18 @@ enum Layout {
 /// cost whatever `thin` is (up to the last saved draw); every other column
 /// describes the saved iteration itself, as in CmdStan.
 fn saved_row_cost(
-    since: &mut (u64, u64),
+    since: &mut (u64, u64, u64),
     info: &crate::kernel::StepInfo,
     keep: bool,
 ) -> Option<crate::kernel::StepInfo> {
     since.0 += info.n_grad;
     since.1 += info.n_logp;
+    since.2 += info.n_hess;
     if !keep {
         return None;
     }
     let mut row = info.clone();
-    (row.n_grad, row.n_logp) = std::mem::take(since);
+    (row.n_grad, row.n_logp, row.n_hess) = std::mem::take(since);
     Some(row)
 }
 
@@ -407,7 +428,7 @@ mod cost_tests {
 
     #[test]
     fn thinned_rows_carry_the_cost_of_the_iterations_dropped_before_them() {
-        let mut since = (0, 0);
+        let mut since = (0, 0, 0);
         let mut rows = vec![];
         for i in 0..10u64 {
             let info = StepInfo {
@@ -429,6 +450,6 @@ mod cost_tests {
                 (5 + 6 + 7 + 8, 4, Some(8.0))
             ]
         );
-        assert_eq!(since, (9, 1), "the tail after the last saved draw");
+        assert_eq!(since, (9, 1, 0), "the tail after the last saved draw");
     }
 }

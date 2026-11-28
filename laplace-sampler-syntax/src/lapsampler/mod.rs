@@ -38,6 +38,13 @@ pub struct SamplerFile {
     pub libraries: Vec<KernelPackage>,
 }
 
+impl SamplerFile {
+    /// Some kernel in the file calls the Hessian (E2).
+    pub fn uses_hessian(&self) -> bool {
+        self.kernels.iter().any(|(_, k)| k.uses_hessian())
+    }
+}
+
 /// What a kernel expression is checked against.
 struct Scope<'a> {
     /// The sampler file's directory (local paths resolve against it).

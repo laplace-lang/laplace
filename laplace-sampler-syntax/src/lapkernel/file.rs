@@ -59,6 +59,11 @@ impl LapKernelFile {
             .collect()
     }
 
+    /// The kernel calls `log_density_hessian` or `hessian_vector` (E2).
+    pub fn uses_hessian(&self) -> bool {
+        self.check(None).map(|c| c.uses_hessian).unwrap_or(false)
+    }
+
     pub fn has_adapt(&self, kind: AdaptKind) -> bool {
         self.check(None)
             .map(|c| match kind {

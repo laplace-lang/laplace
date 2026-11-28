@@ -1,0 +1,380 @@
+//! Extensions Phase A2 (E2): the Hessian in the kernel context.
+//!
+//! - The default `Target` Hessian (finite differences of the gradient)
+//!   against closed forms; block views and block targets give the block's
+//!   sub-matrix; `n_hess` reaches the step statistics.
+//! - Ignored (BridgeStan): on every reference target, BridgeStan's Hessian
+//!   (both builds) matches central differences of its gradient and the
+//!   Hessian-vector product matches `H v`; `--hessian autodiff` builds its
+//!   own cache entry; the CSV has `n_hess__` exactly when the sampler can
+//!   evaluate a Hessian.
+//! - The reference kernel's suite and SBC checks are in
+//!   `tests/smmala_softabs.rs`.
+//!
+//!   cargo test -p laplace-sample --release --test hessian -- --ignored --nocapture
+
+use std::sync::Arc;
+
+use laplace_sample::lapkernel::kernel::{InterpretedKernel, LapKernelFile};
+use laplace_sample::runner::{chain_rng, run_chain, Init};
+use laplace_sample::state::{Evaluator, View};
+use laplace_sample::target::analytic::{DiagGaussian, Gaussian};
+use laplace_sample::target::{BlockTarget, Target};
+
+fn fixture(name: &str) -> String {
+    format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Three correlated coordinates: `H = -P`.
+fn gaussian() -> Gaussian {
+    Gaussian {
+        precision: vec![
+            vec![2.0, 0.5, 0.1],
+            vec![0.5, 1.0, -0.3],
+            vec![0.1, -0.3, 3.0],
+        ],
+    }
+}
+
+/// A target with a gradient only, so it gets the trait's default Hessian.
+struct GradOnly<T: Target>(T);
+
+impl<T: Target> Target for GradOnly<T> {
+    fn dim(&self) -> usize {
+        self.0.dim()
+    }
+    fn log_density_gradient(&self, q: &[f64], grad: &mut [f64]) -> anyhow::Result<f64> {
+        self.0.log_density_gradient(q, grad)
+    }
+}
+
+/// A non-quadratic target, so finite differences have something to miss:
+/// `lp = -sum(x^4)/4 - x0 x1`, `H = -diag(3 x^2)` with -1 off (0, 1).
+struct Quartic;
+
+impl Target for Quartic {
+    fn dim(&self) -> usize {
+        3
+    }
+    fn log_density_gradient(&self, q: &[f64], g: &mut [f64]) -> anyhow::Result<f64> {
+        for i in 0..3 {
+            g[i] = -q[i].powi(3);
+        }
+        g[0] -= q[1];
+        g[1] -= q[0];
+        Ok(-q.iter().map(|x| x.powi(4)).sum::<f64>() / 4.0 - q[0] * q[1])
+    }
+}
+
+#[test]
+fn default_hessian_is_finite_differences_of_the_gradient() {
+    let q = [0.7, -1.3, 2.1];
+    let (mut g, mut h) = ([0.0; 3], [0.0; 9]);
+    let lp = Quartic.log_density_hessian(&q, &mut g, &mut h).unwrap();
+    let mut want = [0.0; 9];
+    for i in 0..3 {
+        want[i * 3 + i] = -3.0 * q[i] * q[i];
+    }
+    want[1] = -1.0;
+    want[3] = -1.0;
+    for k in 0..9 {
+        assert!(
+            (h[k] - want[k]).abs() < 1e-8 * want[k].abs().max(1.0),
+            "{k}: {h:?}"
+        );
+    }
+    assert_eq!(h[1], h[3], "symmetrised");
+    let mut g2 = [0.0; 3];
+    assert_eq!(lp, Quartic.log_density_gradient(&q, &mut g2).unwrap());
+    assert_eq!(g, g2);
+    // and the default HVP is H v
+    let v = [1.0, 2.0, -0.5];
+    let mut hv = [0.0; 3];
+    Quartic.hessian_vector(&q, &v, &mut hv).unwrap();
+    for i in 0..3 {
+        let w: f64 = (0..3).map(|j| h[i * 3 + j] * v[j]).sum();
+        assert!((hv[i] - w).abs() < 1e-12);
+    }
+    // the closed form and the default agree on a Gaussian
+    let (t, d) = (gaussian(), GradOnly(gaussian()));
+    let (mut ht, mut hd) = ([0.0; 9], [0.0; 9]);
+    t.log_density_hessian(&q, &mut g, &mut ht).unwrap();
+    d.log_density_hessian(&q, &mut g, &mut hd).unwrap();
+    for k in 0..9 {
+        assert!((ht[k] - hd[k]).abs() < 1e-9, "{k}");
+    }
+}
+
+#[test]
+fn a_block_view_sees_the_blocks_sub_matrix_and_counts_every_call() {
+    let t = gaussian();
+    let mut ev = Evaluator::new(&t);
+    ev.set_view(Some(View {
+        indices: vec![0, 2],
+        base: vec![0.0, 0.4, 0.0],
+    }));
+    let (lp, g, h) = ev.eval_hessian(&[0.5, -0.2]).unwrap();
+    assert_eq!(h, vec![-2.0, -0.1, -0.1, -3.0]);
+    let (lp2, g2) = ev.eval(&[0.5, -0.2]).unwrap();
+    assert_eq!((lp, g), (lp2, g2));
+    let (lp3, hv) = ev.eval_hessian_vector(&[0.5, -0.2], &[1.0, 10.0]).unwrap();
+    assert_eq!(lp3, lp);
+    assert_eq!(hv, vec![-2.0 - 1.0, -0.1 - 30.0]);
+    assert_eq!(ev.n_hess(), 2);
+    assert_eq!(
+        ev.n_grad(),
+        1,
+        "only the eval(): Hessian calls are not gradients"
+    );
+    let e = ev.eval_hessian_vector(&[0.5, -0.2], &[1.0]).unwrap_err();
+    assert!(e.to_string().contains("v has 1 values"), "{e}");
+
+    let b = BlockTarget::new(Arc::new(gaussian()), vec![2, 1], vec![0.3, 0.0, 0.0]);
+    let (mut g, mut h) = ([0.0; 2], [0.0; 4]);
+    b.log_density_hessian(&[1.0, 2.0], &mut g, &mut h).unwrap();
+    assert_eq!(h, [-3.0, 0.3, 0.3, -1.0]);
+}
+
+/// The probe kernel makes two Hessian calls per step (one of each kind),
+/// and the runner sees them in `StepInfo::n_hess`.
+#[test]
+fn hessian_calls_reach_the_step_statistics() {
+    let file = Arc::new(
+        LapKernelFile::load(std::path::Path::new(&fixture("hessian_probe.lapkernel"))).unwrap(),
+    );
+    assert!(file.uses_hessian());
+    let t = DiagGaussian {
+        mu: vec![0.0, 1.0, -1.0],
+        sd: vec![1.0, 0.5, 2.0],
+    };
+    let mut k = InterpretedKernel::new(file, 3, &[]).unwrap();
+    let mut seen = vec![];
+    let s = run_chain(
+        &t,
+        &mut k,
+        &Init::Radius(2.0),
+        10,
+        50,
+        &mut chain_rng(1, 1),
+        |_| Ok(()),
+        |_, i, _| {
+            seen.push((i.n_hess, i.n_grad));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(seen.iter().all(|&(h, g)| h == 2 && g == 0), "{seen:?}");
+    assert_eq!((s.warmup_hess, s.draw_hess), (20, 100));
+}
+
+// ---- BridgeStan -------------------------------------------------------------
+
+mod bridgestan_tests {
+    use std::ffi::CString;
+    use std::sync::Arc;
+
+    use bridgestan::Model;
+    use laplace_sample::model::{self, HessianMode};
+    use laplace_sample::suite;
+    use laplace_sample::target::{BridgeStanTarget, Target};
+    use rand::{RngExt, SeedableRng};
+
+    fn target(m: &suite::Compiled) -> BridgeStanTarget {
+        let data = m
+            .data
+            .as_ref()
+            .map(|p| CString::new(p.to_string_lossy().as_bytes()).unwrap());
+        BridgeStanTarget {
+            model: Model::new(m.lib.clone(), data, 1).unwrap(),
+        }
+    }
+
+    /// Central differences of the gradient, with a step for accuracy, not
+    /// the step BridgeStan uses (so the two are independent).
+    fn fd_hessian(t: &dyn Target, q: &[f64]) -> Vec<f64> {
+        let n = q.len();
+        let mut h = vec![0.0; n * n];
+        let (mut x, mut gp, mut gm) = (q.to_vec(), vec![0.0; n], vec![0.0; n]);
+        for j in 0..n {
+            let e = 1e-5 * q[j].abs().max(1.0);
+            x[j] = q[j] + e;
+            t.log_density_gradient(&x, &mut gp).unwrap();
+            x[j] = q[j] - e;
+            t.log_density_gradient(&x, &mut gm).unwrap();
+            x[j] = q[j];
+            for i in 0..n {
+                h[i * n + j] = (gp[i] - gm[i]) / (2.0 * e);
+            }
+        }
+        h
+    }
+
+    /// Largest |a - b| / max(1, |b|).
+    fn rel(a: &[f64], b: &[f64]) -> f64 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs() / y.abs().max(1.0))
+            .fold(0.0, f64::max)
+    }
+
+    /// A2.1 check, on every reference target and both builds: the Hessian
+    /// matches finite differences of the gradient, is symmetric, and its
+    /// gradient and lp are the gradient call's; the Hessian-vector product
+    /// matches `H v`; the two builds agree.
+    #[test]
+    #[ignore]
+    fn hessian_matches_finite_differences_on_the_reference_targets() {
+        let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(7);
+        for t in suite::targets() {
+            let fd = target(&suite::compile_for(&t, HessianMode::FiniteDiff).unwrap());
+            let ad = target(&suite::compile_for(&t, HessianMode::Autodiff).unwrap());
+            assert!(ad
+                .model
+                .info()
+                .to_string_lossy()
+                .contains("BRIDGESTAN_AD_HESSIAN=true"));
+            let n = fd.dim();
+            let (mut worst_h, mut worst_hv, mut worst_ad) = (0.0f64, 0.0f64, 0.0f64);
+            for _ in 0..5 {
+                let q: Vec<f64> = (0..n).map(|_| rng.random_range(-1.5..1.5)).collect();
+                let want = fd_hessian(&fd, &q);
+                let v: Vec<f64> = (0..n).map(|_| rng.random_range(-1.0..1.0)).collect();
+                for (build, which) in [(&fd, "finite-diff"), (&ad, "autodiff")] {
+                    let (mut g, mut h) = (vec![0.0; n], vec![0.0; n * n]);
+                    let lp = build.log_density_hessian(&q, &mut g, &mut h).unwrap();
+                    let mut g0 = vec![0.0; n];
+                    let lp0 = build.log_density_gradient(&q, &mut g0).unwrap();
+                    assert!(
+                        (lp - lp0).abs() < 1e-12 * lp0.abs().max(1.0),
+                        "{}: lp",
+                        t.name
+                    );
+                    assert!(rel(&g, &g0) < 1e-12, "{}: grad", t.name);
+                    for i in 0..n {
+                        for j in 0..i {
+                            assert!(
+                                (h[i * n + j] - h[j * n + i]).abs()
+                                    < 1e-8 * h[i * n + j].abs().max(1.0),
+                                "{} {which}: not symmetric",
+                                t.name
+                            );
+                        }
+                    }
+                    worst_h = worst_h.max(rel(&h, &want));
+                    let mut hv = vec![0.0; n];
+                    build.hessian_vector(&q, &v, &mut hv).unwrap();
+                    let hv_want: Vec<f64> = (0..n)
+                        .map(|i| (0..n).map(|j| h[i * n + j] * v[j]).sum())
+                        .collect();
+                    worst_hv = worst_hv.max(rel(&hv, &hv_want));
+                    if which == "autodiff" {
+                        let mut hfd = vec![0.0; n * n];
+                        fd.log_density_hessian(&q, &mut g, &mut hfd).unwrap();
+                        worst_ad = worst_ad.max(rel(&h, &hfd));
+                    }
+                }
+            }
+            println!(
+                "{:<17} dim {n:>2}: Hessian vs FD of gradient {worst_h:.1e}, HVP vs H v {worst_hv:.1e}, \
+                 autodiff vs finite-diff {worst_ad:.1e}",
+                t.name
+            );
+            assert!(worst_h < 1e-6, "{}: Hessian off by {worst_h}", t.name);
+            assert!(worst_hv < 1e-6, "{}: HVP off by {worst_hv}", t.name);
+            assert!(worst_ad < 1e-6, "{}: builds disagree by {worst_ad}", t.name);
+        }
+    }
+
+    /// A2.1 check: a model built without the flag is rebuilt, once, the
+    /// first time an autodiff-Hessian run asks for it; the ordinary build
+    /// stays. A fresh cache, so both builds really happen.
+    #[test]
+    #[ignore]
+    fn autodiff_build_is_made_on_first_use_and_cached() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stan = tmp.path().join("std_normal_10.stan");
+        let t = suite::targets()
+            .into_iter()
+            .find(|t| t.name == "std_normal_10")
+            .unwrap();
+        std::fs::write(&stan, t.stan).unwrap();
+        let cache = tmp.path().join("cache");
+        let info = |p: &model::Prepared| {
+            let lib = Arc::new(bridgestan::open_library(&p.library).unwrap());
+            let m: Model<Arc<bridgestan::StanLibrary>> =
+                Model::new(lib, None::<CString>, 1).unwrap();
+            m.info().to_string_lossy().into_owned()
+        };
+        let fd = model::prepare_in(&stan, &cache, HessianMode::FiniteDiff).unwrap();
+        assert!(!fd.cache_hit);
+        assert!(info(&fd).contains("BRIDGESTAN_AD_HESSIAN=false"));
+        let ad = model::prepare_in(&stan, &cache, HessianMode::Autodiff).unwrap();
+        assert!(!ad.cache_hit, "rebuilt for autodiff");
+        assert_ne!(ad.cache_key, fd.cache_key);
+        assert!(info(&ad).contains("BRIDGESTAN_AD_HESSIAN=true"));
+        assert!(
+            model::prepare_in(&stan, &cache, HessianMode::Autodiff)
+                .unwrap()
+                .cache_hit
+        );
+        assert!(
+            model::prepare_in(&stan, &cache, HessianMode::FiniteDiff)
+                .unwrap()
+                .cache_hit
+        );
+    }
+
+    /// `n_hess__` follows `n_logp__` for a Hessian sampler, counts every
+    /// call, and is absent otherwise; `--hessian autodiff` without a
+    /// Hessian sampler is an error.
+    #[test]
+    #[ignore]
+    fn csv_has_n_hess_exactly_for_hessian_samplers() {
+        use laplace_sample::sample::{sample, SampleArgs};
+        let tmp = tempfile::tempdir().unwrap();
+        let args = |sampler: &str, hessian| SampleArgs {
+            model: format!(
+                "{}/tests/targets/std_normal_10.stan",
+                env!("CARGO_MANIFEST_DIR")
+            )
+            .into(),
+            data: None,
+            sampler: sampler.into(),
+            chains: 1,
+            parallel_chains: None,
+            warmup: Some(20),
+            draws: Some(30),
+            thin: Some(3),
+            seed: Some(1),
+            init: vec![],
+            set: vec![],
+            output_dir: tmp.path().to_path_buf(),
+            hessian,
+        };
+        let header = |p: &std::path::Path| -> (Vec<String>, Vec<Vec<String>>) {
+            let text = std::fs::read_to_string(p).unwrap();
+            let mut body = text.lines().filter(|l| !l.starts_with('#'));
+            let h = body.next().unwrap().split(',').map(String::from).collect();
+            (
+                h,
+                body.map(|l| l.split(',').map(String::from).collect())
+                    .collect(),
+            )
+        };
+        let k = super::fixture("hessian_probe.lapkernel");
+        let p = &sample(&args(&k, HessianMode::FiniteDiff)).unwrap()[0];
+        let (h, rows) = header(p);
+        assert_eq!(&h[7..10], ["n_grad__", "n_logp__", "n_hess__"]);
+        assert_eq!(rows.len(), 10);
+        // two calls per step; a thinned row carries the steps since the last
+        assert_eq!(rows[0][9], "2");
+        assert!(rows[1..].iter().all(|r| r[9] == "6"), "{rows:?}");
+        let p = &sample(&args("mala", HessianMode::FiniteDiff)).unwrap()[0];
+        assert!(!header(p).0.contains(&"n_hess__".to_string()));
+        let e = sample(&args("mala", HessianMode::Autodiff)).unwrap_err();
+        assert!(
+            e.to_string().contains("never calls log_density_hessian"),
+            "{e}"
+        );
+    }
+}

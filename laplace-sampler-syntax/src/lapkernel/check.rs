@@ -64,7 +64,13 @@ pub struct Checked {
     /// The kernel reads the built-in `grad` (the gradient at `q`). When it
     /// does not, the chain never pays for a gradient on its behalf.
     pub uses_grad: bool,
+    /// The kernel calls `log_density_hessian` or `hessian_vector` (E2): the
+    /// CSV then has an `n_hess__` column, and `--hessian autodiff` applies.
+    pub uses_hessian: bool,
 }
+
+/// The context functions that evaluate the Hessian (E2).
+pub const HESSIAN_FUNCTIONS: [&str; 2] = ["log_density_hessian", "hessian_vector"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ctx {
@@ -99,6 +105,7 @@ struct Checker<'r> {
     ctx: Ctx,
     fun_ret: Option<Ty>,
     uses_grad: bool,
+    uses_hessian: bool,
     /// The kernel tags a `matrix[dim, dim]` @adapt(metric): the context
     /// `metric` is then that matrix.
     metric_dense: bool,
@@ -125,6 +132,7 @@ pub fn check(
         ctx: Ctx::TuningDefault,
         fun_ret: None,
         uses_grad: false,
+        uses_hessian: false,
         metric_dense: false,
         loop_depth: 0,
     };
@@ -287,6 +295,7 @@ impl<'r> Checker<'r> {
             metric_dense: self.metric_dense,
             target_accept,
             uses_grad: self.uses_grad,
+            uses_hessian: self.uses_hessian,
         }
     }
 
@@ -954,6 +963,9 @@ impl<'r> Checker<'r> {
             }
         };
         let needs_chain = entry.needs_chain;
+        if HESSIAN_FUNCTIONS.contains(&name) {
+            self.uses_hessian = true;
+        }
         if terminal && self.ctx != Ctx::Step {
             self.err(
                 span,

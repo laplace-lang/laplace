@@ -28,6 +28,51 @@ pub trait Target: Send + Sync {
         let mut g = vec![0.0; self.dim()];
         self.log_density_gradient(q, &mut g)
     }
+    /// Log density, gradient (into `grad`) and Hessian (into `hess`,
+    /// row-major `dim` x `dim`, symmetric). The default is central finite
+    /// differences of the gradient, as BridgeStan's own default (E2):
+    /// targets with a closed form override it.
+    fn log_density_hessian(
+        &self,
+        q: &[f64],
+        grad: &mut [f64],
+        hess: &mut [f64],
+    ) -> anyhow::Result<f64> {
+        let n = self.dim();
+        let lp = self.log_density_gradient(q, grad)?;
+        let (mut x, mut gp, mut gm) = (q.to_vec(), vec![0.0; n], vec![0.0; n]);
+        for j in 0..n {
+            // cbrt(machine epsilon), scaled: the central-difference optimum.
+            let h = 6.055e-6 * q[j].abs().max(1.0);
+            x[j] = q[j] + h;
+            self.log_density_gradient(&x, &mut gp)?;
+            x[j] = q[j] - h;
+            self.log_density_gradient(&x, &mut gm)?;
+            x[j] = q[j];
+            for i in 0..n {
+                hess[i * n + j] = (gp[i] - gm[i]) / (2.0 * h);
+            }
+        }
+        for i in 0..n {
+            for j in 0..i {
+                let m = 0.5 * (hess[i * n + j] + hess[j * n + i]);
+                hess[i * n + j] = m;
+                hess[j * n + i] = m;
+            }
+        }
+        Ok(lp)
+    }
+    /// Log density and the Hessian-vector product `H v` (into `hvp`). The
+    /// default forms the Hessian.
+    fn hessian_vector(&self, q: &[f64], v: &[f64], hvp: &mut [f64]) -> anyhow::Result<f64> {
+        let n = self.dim();
+        let (mut g, mut h) = (vec![0.0; n], vec![0.0; n * n]);
+        let lp = self.log_density_hessian(q, &mut g, &mut h)?;
+        for i in 0..n {
+            hvp[i] = (0..n).map(|j| h[i * n + j] * v[j]).sum();
+        }
+        Ok(lp)
+    }
 }
 
 /// BridgeStan's error convention -> ours: domain errors and `reject()` mean
@@ -62,6 +107,25 @@ impl Target for BridgeStanTarget {
     /// gradient, not free, and the same value.
     fn log_density(&self, q: &[f64]) -> anyhow::Result<f64> {
         bridgestan_lp(self.model.log_density(q, true, true))
+    }
+
+    /// BridgeStan's Hessian: finite differences of the autodiff gradient,
+    /// or nested autodiff when the library was built with
+    /// `BRIDGESTAN_AD_HESSIAN=true` (`--hessian autodiff`).
+    fn log_density_hessian(
+        &self,
+        q: &[f64],
+        grad: &mut [f64],
+        hess: &mut [f64],
+    ) -> anyhow::Result<f64> {
+        bridgestan_lp(self.model.log_density_hessian(q, true, true, grad, hess))
+    }
+
+    fn hessian_vector(&self, q: &[f64], v: &[f64], hvp: &mut [f64]) -> anyhow::Result<f64> {
+        bridgestan_lp(
+            self.model
+                .log_density_hessian_vector_product(q, v, true, true, hvp),
+        )
     }
 }
 
@@ -110,6 +174,31 @@ impl Target for BlockTarget {
         }
         Ok(lp)
     }
+
+    /// The block's Hessian: the full Hessian's rows and columns at
+    /// `indices` (the other coordinates held fixed).
+    fn log_density_hessian(
+        &self,
+        q: &[f64],
+        grad: &mut [f64],
+        hess: &mut [f64],
+    ) -> anyhow::Result<f64> {
+        let mut full = self.rest.lock().expect("rest lock").clone();
+        for (i, &j) in self.indices.iter().enumerate() {
+            full[j] = q[i];
+        }
+        let n = full.len();
+        let (mut g, mut h) = (vec![0.0; n], vec![0.0; n * n]);
+        let lp = self.full.log_density_hessian(&full, &mut g, &mut h)?;
+        let k = self.indices.len();
+        for (a, &i) in self.indices.iter().enumerate() {
+            grad[a] = g[i];
+            for (b, &j) in self.indices.iter().enumerate() {
+                hess[a * k + b] = h[i * n + j];
+            }
+        }
+        Ok(lp)
+    }
 }
 
 /// Closed-form targets for fast unit tests (no BridgeStan, no compiler).
@@ -136,6 +225,21 @@ pub mod analytic {
                 lp -= 0.5 * q[i] * px;
             }
             Ok(lp)
+        }
+        /// Exact: `H = -P`.
+        fn log_density_hessian(
+            &self,
+            q: &[f64],
+            grad: &mut [f64],
+            hess: &mut [f64],
+        ) -> anyhow::Result<f64> {
+            let n = self.precision.len();
+            for (i, row) in self.precision.iter().enumerate() {
+                for (j, p) in row.iter().enumerate() {
+                    hess[i * n + j] = -p;
+                }
+            }
+            self.log_density_gradient(q, grad)
         }
     }
 
@@ -166,6 +270,20 @@ pub mod analytic {
                 grad[i] = -z / self.sd[i];
             }
             Ok(lp)
+        }
+        /// Exact: `H = diag(-1 / sd^2)`.
+        fn log_density_hessian(
+            &self,
+            q: &[f64],
+            grad: &mut [f64],
+            hess: &mut [f64],
+        ) -> anyhow::Result<f64> {
+            let n = self.sd.len();
+            hess.fill(0.0);
+            for i in 0..n {
+                hess[i * n + i] = -1.0 / (self.sd[i] * self.sd[i]);
+            }
+            self.log_density_gradient(q, grad)
         }
     }
 }

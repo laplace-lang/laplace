@@ -68,6 +68,8 @@ pub struct Evaluator<'t> {
     capacity: usize,
     n_grad: u64,
     n_logp: u64,
+    /// Hessian and Hessian-vector calls (E2); never cached.
+    n_hess: u64,
     hits: u64,
     view: Option<View>,
 }
@@ -102,6 +104,7 @@ impl<'t> Evaluator<'t> {
             capacity,
             n_grad: 0,
             n_logp: 0,
+            n_hess: 0,
             hits: 0,
             view: None,
         }
@@ -160,6 +163,62 @@ impl<'t> Evaluator<'t> {
     pub fn eval_lp(&mut self, q: &[f64]) -> anyhow::Result<f64> {
         let full = self.full_position(q)?;
         self.eval_full_lp(&full)
+    }
+
+    /// Log density, gradient and Hessian (row-major) at `q`. Under a view,
+    /// the block's: the full Hessian's rows and columns at the block's
+    /// indices. Counted in `n_hess__`, never cached: the cache holds
+    /// gradients only, and a Hessian is far too large to keep.
+    pub fn eval_hessian(&mut self, q: &[f64]) -> anyhow::Result<(f64, Vec<f64>, Vec<f64>)> {
+        let full = self.full_position(q)?;
+        let n = full.len();
+        let (mut g, mut h) = (vec![0.0; n], vec![0.0; n * n]);
+        let lp = self.target.log_density_hessian(&full, &mut g, &mut h)?;
+        self.n_hess += 1;
+        Ok(match &self.view {
+            None => (lp, g, h),
+            Some(v) => {
+                let k = v.indices.len();
+                let mut hb = vec![0.0; k * k];
+                for (a, &i) in v.indices.iter().enumerate() {
+                    for (b, &j) in v.indices.iter().enumerate() {
+                        hb[a * k + b] = h[i * n + j];
+                    }
+                }
+                (lp, v.indices.iter().map(|&j| g[j]).collect(), hb)
+            }
+        })
+    }
+
+    /// Log density and `H v` at `q`. Under a view, `v` is the block's and
+    /// so is the product (`v` is zero on the other coordinates, and only
+    /// the block's rows are returned). Counted in `n_hess__`.
+    pub fn eval_hessian_vector(&mut self, q: &[f64], v: &[f64]) -> anyhow::Result<(f64, Vec<f64>)> {
+        anyhow::ensure!(
+            v.len() == q.len(),
+            "hessian_vector: v has {} values, x has {}",
+            v.len(),
+            q.len()
+        );
+        let full = self.full_position(q)?;
+        let n = full.len();
+        let vfull = match &self.view {
+            None => v.to_vec(),
+            Some(view) => {
+                let mut w = vec![0.0; n];
+                for (i, &j) in view.indices.iter().enumerate() {
+                    w[j] = v[i];
+                }
+                w
+            }
+        };
+        let mut hv = vec![0.0; n];
+        let lp = self.target.hessian_vector(&full, &vfull, &mut hv)?;
+        self.n_hess += 1;
+        Ok(match &self.view {
+            None => (lp, hv),
+            Some(view) => (lp, view.indices.iter().map(|&j| hv[j]).collect()),
+        })
     }
 
     fn lookup(&mut self, key: &[u64]) -> Option<&mut Entry> {
@@ -239,6 +298,11 @@ impl<'t> Evaluator<'t> {
     /// Real density-only evaluations so far (what `n_logp__` reports).
     pub fn n_logp(&self) -> u64 {
         self.n_logp
+    }
+
+    /// Hessian and Hessian-vector evaluations so far (`n_hess__`).
+    pub fn n_hess(&self) -> u64 {
+        self.n_hess
     }
 
     pub fn cache_hits(&self) -> u64 {

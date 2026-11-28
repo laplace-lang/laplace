@@ -1457,3 +1457,72 @@ fn stdlib_from_a_kernel() {
     );
     assert!(e.contains("write poisson_lpmf(y | ...)"), "{e}");
 }
+
+/// Extensions A2 (E2): the Hessian and the Hessian-vector product from a
+/// kernel, on the analytic target (exact Hessian `diag(-1/sd^2)`), and
+/// the checker's `uses_hessian`.
+#[test]
+fn hessian_and_hessian_vector_from_a_kernel() {
+    let src = "kernel k {
+       state { matrix[3, 3] H; vector[3] g; vector[3] hv; real l1; real l2; }
+       step {
+         (real a, vector[dim] gg, matrix[dim, dim] h) = log_density_hessian(q);
+         (real b, vector[dim] w) = hessian_vector(q, linspaced_vector(dim, 1, dim));
+         H = h; g = gg; hv = w; l1 = a; l2 = b;
+         move(q);
+       } }";
+    assert!(compile(src, 3).uses_hessian);
+    assert!(!compile("kernel k { step { move(q); } }", 3).uses_hessian);
+    let (vars, _) = run(src, 1, 1);
+    let Value::Matrix(h) = &vars[0] else {
+        panic!("{:?}", vars[0])
+    };
+    let want = DMatrix::from_diagonal(&DVector::from_column_slice(&[-1.0, -0.25, -4.0]));
+    assert_eq!(h, &want);
+    // gradient and lp: the same as log_density_grad's
+    let t = target();
+    let (q, mut g) = ([0.2, 0.3, -0.4], [0.0; 3]);
+    let lp = t.log_density_gradient(&q, &mut g).unwrap();
+    assert_eq!(vec_of(&vars[1]), g.to_vec());
+    assert_eq!((real(&vars[3]), real(&vars[4])), (lp, lp));
+    // H v with v = (1, 2, 3)
+    assert_eq!(vec_of(&vars[2]), vec![-1.0, -0.5, -12.0]);
+}
+
+#[test]
+fn hessian_functions_type_check() {
+    let bad = |body: &str| {
+        let src = format!("kernel k {{ step {{ {body} move(q); }} }}");
+        let k = parse("t.lapkernel", &src).unwrap();
+        let es = check("t.lapkernel", &k, Some(3), &Registry::standard()).unwrap_err();
+        es.iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        bad("real x = log_density_hessian(q);").contains("tuple(real, vector[3], matrix[3, 3])"),
+        "{}",
+        bad("real x = log_density_hessian(q);")
+    );
+    let e = bad("(real a, vector[dim] w) = hessian_vector(q);");
+    assert!(
+        e.contains("hessian_vector(vector[dim] x, vector[dim] v)"),
+        "{e}"
+    );
+    let e = bad("(real a, vector[dim] w) = hessian_vector(q, rep_vector(1, 2));");
+    assert!(e.contains("hessian_vector"), "{e}");
+    // not in a tuning default: it needs a chain
+    let k = parse(
+        "t.lapkernel",
+        "kernel k { tuning { real x = log_density_hessian(rep_vector(0, dim)).1; } step { move(q); } }",
+    )
+    .unwrap();
+    let e = check("t.lapkernel", &k, Some(3), &Registry::standard()).unwrap_err();
+    assert!(
+        e[0].to_string()
+            .contains("`log_density_hessian` needs a running chain"),
+        "{}",
+        e[0]
+    );
+}
