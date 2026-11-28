@@ -40,6 +40,15 @@ and `leapfrog` accepts the matrix. See
 [Level 3, "Dense metric"](../docs/sampler/wiki/Level-3-Write-kernels.md#dense-metric-experimental).
 The built-in kernels keep a diagonal metric.
 
+**Adaptation targets (experimental, sampler extensions A3).**
+`@adapt(step_size, stat = "name", target = x, increases = true|false)`
+adapts the step size toward any statistic the step reports with
+`stat("name", v)`. `target_accept = x` stays, as shorthand for
+`stat = "accept", target = x`. A kernel ending in `move()` now adapts by
+reporting `stat("accept", a)`; without it, a step-size tag on such a kernel
+is a check error. See
+[Level 3, "Adaptation targets"](../docs/sampler/wiki/Level-3-Write-kernels.md#adaptation-targets-experimental).
+
 **Hessian (experimental, sampler extensions A2).** A `.lapkernel` can call
 `log_density_hessian(x)` and `hessian_vector(x, v)`. They are for *small,
 strongly curved* models, not a general improvement over MALA:
@@ -106,7 +115,9 @@ A run writes `<model>-<chain>.csv` in the format CmdStan writes:
   built-ins), and the hash of its source.
 - **Standard columns:** `lp__`, `accept_stat__`, `stepsize__`,
   `treedepth__`, `n_leapfrog__`, `divergent__` and `energy__`. A column
-  that does not apply to a kernel is `NaN`, never 0.
+  that does not apply to a kernel is `NaN`, never 0. For a kernel ending in
+  `move()`, `accept_stat__` is the `stat("accept", a)` it reports, else
+  `NaN` (*experimental*, A3).
 - **Cost columns:**
   - `n_grad__`: gradient evaluations;
   - `n_logp__`: density-only evaluations (`rwm`, and `propose()`/`move()`

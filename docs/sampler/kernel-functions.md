@@ -54,6 +54,7 @@ These are unchanged. See `docs/sampler/wiki/Level-3-Write-kernels.md`.
 | `std_normal_rng()`, `std_normal_rng(n)`, `normal_rng(mu, sigma)`, `uniform_rng(a, b)` | random numbers |
 | `normal_lpdf(y \| mu, sigma)`, `std_normal_lpdf(y)` | log densities |
 | `propose(q_new, log_correction)`, `move(q_new)` | end the step |
+| `stat("name", v)` | *experimental (extensions A3)*: reports a statistic of the step for `@adapt(step_size, stat = "name", ...)`; `step { }` only. `"name"` is the only place a string literal may appear |
 
 ## Elementwise, one argument: `real f(real)`, `vector f(vector)`, `matrix f(matrix)`
 

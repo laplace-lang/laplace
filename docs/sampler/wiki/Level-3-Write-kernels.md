@@ -43,11 +43,11 @@ kernel mala {
 
 | Section | Holds |
 | --- | --- |
-| `tuning { }` | Values the user may set (`--set eps=0.1`, `k(eps = 0.1)` in a `.lapsampler`), with defaults. A tag `@adapt(step_size, target_accept = x)` on a positive real, or `@adapt(metric)` on a positive `vector[dim]` (or, *experimental*, a `matrix[dim, dim]` for a dense metric: see below), lets warmup adapt it. `target_accept` is required on a step-size tag. |
+| `tuning { }` | Values the user may set (`--set eps=0.1`, `k(eps = 0.1)` in a `.lapsampler`), with defaults. A tag `@adapt(step_size, target_accept = x)` on a positive real, or `@adapt(metric)` on a positive `vector[dim]` (or, *experimental*, a `matrix[dim, dim]` for a dense metric: see below), lets warmup adapt it. A step-size tag needs its objective: `target_accept = x`, or (*experimental*) a statistic the step reports, `stat = "name", target = x, increases = true\|false` (see "Adaptation targets" below). |
 | `state { }` | Optional variables kept across iterations. |
 | `init { }` | Optional statements run once, before the first step. |
 | `functions { }` | Optional helper functions, in Stan syntax. |
-| `step { }` | One transition. It must end in exactly one of `propose(q_new, c)` or `move(q_new)`. |
+| `step { }` | One transition. It must end in exactly one of `propose(q_new, c)` or `move(q_new)`. It may report statistics with `stat("name", v)`. |
 
 - **Types:** `int`, `real`, `vector[n]`, `matrix[r, c]`, `tuple(...)`, with
   optional `<lower=..., upper=...>` bounds.
@@ -258,6 +258,63 @@ kernel am_dense {
   second. HMC needs no more than the usual warmup.
 - The built-in Rust kernels (`rwm`, `mala`, `hmc`, `nuts`) keep a diagonal
   metric.
+
+## Adaptation targets (experimental)
+
+*New in the sampler extensions, Phase A3; the syntax may change.*
+
+`@adapt(step_size)` runs Stan's dual averaging toward the kernel's
+objective. That is the acceptance rate by default, or any statistic the
+step reports:
+
+```stan
+real<lower=0> eps = 0.5 @adapt(step_size, target_accept = 0.65);
+real<lower=0> eps = 0.2 @adapt(step_size, stat = "max_energy_sq", target = 5e-4, increases = true);
+...
+stat("max_energy_sq", e);   // in step { }, before propose()/move()
+```
+
+- **`target_accept = x`** is shorthand for `stat = "accept", target = x`,
+  and the two give identical output. `propose()` reports `"accept"`
+  itself. A kernel ending in **`move()`**, which does its own
+  accept/reject, must report it: `stat("accept", a)`. That value is also
+  its `accept_stat__`. Without it, `@adapt(step_size)` on a `move()` kernel
+  is a check error (it used to drive the step size to 0).
+- **Any other statistic** must be `>= 0`. `increases = true` means it grows
+  with the step size, like an energy error; `false` means it falls. Dual
+  averaging gets the scale-free error `clamp(ln(stat / target), -1, 1)`
+  (negated for `increases = false`), so a target of 5e-4 adapts as readily
+  as 0.8. A value that is not finite counts as "step much too large".
+- **Every warmup step must report the tagged statistic**; one that does
+  not stops the run, naming the iteration. `stat()` is only allowed in
+  `step { }`. If a step reports a name twice, the last value counts.
+- `--set target_accept=...` and `adapt(k, target_accept = ...)` apply only
+  to acceptance targets. A statistic's target is set in the tag.
+
+What makes a statistic work:
+- **Monotone in the step size.** Dual averaging assumes that a larger step
+  means a larger (or smaller) statistic. On a Gaussian, HMC's
+  *endpoint* energy error is not monotone: near a half period it nearly
+  cancels. The worst error along the trajectory is monotone
+  (`tests/fixtures/hmc_energy.lapkernel` takes one leapfrog step at a
+  time to track it).
+- **The value of this step, unsmoothed.** Dual averaging needs the error
+  to respond to the step size it just used. A running average kept in
+  `state` lags behind it and breaks adaptation.
+- **Expect a looser fit than for acceptance.** The clamped log error is
+  noisier than an acceptance error. With Stan's gains and its 50-iteration
+  terminal buffer, the energy fixture above ends with its statistic about
+  3.5× its target in the median (its step about 1.3–1.4× too large), while
+  acceptance targets land within the usual ±0.15. Open question Q31
+  proposes a fix.
+
+Example: generalized HMC with persistent momentum, ending in `move()`
+(`laplace-sample/tests/fixtures/ghmc.lapkernel`):
+
+```stan
+stat("accept", a);
+if (uniform_rng(0, 1) < a) { p = p1; move(q1); } else { p = -pt; move(q); }
+```
 
 ## Hessian (experimental)
 

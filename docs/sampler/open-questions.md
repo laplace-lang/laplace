@@ -56,6 +56,40 @@ a few thousand).
 shrinkage ≥ diagonal on every seed). Option 3 would make laplace's dense
 metric differ from CmdStan's, which the docs currently say it equals.
 
+### Q31 — Dual-averaging gain for a statistic that is not an acceptance rate (extensions A3)
+Q23 (b) feeds dual averaging `clamp(ln(stat / target), -1, 1)`. It works:
+the energy fixture converges from 0.13× its target to within a factor of
+4, and passes SBC. But it is a looser fit than for acceptance targets:
+- **Measured** (`ext-phase-a3/energy-adaptation.txt`). `hmc_energy`, target
+  5e-4 on the standard normal. The adapted step is 0.25–0.60 over 5 seeds;
+  the step that meets the target is about 0.32. The mean error after
+  warmup is +0.45 (step about 1.3× too large), median statistic 3.5×
+  target. Acceptance-targeted HMC on the same model: adapted step within
+  ±5%.
+- **Cause** (simulated: `ext-phase-a3/da_sim.py`, Stan's dual averaging on
+  synthetic statistics).
+  - The clamped log error is nearly a sign under step-to-step noise: a
+    squared energy error is roughly chi-square across momentum draws. Its
+    noise is about 4× an acceptance error's.
+  - Stan's gains (γ = 0.05, t0 = 10) are sized for the latter. After the
+    final metric update, the 50-iteration terminal buffer is too short to
+    average that noise out:
+    - 50 iterations: step ratio 1.29, spread ×1.28 (acceptance: 0.95, ×1.09);
+    - 1000 uninterrupted iterations: 1.09.
+- **Options:**
+  - (a) Keep (b) as is, and document the looser fit. (Done in A3.)
+  - (b) Scale the error: `0.25 * clamp(ln(stat / target), -1, 1)`, the
+    acceptance error's range. Simulated at 50 iterations: ratio 1.10,
+    spread ×1.11. Measured on `hmc_energy` (a temporary change, not
+    committed): adapted step 0.34–0.38 for ε* ≈ 0.32, mean error +0.17.
+    Acceptance targets are unaffected. Any `stat = ...` kernel's
+    adaptation changes, but only kernels written in A3 have one.
+  - (c) A longer terminal buffer for statistic targets. 300 iterations:
+    ratio 1.12, spread ×1.07. It changes the warmup schedule, which is
+    shared with the metric.
+- **Recommendation:** (b). It is a one-line change, keeps Stan's
+  procedure and schedule, and makes the gain match the error's scale.
+
 ## Answered
 
 ### Q29 — Where `hessian = autodiff` is written (extensions A2)
@@ -134,7 +168,8 @@ energy-variance target of 5e-4 it is not.
 
 `target_accept` keeps today's exact path in every option, so existing
 output is byte-identical. **Recommendation:** (b).
-**Answer (extensions Phase 0 go):** the recommendation.
+**Answer (extensions Phase 0 go):** the recommendation. Implemented in A3
+(`adapt::stat_error`); see Q31 for how it behaves.
 
 ### Q24 — `@adapt(step_size)` on a kernel that ends in `move()`
 Today it passes `sampler check`, and warmup drives the step size to 0. A
@@ -142,7 +177,10 @@ missing acceptance counts as 0: 1.3e-103 after 300 iterations
 (`ext-phase-0/move-adapt-bug.txt`). **Recommendation:** in A3, make it a
 check error unless the kernel reports the objective's statistic with
 `stat()`. This turns a silently broken file into an error.
-**Answer (extensions Phase 0 go):** the recommendation.
+**Answer (extensions Phase 0 go):** the recommendation. Implemented in A3:
+a check error on the tag unless the step reports `stat("accept", a)`, or
+the tag names another statistic the step reports. No existing kernel in
+this repository or in laplace-nexus was affected.
 
 ### Q25 — A1 built-in names
 `cholesky_decompose`, `mdivide_left_tri_low`, `identity_matrix` and
