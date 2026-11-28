@@ -1,0 +1,24 @@
+settings: defaults (no k2/../tests/dr_hmc.test.toml); seed 20261123
+running std_normal_10 ...
+running corr_gauss_10 ...
+running eight_schools_nc ...
+laplace sampler test: k2/dr_hmc.lapkernel
+
+target            tier         verdict           max|z|   R-hat min ESS      grads      logps  ESS/grad     ESS/s  vs NUTS  (per s)
+std_normal_10     must pass    pass                1.60  1.0026    1590      77472       1171   0.02052     14479      n/a      n/a
+corr_gauss_10     must pass    pass                2.61  1.0028    1117      52992        406   0.02108      6863      n/a      n/a
+eight_schools_nc  must pass    did-not-converge    2.52  1.0710     615     157920       3685   0.00389      1254      n/a      n/a
+
+ESS = minimum bulk ESS over the checked quantities; grads and logps = gradient and density-only evaluations while sampling; ESS/s = per second of sampling, summed over chains; vs NUTS = ESS/grad ratio to plain NUTS on the same target (then ESS/s). Ratios are information, never a threshold.
+
+eight_schools_nc did not converge (4 chains x 1000 draws, thin 1): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.eight_schools_nc]
+  draws = 10000
+  thin = 10
+  E[mu]: estimate 4.3973, truth 4.4007, z -0.07, R-hat 1.0710, bulk ESS 5309
+  E[mu^2]: estimate 31.2287, truth 30.2444, z 0.49, R-hat 1.0454, bulk ESS 1419
+  E[theta.1]: estimate 5.9941, truth 6.2147, z -1.81, R-hat 1.0155, bulk ESS 2761
+  E[theta.1^2]: estimate 66.3917, truth 70.0779, z -1.18, R-hat 1.0134, bulk ESS 2229
+
+result: a must-pass target did not pass (or the sampler runs on none of them: test its kernels instead)
+exit=1 wall=1s

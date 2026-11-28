@@ -1,0 +1,22 @@
+sbc: 50/200 replicates
+sbc: 100/200 replicates
+sbc: 150/200 replicates
+sbc: 200/200 replicates
+laplace sampler test --sbc: k2/mala.lapkernel
+
+200 replicates of a hierarchical normal (J = 8), 500 warmup, 99 kept draws thinned 1:4; family-wise alpha 0.01 (Bonferroni over 10 quantities)
+
+quantity result   min tail p       band  at rank   ECDF - uniform at deciles (x0.01)
+mu       pass        3.20e-2    2.97e-5       99   -2  0 +4 +3 +1 +2 +2 -3 -4
+tau      pass        2.03e-3    2.97e-5       99   +5 +3 +2 +1 -1 -2 -4 -3 -4
+eta.1    pass        3.95e-2    2.97e-5       11   +4 +2  0 -4 -3 -2 -1 -4 -2
+eta.2    pass        5.83e-3    2.97e-5       90   -5 -5 -7 -5 -7 -7 -4 -2 -7
+eta.3    pass        1.03e-1    2.97e-5        1    0  0 -1 -2  0  0 +3  0 +1
+eta.4    pass        2.68e-2    2.97e-5       93   -2  0  0 -3 +3 +1 +2 +2 -3
+eta.5    pass        3.20e-2    2.97e-5       99   -1 -4 -2 -2 -3 +1 -2 -4 -3
+eta.6    pass        5.73e-3    2.97e-5       51    0 -5 -8 -9 -9 -6 -4 -5 -2
+eta.7    pass        1.20e-1    2.97e-5        4   -2 +2 +3 +1 +4 +4 +3 +2 +1
+eta.8    pass        6.20e-3    2.97e-5        3   +2 -3 -5 -6 -5 -4 -3 -4 -3
+
+result: ranks are uniform: no evidence the sampler targets the wrong posterior
+exit=0 wall=2s

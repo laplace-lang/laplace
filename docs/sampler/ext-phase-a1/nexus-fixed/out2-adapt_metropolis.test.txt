@@ -1,0 +1,42 @@
+settings: defaults (no k2/../tests/adapt_metropolis.test.toml); seed 20261123
+running std_normal_10 ...
+running corr_gauss_10 ...
+running eight_schools_nc ...
+laplace sampler test: k2/adapt_metropolis.lapkernel
+
+target            tier         verdict           max|z|   R-hat min ESS      grads      logps  ESS/grad     ESS/s  vs NUTS  (per s)
+std_normal_10     must pass    did-not-converge    1.65  1.0604      78          0       4000       n/a      4502      n/a      n/a
+corr_gauss_10     must pass    did-not-converge    5.06  1.3575      10          0       4000       n/a       585      n/a      n/a
+eight_schools_nc  must pass    did-not-converge    2.95  1.0829      59          0       4000       n/a      2413      n/a      n/a
+
+ESS = minimum bulk ESS over the checked quantities; grads and logps = gradient and density-only evaluations while sampling; ESS/s = per second of sampling, summed over chains; vs NUTS = ESS/grad ratio to plain NUTS on the same target (then ESS/s). Ratios are information, never a threshold.
+
+std_normal_10 did not converge (4 chains x 1000 draws, thin 1): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.std_normal_10]
+  draws = 10000
+  thin = 10
+  E[x.1]: estimate 0.0731, truth 0.0000, z 0.68, R-hat 1.0369, bulk ESS 106
+  E[x.1^2]: estimate 1.2336, truth 1.0000, z 1.53, R-hat 1.0173, bulk ESS 194
+  E[x.2]: estimate -0.0179, truth 0.0000, z -0.18, R-hat 1.0347, bulk ESS 102
+  E[x.2^2]: estimate 0.9822, truth 1.0000, z -0.18, R-hat 1.0288, bulk ESS 184
+
+corr_gauss_10 did not converge (4 chains x 1000 draws, thin 1): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.corr_gauss_10]
+  draws = 10000
+  thin = 10
+  E[x.1]: estimate -0.6260, truth 0.0000, z -1.04, R-hat 1.0966, bulk ESS 49
+  E[x.1^2]: estimate 17.7901, truth 35.1646, z -5.06, R-hat 1.0887, bulk ESS 46
+  E[x.2]: estimate -2.0556, truth 0.0000, z -1.68, R-hat 1.1785, bulk ESS 17
+  E[x.2^2]: estimate 29.7513, truth 25.6175, z 0.84, R-hat 1.0871, bulk ESS 37
+
+eight_schools_nc did not converge (4 chains x 1000 draws, thin 1): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.eight_schools_nc]
+  draws = 10000
+  thin = 10
+  E[mu]: estimate 4.2843, truth 4.4007, z -0.46, R-hat 1.0277, bulk ESS 126
+  E[mu^2]: estimate 26.0969, truth 30.2444, z -1.75, R-hat 1.0315, bulk ESS 122
+  E[tau]: estimate 3.2861, truth 3.5957, z -0.88, R-hat 1.0696, bulk ESS 59
+  E[tau^2]: estimate 20.6511, truth 23.1980, z -0.68, R-hat 1.0696, bulk ESS 59
+
+result: a must-pass target did not pass (or the sampler runs on none of them: test its kernels instead)
+exit=1 wall=1s

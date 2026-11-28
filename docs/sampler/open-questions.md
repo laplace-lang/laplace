@@ -26,6 +26,38 @@ registry unit tests (value and RNG use) like the v1 entries.
 (`laplace_sampler_extensions.md` schedules all four: Hessians in A2,
 `is_warmup` and `iteration` in A4.)
 
+### Q28 — Shrinking a poor dense metric toward its diagonal (extensions A1 review)
+A1's dense estimate is Stan's: `n/(n+5) * cov + 1e-3 * 5/(n+5) * I`, with
+`n` the *number* of window draws. A random walk's window draws are strongly
+autocorrelated, so `n` overstates the information in them, and the dense
+estimate is used at full weight even when it is poor. On `corr_gauss_10` at
+warmup 2000 that made dense AM 0.2–0.8× diagonal AM (A1 report §2).
+
+Proposal, **not implemented**: shrink toward the estimate's own diagonal by
+the window's *effective* sample size,
+`S = w * cov + (1 - w) * diag(cov)` with `w` rising in `ESS / dim` (e.g.
+Ledoit–Wolf-style, or `w = ESS / (ESS + c * dim)`), so that a poor dense
+estimate degrades to the diagonal metric instead of below it.
+
+Options:
+1. Keep Stan's estimator only (current; matches CmdStan's `dense_e`, so a
+   CSV's metric means the same thing in both).
+2. Add shrinkage as an opt-in tag argument, e.g.
+   `@adapt(metric, shrink = ess)`; default unchanged.
+3. Make it the default for dense metrics.
+
+Open sub-questions: which ESS (per coordinate min, or of `lp`); the
+constant `c`; whether the target is the diagonal or a scaled identity; the
+cost of an ESS estimate at each window end (cheap: window sizes are at most
+a few thousand).
+
+**Recommendation:** option 2 when a kernel needs it, with the
+`corr_gauss_10` warmup-2000 grid as the acceptance test (dense with
+shrinkage ≥ diagonal on every seed). Option 3 would make laplace's dense
+metric differ from CmdStan's, which the docs currently say it equals.
+
+## Answered
+
 ### Q22 — E2: finite-difference or autodiff Hessian by default (extensions Phase 0.2)
 BridgeStan's default Hessian (finite differences of the autodiff gradient)
 was accurate to 1.2e-11. On eight schools (dim 10) it was faster than the
@@ -37,6 +69,7 @@ cannot compile models with ODE or algebra solvers.
 - (c) (a), falling back to FD when the autodiff build fails.
 
 **Recommendation:** (b).
+**Answer (extensions Phase 0 go):** the recommendation.
 
 ### Q23 — E3: the error signal for a statistic that is not an acceptance rate
 Stan's dual-averaging gains assume `target − stat` is of order 1. For an
@@ -48,6 +81,7 @@ energy-variance target of 5e-4 it is not.
 
 `target_accept` keeps today's exact path in every option, so existing
 output is byte-identical. **Recommendation:** (b).
+**Answer (extensions Phase 0 go):** the recommendation.
 
 ### Q24 — `@adapt(step_size)` on a kernel that ends in `move()`
 Today it passes `sampler check`, and warmup drives the step size to 0. A
@@ -55,6 +89,7 @@ missing acceptance counts as 0: 1.3e-103 after 300 iterations
 (`ext-phase-0/move-adapt-bug.txt`). **Recommendation:** in A3, make it a
 check error unless the kernel reports the objective's statistic with
 `stat()`. This turns a silently broken file into an error.
+**Answer (extensions Phase 0 go):** the recommendation.
 
 ### Q25 — A1 built-in names
 `cholesky_decompose`, `mdivide_left_tri_low`, `identity_matrix` and
@@ -63,12 +98,14 @@ matrix × vector already exist. Eigendecomposition exists as
 what `uniform_int_rng` would. **Recommendation:** add only
 `eigendecompose_sym` (Stan's own tuple form), and no `uniform_int_rng`
 alias.
+**Answer (extensions Phase 0 go):** the recommendation.
 
 ### Q26 — "Package-level shared functions"
 Section 1 of the extensions plan says they were added. No branch has
 them: a `functions {}` block is local to its `.lapkernel` file.
 **Recommendation:** treat it as not present. If it is wanted, it is a
 separate feature, outside this plan.
+**Answer (extensions Phase 0 go):** the recommendation.
 
 ### Q27 — E5: a failed optimization start, and `optimize` with populations
 `starts` equals the number of chains, so a failed L-BFGS run cannot just
@@ -80,8 +117,7 @@ be dropped.
 `init { optimize }` together with `population {}` is undefined in the
 plan. **Recommendation:** (b), and a check error for the combination in
 this round.
-
-## Answered
+**Answer (extensions Phase 0 go):** the recommendation.
 
 ### Q2 — How to carry the nuts-rs `refresh_position` patch
 **Answer (Phase 3):** vendor nuts-rs with the patch inside the repo, keeping

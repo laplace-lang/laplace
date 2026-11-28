@@ -1,0 +1,29 @@
+# cargo test -p laplace-sample --release --test dense_metric -- --ignored --nocapture measure_dense
+# corr_gauss_10, 4 chains x 5000 draws, thin 1; ESS = min bulk ESS over checked quantities
+am_dense  warmup  2000 seed 101: ESS/s diag    445.2 (ESS    25, |z| 2.49) dense    101.5 (ESS     7, |z| 2.75) ratio   0.23
+am_dense  warmup  2000 seed 202: ESS/s diag    317.5 (ESS    17, |z| 1.99) dense    258.5 (ESS    17, |z| 8.11) ratio   0.81
+am_dense  warmup  2000 seed 303: ESS/s diag    305.1 (ESS    17, |z| 3.48) dense    141.6 (ESS    10, |z| 7.02) ratio   0.46
+am_dense  warmup  5000 seed 101: ESS/s diag    400.3 (ESS    22, |z| 1.49) dense    417.1 (ESS    28, |z| 1.61) ratio   1.04
+am_dense  warmup  5000 seed 202: ESS/s diag    911.0 (ESS    50, |z| 3.34) dense    323.4 (ESS    22, |z| 3.11) ratio   0.36
+am_dense  warmup  5000 seed 303: ESS/s diag    495.9 (ESS    28, |z| 1.57) dense    296.5 (ESS    20, |z| 2.83) ratio   0.60
+am_dense  warmup 10000 seed 101: ESS/s diag    301.1 (ESS    16, |z| 1.53) dense   3859.6 (ESS   261, |z| 1.36) ratio  12.82
+am_dense  warmup 10000 seed 202: ESS/s diag    465.1 (ESS    25, |z| 1.81) dense   2698.6 (ESS   182, |z| 2.03) ratio   5.80
+am_dense  warmup 10000 seed 303: ESS/s diag    275.2 (ESS    15, |z| 3.84) dense   4604.2 (ESS   312, |z| 3.32) ratio  16.73
+am_dense  warmup 20000 seed 101: ESS/s diag    335.8 (ESS    18, |z| 2.95) dense   4668.7 (ESS   315, |z| 2.98) ratio  13.90
+am_dense  warmup 20000 seed 202: ESS/s diag    561.0 (ESS    31, |z| 2.47) dense   6421.6 (ESS   436, |z| 1.30) ratio  11.45
+am_dense  warmup 20000 seed 303: ESS/s diag    502.5 (ESS    28, |z| 1.33) dense   5096.4 (ESS   345, |z| 2.23) ratio  10.14
+hmc_dense warmup  2000 seed 101: ESS/s diag  10855.8 (ESS  3350, |z| 1.91) dense   2545.5 (ESS   955, |z| 2.90) ratio   0.23
+hmc_dense warmup  2000 seed 202: ESS/s diag  10366.9 (ESS  3204, |z| 2.06) dense    242.1 (ESS    91, |z| 2.00) ratio   0.02
+hmc_dense warmup  2000 seed 303: ESS/s diag   9543.2 (ESS  2947, |z| 1.88) dense   2165.2 (ESS   816, |z| 1.62) ratio   0.23
+hmc_dense warmup  5000 seed 101: ESS/s diag  10450.0 (ESS  3222, |z| 1.82) dense    153.9 (ESS    58, |z| 3.93) ratio   0.01
+hmc_dense warmup  5000 seed 202: ESS/s diag   7933.4 (ESS  3019, |z| 2.51) dense   1720.6 (ESS   650, |z| 3.06) ratio   0.22
+hmc_dense warmup  5000 seed 303: ESS/s diag   8886.6 (ESS  2740, |z| 3.55) dense    525.3 (ESS   197, |z| 2.85) ratio   0.06
+hmc_dense warmup 10000 seed 101: ESS/s diag   9428.9 (ESS  2911, |z| 1.13) dense  10420.3 (ESS  3923, |z| 2.09) ratio   1.11
+hmc_dense warmup 10000 seed 202: ESS/s diag   9372.7 (ESS  2889, |z| 9.28) dense  10154.0 (ESS  3821, |z| 2.72) ratio   1.08
+hmc_dense warmup 10000 seed 303: ESS/s diag   8399.9 (ESS  2739, |z| 1.34) dense   1089.0 (ESS   410, |z| 2.58) ratio   0.13
+hmc_dense warmup 20000 seed 101: ESS/s diag  10148.3 (ESS  3135, |z| 1.33) dense   1063.1 (ESS   398, |z| 2.63) ratio   0.10
+hmc_dense warmup 20000 seed 202: ESS/s diag   9740.3 (ESS  2997, |z| 2.27) dense  17317.5 (ESS  6555, |z| 1.70) ratio   1.78
+hmc_dense warmup 20000 seed 303: ESS/s diag   6146.7 (ESS  1894, |z| 2.55) dense    405.7 (ESS   152, |z| 1.44) ratio   0.07
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 59.40s
+
+[exited with code 0]
