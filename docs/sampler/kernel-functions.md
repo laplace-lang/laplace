@@ -210,6 +210,7 @@ transpose operator (`'`) in a kernel; `crossprod`, `tcrossprod` and the
 | `inverse(m)` | m⁻¹ | an error if singular |
 | `cholesky_decompose(m)` | lower-triangular L, L L' = m | an error unless symmetric (to 1e-8) and positive definite |
 | `eigenvalues_sym(m)`, `eigenvectors_sym(m)` | eigen-decomposition of a symmetric m | ascending, as Stan; vectors as columns |
+| `eigendecompose_sym(m)` | `(eigenvectors, eigenvalues)` as one tuple | *experimental (extensions A1)*; Stan's order, the same values as the two above; an error unless symmetric |
 | `crossprod(m)`, `tcrossprod(m)` | m' m, m m' | |
 | `multiply_lower_tri_self_transpose(L)` | L L' | reads the lower triangle only |
 | `quad_form(A, v)` | v' A v | |

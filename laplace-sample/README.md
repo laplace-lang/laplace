@@ -33,6 +33,13 @@ Kernels can be packaged and shared like function libraries (`kind =
 suite (`laplace sampler test`), and checked by simulation-based calibration
 (`laplace sampler test --sbc N`).
 
+**Dense metric (experimental, sampler extensions A1).** A `.lapkernel` may tag
+a `matrix[dim, dim]` with `@adapt(metric)`; warmup then adapts the full
+covariance (CmdStan's `metric=dense_e`) instead of per-coordinate variances,
+and `leapfrog` accepts the matrix. See
+[Level 3, "Dense metric"](../docs/sampler/wiki/Level-3-Write-kernels.md#dense-metric-experimental).
+The built-in kernels keep a diagonal metric.
+
 ## When to use it, and when not
 
 **Use plain NUTS unless you have a reason not to.** Composing kernels is a

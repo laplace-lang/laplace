@@ -43,7 +43,7 @@ kernel mala {
 
 | Section | Holds |
 | --- | --- |
-| `tuning { }` | Values the user may set (`--set eps=0.1`, `k(eps = 0.1)` in a `.lapsampler`), with defaults. A tag `@adapt(step_size, target_accept = x)` on a positive real, or `@adapt(metric)` on a positive `vector[dim]`, lets warmup adapt it. `target_accept` is required on a step-size tag. |
+| `tuning { }` | Values the user may set (`--set eps=0.1`, `k(eps = 0.1)` in a `.lapsampler`), with defaults. A tag `@adapt(step_size, target_accept = x)` on a positive real, or `@adapt(metric)` on a positive `vector[dim]` (or, *experimental*, a `matrix[dim, dim]` for a dense metric: see below), lets warmup adapt it. `target_accept` is required on a step-size tag. |
 | `state { }` | Optional variables kept across iterations. |
 | `init { }` | Optional statements run once, before the first step. |
 | `functions { }` | Optional helper functions, in Stan syntax. |
@@ -83,10 +83,10 @@ kernel mala {
 | Name | What |
 | --- | --- |
 | `q`, `lp`, `grad`, `dim` | current position (unconstrained), its log density, its gradient, the number of coordinates the kernel updates |
-| `metric` | the kernel's `@adapt(metric)` value, else all ones |
+| `metric` | the kernel's `@adapt(metric)` value, else all ones; a `matrix[dim, dim]` (identity by default) when the tag is dense |
 | `log_density(x)` | log density at `x` |
 | `log_density_grad(x)` | `(log density, gradient)` at `x` |
-| `leapfrog(q, p, eps, steps, m)` | `steps` leapfrog steps with diagonal inverse metric `m`: `(q, p, lp, grad)` |
+| `leapfrog(q, p, eps, steps, m)` | `steps` leapfrog steps with inverse metric `m`, a `vector` (diagonal) or a `matrix` (dense, *experimental*): `(q, p, lp, grad)` |
 | `std_normal_rng()`, `std_normal_rng(n)`, `normal_rng(mu, sigma)`, `uniform_rng(a, b)` | random numbers from the chain's stream |
 | `normal_lpdf(y \| mu, sigma)`, `std_normal_lpdf(y)` | log densities, with constants |
 | `exp`, `log`, `sqrt`, `log1p_exp`, `inv_logit`, `log_sum_exp`, `fmax`, `norm2`, `softmax`, ... | math, linear algebra, about 25 random-number generators and 25 densities: about 180 functions in all, Stan's names and meanings, elementwise on vectors where that makes sense, numerically safe forms only. Full list: [`docs/sampler/kernel-functions.md`](../kernel-functions.md) |
@@ -211,3 +211,48 @@ it in Rust instead:
   built-ins in `laplace-sample/src/kernels/` do;
 - keep the `.lapkernel` as its readable specification;
 - check that the two produce the same draws (`tests/equivalence.rs`).
+
+## Dense metric (experimental)
+
+*New in the sampler extensions, Phase A1; the syntax may change.*
+
+Tag a `matrix[dim, dim]` instead of a `vector[dim]` and warmup adapts a
+**dense** inverse metric: the chain's covariance, in Stan's windows, with
+Stan's regularisation (`n/(n+5) * cov + 1e-3 * 5/(n+5) * I`), as CmdStan's
+`metric=dense_e`. The CSV records it as CmdStan does
+(`# Elements of inverse mass matrix:`, one line per row).
+
+```stan
+kernel am_dense {
+  tuning {
+    real<lower=0> eps = 0.75 @adapt(step_size, target_accept = 0.234);
+    matrix[dim, dim] S = identity_matrix(dim) @adapt(metric);
+  }
+  step {
+    propose(q + (eps * cholesky_decompose(metric)) * std_normal_rng(dim), 0);
+  }
+}
+```
+
+- Random walk: scale by the Cholesky factor, as above.
+- HMC: draw `p = cholesky_decompose(inverse(metric)) * std_normal_rng(dim)`,
+  use `0.5 * dot_product(p, metric * p)` as kinetic energy, and pass the
+  matrix to `leapfrog`. **Jitter the number of steps**
+  (`int n = discrete_range_rng(1, 2 * steps - 1);`): a good dense metric
+  makes the target nearly round, and a fixed path length can then bring
+  every direction nearly back to its start. On a 10-d correlated Gaussian
+  the static version was 0.01–1.8× diagonal; the jittered one 1.1–1.7×,
+  better on every seed.
+- A dense metric holding a diagonal matrix gives exactly the diagonal
+  kernel's draws.
+- **Correctness does not depend on the estimate.** After warmup the metric
+  is fixed, and any positive-definite metric gives a valid sampler. A poor
+  estimate costs *efficiency*: it can mix more slowly than a diagonal
+  metric, so you need more draws (or more thinning), not a different
+  sampler.
+- A good estimate needs a chain that mixes during warmup. A random walk in
+  10 dimensions needed about 10000 warmup iterations before the dense
+  version beat the diagonal one; then it was 6–35× faster in ESS per
+  second. HMC needs no more than the usual warmup.
+- The built-in Rust kernels (`rwm`, `mala`, `hmc`, `nuts`) keep a diagonal
+  metric.
