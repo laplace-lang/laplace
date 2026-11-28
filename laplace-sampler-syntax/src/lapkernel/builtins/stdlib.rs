@@ -178,6 +178,9 @@ pub(super) fn push(entries: &mut Vec<Entry>) {
             "eigenvalues of a symmetric matrix, ascending (as Stan)", NONE, eigenvalues_sig),
         ("eigenvectors_sym", &["matrix eigenvectors_sym(matrix m)"],
             "eigenvectors of a symmetric matrix as columns, in the order of eigenvalues_sym", NONE, square_sig),
+        ("eigendecompose_sym", &["tuple(matrix, vector) eigendecompose_sym(matrix m)"],
+            "eigenvectors (as columns) and eigenvalues (ascending) of a symmetric matrix in one call, \
+             as Stan: the same values as eigenvectors_sym and eigenvalues_sym", NONE, eigendecompose_sig),
         ("crossprod", &["matrix crossprod(matrix m)"], "m' * m", NONE, crossprod_sig),
         ("tcrossprod", &["matrix tcrossprod(matrix m)"], "m * m'", NONE, tcrossprod_sig),
         ("multiply_lower_tri_self_transpose", &["matrix multiply_lower_tri_self_transpose(matrix L)"],
@@ -572,6 +575,15 @@ fn eigenvalues_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> 
     match a {
         [Ty::Matrix(r, c)] => square(*r, *c).map(Ty::Vector),
         _ => Err(bad_args("eigenvalues_sym(matrix m)", a)),
+    }
+}
+
+fn eigendecompose_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    match a {
+        [Ty::Matrix(r, c)] => {
+            square(*r, *c).map(|n| Ty::Tuple(vec![Ty::Matrix(n, n), Ty::Vector(n)]))
+        }
+        _ => Err(bad_args("eigendecompose_sym(matrix m)", a)),
     }
 }
 

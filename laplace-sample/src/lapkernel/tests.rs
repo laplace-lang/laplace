@@ -1305,6 +1305,117 @@ fn stdlib_conversions_and_errors() {
     );
 }
 
+/// Extensions A1: `eigendecompose_sym` against a matrix with known
+/// eigenpairs, and its agreement with the two-call form.
+#[test]
+fn eigendecompose_sym_known_matrix() {
+    // [[2, 1], [1, 2]]: eigenvalues 1 and 3, eigenvectors (1, -1)/√2 and (1, 1)/√2.
+    let a = DMatrix::from_column_slice(2, 2, &[2.0, 1.0, 1.0, 2.0]);
+    let am = Value::Matrix(a.clone());
+    let Value::Tuple(parts) = call("eigendecompose_sym", std::slice::from_ref(&am), 1).0 else {
+        panic!("not a tuple")
+    };
+    let (Value::Matrix(vecs), Value::Vector(vals)) = (&parts[0], &parts[1]) else {
+        panic!("not (matrix, vector): {parts:?}")
+    };
+    assert!(
+        (vals[0] - 1.0).abs() < 1e-12 && (vals[1] - 3.0).abs() < 1e-12,
+        "{vals}"
+    );
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    // eigenvectors are defined up to sign
+    assert!((vecs[(0, 0)].abs() - s).abs() < 1e-12 && (vecs[(0, 0)] + vecs[(1, 0)]).abs() < 1e-12);
+    assert!((vecs[(0, 1)].abs() - s).abs() < 1e-12 && (vecs[(0, 1)] - vecs[(1, 1)]).abs() < 1e-12);
+    assert!((&a * vecs - vecs * DMatrix::from_diagonal(vals)).norm() < 1e-12);
+    // the same values as the two separate functions, bit for bit
+    assert_eq!(
+        call("eigenvalues_sym", std::slice::from_ref(&am), 1).0,
+        parts[1]
+    );
+    assert_eq!(
+        call("eigenvectors_sym", std::slice::from_ref(&am), 1).0,
+        parts[0]
+    );
+    // from a kernel, destructured as Stan writes it
+    let (vars, _) = run(
+        "kernel k {
+           state { vector[3] ev; }
+           step {
+             (matrix[3, 3] V, vector[3] lambda) = eigendecompose_sym(diag_matrix(reverse(linspaced_vector(3, 1, 3))));
+             ev = lambda;
+             move(q);
+           } }",
+        1,
+        1,
+    );
+    assert_eq!(vec_of(&vars[0]), vec![1.0, 2.0, 3.0]);
+}
+
+/// Extensions A1: every linear-algebra function with a definiteness,
+/// symmetry or singularity precondition names it in its error.
+#[test]
+fn linear_algebra_errors_name_the_precondition() {
+    // [[-1, 1], [1, -1]]: symmetric, eigenvalues 0 and -2
+    let not_pd = "rep_matrix(1, 2, 2) - diag_matrix(rep_vector(2, 2))";
+    // [[1, 3], [2, 4]] (column-major)
+    let not_sym = "to_matrix(linspaced_vector(4, 1, 4), 2, 2)";
+    let singular = "rep_matrix(1, 2, 2)";
+    let cases = [
+        (
+            format!("matrix[2, 2] r = cholesky_decompose({not_pd});"),
+            "cholesky_decompose: the matrix is not positive definite",
+        ),
+        (
+            format!("vector[2] r = mdivide_left_spd({not_pd}, rep_vector(1, 2));"),
+            "mdivide_left_spd: the matrix is not positive definite",
+        ),
+        (
+            format!("vector[2] r = multi_normal_rng(rep_vector(0, 2), {not_pd});"),
+            "multi_normal_rng: the matrix is not positive definite",
+        ),
+        (
+            format!("real r = multi_normal_lpdf(rep_vector(0, 2) | rep_vector(0, 2), {not_pd});"),
+            "multi_normal_lpdf: the matrix is not positive definite",
+        ),
+        (
+            format!("matrix[2, 2] r = cholesky_decompose({not_sym});"),
+            "cholesky_decompose: the matrix is not symmetric",
+        ),
+        (
+            format!("vector[2] r = eigenvalues_sym({not_sym});"),
+            "eigenvalues_sym: the matrix is not symmetric",
+        ),
+        (
+            format!("matrix[2, 2] r = eigenvectors_sym({not_sym});"),
+            "eigenvectors_sym: the matrix is not symmetric",
+        ),
+        (
+            format!("(matrix[2, 2] V, vector[2] l) = eigendecompose_sym({not_sym});"),
+            "eigendecompose_sym: the matrix is not symmetric",
+        ),
+        (
+            "vector[2] r = mdivide_left_tri_low(rep_matrix(0, 2, 2), rep_vector(1, 2));"
+                .to_string(),
+            "mdivide_left_tri_low: a diagonal element of L is zero",
+        ),
+        (
+            format!("vector[2] r = mdivide_left({singular}, rep_vector(1, 2));"),
+            "mdivide_left: the matrix is singular",
+        ),
+        (
+            format!("matrix[2, 2] r = inverse({singular});"),
+            "inverse: the matrix is singular",
+        ),
+    ];
+    for (stmt, want) in cases {
+        let e = run_err(&format!("kernel k {{ step {{\n  {stmt}\n  move(q);\n}} }}"));
+        assert!(
+            e.starts_with("t.lapkernel:2:") && e.contains(want),
+            "{stmt}: {e}"
+        );
+    }
+}
+
 /// The whole library from a kernel: densities take `|` (also `_lpmf`,
 /// `_lcdf`, `_lccdf`), int results flow into int variables and indices.
 #[test]

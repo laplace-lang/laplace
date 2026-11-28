@@ -289,6 +289,10 @@ pub(super) fn push(entries: &mut Vec<(&'static str, Native)>) {
         ("eigenvectors_sym", |_, a| {
             eigen_sym(mat_arg(&a[0])?).map(|(_, m)| Value::Matrix(m))
         }),
+        ("eigendecompose_sym", |_, a| {
+            eigen_sym(mat_arg(&a[0])?)
+                .map(|(v, m)| Value::Tuple(vec![Value::Matrix(m), Value::Vector(v)]))
+        }),
         ("crossprod", |_, a| {
             let m = mat_arg(&a[0])?;
             Ok(Value::Matrix(m.tr_mul(m)))
