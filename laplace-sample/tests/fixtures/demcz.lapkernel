@@ -1,0 +1,54 @@
+//@laplace
+//@brief Single-chain DE-MC-Z with a warmup-built, frozen archive (extensions A4 fixture)
+//@param scale Multiplier on the differential-evolution jump 2.38 / sqrt(2 dim), adapted toward 0.25 acceptance
+//@param window Proposals difference two of the last `window` archive entries
+//@param noise Standard deviation of the small Gaussian added to every jump
+//@param p_jump Probability of a jump of size 1 (gamma = 1), which lets the chain move between modes
+// ter Braak and Vrugt (2008), "Differential Evolution Markov Chain with
+// snooker updater and fewer chains", without the snooker update: the jump is
+// q + gamma * (z[r1] - z[r2]) + e for two different archive entries.
+//
+// The archive is a @warmup field. During warmup it grows by the current
+// point every step, and the proposal adapts with it, which is why those
+// draws are discarded. Once warmup ends the archive is frozen (the runtime
+// refuses a write) and the proposal is one fixed, symmetric random walk
+// mixture, so propose(..., 0) is exact for every saved draw.
+kernel demcz {
+  tuning {
+    real<lower=0> scale = 1 @adapt(step_size, target_accept = 0.25);
+    int<lower=2> window = 500;
+    real<lower=0> noise = 1e-4;
+    real<lower=0, upper=1> p_jump = 0.1;
+  }
+  state {
+    array[] vector[dim] archive @warmup;
+  }
+  init {
+    // A seed so the first steps have differences to take. A window of
+    // warmup draws replaces it.
+    for (i in 1:(10 * dim)) {
+      append(archive, q + std_normal_rng(dim));
+    }
+  }
+  step {
+    if (is_warmup) {
+      append(archive, q);
+    }
+    int n = size(archive);
+    int lo = 1;
+    if (n > window) {
+      lo = n - window + 1;
+    }
+    // Two different entries, uniformly: r2 from the other n - lo.
+    int r1 = discrete_range_rng(lo, n);
+    int r2 = discrete_range_rng(lo, n - 1);
+    if (r2 >= r1) {
+      r2 += 1;
+    }
+    real gamma = scale * 2.38 / sqrt(2 * dim);
+    if (uniform_rng(0, 1) < p_jump) {
+      gamma = 1;
+    }
+    propose(q + gamma * (archive[r1] - archive[r2]) + noise * std_normal_rng(dim), 0);
+  }
+}

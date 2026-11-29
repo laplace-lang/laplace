@@ -1,0 +1,52 @@
+# A4.2: demcz.lapkernel on the must-pass suite, tests/fixtures/demcz.test.toml, 4 seeds
+
+## seed 1
+target            tier         verdict           max|z|   R-hat min ESS      grads      logps  ESS/grad     ESS/s  vs NUTS  (per s)
+std_normal_10     must pass    pass                2.06  1.0015    1721          0     160000       n/a      2287      n/a      n/a
+corr_gauss_10     must pass    pass                2.17  1.0016    2823          0     400000       n/a      1249      n/a      n/a
+eight_schools_nc  must pass    pass                1.73  1.0020    2763          0     400000       n/a      1285      n/a      n/a
+
+## seed 2
+target            tier         verdict           max|z|   R-hat min ESS      grads      logps  ESS/grad     ESS/s  vs NUTS  (per s)
+std_normal_10     must pass    pass                1.80  1.0028    1271          0     160000       n/a      1712      n/a      n/a
+corr_gauss_10     must pass    pass                2.56  1.0025    3283          0     400000       n/a      1468      n/a      n/a
+eight_schools_nc  must pass    pass                2.28  1.0020    2208          0     400000       n/a      1029      n/a      n/a
+
+## seed 3
+target            tier         verdict           max|z|   R-hat min ESS      grads      logps  ESS/grad     ESS/s  vs NUTS  (per s)
+std_normal_10     must pass    pass                2.90  1.0019    1846          0     160000       n/a      2483      n/a      n/a
+corr_gauss_10     must pass    pass                2.27  1.0008    3323          0     400000       n/a      1491      n/a      n/a
+eight_schools_nc  must pass    pass                2.98  1.0018    2626          0     400000       n/a      1149      n/a      n/a
+
+## seed 20261123
+target            tier         verdict           max|z|   R-hat min ESS      grads      logps  ESS/grad     ESS/s  vs NUTS  (per s)
+std_normal_10     must pass    pass                1.30  1.0015    1978          0     160000       n/a      2652      n/a      n/a
+corr_gauss_10     must pass    pass                1.71  1.0014    3186          0     400000       n/a      1430      n/a      n/a
+eight_schools_nc  must pass    pass                1.79  1.0018    2418          0     400000       n/a      1130      n/a      n/a
+
+# Smaller budget (1000 + 10000 thin 10), 3 seeds: not converged
+
+## seed 1
+target            tier         verdict           max|z|   R-hat min ESS      grads      logps  ESS/grad     ESS/s  vs NUTS  (per s)
+std_normal_10     must pass    did-not-converge    1.99  1.0288     177          0      40000       n/a       931      n/a      n/a
+corr_gauss_10     must pass    did-not-converge    2.55  1.0220     115          0      40000       n/a       506      n/a      n/a
+eight_schools_nc  must pass    did-not-converge    2.22  1.0193     230          0      40000       n/a      1060      n/a      n/a
+std_normal_10 did not converge (4 chains x 10000 draws, thin 10): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+corr_gauss_10 did not converge (4 chains x 10000 draws, thin 10): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+eight_schools_nc did not converge (4 chains x 10000 draws, thin 10): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+
+## seed 2
+target            tier         verdict           max|z|   R-hat min ESS      grads      logps  ESS/grad     ESS/s  vs NUTS  (per s)
+std_normal_10     must pass    pass                1.35  1.0084     477          0      40000       n/a      2546      n/a      n/a
+corr_gauss_10     must pass    did-not-converge    1.62  1.0117     252          0      40000       n/a      1113      n/a      n/a
+eight_schools_nc  must pass    did-not-converge    2.13  1.0152     327          0      40000       n/a      1507      n/a      n/a
+corr_gauss_10 did not converge (4 chains x 10000 draws, thin 10): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+eight_schools_nc did not converge (4 chains x 10000 draws, thin 10): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+
+## seed 3
+target            tier         verdict           max|z|   R-hat min ESS      grads      logps  ESS/grad     ESS/s  vs NUTS  (per s)
+std_normal_10     must pass    pass                2.80  1.0084     481          0      40000       n/a      2574      n/a      n/a
+corr_gauss_10     must pass    did-not-converge    1.51  1.0398     120          0      40000       n/a       529      n/a      n/a
+eight_schools_nc  must pass    did-not-converge    2.23  1.0642      72          0      40000       n/a       333      n/a      n/a
+corr_gauss_10 did not converge (4 chains x 10000 draws, thin 10): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+eight_schools_nc did not converge (4 chains x 10000 draws, thin 10): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:

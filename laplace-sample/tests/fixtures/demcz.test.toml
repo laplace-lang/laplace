@@ -1,0 +1,23 @@
+# How `laplace sampler test` runs the A4 reference kernel
+# (demcz.lapkernel). Pass it with --config. Format: suite.rs.
+#
+# Each chain samples with its own archive, frozen at the end of its warmup,
+# so the chains are four slightly different (all exact) random-walk mixtures
+# and mix about as slowly as rwm. At 1000 + 10000 thinned 1:10, R-hat was
+# 1.01-1.06 and nothing converged on 3 seeds; at these counts all three
+# targets passed on 4 seeds with R-hat <= 1.003 (A4 report).
+
+[defaults]
+warmup = 2000
+draws = 40000
+thin = 40
+
+[targets.corr_gauss_10]
+warmup = 5000
+draws = 100000
+thin = 100
+
+[targets.eight_schools_nc]
+warmup = 5000
+draws = 100000
+thin = 100
