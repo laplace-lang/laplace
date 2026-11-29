@@ -130,6 +130,7 @@ pub fn parse(file: &str, src: &str) -> Result<KernelFile, LapError> {
         sections: vec![],
         has_kernel: false,
         shared: vec![],
+        uses_population: false,
     });
     k.shared = shared;
     k.docs = doc_comments(src);
@@ -180,6 +181,7 @@ fn build_kernel(p: Pair<Rule>) -> KernelFile {
         sections: vec![],
         has_kernel: true,
         shared: vec![],
+        uses_population: false,
     };
     for s in it {
         let sec_span = span(&s);
@@ -200,6 +202,7 @@ fn build_kernel(p: Pair<Rule>) -> KernelFile {
                 k.sections.push((Section::Functions, sec_span));
                 k.functions.extend(s.into_inner().skip(1).map(build_fundef));
             }
+            Rule::uses_population => k.uses_population = true,
             Rule::step_block => {
                 k.sections.push((Section::Step, sec_span));
                 k.step = Some(build_block(s.into_inner().nth(1).expect("block")));

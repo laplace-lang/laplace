@@ -24,6 +24,8 @@ pub struct SamplerAst {
     pub init: Option<InitBlock>,
     /// `hessian = autodiff;` (B1, Q29), the first one if several.
     pub hessian: Option<WordSetting>,
+    /// `population { }` (extensions C2), the first one if several.
+    pub population: Option<PopulationBlock>,
     /// Sections in source order (for duplicate errors).
     pub sections: Vec<(&'static str, Span)>,
 }
@@ -81,6 +83,24 @@ impl std::fmt::Display for WordValue {
             WordValue::Word(w) => f.write_str(w),
         }
     }
+}
+
+/// `population { size = 32; adapt = shared; shared_archive { ... } }`
+/// (extensions C2, E9).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PopulationBlock {
+    pub span: Span,
+    /// `name = number | word;`, in order.
+    pub settings: Vec<WordArg>,
+    /// Every `shared_archive { }` (more than one is reported).
+    pub archives: Vec<ArchiveBlock>,
+}
+
+/// `shared_archive { initial = 330; thin = 10; max = 4000; }`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArchiveBlock {
+    pub span: Span,
+    pub settings: Vec<Setting>,
 }
 
 /// `metric = hessian;`: a setting whose value is a word.
@@ -193,6 +213,9 @@ fn rule_name(r: &Rule) -> String {
         Rule::optimize_stmt => "`optimize(...)`".into(),
         Rule::init_setting => "`name = value;`".into(),
         Rule::word_arg => "`name = value`".into(),
+        Rule::population_block => "`population {`".into(),
+        Rule::pop_setting => "`name = value;`".into(),
+        Rule::shared_archive => "`shared_archive {`".into(),
         other => format!("{other:?}"),
     }
 }
@@ -244,6 +267,7 @@ pub fn parse(file: &str, src: &str) -> Result<SamplerAst, LapError> {
         draws: vec![],
         init: None,
         hessian: None,
+        population: None,
         sections: vec![],
     };
     for s in it {
@@ -373,6 +397,60 @@ pub fn parse(file: &str, src: &str) -> Result<SamplerAst, LapError> {
                 }
                 if ast.init.is_none() {
                     ast.init = Some(block);
+                }
+            }
+            Rule::population_block => {
+                ast.sections.push(("population", ssp));
+                let mut block = PopulationBlock {
+                    span: ssp,
+                    settings: vec![],
+                    archives: vec![],
+                };
+                for p in s.into_inner() {
+                    let psp = span(&p);
+                    match p.as_rule() {
+                        Rule::pop_setting => {
+                            let mut i = p.into_inner();
+                            let name = i.next().unwrap().as_str().to_string();
+                            let v = i.next().unwrap();
+                            let value = match v.as_rule() {
+                                Rule::number => {
+                                    WordValue::Number(v.as_str().parse().unwrap_or(f64::NAN))
+                                }
+                                _ => WordValue::Word(v.as_str().to_string()),
+                            };
+                            block.settings.push(WordArg {
+                                name,
+                                value,
+                                span: psp,
+                            });
+                        }
+                        Rule::shared_archive => block.archives.push(ArchiveBlock {
+                            span: psp,
+                            settings: p
+                                .into_inner()
+                                .filter(|q| q.as_rule() == Rule::setting)
+                                .map(|q| {
+                                    let qsp = span(&q);
+                                    let mut i = q.into_inner();
+                                    Setting {
+                                        name: i.next().unwrap().as_str().to_string(),
+                                        value: i
+                                            .next()
+                                            .unwrap()
+                                            .as_str()
+                                            .parse()
+                                            .unwrap_or(f64::NAN),
+                                        span: qsp,
+                                    }
+                                })
+                                .collect(),
+                        }),
+                        _ => {}
+                    }
+                }
+                if ast.population.is_none() {
+                    ast.population = Some(block);
                 }
             }
             r => unreachable!("section {r:?}"),

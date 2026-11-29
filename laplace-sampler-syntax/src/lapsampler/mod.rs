@@ -23,7 +23,7 @@ use crate::lapkernel::check::AdaptKind;
 use crate::lapkernel::file::LapKernelFile;
 use crate::lapkernel::LapError;
 use crate::libraries::{resolve_import, KernelPackage, Project};
-use parse::{Arg, ArgValue, InitBlock, KExpr, LineTarget, SamplerAst, WordValue};
+use parse::{Arg, ArgValue, InitBlock, KExpr, LineTarget, PopulationBlock, SamplerAst, WordValue};
 
 /// `optimize(iterations = ...)` when not given: Stan's `optimize` default.
 pub const DEFAULT_OPTIMIZE_ITERATIONS: u64 = 2000;
@@ -187,6 +187,222 @@ fn check_init(c: &mut Ctx, init: &InitBlock) -> Option<OptimizeSettings> {
     Some(settings)
 }
 
+/// `population { init_jitter }` when not given (C1 review, design §11 C2).
+pub const DEFAULT_INIT_JITTER: f64 = 0.1;
+/// E11: each half of a population needs at least this many members.
+pub const MIN_HALF: u64 = 3;
+/// `shared_archive { thin }` when not given (DREAM(ZS)'s K = 10).
+pub const DEFAULT_ARCHIVE_THIN: u64 = 10;
+
+/// `population { adapt = ... }` (E9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopulationAdapt {
+    /// One tuning per adapted kernel, from statistics pooled over the
+    /// population's members (the default).
+    Shared,
+    /// Every member adapts on its own, as an ordinary chain does.
+    PerMember,
+}
+
+impl PopulationAdapt {
+    pub fn word(self) -> &'static str {
+        match self {
+            PopulationAdapt::Shared => "shared",
+            PopulationAdapt::PerMember => "per_member",
+        }
+    }
+}
+
+/// `shared_archive { initial; thin; max; }` as written: `None` takes the
+/// default, which depends on the block's dimension (design §6.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArchiveSettings {
+    pub initial: Option<u64>,
+    pub thin: Option<u64>,
+    pub max: Option<u64>,
+}
+
+/// An archive's settings with every default resolved for a block of
+/// dimension `d`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArchiveSize {
+    pub initial: u64,
+    pub thin: u64,
+    pub max: u64,
+}
+
+impl ArchiveSettings {
+    /// Defaults: `initial = 10 d` (DREAM(ZS)'s M0), `thin = 10`,
+    /// `max = 1000 ceil(d / 10)`.
+    pub fn resolve(&self, d: usize) -> ArchiveSize {
+        let d = d.max(1) as u64;
+        ArchiveSize {
+            initial: self.initial.unwrap_or(10 * d),
+            thin: self.thin.unwrap_or(DEFAULT_ARCHIVE_THIN),
+            max: self.max.unwrap_or(1000 * d.div_ceil(10)),
+        }
+    }
+}
+
+/// `population { }` (extensions C2, E9), checked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PopulationSettings {
+    pub size: u64,
+    pub adapt: PopulationAdapt,
+    /// A JSON `--init` starts each member at the point plus uniform(-j, j)
+    /// per unconstrained coordinate (design §9).
+    pub init_jitter: f64,
+    pub archive: Option<ArchiveSettings>,
+}
+
+impl PopulationSettings {
+    /// Half A is members 1..=ceil(N/2), half B the rest (E8).
+    pub fn half_a(&self) -> u64 {
+        self.size.div_ceil(2)
+    }
+}
+
+fn check_population(c: &mut Ctx, p: &PopulationBlock) -> Option<PopulationSettings> {
+    let mut out = PopulationSettings {
+        size: 0,
+        adapt: PopulationAdapt::Shared,
+        init_jitter: DEFAULT_INIT_JITTER,
+        archive: None,
+    };
+    let mut seen: Vec<&str> = vec![];
+    let mut size = None;
+    for s in &p.settings {
+        if seen.contains(&s.name.as_str()) {
+            c.err(
+                s.span,
+                format!("`{}` is given twice in `population {{ }}`", s.name),
+            );
+            continue;
+        }
+        seen.push(&s.name);
+        match (s.name.as_str(), &s.value) {
+            ("size", WordValue::Number(x)) if *x >= 0.0 && x.fract() == 0.0 => {
+                let n = *x as u64;
+                if n / 2 < MIN_HALF {
+                    c.err(
+                        s.span,
+                        format!(
+                            "`size = {n}`: each half of a population needs at least {MIN_HALF} \
+                             members, so size must be at least {} (E11)",
+                            2 * MIN_HALF
+                        ),
+                    );
+                } else {
+                    size = Some(n);
+                }
+            }
+            ("size", v) => c.err(s.span, format!("`size` must be a whole number, got {v}")),
+            ("adapt", WordValue::Word(w)) if w == "shared" => out.adapt = PopulationAdapt::Shared,
+            ("adapt", WordValue::Word(w)) if w == "per_member" => {
+                out.adapt = PopulationAdapt::PerMember
+            }
+            ("adapt", v) => c.err(
+                s.span,
+                format!(
+                    "`adapt = {v}`: expected shared (one tuning pooled over the members) or \
+                     per_member"
+                ),
+            ),
+            ("init_jitter", WordValue::Number(x)) if x.is_finite() && *x >= 0.0 => {
+                out.init_jitter = *x
+            }
+            ("init_jitter", v) => c.err(
+                s.span,
+                format!("`init_jitter` must be a number >= 0, got {v}"),
+            ),
+            (other, _) => c.err(
+                s.span,
+                format!(
+                    "unknown population setting `{other}`; expected size, adapt, init_jitter or \
+                     shared_archive {{ }}"
+                ),
+            ),
+        }
+    }
+    for extra in p.archives.iter().skip(1) {
+        c.err(extra.span, "`shared_archive { }` is given twice");
+    }
+    if let Some(a) = p.archives.first() {
+        let mut arch = ArchiveSettings {
+            initial: None,
+            thin: None,
+            max: None,
+        };
+        let mut seen: Vec<&str> = vec![];
+        for s in &a.settings {
+            if seen.contains(&s.name.as_str()) {
+                c.err(
+                    s.span,
+                    format!("`{}` is given twice in `shared_archive {{ }}`", s.name),
+                );
+                continue;
+            }
+            seen.push(&s.name);
+            let slot = match s.name.as_str() {
+                "initial" => &mut arch.initial,
+                "thin" => &mut arch.thin,
+                "max" => &mut arch.max,
+                other => {
+                    c.err(
+                        s.span,
+                        format!("unknown shared_archive setting `{other}`; expected initial, thin or max"),
+                    );
+                    continue;
+                }
+            };
+            if s.value >= 1.0 && s.value.fract() == 0.0 && s.value <= u32::MAX as f64 {
+                *slot = Some(s.value as u64);
+            } else {
+                c.err(
+                    s.span,
+                    format!("`{}` must be a whole number >= 1, got {}", s.name, s.value),
+                );
+            }
+        }
+        if let (Some(i), Some(m)) = (arch.initial, arch.max) {
+            if m < i {
+                let sp = a.settings.iter().find(|s| s.name == "max").unwrap().span;
+                c.err(
+                    sp,
+                    format!("`max = {m}` is less than `initial = {i}`: the seed would not fit"),
+                );
+            }
+        }
+        out.archive = Some(arch);
+    }
+    match size {
+        Some(n) => out.size = n,
+        None => {
+            if !seen.contains(&"size") {
+                c.err(
+                    p.span,
+                    "`population { }` needs `size = N;` (the members per population)",
+                );
+            }
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Every `.lapkernel` leaf of a kernel expression, with its span.
+fn leaves(k: &KExpr, out: &mut Vec<(String, Span)>) {
+    match k {
+        KExpr::Path { span, .. } | KExpr::Library { span, .. } => {
+            out.push((kernel_key(k).unwrap(), *span))
+        }
+        KExpr::BuiltIn { .. } => {}
+        KExpr::Seq(ks, _) => ks.iter().for_each(|k| leaves(k, out)),
+        KExpr::Mix(ks, _) => ks.iter().for_each(|(_, k)| leaves(k, out)),
+        KExpr::Repeat(_, k, _) | KExpr::Adapt(k, _, _) | KExpr::On(_, k, _) => leaves(k, out),
+    }
+}
+
 /// A loaded, model-free-checked `.lapsampler` file.
 #[derive(Debug)]
 pub struct SamplerFile {
@@ -198,6 +414,9 @@ pub struct SamplerFile {
     pub kernels: Vec<(String, Arc<LapKernelFile>)>,
     /// The kernel packages this file imports, as locked and installed.
     pub libraries: Vec<KernelPackage>,
+    /// The file checks, but something looks wrong (C2: an archive nobody
+    /// reads, or a kernel reading an archive that does not exist).
+    pub warnings: Vec<LapError>,
 }
 
 impl SamplerFile {
@@ -386,9 +605,12 @@ impl SamplerFile {
         }
 
         // init { } (E5).
-        if let Some(init) = &ast.init {
-            check_init(&mut c, init);
-        }
+        let optimize = ast.init.as_ref().and_then(|init| check_init(&mut c, init));
+        // population { } (C2).
+        let population = ast
+            .population
+            .as_ref()
+            .map(|p| (p, check_population(&mut c, p)));
 
         // Imports: kernel packages from laplace.lock, never a version here.
         let mut libraries: Vec<KernelPackage> = vec![];
@@ -453,6 +675,73 @@ impl SamplerFile {
             check_kexpr(&mut c, &l.kernel, &scope, &mut kernels, false);
         }
 
+        // C2 (E7): population kernels and `population { }` go together.
+        let mut warnings = vec![];
+        let mut any_population = false;
+        let mut reads_archive = false;
+        for l in &ast.lines {
+            let mut ls = vec![];
+            leaves(&l.kernel, &mut ls);
+            for (key, sp) in ls {
+                let Some((_, f)) = kernels.iter().find(|(k, _)| *k == key) else {
+                    continue;
+                };
+                if !f.uses_population() {
+                    continue;
+                }
+                any_population = true;
+                if population.is_none() {
+                    c.err(
+                        sp,
+                        format!(
+                            "{key} is a population kernel (`uses population`): the sampler needs \
+                             a `population {{ size = N; }}` section"
+                        ),
+                    );
+                }
+                if f.reads_shared_archive() {
+                    reads_archive = true;
+                    if population
+                        .as_ref()
+                        .is_some_and(|(p, _)| p.archives.is_empty())
+                    {
+                        warnings.push(LapError::new(
+                            path,
+                            sp,
+                            format!(
+                                "{key} reads `shared_archive`, but `population {{ }}` has no \
+                                 `shared_archive {{ }}`: it has 0 columns"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some((p, _)) = &population {
+            if !any_population {
+                c.err(
+                    p.span,
+                    "`population { }`: no kernel in this sampler `uses population`, so nothing \
+                     reads the population; remove it, or use --chains for independent chains",
+                );
+            }
+            if let (Some(a), false) = (p.archives.first(), reads_archive) {
+                warnings.push(LapError::new(
+                    path,
+                    a.span,
+                    "`shared_archive { }`: no kernel reads `shared_archive`, so it only costs \
+                     memory",
+                ));
+            }
+            if optimize.is_some() {
+                c.err(
+                    p.span,
+                    "`init { optimize }` cannot be combined with `population { }` in this \
+                     release (Q27)",
+                );
+            }
+        }
+
         if c.errors.is_empty() {
             Ok(Self {
                 path: path.to_string(),
@@ -460,6 +749,7 @@ impl SamplerFile {
                 ast,
                 kernels,
                 libraries,
+                warnings,
             })
         } else {
             c.errors
@@ -472,6 +762,35 @@ impl SamplerFile {
     /// without one. `--hessian` overrides it.
     pub fn hessian(&self) -> Option<&str> {
         self.ast.hessian.as_ref().map(|h| h.value.as_str())
+    }
+
+    /// The kernel lines (indices) with a population kernel (C2), and
+    /// whether one of that line's kernels reads `shared_archive`.
+    pub fn population_lines(&self) -> Vec<(usize, bool)> {
+        let mut out = vec![];
+        for (i, l) in self.ast.lines.iter().enumerate() {
+            let mut ls = vec![];
+            leaves(&l.kernel, &mut ls);
+            let files: Vec<&Arc<LapKernelFile>> = ls
+                .iter()
+                .filter_map(|(key, _)| self.kernels.iter().find(|(k, _)| k == key).map(|(_, f)| f))
+                .filter(|f| f.uses_population())
+                .collect();
+            if !files.is_empty() {
+                out.push((i, files.iter().any(|f| f.reads_shared_archive())));
+            }
+        }
+        out
+    }
+
+    /// `population { }`, if the file has one (C2).
+    pub fn population(&self) -> Option<PopulationSettings> {
+        let p = self.ast.population.as_ref()?;
+        let mut c = Ctx {
+            file: &self.path,
+            errors: vec![],
+        };
+        check_population(&mut c, p)
     }
 
     /// `init { optimize(...) }`, if the file has one (E5).

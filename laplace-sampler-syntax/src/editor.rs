@@ -28,14 +28,17 @@ use crate::lapkernel::{check, parse, LapError};
 use crate::lapsampler::SamplerFile;
 pub use crate::libraries::Project;
 pub use crate::symbols::{
-    adapt_tags, builtins, combinators, kernel_index, AdaptTag, Builtin, BuiltinKind, Combinator,
-    KernelEntry, KernelOrigin, KernelSetting, ADAPT_DOC, ARRAY_DOC, WARMUP_DOC,
+    adapt_tags, builtins, combinators, kernel_index, population_builtins, population_settings,
+    shared_archive_settings, AdaptTag, Builtin, BuiltinKind, Combinator, KernelEntry, KernelOrigin,
+    KernelSetting, PopulationSetting, ADAPT_DOC, ARRAY_DOC, POPULATION_DOC, SHARED_ARCHIVE_DOC,
+    WARMUP_DOC,
 };
 
 /// How bad a diagnostic is. An [`Severity::Error`] means `laplace sample`
 /// would refuse the file. A [`Severity::Warning`] means it runs but
-/// something looks wrong; the one warning today (experimental, Q33) is a
-/// write to a `@warmup` state field outside `if (is_warmup)`.
+/// something looks wrong: a write to a `@warmup` state field outside
+/// `if (is_warmup)` (experimental, Q33), or a `population { }` mismatch
+/// that still runs (a shared archive no kernel reads; C2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     Error,
@@ -218,7 +221,14 @@ pub fn check_lapsampler(
     project: &Project,
 ) -> Vec<Diagnostic> {
     match SamplerFile::from_source_in(path, source.to_string(), dir, project) {
-        Ok(_) => vec![],
+        Ok(f) => f
+            .warnings
+            .into_iter()
+            .map(|w| Diagnostic {
+                severity: Severity::Warning,
+                ..Diagnostic::from(w)
+            })
+            .collect(),
         Err(es) => es.into_iter().map(Diagnostic::from).collect(),
     }
 }
@@ -715,6 +725,166 @@ mod tests {
                 .any(|d| d.message.contains("needs a running chain")),
             "{ds:#?}"
         );
+    }
+
+    /// C2 (E7, E11): `uses population`, its context names, and
+    /// `population { }`, in the editor: one case per rule.
+    #[test]
+    fn population_mode_in_the_editor() {
+        let k = |head: &str, body: &str| {
+            format!("kernel k{head} {{\n  step {{\n    {body}\n  }}\n}}\n")
+        };
+        let msgs = |ds: Vec<Diagnostic>| {
+            ds.into_iter()
+                .map(|d| (d.line, d.column, d.severity, d.message))
+                .collect::<Vec<_>>()
+        };
+        // Every context name reads in a population kernel.
+        let read = "propose(q + 0 * (col(others, 1) + col(shared_archive, 1)) \
+                    + 0 * (n_others + n_shared_archive + sum(others_lp)), 0);";
+        assert_eq!(
+            check_lapkernel("k.lapkernel", &k(" uses population", read), None),
+            vec![]
+        );
+        // ...and is unknown elsewhere, with a pointer to `uses population`.
+        let ds = msgs(check_lapkernel(
+            "k.lapkernel",
+            &k("", "propose(col(others, 1), 0);"),
+            None,
+        ));
+        assert!(
+            ds[0]
+                .3
+                .contains("only defined in a kernel that `uses population`"),
+            "{ds:?}"
+        );
+        // Outside a population kernel the names stay ordinary identifiers.
+        let ok = "vector[dim] others = q;\n    propose(others, 0);";
+        assert_eq!(check_lapkernel("k.lapkernel", &k("", ok), None), vec![]);
+        // Inside one they cannot be redeclared.
+        let ds = msgs(check_lapkernel(
+            "k.lapkernel",
+            &k(" uses population", ok),
+            None,
+        ));
+        assert!(ds[0].3.contains("cannot be redeclared"), "{ds:?}");
+        // `uses` is not reserved either.
+        let uses = "real uses = 1;\n    propose(q * uses, 0);";
+        assert_eq!(check_lapkernel("k.lapkernel", &k("", uses), None), vec![]);
+        // Hover data: the population names, separately from the others.
+        let pop = population_builtins();
+        let names: Vec<&str> = pop.iter().map(|b| b.name).collect();
+        assert_eq!(
+            names,
+            [
+                "others",
+                "others_lp",
+                "n_others",
+                "shared_archive",
+                "n_shared_archive"
+            ]
+        );
+        assert!(pop
+            .iter()
+            .all(|b| b.kind == BuiltinKind::Value && !b.doc.is_empty()));
+        assert!(builtins().iter().all(|b| !names.contains(&b.name)));
+
+        // ---- .lapsampler ----------------------------------------------------
+        let dir = &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../laplace-sample/tests/fixtures/population");
+        let project = Project {
+            dir: dir.to_path_buf(),
+            cache_root: dir.join("no-cache"),
+        };
+        let s = |kernel: &str, pop: &str| {
+            format!("sampler s {{\n  kernel {{ rest : {kernel} }}\n{pop}}}\n")
+        };
+        let check = |src: &str| msgs(check_lapsampler("s.lapsampler", src, dir, &project));
+        for f in ["demc", "mixed", "rwm_pop", "rwm_ordinary"] {
+            let src = std::fs::read_to_string(dir.join(format!("{f}.lapsampler"))).unwrap();
+            assert_eq!(check(&src), vec![], "{f}");
+        }
+        // Every setting and every word checks.
+        let full = "  population {\n    size = 8; adapt = per_member; init_jitter = 0;\n    \
+                    shared_archive { initial = 20; thin = 2; max = 50; }\n  }\n";
+        assert_eq!(check(&s("adapt(./demcz.lapkernel)", full)), vec![]);
+        for w in population_settings()[1].words {
+            let p = format!("  population {{ size = 6; adapt = {w}; }}\n");
+            assert_eq!(check(&s("adapt(./demc.lapkernel)", &p)), vec![]);
+        }
+        // A population kernel needs the section, at the kernel.
+        let ds = check(&s("adapt(./demc.lapkernel)", ""));
+        assert_eq!((ds[0].0, ds[0].1), (2, 25), "{ds:?}");
+        assert!(ds[0].3.contains("needs a `population { size = N; }`"));
+        // The section needs a population kernel.
+        let ds = check(&s("rwm()", "  population { size = 8; }\n"));
+        assert!(
+            ds[0]
+                .3
+                .contains("no kernel in this sampler `uses population`"),
+            "{ds:?}"
+        );
+        // E11: size >= 6.
+        let ds = check(&s(
+            "adapt(./demc.lapkernel)",
+            "  population { size = 5; }\n",
+        ));
+        assert_eq!((ds[0].0, ds[0].1), (3, 16), "{ds:?}");
+        assert!(ds[0].3.contains("at least 6 (E11)"), "{ds:?}");
+        // Settings: values, names, duplicates.
+        for (p, want) in [
+            (
+                "size = 8; adapt = pooled;",
+                "`adapt = pooled`: expected shared",
+            ),
+            (
+                "size = 8; init_jitter = -1;",
+                "`init_jitter` must be a number >= 0",
+            ),
+            ("size = 8; sise = 3;", "unknown population setting `sise`"),
+            ("size = 8; size = 9;", "`size` is given twice"),
+            (
+                "size = 8; shared_archive { every = 2; }",
+                "unknown shared_archive setting `every`",
+            ),
+            (
+                "size = 8; shared_archive { } shared_archive { }",
+                "`shared_archive { }` is given twice",
+            ),
+        ] {
+            let ds = check(&s(
+                "adapt(./demcz.lapkernel)",
+                &format!("  population {{ {p} }}\n"),
+            ));
+            assert!(ds.iter().any(|d| d.3.contains(want)), "{p}: {ds:?}");
+        }
+        // Warnings: an archive nobody reads; a reader with no archive.
+        let ds = check(&s(
+            "adapt(./demc.lapkernel)",
+            "  population { size = 8; shared_archive { } }\n",
+        ));
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert_eq!(ds[0].2, Severity::Warning);
+        assert!(ds[0].3.contains("no kernel reads `shared_archive`"));
+        let ds = check(&s(
+            "adapt(./demcz.lapkernel)",
+            "  population { size = 8; }\n",
+        ));
+        assert_eq!(ds[0].2, Severity::Warning, "{ds:?}");
+        assert!(ds[0].3.contains("has no `shared_archive { }`"));
+        // Q27: not with init { optimize }.
+        let ds = check(&s(
+            "adapt(./demc.lapkernel)",
+            "  population { size = 8; }\n  init { optimize(); }\n",
+        ));
+        assert!(ds.iter().any(|d| d.3.contains("(Q27)")), "{ds:?}");
+        // Hover data.
+        assert!(crate::symbols::sampler_sections().contains(&"population"));
+        assert!(POPULATION_DOC.contains("Experimental") && SHARED_ARCHIVE_DOC.contains("Frozen"));
+        let names: Vec<&str> = population_settings().iter().map(|s| s.name).collect();
+        assert_eq!(names, ["size", "adapt", "init_jitter"]);
+        let names: Vec<&str> = shared_archive_settings().iter().map(|s| s.name).collect();
+        assert_eq!(names, ["initial", "thin", "max"]);
     }
 
     #[test]

@@ -195,6 +195,18 @@ impl LapKernelFile {
         self.check(None).map(|c| c.uses_hessian).unwrap_or(false)
     }
 
+    /// `kernel name uses population` (extensions C2, E7).
+    pub fn uses_population(&self) -> bool {
+        self.parsed.uses_population
+    }
+
+    /// The kernel reads `shared_archive` or `n_shared_archive` (C2).
+    pub fn reads_shared_archive(&self) -> bool {
+        self.check(None)
+            .map(|c| c.reads_shared_archive)
+            .unwrap_or(false)
+    }
+
     pub fn has_adapt(&self, kind: AdaptKind) -> bool {
         self.check(None)
             .map(|c| match kind {

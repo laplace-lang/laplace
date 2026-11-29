@@ -49,7 +49,25 @@ pub fn builtins() -> Vec<Builtin> {
     Registry::standard()
         .entries()
         .iter()
-        .map(|e| Builtin {
+        .map(to_builtin)
+        .collect()
+}
+
+/// *Experimental (extensions C2).* The context values of a kernel that
+/// `uses population` (`others`, `others_lp`, `n_others`, `shared_archive`,
+/// `n_shared_archive`). Offer them **only** in such a kernel: elsewhere
+/// they are ordinary identifiers.
+pub fn population_builtins() -> Vec<Builtin> {
+    Registry::standard()
+        .population_entries()
+        .iter()
+        .map(to_builtin)
+        .collect()
+}
+
+fn to_builtin(e: &crate::lapkernel::builtins::Entry) -> Builtin {
+    {
+        Builtin {
             name: e.name,
             kind: match e.kind {
                 Kind::Value { .. } => BuiltinKind::Value,
@@ -60,8 +78,8 @@ pub fn builtins() -> Vec<Builtin> {
             doc: e.doc,
             rng: e.rng,
             needs_chain: e.needs_chain,
-        })
-        .collect()
+        }
+    }
 }
 
 // ---- @adapt tags ----------------------------------------------------------------
@@ -388,9 +406,115 @@ pub fn init_settings() -> &'static [(&'static str, &'static [&'static str])] {
 }
 
 /// The sections of a `.lapsampler`, in the order they are usually written:
-/// `library`, `kernel`, `warmup`, `draws`, `init`.
+/// `library`, `kernel`, `warmup`, `draws`, `init`, `population`.
 pub fn sampler_sections() -> &'static [&'static str] {
-    &["library", "kernel", "warmup", "draws", "init"]
+    &["library", "kernel", "warmup", "draws", "init", "population"]
+}
+
+/// Hover text for the `population` section (C2).
+pub const POPULATION_DOC: &str = "\
+*Experimental (sampler extensions C2).* Runs `--chains K` independent \
+**populations** of `size` interacting members each, for kernels that \
+`uses population` (DE-MC, ensemble moves).
+
+```lapsampler
+population {
+  size = 32;
+  adapt = shared;
+  init_jitter = 0.1;
+  shared_archive { initial = 100; thin = 10; max = 1000; }
+}
+```
+
+- Each population block updates in two fixed halves: members of half A \
+read half B's positions (`others`), then B reads A's new ones. Ordinary \
+blocks update every member on its own.
+- Output: one CSV per member, `<model>-<k>-<j>.csv`. Members interact, so \
+R-hat across them is not meaningful: compare populations (nested R-hat; \
+cmdlaplacer's `laplace_population_summary()`).
+- Deterministic: the same seed gives byte-identical CSVs for any \
+`--parallel-chains`.
+- Not with `init { optimize(...) }`.";
+
+/// Hover text for `shared_archive { }` inside `population { }` (C2).
+pub const SHARED_ARCHIVE_DOC: &str = "\
+*Experimental (sampler extensions C2).* A per-population archive of past \
+positions, owned by the runtime, read by kernels as `shared_archive` / \
+`n_shared_archive` (DE-MC-Z).
+
+- **Seed:** the members' initial positions, then jittered copies up to \
+`initial` entries.
+- **Warmup:** every `thin` iterations the members' positions are appended \
+in member order; at most `max` entries are kept, oldest (seed) first.
+- **Frozen after warmup**, with the seed removed once enough visited \
+states exist, so saved draws come from one fixed kernel.
+- The header records the resolved sizes \
+(`laplace_population_shared_archive`).";
+
+/// A setting of `population { }` or of its `shared_archive { }` (C2).
+pub struct PopulationSetting {
+    pub name: &'static str,
+    /// Allowed words; empty for a number.
+    pub words: &'static [&'static str],
+    /// The default, as text.
+    pub default: &'static str,
+    /// Markdown.
+    pub doc: &'static str,
+}
+
+/// The `population { }` settings (C2).
+pub fn population_settings() -> &'static [PopulationSetting] {
+    &[
+        PopulationSetting {
+            name: "size",
+            words: &[],
+            default: "required",
+            doc: "Members per population, at least 6 (two halves of at least 3). \
+                  A warning when it is less than twice a population block's dimension (E11).",
+        },
+        PopulationSetting {
+            name: "adapt",
+            words: &["shared", "per_member"],
+            default: "shared",
+            doc: "`shared`: one adaptation per population, pooling every member's warmup \
+                  steps in member order, so all members end warmup with identical tuning. \
+                  `per_member`: each member adapts on its own, like an ordinary chain.",
+        },
+        PopulationSetting {
+            name: "init_jitter",
+            words: &[],
+            default: "0.1",
+            doc: "With a JSON `--init`: each member starts at the file's point plus \
+                  uniform(-init_jitter, init_jitter) per unconstrained coordinate, from its own \
+                  stream (recorded as `laplace_init_jitter`). Without it, identical starts give \
+                  an ensemble move nothing to move along.",
+        },
+    ]
+}
+
+/// The `shared_archive { }` settings (C2); defaults depend on the block's
+/// dimension `d`.
+pub fn shared_archive_settings() -> &'static [PopulationSetting] {
+    &[
+        PopulationSetting {
+            name: "initial",
+            words: &[],
+            default: "10 * d",
+            doc: "Entries in the seed: the members' starts, then jittered copies.",
+        },
+        PopulationSetting {
+            name: "thin",
+            words: &[],
+            default: "10",
+            doc: "Append the members' positions every `thin` warmup iterations.",
+        },
+        PopulationSetting {
+            name: "max",
+            words: &[],
+            default: "1000 * ceil(d / 10)",
+            doc: "Keep at most this many entries; the oldest leave first.",
+        },
+    ]
 }
 
 /// The top-level `name = word;` statements of a `.lapsampler` (B1, Q29),

@@ -43,6 +43,8 @@ pub struct KernelFile {
     /// This file's top-level `functions { }` (A5), shared with every
     /// kernel in its package. Each has `origin` set to this file.
     pub shared: Vec<FunDef>,
+    /// `kernel name uses population { ... }` (extensions C2, E7).
+    pub uses_population: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

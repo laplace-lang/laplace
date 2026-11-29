@@ -1,0 +1,29 @@
+//@laplace
+//@brief DE-MC-Z over the population's shared archive (extensions C2 test fixture)
+//@param scale Multiplier on the jump 2.38 / sqrt(2 dim), adapted toward 0.25 acceptance
+//@param noise Standard deviation of the small Gaussian added to every jump
+//@param p_jump Probability of a jump of size 1 (gamma = 1)
+//
+// ter Braak and Vrugt (2008) without the snooker update, differencing two
+// entries of the population's shared archive (Q34). The runtime owns the
+// archive: seeded from the members' starts, grown in warmup, frozen after
+// it, so every saved draw comes from one fixed, symmetric kernel.
+kernel demcz uses population {
+  tuning {
+    real<lower=0> scale = 1 @adapt(step_size, target_accept = 0.25);
+    real<lower=0> noise = 1e-4;
+    real<lower=0, upper=1> p_jump = 0.1;
+  }
+  step {
+    int r1 = discrete_range_rng(1, n_shared_archive);
+    int r2 = discrete_range_rng(1, n_shared_archive - 1);
+    if (r2 >= r1) {
+      r2 += 1;
+    }
+    real gamma = scale * 2.38 / sqrt(2 * dim);
+    if (uniform_rng(0, 1) < p_jump) {
+      gamma = 1;
+    }
+    propose(q + gamma * (col(shared_archive, r1) - col(shared_archive, r2)) + noise * std_normal_rng(dim), 0);
+  }
+}

@@ -53,7 +53,21 @@ pub struct Entry {
 
 pub struct Registry {
     entries: Vec<Entry>,
+    /// The population context (extensions C2, E7): defined only in a
+    /// `kernel ... uses population` kernel. Kept apart from `entries` so
+    /// that these names are never reserved elsewhere: an ordinary kernel
+    /// may declare its own `others`.
+    population: Vec<Entry>,
 }
+
+/// The names of the population context, in documentation order.
+pub const POPULATION_CONTEXT: [&str; 5] = [
+    "others",
+    "others_lp",
+    "n_others",
+    "shared_archive",
+    "n_shared_archive",
+];
 
 impl Registry {
     pub fn get(&self, name: &str) -> Option<&Entry> {
@@ -62,6 +76,15 @@ impl Registry {
 
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    /// A population context value (only in a `uses population` kernel).
+    pub fn get_population(&self, name: &str) -> Option<&Entry> {
+        self.population.iter().find(|e| e.name == name)
+    }
+
+    pub fn population_entries(&self) -> &[Entry] {
+        &self.population
     }
 
     /// A name a kernel may not declare as a function or variable: a context
@@ -590,9 +613,87 @@ impl Registry {
 
         stdlib::push(&mut entries);
 
-        Registry { entries }
+        Registry {
+            entries,
+            population: population_entries(),
+        }
     }
 }
+
+/// Extensions C2 (E7): what a `uses population` kernel reads besides its
+/// own chain. Every value is read-only and refreshed by the runtime before
+/// each step of the population block.
+fn population_entries() -> Vec<Entry> {
+    let value = |name, signature, doc, ty: fn(Option<usize>) -> Ty| Entry {
+        name,
+        signatures: signature,
+        doc,
+        rng: "none",
+        needs_chain: true,
+        kind: Kind::Value { ty },
+    };
+    vec![
+        value(
+            "others",
+            &["matrix[dim, n_others] others"],
+            OTHERS_DOC,
+            |d| Ty::Matrix(dim_size(d), Size::Unknown),
+        ),
+        value(
+            "others_lp",
+            &["vector[n_others] others_lp"],
+            OTHERS_LP_DOC,
+            |_| Ty::Vector(Size::Unknown),
+        ),
+        value("n_others", &["int n_others"], N_OTHERS_DOC, |_| Ty::Int),
+        value(
+            "shared_archive",
+            &["matrix[dim, n_shared_archive] shared_archive"],
+            SHARED_ARCHIVE_DOC,
+            |d| Ty::Matrix(dim_size(d), Size::Unknown),
+        ),
+        value(
+            "n_shared_archive",
+            &["int n_shared_archive"],
+            N_SHARED_ARCHIVE_DOC,
+            |_| Ty::Int,
+        ),
+    ]
+}
+
+const OTHERS_DOC: &str = "\
+**Population kernels only** (`kernel name uses population { ... }`). The \
+current positions of the *other half* of this member's population, for this \
+block: one column per member, in member order. **Read-only.**
+
+- The population is split into halves A and B. Members of A update reading \
+B's positions, frozen for the update; then B updates reading A's new ones \
+(split-half updates, E8). A member never sees its own half.
+- Columns are the block's coordinates, like `q`.";
+
+const OTHERS_LP_DOC: &str = "\
+**Population kernels only.** The log density (`lp`, the whole model's, \
+Jacobian included) of each member in `others`, in the same order. \
+**Read-only.**";
+
+const N_OTHERS_DOC: &str = "\
+**Population kernels only.** The number of columns of `others`: the size of \
+the other half of the population (`floor(size / 2)` or `ceil(size / 2)`).";
+
+const SHARED_ARCHIVE_DOC: &str = "\
+**Population kernels only.** The population's shared archive of past \
+positions for this block (`population { shared_archive { } }`), one column \
+per entry, oldest first. **Read-only**: the runtime owns it.
+
+- Seeded with the members' initial positions (`initial`, default \
+10 x dim), grown during warmup by every member's position every `thin`-th \
+iteration (default 10), at most `max` entries (oldest dropped first).
+- **Frozen after warmup**, so every saved draw comes from one fixed kernel.
+- No `shared_archive { }` in the sampler: 0 columns.";
+
+const N_SHARED_ARCHIVE_DOC: &str = "\
+**Population kernels only.** The number of columns of `shared_archive`; \
+constant after warmup.";
 
 fn dim_size(d: Option<usize>) -> Size {
     d.map_or(Size::Unknown, Size::Known)

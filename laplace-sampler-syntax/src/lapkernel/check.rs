@@ -90,6 +90,12 @@ pub struct Checked {
     /// The kernel calls `log_density_hessian` or `hessian_vector` (E2): the
     /// CSV then has an `n_hess__` column, and `--hessian autodiff` applies.
     pub uses_hessian: bool,
+    /// `kernel name uses population` (extensions C2, E7).
+    pub uses_population: bool,
+    /// The kernel reads `others`, `others_lp` or `n_others`.
+    pub reads_others: bool,
+    /// The kernel reads `shared_archive` or `n_shared_archive`.
+    pub reads_shared_archive: bool,
 }
 
 /// What dual averaging steers the step size toward (E3).
@@ -185,6 +191,12 @@ struct Checker<'r> {
     /// Enclosing `if`/`while` statements whose condition mentions
     /// `is_warmup` (Q33).
     warmup_guards: usize,
+    /// `kernel name uses population` (C2, E7): the population context is
+    /// defined. `kernel_name` names the kernel in messages.
+    population: bool,
+    kernel_name: String,
+    reads_others: bool,
+    reads_shared_archive: bool,
 }
 
 /// Check a parsed kernel. `dim` is the size of the block it will update,
@@ -293,6 +305,10 @@ impl<'r> Checker<'r> {
             warnings: vec![],
             in_shared: false,
             warmup_guards: 0,
+            population: false,
+            kernel_name: String::new(),
+            reads_others: false,
+            reads_shared_archive: false,
         }
     }
 
@@ -327,6 +343,8 @@ impl<'r> Checker<'r> {
     // ---- kernel ------------------------------------------------------------
 
     fn kernel(&mut self, k: &KernelFile) -> Checked {
+        self.population = k.uses_population;
+        self.kernel_name = k.name.clone();
         let mut seen: Vec<Section> = vec![];
         for (s, sp) in &k.sections {
             if seen.contains(s) {
@@ -356,7 +374,9 @@ impl<'r> Checker<'r> {
         let own_file = self.file.clone();
         for f in &k.functions {
             self.file = f.origin.clone().unwrap_or_else(|| own_file.clone());
-            if self.reg.reserved(&f.name) {
+            if self.reg.reserved(&f.name)
+                || (self.population && self.reg.get_population(&f.name).is_some())
+            {
                 self.err(
                     f.span,
                     format!("function `{}` has the name of a built-in", f.name),
@@ -558,6 +578,9 @@ impl<'r> Checker<'r> {
             warnings: vec![],
             uses_grad: self.uses_grad,
             uses_hessian: self.uses_hessian,
+            uses_population: self.population,
+            reads_others: self.reads_others,
+            reads_shared_archive: self.reads_shared_archive,
         }
     }
 
@@ -926,6 +949,16 @@ impl<'r> Checker<'r> {
             );
             return;
         }
+        if self.population && self.reg.get_population(name).is_some() {
+            self.err(
+                span,
+                format!(
+                    "`{name}` is the population's in a `uses population` kernel and cannot be \
+                     redeclared; rename this one"
+                ),
+            );
+            return;
+        }
         if self.funs.contains_key(name) {
             self.err(
                 span,
@@ -1271,7 +1304,9 @@ impl<'r> Checker<'r> {
 
     fn lvalue(&mut self, lv: &LValue) -> Option<Ty> {
         let Some(v) = self.lookup(&lv.name).cloned() else {
-            if self.reg.get(&lv.name).is_some() {
+            if self.reg.get(&lv.name).is_some()
+                || (self.population && self.reg.get_population(&lv.name).is_some())
+            {
                 self.err(
                     lv.span,
                     format!("`{}` is a built-in and cannot be assigned", lv.name),
@@ -1391,10 +1426,7 @@ impl<'r> Checker<'r> {
                         );
                         None
                     }
-                    None => {
-                        self.err(e.span, format!("unknown name `{name}`"));
-                        None
-                    }
+                    None => self.population_value(name, e.span),
                 }
             }
             ExprKind::Tuple(es) => {
@@ -1445,6 +1477,39 @@ impl<'r> Checker<'r> {
                 conditional,
             } => self.call(name, args, *conditional, e.span),
         }
+    }
+
+    /// C2 (E7): a population context name, or an unknown name.
+    fn population_value(&mut self, name: &str, span: Span) -> Option<Ty> {
+        let Some(en) = self.reg.get_population(name) else {
+            self.err(span, format!("unknown name `{name}`"));
+            return None;
+        };
+        if !self.population {
+            let k = if self.kernel_name.is_empty() {
+                "name"
+            } else {
+                &self.kernel_name
+            };
+            self.err(
+                span,
+                format!(
+                    "`{name}` is only defined in a kernel that `uses population` \
+                     (kernel {k} uses population {{ ... }})"
+                ),
+            );
+            return None;
+        }
+        let Kind::Value { ty } = &en.kind else {
+            unreachable!("population entries are values")
+        };
+        if name.ends_with("shared_archive") {
+            self.reads_shared_archive = true;
+        } else {
+            self.reads_others = true;
+        }
+        self.chain_allowed(name, true, span);
+        Some(ty(self.dim))
     }
 
     fn chain_allowed(&mut self, name: &str, needs_chain: bool, span: Span) {

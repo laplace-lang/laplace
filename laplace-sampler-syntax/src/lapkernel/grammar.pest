@@ -21,7 +21,11 @@ COMMENT    = _{ ("//" ~ (!"\n" ~ ANY)*) | ("/*" ~ (!"*/" ~ ANY)* ~ "*/") }
 // directory); a file may hold only such blocks.
 file   = { SOI ~ shared_functions* ~ (kernel ~ shared_functions*)? ~ EOI }
 shared_functions = { kw_functions ~ "{" ~ fundef* ~ "}" }
-kernel = { kw_kernel ~ ident ~ "{" ~ section* ~ "}" }
+kernel = { kw_kernel ~ ident ~ uses_population? ~ "{" ~ section* ~ "}" }
+// Extensions C2 (E7): `kernel demc uses population { ... }` reads the other
+// members of its population (`others`, `shared_archive`). `uses` and
+// `population` are not reserved: they are keywords only here.
+uses_population = { kw_uses ~ kw_population }
 
 section         = _{ tuning_block | state_block | init_block | functions_block | step_block }
 tuning_block    =  { kw_tuning ~ "{" ~ decl* ~ "}" }
@@ -143,6 +147,8 @@ kw_state     = @{ "state" ~ !ident_char }
 kw_init      = @{ "init" ~ !ident_char }
 kw_functions = @{ "functions" ~ !ident_char }
 kw_step      = @{ "step" ~ !ident_char }
+kw_uses       = @{ "uses" ~ !ident_char }
+kw_population = @{ "population" ~ !ident_char }
 kw_int       = @{ "int" ~ !ident_char }
 kw_real      = @{ "real" ~ !ident_char }
 kw_vector    = @{ "vector" ~ !ident_char }
