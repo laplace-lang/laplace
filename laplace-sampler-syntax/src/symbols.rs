@@ -131,6 +131,9 @@ to dual averaging is `clamp(ln(stat / target), -1, 1)` (negated when \
 `increases = false`), so a target of 5e-4 adapts as readily as one of 0.8. A \
 statistic that is not finite counts as \"step much too large\". A warmup step \
 that does not report it stops the run.
+- **`gain = x`** *(optional, positive)* scales the error: default 1 for \
+`\"accept\"` (Stan's dual averaging unchanged), 0.25 for any other \
+statistic, whose clamped log error is about 4x noisier.
 - Updated after every warmup step; the step size used after warmup is the \
 running average, not the last iterate.
 - Restarted around the current value each time the metric is updated.",

@@ -266,6 +266,15 @@ mod tests {
             .doc
             .contains("stat = \"name\", target = x, increases = true|false"));
         assert!(tag.doc.contains("shorthand"));
+        assert!(tag.doc.contains("`gain = x`") && tag.doc.contains("0.25"));
+        // gain is diagnosed at its value.
+        let ds = check_lapkernel(
+            "k.lapkernel",
+            &ok.replace("increases = true", "increases = true, gain = 0"),
+            None,
+        );
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert!(ds[0].message.contains("gain must be a positive number"));
     }
 
     /// Extensions A2: `log_density_hessian` and `hessian_vector` are listed,

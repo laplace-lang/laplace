@@ -55,12 +55,18 @@ impl DualAveraging {
     /// Feed one acceptance statistic; returns the next step size to use.
     /// Stan's error `target - accept`, exactly.
     pub fn update(&mut self, accept: f64) -> f64 {
+        self.update_scaled(accept, 1.0)
+    }
+
+    /// [`DualAveraging::update`] with the error scaled by `gain` (Q31).
+    /// `gain = 1` is Stan's update exactly: `x * 1.0 == x` in IEEE.
+    pub fn update_scaled(&mut self, accept: f64, gain: f64) -> f64 {
         let accept = if accept.is_nan() {
             0.0
         } else {
             accept.clamp(0.0, 1.0)
         };
-        self.update_error(self.target - accept)
+        self.update_error(gain * (self.target - accept))
     }
 
     /// Feed one error signal: positive means "the step is too large" (E3).
@@ -247,34 +253,51 @@ impl Schedule {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Objective {
     /// The acceptance probability (`accept_stat__`), on Stan's error
-    /// `target - accept`: today's path, unchanged.
-    Accept { target: f64 },
+    /// `gain * (target - accept)`; at the default gain 1, today's path
+    /// unchanged.
+    Accept { target: f64, gain: f64 },
     /// A `stat("name", v)` value `>= 0` the step reports, on the scale-free
     /// error `clamp(ln(v / target), -1, 1)`, negated when the statistic
-    /// falls as the step grows (Q23).
+    /// falls as the step grows (Q23), times `gain` (Q31, default 0.25).
     Stat {
         name: String,
         target: f64,
         increases: bool,
+        gain: f64,
     },
 }
 
 impl Objective {
     pub fn target(&self) -> f64 {
         match self {
-            Objective::Accept { target } | Objective::Stat { target, .. } => *target,
+            Objective::Accept { target, .. } | Objective::Stat { target, .. } => *target,
+        }
+    }
+
+    /// The acceptance rate at Stan's own gain: the built-ins' objective.
+    pub fn accept(target: f64) -> Self {
+        Objective::Accept { target, gain: 1.0 }
+    }
+
+    pub fn gain(&self) -> f64 {
+        match self {
+            Objective::Accept { gain, .. } | Objective::Stat { gain, .. } => *gain,
         }
     }
 
     /// A `.lapkernel` tag's objective.
     pub fn from_tag(o: &crate::lapkernel::check::StepObjective) -> Self {
         if o.is_accept() {
-            Objective::Accept { target: o.target }
+            Objective::Accept {
+                target: o.target,
+                gain: o.gain,
+            }
         } else {
             Objective::Stat {
                 name: o.stat.clone(),
                 target: o.target,
                 increases: o.increases,
+                gain: o.gain,
             }
         }
     }
@@ -368,7 +391,7 @@ impl Adapter {
         };
         if self.config.step_size {
             t.step_size = Some(match &self.config.objective {
-                Objective::Accept { .. } => {
+                Objective::Accept { gain, .. } => {
                     let a = info.accept_prob.ok_or_else(|| {
                         anyhow::anyhow!(
                             "the step reported no acceptance probability, which \
@@ -376,12 +399,13 @@ impl Adapter {
                              move() reports one with stat(\"accept\", a)"
                         )
                     })?;
-                    self.da.update(a)
+                    self.da.update_scaled(a, *gain)
                 }
                 Objective::Stat {
                     name,
                     target,
                     increases,
+                    gain,
                 } => {
                     let v = info
                         .stats
@@ -396,7 +420,7 @@ impl Adapter {
                         })?;
                     let e = stat_error(v, *target, *increases)
                         .map_err(|m| anyhow::anyhow!("stat(\"{name}\") {m}"))?;
-                    self.da.update_error(e)
+                    self.da.update_error(gain * e)
                 }
             });
         }
@@ -476,7 +500,8 @@ impl Adapt {
         );
         let objective = match (target_accept, a.step_size) {
             (Some(t), true) => {
-                if let Some(Objective::Stat { name, .. }) = inner.adapt_objective() {
+                let kernel = inner.adapt_objective();
+                if let Some(Objective::Stat { name, .. }) = &kernel {
                     anyhow::bail!(
                         "adapt({0}): target_accept does not apply: {0} adapts its step size \
                          toward stat(\"{name}\"), not the acceptance rate; its target is set by \
@@ -484,18 +509,22 @@ impl Adapt {
                         inner.name()
                     );
                 }
-                Objective::Accept { target: t }
+                // The override replaces the target; the tag's gain stays.
+                Objective::Accept {
+                    target: t,
+                    gain: kernel.map_or(1.0, |k| k.gain()),
+                }
             }
-            (Some(t), false) => Objective::Accept { target: t },
+            (Some(t), false) => Objective::accept(t),
             (None, true) => inner.adapt_objective().ok_or_else(|| {
                 anyhow::anyhow!(
                     "adapt({}): no target_accept given and the kernel has no default",
                     inner.name()
                 )
             })?,
-            (None, false) => Objective::Accept { target: 0.5 }, // metric only: no step size to aim
+            (None, false) => Objective::accept(0.5), // metric only: no step size to aim
         };
-        if let Objective::Accept { target } = objective {
+        if let Objective::Accept { target, .. } = objective {
             anyhow::ensure!(
                 target > 0.0 && target < 1.0,
                 "target_accept must be in (0, 1), got {target}"
@@ -953,7 +982,8 @@ mod objective_tests {
             &Objective::Stat {
                 name: "err".into(),
                 target: 0.3,
-                increases: true
+                increases: true,
+                gain: 0.25,
             }
         );
     }

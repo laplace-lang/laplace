@@ -56,6 +56,8 @@ a few thousand).
 shrinkage ≥ diagonal on every seed). Option 3 would make laplace's dense
 metric differ from CmdStan's, which the docs currently say it equals.
 
+## Answered
+
 ### Q31 — Dual-averaging gain for a statistic that is not an acceptance rate (extensions A3)
 Q23 (b) feeds dual averaging `clamp(ln(stat / target), -1, 1)`. It works:
 the energy fixture converges from 0.13× its target to within a factor of
@@ -89,8 +91,11 @@ the energy fixture converges from 0.13× its target to within a factor of
     shared with the metric.
 - **Recommendation:** (b). It is a one-line change, keeps Stan's
   procedure and schedule, and makes the gain match the error's scale.
-
-## Answered
+**Answer (A3 review):** (b), as an optional `gain = x` argument on
+`@adapt(step_size, ...)`. The default is 1 for `"accept"`, so outputs are
+byte-identical, and 0.25 for any other statistic. Done in the A3
+follow-up. `hmc_energy` at the default now adapts to 0.34–0.38, with a
+mean error of +0.17 and a median ratio of 1.4×.
 
 ### Q29 — Where `hessian = autodiff` is written (extensions A2)
 Q22 settled *what*: finite differences by default, autodiff opt-in under

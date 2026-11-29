@@ -4,7 +4,8 @@
 //@param steps Leapfrog steps per iteration
 // The statistic grows with the step size (increases = true) and its target
 // is far from 1, the case Q23's scale-free error exists for: dual
-// averaging sees clamp(ln(stat / target), -1, 1), not target - stat. The
+// averaging sees 0.25 * clamp(ln(stat / target), -1, 1) (the default gain
+// for a statistic, Q31), not target - stat. The
 // target is the one BlackJAX's MCLMC tuner uses for Var[E] / dim.
 //
 // The statistic is the *worst* energy error along the trajectory, not the

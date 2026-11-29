@@ -89,6 +89,20 @@ pub struct StepObjective {
     /// The statistic grows with the step size (an energy error); `false`
     /// for one that falls (an acceptance probability).
     pub increases: bool,
+    /// Scales the dual-averaging error (Q31): `gain = x` in the tag, else
+    /// [`default_gain`].
+    pub gain: f64,
+}
+
+/// The default `gain` (Q31): 1 for the acceptance rate, Stan's dual
+/// averaging unchanged; 0.25 for any other statistic, whose clamped log
+/// error is about 4x noisier than an acceptance error.
+pub fn default_gain(stat: &str) -> f64 {
+    if stat == ACCEPT_STAT {
+        1.0
+    } else {
+        0.25
+    }
 }
 
 impl StepObjective {
@@ -411,15 +425,15 @@ impl<'r> Checker<'r> {
     /// The objective of `@adapt(step_size, ...)` (E3): `target_accept = x`,
     /// or `stat = "name", target = x, increases = true|false`.
     fn step_objective(&mut self, t: &AdaptTag) -> Option<StepObjective> {
-        const ARGS: [&str; 4] = ["target_accept", "stat", "target", "increases"];
+        const ARGS: [&str; 5] = ["target_accept", "stat", "target", "increases", "gain"];
         let mut ok = true;
         for (i, (n, e)) in t.args.iter().enumerate() {
             if !ARGS.contains(&n.as_str()) {
                 self.err(
                     e.span,
                     format!(
-                        "@adapt(step_size) takes target_accept, or stat, target and increases; \
-                         not `{n}`"
+                        "@adapt(step_size) takes target_accept, or stat, target and increases, \
+                         and optionally gain; not `{n}`"
                     ),
                 );
                 ok = false;
@@ -432,6 +446,19 @@ impl<'r> Checker<'r> {
             return None;
         }
         let arg = |n: &str| t.args.iter().find(|(m, _)| m == n).map(|(_, e)| e);
+        let gain = match arg("gain") {
+            None => None,
+            Some(e) => match literal(e) {
+                Some(g) if g > 0.0 && g.is_finite() => Some(g),
+                _ => {
+                    self.err(
+                        e.span,
+                        "gain must be a positive number: it scales dual averaging's error",
+                    );
+                    return None;
+                }
+            },
+        };
         let (ta, stat, target, increases) = (
             arg("target_accept"),
             arg("stat"),
@@ -452,6 +479,7 @@ impl<'r> Checker<'r> {
                 stat: ACCEPT_STAT.into(),
                 target: x,
                 increases: false,
+                gain: gain.unwrap_or(default_gain(ACCEPT_STAT)),
             });
         }
         let Some(stat) = stat else {
@@ -542,6 +570,7 @@ impl<'r> Checker<'r> {
             }
         };
         Some(StepObjective {
+            gain: gain.unwrap_or(default_gain(&name)),
             stat: name,
             target,
             increases,
@@ -1774,6 +1803,7 @@ mod tests {
             stat: "accept".into(),
             target: 0.6,
             increases: false,
+            gain: 1.0,
         };
         // Shorthand and long form are the same objective.
         assert_eq!(
@@ -1802,8 +1832,16 @@ mod tests {
             StepObjective {
                 stat: "energy_err".into(),
                 target: 5e-4,
-                increases: true
+                increases: true,
+                gain: 0.25,
             }
+        );
+        // Q31: an explicit gain, on either form.
+        let g = |tag: &str| obj(tag, "    stat(\"e\", 1);\n    propose(q, 0);").0.gain;
+        assert_eq!(g(", target_accept = 0.6, gain = 0.5"), 0.5);
+        assert_eq!(
+            g(", stat = \"e\", target = 1, increases = true, gain = 1"),
+            1.0
         );
         assert_eq!(ta, None, "not an acceptance target");
         assert_eq!(stats, ["energy_err", "other"]);
@@ -1871,6 +1909,10 @@ mod tests {
         assert!(e(", stat = \"a b\", target = 1, increases = true", p)
             .contains("is not a statistic name"));
         assert!(e(", goal = 1", p).contains("not `goal`"));
+        for bad in ["0", "-1", "x"] {
+            let m = e(&format!(", target_accept = 0.5, gain = {bad}"), p);
+            assert!(m.contains("gain must be a positive number"), "{m}");
+        }
         assert!(e(", target_accept = 0.5, target_accept = 0.6", p).contains("given twice"));
     }
 

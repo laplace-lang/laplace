@@ -82,17 +82,15 @@ fn ghmc_adapts_to_its_target_acceptance() {
 
 /// A3.3 check: static HMC adapting toward the worst squared energy error
 /// per dimension, `stat("max_energy_sq", ...)` with target 5e-4, converges
-/// to it on the standard normal: from the default step, where the
-/// statistic is about 0.13x its target (dual-averaging error -0.87), to
-/// within a factor of 4 of it after warmup.
+/// to it on the standard normal, from the default step where the statistic
+/// is about 0.13x its target (dual-averaging error -0.87).
 ///
-/// Not within +-0.15 on the error scale, the band acceptance targets meet.
-/// Q23's error, clamp(ln(stat / target), -1, 1), moves about 4 per unit of
-/// ln(eps) here and is nearly a sign under the step-to-step noise, so it is
-/// noisier than an acceptance error. Stan's gains, sized for acceptance,
-/// then leave the averaged step about 1.3x too large after the 50-iteration
-/// terminal buffer (mean error 0.45; simulated and measured in the A3
-/// report, Q31). The bound below is what Q23 as agreed achieves.
+/// At the default gain for a statistic, 0.25 (Q31), over 5 seeds x 4
+/// chains: the per-seed mean error lies in [-0.03, +0.29], overall +0.17,
+/// and the median statistic is 1.4x its target (adapted step 0.34-0.38,
+/// where 0.32 meets the target). At gain 1 (A3 as first shipped) the
+/// overall error was +0.45 and the median 3.5x. Acceptance targets do a
+/// little better, within +-0.15.
 #[test]
 fn hmc_energy_converges_to_its_target() {
     let target = 5e-4;
@@ -117,9 +115,13 @@ fn hmc_energy_converges_to_its_target() {
         "hmc_energy mean clamped log-ratio per seed {per_seed:.3?}, overall {m:.4}; \
          median stat / target {median:.3}"
     );
-    assert!(m.abs() < 0.6, "mean clamped log-ratio {m}");
+    assert!(m.abs() < 0.25, "mean clamped log-ratio {m}");
     assert!(
-        (0.25..4.0).contains(&median),
+        per_seed.iter().all(|x| x.abs() < 0.35),
+        "per-seed mean clamped log-ratio {per_seed:?}"
+    );
+    assert!(
+        (0.67..2.0).contains(&median),
         "median stat / target {median}"
     );
 }

@@ -44,7 +44,9 @@ The built-in kernels keep a diagonal metric.
 `@adapt(step_size, stat = "name", target = x, increases = true|false)`
 adapts the step size toward any statistic the step reports with
 `stat("name", v)`. `target_accept = x` stays, as shorthand for
-`stat = "accept", target = x`. A kernel ending in `move()` now adapts by
+`stat = "accept", target = x`. An optional `gain` scales the error
+(default 1 for acceptance, 0.25 for any other statistic). A kernel ending
+in `move()` now adapts by
 reporting `stat("accept", a)`; without it, a step-size tag on such a kernel
 is a check error. See
 [Level 3, "Adaptation targets"](../docs/sampler/wiki/Level-3-Write-kernels.md#adaptation-targets-experimental).

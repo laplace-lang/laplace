@@ -285,6 +285,14 @@ stat("max_energy_sq", e);   // in step { }, before propose()/move()
   averaging gets the scale-free error `clamp(ln(stat / target), -1, 1)`
   (negated for `increases = false`), so a target of 5e-4 adapts as readily
   as 0.8. A value that is not finite counts as "step much too large".
+- **`gain = x`** (optional, positive) scales that error before dual
+  averaging uses it.
+  - The default is **1 for `"accept"`**: Stan's dual averaging, unchanged.
+  - The default is **0.25 for any other statistic**: its clamped log error
+    is about 4× noisier than an acceptance error, and Stan's gains are sized
+    for the latter.
+  - Lower it for a noisier statistic, raise it toward 1 for a smooth one.
+    `gain` is allowed with `target_accept` too.
 - **Every warmup step must report the tagged statistic**; one that does
   not stops the run, naming the iteration. `stat()` is only allowed in
   `step { }`. If a step reports a name twice, the last value counts.
@@ -301,12 +309,12 @@ What makes a statistic work:
 - **The value of this step, unsmoothed.** Dual averaging needs the error
   to respond to the step size it just used. A running average kept in
   `state` lags behind it and breaks adaptation.
-- **Expect a looser fit than for acceptance.** The clamped log error is
-  noisier than an acceptance error. With Stan's gains and its 50-iteration
-  terminal buffer, the energy fixture above ends with its statistic about
-  3.5× its target in the median (its step about 1.3–1.4× too large), while
-  acceptance targets land within the usual ±0.15. Open question Q31
-  proposes a fix.
+- **Expect a slightly looser fit than for acceptance.** At the default
+  gain, the energy fixture above ends with its statistic 1.4× its target in
+  the median: its step is 0.34–0.38 over 5 seeds, where 0.32 meets the
+  target. The mean error is +0.17, against the ±0.15 acceptance targets
+  meet. At `gain = 1` it was 3.5× (step 0.25–0.60): with Stan's
+  50-iteration terminal buffer, the noisier error is not averaged out.
 
 Example: generalized HMC with persistent momentum, ending in `move()`
 (`laplace-sample/tests/fixtures/ghmc.lapkernel`):

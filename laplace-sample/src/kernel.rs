@@ -178,7 +178,7 @@ pub trait Kernel {
     /// [`Kernel::default_target_accept`].
     fn adapt_objective(&self) -> Option<crate::adapt::Objective> {
         self.default_target_accept()
-            .map(|target| crate::adapt::Objective::Accept { target })
+            .map(crate::adapt::Objective::accept)
     }
 
     /// Called exactly once, after the last warmup step and before the first
