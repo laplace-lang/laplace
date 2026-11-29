@@ -236,4 +236,41 @@ copy-on-read for vectors and matrices (A3 §10, item 2) is untouched.
 `array` must not be highlighted as a keyword elsewhere: it stays a valid
 identifier. `size` was already a built-in. No new block.
 
-**STOP. Waiting for "go" before Phase B1.**
+## 10. Review follow-up
+
+Follow-up commits on `sampler-ext/phase-a4`, each verified alone.
+
+1. **`select(c, a, b)` and the vectorized SMMALA fixture** (`a5d9b2c`).
+   - `select` is a general elementwise if:
+     - a real `c` picks all of `a` or all of `b`;
+     - a vector or matrix `c` picks element by element, with reals
+       broadcast;
+     - NaN counts as nonzero, as in `if`;
+     - both branches are computed.
+   - The fixture's `softabs` is now
+     `select(l, l ./ tanh(alpha * l), 1 / alpha)`. On eight schools it
+     takes 0.68 s instead of 1.00 s (−32%, 3 runs each). The suite and SBC
+     pass (`ext-phase-a4/review-select.txt`). Its draws are identical; only
+     the CSV's source-hash lines change.
+   - There is no `softabs_metric` built-in. `kernel-functions.md` now says
+     algorithm-specific helpers are kernel code and belong to kernel
+     packages.
+   - **Caveat:** package-level shared functions do not exist (Q26, kept out
+     of scope at Phase 0). Until they do, each kernel file carries its own
+     copy of such a helper.
+2. **Q32** answered: `iteration` stays per kernel, documented under
+   `repeat` and `mix` (`191fb40`).
+3. **Q33** done, as the checker's first warning (`edfd9e7`).
+   - A `@warmup` write in `step { }` outside an `if`/`while` that mentions
+     `is_warmup` is a `Severity::Warning` in the editor, and a `warning:`
+     line in `laplace sampler check`.
+   - The kernel still checks. A guard inside a helper function is not seen,
+     which is why it is a warning.
+4. **Q34** recorded: C1 must cover a shared, population-wide `@warmup`
+   archive next to `others` (`191fb40`).
+
+At the tip: 1084 passed, 0 failed, 39 ignored. 16 CSVs byte-identical,
+counting the two SMMALA CSVs against their new source hash.
+
+**Highlighting tokens added:** `select` (built-in function). No keyword
+and no syntax change.
