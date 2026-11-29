@@ -43,7 +43,7 @@ kernel mala {
 
 | Section | Holds |
 | --- | --- |
-| `tuning { }` | Values the user may set (`--set eps=0.1`, `k(eps = 0.1)` in a `.lapsampler`), with defaults. A tag `@adapt(step_size, target_accept = x)` on a positive real, or `@adapt(metric)` on a positive `vector[dim]` (or, *experimental*, a `matrix[dim, dim]` for a dense metric: see below), lets warmup adapt it. A step-size tag needs its objective: `target_accept = x`, or (*experimental*) a statistic the step reports, `stat = "name", target = x, increases = true\|false` (see "Adaptation targets" below). |
+| `tuning { }` | Values the user may set (`--set eps=0.1`, `k(eps = 0.1)` in a `.lapsampler`), with defaults. A tag `@adapt(step_size, target_accept = x)` on a positive real, or `@adapt(metric)` on a positive `vector[dim]` (or, *experimental*, a `matrix[dim, dim]` for a dense metric: see below), lets warmup adapt it. A step-size tag needs its objective: `target_accept = x`, or (*experimental*) a statistic the step reports, `stat = "name", target = x, increases = true\|false` (see "Adaptation targets" below). *Experimental:* `@adapt(trajectory_length, from = "ess")` on a real sets a trajectory length at the end of warmup (see "Trajectory length from ESS" below). |
 | `state { }` | Optional variables kept across iterations. *Experimental:* a field tagged `@warmup` may only be written during warmup (see "Warmup-only state" below). |
 | `init { }` | Optional statements run once, before the first step. |
 | `functions { }` | Optional helper functions, in Stan syntax. *Experimental:* a `functions { }` block outside the kernel is shared with every kernel in the package (see "Shared functions" below). |
@@ -377,6 +377,46 @@ Example: generalized HMC with persistent momentum, ending in `move()`
 stat("accept", a);
 if (uniform_rng(0, 1) < a) { p = p1; move(q1); } else { p = -pt; move(q); }
 ```
+
+## Trajectory length from ESS (experimental)
+
+*New in the sampler extensions, Phase B1 (E6); the syntax may change.*
+
+A `real` tuning value tagged `@adapt(trajectory_length, from = "ess")` is
+set at the end of warmup by BlackJAX's rule for MCLMC's momentum
+decoherence length L (`mclmc_find_L_and_step_size`, stage 3):
+
+```stan
+real<lower=0> eps = 0.25 * sqrt(dim) @adapt(step_size, stat = "energy", target = 5e-4, increases = true);
+vector<lower=0>[dim] v = rep_vector(1, dim) @adapt(metric);
+real<lower=0> L = sqrt(dim) @adapt(trajectory_length, from = "ess");
+```
+
+- **Warmup gains a length stage.** Stan's windows (step size, metric) run
+  over the first 90% of warmup. The last 10% (BlackJAX's `frac_tune3`)
+  runs the kernel with everything frozen and keeps its draws.
+- **At the end of warmup**, `L = factor * eps * mean_j(n / ESS_j)`, where:
+  - `eps` is the adapted step size;
+  - `n` is the stage's number of draws;
+  - `ESS_j` is coordinate j's single-chain, unsplit ESS. On the reference
+    sequences it equals BlackJAX's `effective_sample_size` to 1e-9.
+  - The mean is over the coordinates where `n / ESS_j` is finite.
+  - Fewer than 2 draws, or no finite coordinate, leave L at its value.
+- **`factor`** is optional and must be positive. Its default 0.4 is
+  BlackJAX's `l_factor`.
+- **Needs an `@adapt(step_size)` value**, because L is measured in steps.
+  Only one value may carry the tag. It is set once and never after warmup.
+- **The CSV records it** after the adaptation lines:
+  `# laplace_trajectory_length = 2.71 (adapt/mclmc)`, one line per kernel
+  in the tree that has one. A CSV without one has no such line.
+
+Reference: `laplace-sample/tests/fixtures/mclmc.lapkernel`, unadjusted
+MCLMC written to match BlackJAX's kernel step for step.
+- `tests/mclmc_tuning.rs` compares its tuned settings with BlackJAX's on
+  the same targets.
+- **Like any unadjusted sampler, it is biased.** The bias shrinks with the
+  energy target but does not vanish. On `eight_schools_nc` and `banana_2`
+  the suite finds it with |z| above 4.
 
 ## Warmup-only state (experimental)
 

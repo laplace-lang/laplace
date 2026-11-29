@@ -188,6 +188,13 @@ impl Kernel for On {
             .map(|(p, t)| (format!("on({})/{p}", self.block.label), t))
             .collect()
     }
+    fn lengths(&self) -> Vec<(String, f64)> {
+        self.inner
+            .lengths()
+            .into_iter()
+            .map(|(p, l)| (format!("on({})/{p}", self.block.label), l))
+            .collect()
+    }
 }
 
 /// `seq(k1, k2, ...)`: one step of each, in order.
@@ -246,6 +253,17 @@ impl Kernel for Seq {
                 k.tunings()
                     .into_iter()
                     .map(move |(p, t)| (format!("seq[{i}]/{p}"), t))
+            })
+            .collect()
+    }
+    fn lengths(&self) -> Vec<(String, f64)> {
+        self.items
+            .iter()
+            .enumerate()
+            .flat_map(|(i, k)| {
+                k.lengths()
+                    .into_iter()
+                    .map(move |(p, l)| (format!("seq[{i}]/{p}"), l))
             })
             .collect()
     }
@@ -349,6 +367,17 @@ impl Kernel for Mix {
             })
             .collect()
     }
+    fn lengths(&self) -> Vec<(String, f64)> {
+        self.items
+            .iter()
+            .enumerate()
+            .flat_map(|(i, k)| {
+                k.lengths()
+                    .into_iter()
+                    .map(move |(p, l)| (format!("mix[{i}]/{p}"), l))
+            })
+            .collect()
+    }
 }
 
 /// `repeat(n, k)`: `n` steps of `k`.
@@ -400,6 +429,13 @@ impl Kernel for Repeat {
             .tunings()
             .into_iter()
             .map(|(p, t)| (format!("repeat({})/{p}", self.n), t))
+            .collect()
+    }
+    fn lengths(&self) -> Vec<(String, f64)> {
+        self.inner
+            .lengths()
+            .into_iter()
+            .map(|(p, l)| (format!("repeat({})/{p}", self.n), l))
             .collect()
     }
 }

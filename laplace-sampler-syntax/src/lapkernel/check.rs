@@ -49,7 +49,13 @@ pub struct TuningInfo {
 pub enum AdaptKind {
     StepSize,
     Metric,
+    /// `@adapt(trajectory_length, from = "ess")` (extensions E6).
+    TrajectoryLength,
 }
+
+/// `@adapt(trajectory_length, from = "ess", factor = x)` when not given:
+/// BlackJAX's `l_factor` (`mclmc_find_L_and_step_size`).
+pub const DEFAULT_LENGTH_FACTOR: f64 = 0.4;
 
 /// A kernel that passed every check.
 #[derive(Clone, Debug)]
@@ -61,6 +67,9 @@ pub struct Checked {
     pub step_size: Option<usize>,
     /// Index into `tuning` of the `@adapt(metric)` value.
     pub metric: Option<usize>,
+    /// Index into `tuning` of the `@adapt(trajectory_length, ...)` value
+    /// (E6), with its `factor`.
+    pub trajectory_length: Option<(usize, f64)>,
     /// The `@adapt(metric)` value is a `matrix[dim, dim]` (a dense inverse
     /// metric) rather than a `vector[dim]`.
     pub metric_dense: bool,
@@ -388,6 +397,7 @@ impl<'r> Checker<'r> {
         // Tuning.
         let mut tuning = vec![];
         let (mut step_size, mut metric) = (None, None);
+        let mut trajectory_length: Option<(usize, f64, Span)> = None;
         let mut objective: Option<(StepObjective, Span)> = None;
         for d in &k.tuning {
             self.ctx = Ctx::TuningDefault;
@@ -419,6 +429,16 @@ impl<'r> Checker<'r> {
                     d.adapt.as_ref().unwrap().span,
                     "only one tuning value may be tagged @adapt(metric)",
                 ),
+                Some(AdaptKind::TrajectoryLength) if trajectory_length.is_some() => self.err(
+                    d.adapt.as_ref().unwrap().span,
+                    "only one tuning value may be tagged @adapt(trajectory_length)",
+                ),
+                Some(AdaptKind::TrajectoryLength) => {
+                    let tag = d.adapt.as_ref().unwrap();
+                    if let Some(f) = self.length_factor(tag) {
+                        trajectory_length = Some((tuning.len(), f, tag.span));
+                    }
+                }
                 Some(AdaptKind::StepSize) => {
                     step_size = Some(tuning.len());
                     let tag = d.adapt.as_ref().unwrap();
@@ -452,6 +472,14 @@ impl<'r> Checker<'r> {
                 adapt,
                 span: d.span,
             });
+        }
+
+        if let (Some((_, _, sp)), None) = (&trajectory_length, step_size) {
+            self.err(
+                *sp,
+                "@adapt(trajectory_length) sets L = factor * step size * the warmup draws' \
+                 autocorrelation time, so the kernel needs an @adapt(step_size) value",
+            );
         }
 
         // State.
@@ -521,6 +549,7 @@ impl<'r> Checker<'r> {
             tuning,
             step_size,
             metric,
+            trajectory_length: trajectory_length.map(|(i, f, _)| (i, f)),
             metric_dense: self.metric_dense,
             target_accept,
             step_objective: objective.map(|(o, _)| o),
@@ -536,10 +565,14 @@ impl<'r> Checker<'r> {
         let kind = match t.name.as_str() {
             "step_size" => AdaptKind::StepSize,
             "metric" => AdaptKind::Metric,
+            "trajectory_length" => AdaptKind::TrajectoryLength,
             other => {
                 self.err(
                     t.span,
-                    format!("unknown @adapt tag `{other}`: expected step_size or metric"),
+                    format!(
+                        "unknown @adapt tag `{other}`: expected step_size, metric or \
+                         trajectory_length"
+                    ),
                 );
                 return None;
             }
@@ -550,6 +583,17 @@ impl<'r> Checker<'r> {
                     self.err(
                         t.span,
                         format!("@adapt(step_size) needs a real, `{}` is {ty}", d.name),
+                    );
+                }
+            }
+            AdaptKind::TrajectoryLength => {
+                if *ty != Ty::Real {
+                    self.err(
+                        t.span,
+                        format!(
+                            "@adapt(trajectory_length) needs a real, `{}` is {ty}",
+                            d.name
+                        ),
                     );
                 }
             }
@@ -588,6 +632,57 @@ impl<'r> Checker<'r> {
             }
         }
         Some(kind)
+    }
+
+    /// `@adapt(trajectory_length, from = "ess", factor = x)` (E6): the
+    /// factor, or `None` after reporting what is wrong.
+    fn length_factor(&mut self, t: &AdaptTag) -> Option<f64> {
+        let mut from = None;
+        let mut factor = DEFAULT_LENGTH_FACTOR;
+        for (i, (n, e)) in t.args.iter().enumerate() {
+            if t.args[..i].iter().any(|(m, _)| m == n) {
+                self.err(e.span, format!("`{n}` is given twice"));
+                return None;
+            }
+            match n.as_str() {
+                "from" => match &e.kind {
+                    ExprKind::Str(s) if s == "ess" => from = Some(()),
+                    _ => {
+                        self.err(
+                            e.span,
+                            "from = \"ess\" is the only rule: L from the effective sample size \
+                             of the last warmup draws",
+                        );
+                        return None;
+                    }
+                },
+                "factor" => match literal(e) {
+                    Some(f) if f > 0.0 && f.is_finite() => factor = f,
+                    _ => {
+                        self.err(
+                            e.span,
+                            "factor must be a positive number (BlackJAX's l_factor)",
+                        );
+                        return None;
+                    }
+                },
+                other => {
+                    self.err(
+                        e.span,
+                        format!("@adapt(trajectory_length) takes from and factor; not `{other}`"),
+                    );
+                    return None;
+                }
+            }
+        }
+        if from.is_none() {
+            self.err(
+                t.span,
+                "@adapt(trajectory_length) needs from = \"ess\" (the rule that sets it)",
+            );
+            return None;
+        }
+        Some(factor)
     }
 
     /// The objective of `@adapt(step_size, ...)` (E3): `target_accept = x`,
@@ -2268,7 +2363,69 @@ mod tests {
         let src = "kernel k {\n  tuning {\n    real eps = 1 @adapt(stepsize);\n  }\n  step { move(q); }\n}\n";
         assert_eq!(
             one_error(src, None),
-            "3:18: unknown @adapt tag `stepsize`: expected step_size or metric"
+            "3:18: unknown @adapt tag `stepsize`: expected step_size, metric or trajectory_length"
+        );
+    }
+
+    /// E6: `@adapt(trajectory_length, from = "ess", factor = x)`.
+    #[test]
+    fn trajectory_length_tag() {
+        let src = |tag: &str, ty: &str| {
+            format!(
+                "kernel k {{\n  tuning {{\n    real eps = 1 @adapt(step_size, stat = \"e\", target = 1, increases = true);\n    {ty} L = 1 {tag};\n  }}\n  step {{\n    stat(\"e\", 1);\n    move(q);\n  }}\n}}\n"
+            )
+        };
+        let ok = run(
+            &src("@adapt(trajectory_length, from = \"ess\")", "real"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.trajectory_length, Some((1, DEFAULT_LENGTH_FACTOR)));
+        let ok = run(
+            &src(
+                "@adapt(trajectory_length, from = \"ess\", factor = 0.25)",
+                "real",
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.trajectory_length, Some((1, 0.25)));
+        for (tag, ty, msg) in [
+            ("@adapt(trajectory_length)", "real", "4:16: @adapt(trajectory_length) needs from = \"ess\" (the rule that sets it)"),
+            (
+                "@adapt(trajectory_length, from = \"acf\")",
+                "real",
+                "4:49: from = \"ess\" is the only rule: L from the effective sample size of the last warmup draws",
+            ),
+            (
+                "@adapt(trajectory_length, from = \"ess\", factor = -1)",
+                "real",
+                "4:65: factor must be a positive number (BlackJAX's l_factor)",
+            ),
+            (
+                "@adapt(trajectory_length, from = \"ess\", jitter = 1)",
+                "real",
+                "4:65: @adapt(trajectory_length) takes from and factor; not `jitter`",
+            ),
+            (
+                "@adapt(trajectory_length, from = \"ess\")",
+                "int",
+                "4:15: @adapt(trajectory_length) needs a real, `L` is int",
+            ),
+        ] {
+            assert_eq!(one_error(&src(tag, ty), None), msg, "{tag}");
+        }
+        // L = factor * step size * tau: no step size, no rule.
+        let src = "kernel k {\n  tuning {\n    real L = 1 @adapt(trajectory_length, from = \"ess\");\n  }\n  step { move(q); }\n}\n";
+        assert_eq!(
+            one_error(src, None),
+            "3:16: @adapt(trajectory_length) sets L = factor * step size * the warmup draws' \
+             autocorrelation time, so the kernel needs an @adapt(step_size) value"
+        );
+        let src = "kernel k {\n  tuning {\n    real eps = 1 @adapt(step_size, target_accept = 0.5);\n    real L = 1 @adapt(trajectory_length, from = \"ess\");\n    real M = 1 @adapt(trajectory_length, from = \"ess\");\n  }\n  step { propose(q, 0); }\n}\n";
+        assert_eq!(
+            one_error(src, None),
+            "5:16: only one tuning value may be tagged @adapt(trajectory_length)"
         );
     }
 

@@ -350,6 +350,16 @@ fn run_one_chain(
             if let (Some(t), true) = (t, run.warmup > 0) {
                 w.borrow_mut().comment_lines(&adaptation_lines(&t))?;
             }
+            // E6: an adapted trajectory length, one line per kernel that has
+            // one (none: nothing written).
+            let lengths: Vec<String> = k
+                .lengths()
+                .into_iter()
+                .map(|(path, l)| format!("# laplace_trajectory_length = {l:?} ({path})"))
+                .collect();
+            if !lengths.is_empty() && run.warmup > 0 {
+                w.borrow_mut().comment_lines(&lengths)?;
+            }
             Ok(())
         },
         |state, info, tuning| {

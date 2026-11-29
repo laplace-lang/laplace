@@ -1,0 +1,18 @@
+# How `laplace sampler test` runs the E6 MCLMC fixture (mclmc.lapkernel).
+# Pass it with --config. Format: suite.rs.
+#
+# At the defaults (1000 + 1000) std_normal_10 passed and corr_gauss_10 and
+# eight_schools_nc did not converge (min bulk ESS 73 and 541): MCLMC's
+# draws are correlated over about L / eps steps, so the suite gets 10x the
+# draws, thinned 1:10. Warmup 2000 gives the length stage 200 draws.
+#
+# At these counts eight_schools_nc FAILs (E[tau] z -4.8) and banana_2 too
+# (report only): MCLMC is unadjusted, so it is biased, and 10k draws are
+# enough to see it. With the energy target 10x smaller (5e-5) the |z| fall
+# to 4.35 and 4.05: the bias shrinks with the step size, as it should. SBC
+# at 200 replicates (hierarchical normal) passes. B1 report, E6.
+
+[defaults]
+warmup = 2000
+draws = 10000
+thin = 10

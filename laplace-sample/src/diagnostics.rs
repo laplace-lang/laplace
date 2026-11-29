@@ -65,6 +65,18 @@ pub fn ess(chains: &[Vec<f64>]) -> f64 {
     ess_of_split(&split(chains))
 }
 
+/// The ESS of one chain, **not** split: what BlackJAX's
+/// `effective_sample_size` returns for a single chain (shape `(1, n)`), and
+/// what MCLMC's trajectory-length rule uses (extensions E6;
+/// `tests/fixtures/blackjax_ess.json` holds BlackJAX's own values). `NaN`
+/// for a constant chain.
+pub fn ess_single(chain: &[f64]) -> f64 {
+    if chain.len() < 4 {
+        return f64::NAN;
+    }
+    ess_of_split(&[chain.to_vec()])
+}
+
 fn ess_of_split(s: &[Vec<f64>]) -> f64 {
     let m = s.len() as f64;
     let n = s[0].len();
@@ -334,6 +346,31 @@ mod tests {
     use super::*;
     use rand::{RngExt, SeedableRng};
     use rand_distr::StandardNormal;
+
+    /// E6: the unsplit single-chain ESS equals BlackJAX's on the same
+    /// sequences (AR(1), phi in {0.9, 0.5, 0, -0.5}, n in {50, 200, 1000}).
+    #[test]
+    fn ess_single_matches_blackjax() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/blackjax_ess.json")).unwrap();
+        for c in fixture["cases"].as_array().unwrap() {
+            let x: Vec<f64> = c["x"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap())
+                .collect();
+            let want = c["ess"].as_f64().unwrap();
+            let got = ess_single(&x);
+            assert!(
+                (got - want).abs() <= 1e-9 * want.abs().max(1.0),
+                "phi {} n {}: ours {got}, BlackJAX {want}",
+                c["phi"],
+                c["n"]
+            );
+        }
+        assert!(ess_single(&[1.0; 10]).is_nan());
+    }
 
     fn iid(seed: u64, chains: usize, n: usize) -> Vec<Vec<f64>> {
         let mut r = rand::rngs::ChaCha8Rng::seed_from_u64(seed);

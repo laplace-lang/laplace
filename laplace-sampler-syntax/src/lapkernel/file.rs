@@ -200,6 +200,7 @@ impl LapKernelFile {
             .map(|c| match kind {
                 AdaptKind::StepSize => c.step_size.is_some(),
                 AdaptKind::Metric => c.metric.is_some(),
+                AdaptKind::TrajectoryLength => c.trajectory_length.is_some(),
             })
             .unwrap_or(false)
     }

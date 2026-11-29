@@ -328,11 +328,41 @@ pub struct AdaptConfig {
     pub metric: bool,
     /// Estimate a dense metric (the covariance) instead of a diagonal one.
     pub dense_metric: bool,
+    /// Set the trajectory length from ESS at the end of warmup (E6), with
+    /// this factor.
+    pub trajectory_length: Option<f64>,
+}
+
+/// BlackJAX's `frac_tune3`: the share of warmup, at its end, whose draws
+/// set the trajectory length (E6).
+pub const LENGTH_STAGE_FRACTION: f64 = 0.1;
+
+/// E6, BlackJAX's `make_adaptation_L`: from `n` draws taken at step size
+/// `step` with everything else fixed, `L = factor * step * mean(n / ESS)`,
+/// the mean over coordinates whose `n / ESS` is finite (ESS is the unsplit
+/// single-chain one, [`crate::diagnostics::ess_single`]). `None` when no
+/// coordinate gives a finite value: L is then left as it is.
+pub fn length_from_ess(draws: &[Vec<f64>], step: f64, factor: f64) -> Option<f64> {
+    let n = draws.len();
+    let dim = draws.first()?.len();
+    let taus: Vec<f64> = (0..dim)
+        .map(|j| {
+            let x: Vec<f64> = draws.iter().map(|q| q[j]).collect();
+            n as f64 / crate::diagnostics::ess_single(&x)
+        })
+        .filter(|t| t.is_finite())
+        .collect();
+    if taus.is_empty() {
+        return None;
+    }
+    Some(factor * step * taus.iter().sum::<f64>() / taus.len() as f64)
 }
 
 /// Drives a kernel's tuning during warmup.
 pub struct Adapter {
     pub config: AdaptConfig,
+    /// Stan's windows, over all of warmup, or over all but the length stage
+    /// when the trajectory length is adapted (E6).
     pub schedule: Schedule,
     pub da: DualAveraging,
     var: Welford,
@@ -340,12 +370,26 @@ pub struct Adapter {
     cov: Option<WelfordCov>,
     /// The final averaged step size has been installed.
     finished: bool,
+    /// E6: the whole warmup, and the length stage's draws so far.
+    warmup: u64,
+    length_draws: Vec<Vec<f64>>,
+    length_done: bool,
 }
 
 impl Adapter {
     pub fn new(config: AdaptConfig, warmup: u64, dim: usize, initial_step: f64) -> Self {
+        // E6: Stan's windows over the first 90% of warmup, then a length
+        // stage of round(0.1 * warmup) iterations (BlackJAX's frac_tune3),
+        // step size and metric frozen.
+        let stage = match config.trajectory_length {
+            Some(_) => (LENGTH_STAGE_FRACTION * warmup as f64).round() as u64,
+            None => 0,
+        };
         Self {
-            schedule: Schedule::stan(warmup),
+            schedule: Schedule::stan(warmup - stage),
+            warmup,
+            length_draws: vec![],
+            length_done: false,
             da: DualAveraging::new(config.objective.target(), initial_step),
             var: Welford::new(if config.dense_metric { 0 } else { dim }),
             cov: config.dense_metric.then(|| WelfordCov::new(dim)),
@@ -358,16 +402,36 @@ impl Adapter {
     /// has not already (the kernel ran fewer warmup steps than expected,
     /// e.g. inside mix). Nothing changes tuning after this.
     pub fn finish(&mut self, kernel: &mut dyn Kernel) -> anyhow::Result<()> {
-        if self.finished {
+        if !self.finished {
+            self.finished = true;
+            if self.config.step_size {
+                kernel.set_tuning(&Tuning {
+                    step_size: Some(self.da.final_step()),
+                    inv_metric: None,
+                })?;
+            }
+        }
+        self.set_length(kernel)
+    }
+
+    /// E6: set L from the length stage's draws, once (BlackJAX needs at
+    /// least 2; fewer leave L unchanged).
+    fn set_length(&mut self, kernel: &mut dyn Kernel) -> anyhow::Result<()> {
+        let Some(factor) = self.config.trajectory_length else {
+            return Ok(());
+        };
+        if self.length_done {
             return Ok(());
         }
-        self.finished = true;
-        if self.config.step_size {
-            kernel.set_tuning(&Tuning {
-                step_size: Some(self.da.final_step()),
-                inv_metric: None,
-            })?;
+        self.length_done = true;
+        if self.length_draws.len() < 2 {
+            return Ok(());
         }
+        let step = kernel.tuning().step_size.unwrap_or(self.da.final_step());
+        if let Some(l) = length_from_ess(&self.length_draws, step, factor) {
+            kernel.set_trajectory_length(l)?;
+        }
+        self.length_draws = vec![];
         Ok(())
     }
 
@@ -382,6 +446,16 @@ impl Adapter {
         kernel: &mut dyn Kernel,
     ) -> anyhow::Result<()> {
         let warmup = self.schedule.warmup;
+        // E6's length stage: after the windows, collect q; at the end of
+        // warmup, set L.
+        if self.config.trajectory_length.is_some() && iteration >= warmup && iteration < self.warmup
+        {
+            self.length_draws.push(q.to_vec());
+            if iteration + 1 == self.warmup {
+                return self.set_length(kernel);
+            }
+            return Ok(());
+        }
         if iteration >= warmup || self.finished {
             return Ok(()); // frozen
         }
@@ -536,6 +610,7 @@ impl Adapt {
                 step_size: a.step_size,
                 metric: a.metric,
                 dense_metric: a.metric && a.dense_metric,
+                trajectory_length: a.trajectory_length,
             },
             inner,
             expected: expected_warmup_steps,
@@ -617,6 +692,19 @@ impl Kernel for Adapt {
             .map(|(p, t)| (format!("adapt/{p}"), t))
             .collect()
     }
+    fn trajectory_length(&self) -> Option<f64> {
+        self.inner.trajectory_length()
+    }
+    fn set_trajectory_length(&mut self, l: f64) -> anyhow::Result<()> {
+        self.inner.set_trajectory_length(l)
+    }
+    fn lengths(&self) -> Vec<(String, f64)> {
+        self.inner
+            .lengths()
+            .into_iter()
+            .map(|(p, l)| (format!("adapt/{p}"), l))
+            .collect()
+    }
     fn adaptable(&self) -> crate::kernel::Adaptable {
         crate::kernel::Adaptable::none("it is already inside adapt()")
     }
@@ -625,6 +713,51 @@ impl Kernel for Adapt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// E6: with a trajectory length to adapt, Stan's windows cover the
+    /// first 90% of warmup and the last 10% is the length stage.
+    #[test]
+    fn length_stage_takes_the_last_tenth_of_warmup() {
+        let config = |l: Option<f64>| AdaptConfig {
+            objective: Objective::accept(0.8),
+            step_size: true,
+            metric: true,
+            dense_metric: false,
+            trajectory_length: l,
+        };
+        assert_eq!(
+            Adapter::new(config(None), 1000, 3, 1.0).schedule,
+            Schedule::stan(1000)
+        );
+        assert_eq!(
+            Adapter::new(config(Some(0.4)), 1000, 3, 1.0).schedule,
+            Schedule::stan(900)
+        );
+        assert_eq!(
+            Adapter::new(config(Some(0.4)), 2000, 3, 1.0).schedule,
+            Schedule::stan(1800)
+        );
+    }
+
+    #[test]
+    fn length_from_ess_is_blackjaxs_rule() {
+        // Independent draws: ESS ~ n, so L ~ factor * step.
+        use rand::{RngExt, SeedableRng};
+        let mut r = rand::rngs::ChaCha8Rng::seed_from_u64(1);
+        let draws: Vec<Vec<f64>> = (0..400)
+            .map(|_| vec![r.random::<f64>(), r.random::<f64>(), 1.0])
+            .collect();
+        let l = length_from_ess(&draws, 2.0, 0.4).unwrap();
+        // The constant third coordinate has no finite tau and is left out.
+        let tau = |j: usize| {
+            let x: Vec<f64> = draws.iter().map(|q| q[j]).collect();
+            400.0 / crate::diagnostics::ess_single(&x)
+        };
+        assert!(!tau(2).is_finite());
+        assert!((l - 0.4 * 2.0 * (tau(0) + tau(1)) / 2.0).abs() < 1e-12);
+        assert!((l / 0.8 - 1.0).abs() < 0.3, "{l}");
+        assert_eq!(length_from_ess(&vec![vec![1.0, 1.0]; 50], 2.0, 0.4), None);
+    }
 
     #[test]
     fn stan_schedule_for_1000() {

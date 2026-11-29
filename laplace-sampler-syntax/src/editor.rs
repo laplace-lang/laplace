@@ -588,6 +588,34 @@ mod tests {
         assert!(ds[0].message.contains("gain must be a positive number"));
     }
 
+    /// Extensions E6: `@adapt(trajectory_length)` is documented as
+    /// experimental and diagnosed at the offending argument.
+    #[test]
+    fn trajectory_length_in_the_editor() {
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../laplace-sample/tests/fixtures/mclmc.lapkernel"
+        ))
+        .unwrap();
+        assert!(check_lapkernel("mclmc.lapkernel", &src, None).is_empty());
+        let tag = crate::symbols::adapt_tags()
+            .iter()
+            .find(|t| t.name == "trajectory_length")
+            .expect("listed");
+        assert!(tag.doc.contains("Experimental") && tag.doc.contains("l_factor"));
+        assert!(tag.doc.contains("laplace_trajectory_length"));
+        let bad = src.replace("from = \"ess\")", "from = \"ess\", factor = 0)");
+        let ds = check_lapkernel("mclmc.lapkernel", &bad, None);
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert!(ds[0].message.contains("factor must be a positive number"));
+        let line = bad.lines().position(|l| l.contains("factor = 0")).unwrap() + 1;
+        assert_eq!(ds[0].line, line);
+        assert_eq!(
+            ds[0].column,
+            bad.lines().nth(line - 1).unwrap().find("0)").unwrap() + 1
+        );
+    }
+
     /// Extensions A2: `log_density_hessian` and `hessian_vector` are listed,
     /// documented as experimental, and diagnosed like any context function.
     #[test]

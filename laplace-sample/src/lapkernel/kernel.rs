@@ -109,6 +109,7 @@ impl InterpretedKernel {
         match kind {
             AdaptKind::StepSize => self.checked().step_size.is_some(),
             AdaptKind::Metric => self.checked().metric.is_some(),
+            AdaptKind::TrajectoryLength => self.checked().trajectory_length.is_some(),
         }
     }
 
@@ -142,6 +143,7 @@ impl Kernel for InterpretedKernel {
             step_size,
             metric,
             dense_metric: self.checked().metric_dense,
+            trajectory_length: self.checked().trajectory_length.map(|(_, f)| f),
             missing: format!(
                 "{} has nothing to adapt: tag its step size @adapt(step_size, target_accept = ...) \
                  and/or its inverse metric @adapt(metric)",
@@ -280,6 +282,23 @@ impl Kernel for InterpretedKernel {
                 _ => None,
             }),
         }
+    }
+
+    fn trajectory_length(&self) -> Option<f64> {
+        self.checked()
+            .trajectory_length
+            .and_then(|(i, _)| self.tuning[i].as_real())
+    }
+
+    fn set_trajectory_length(&mut self, l: f64) -> anyhow::Result<()> {
+        let (i, _) = self.checked().trajectory_length.ok_or_else(|| {
+            anyhow::anyhow!("{} has no @adapt(trajectory_length) value", self.file.path)
+        })?;
+        self.tuning[i] = self
+            .interp
+            .check_tuning(i, &Value::Real(l), self.dim)
+            .map_err(|m| anyhow::anyhow!("{}: adapted trajectory length: {m}", self.file.path))?;
+        Ok(())
     }
 
     fn end_warmup(&mut self) -> anyhow::Result<()> {

@@ -60,6 +60,9 @@ pub struct Adaptable {
     /// The metric is dense (a `matrix[dim, dim]` @adapt(metric)): adapted
     /// to the warmup covariance rather than the per-coordinate variance.
     pub dense_metric: bool,
+    /// `@adapt(trajectory_length, from = "ess", factor = x)` (E6): the
+    /// factor. Set from the ESS of the last warmup draws.
+    pub trajectory_length: Option<f64>,
     /// Why neither, for the error `adapt()` gives.
     pub missing: String,
 }
@@ -70,6 +73,7 @@ impl Adaptable {
             step_size: true,
             metric: true,
             dense_metric: false,
+            trajectory_length: None,
             missing: String::new(),
         }
     }
@@ -78,6 +82,7 @@ impl Adaptable {
             step_size: false,
             metric: false,
             dense_metric: false,
+            trajectory_length: None,
             missing: why.to_string(),
         }
     }
@@ -185,6 +190,26 @@ pub trait Kernel {
     /// saved one. Adaptation freezes here; combinators pass it on.
     fn end_warmup(&mut self) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// The trajectory length L (E6, a `.lapkernel`'s
+    /// `@adapt(trajectory_length)` value); `None` for a kernel without one.
+    fn trajectory_length(&self) -> Option<f64> {
+        None
+    }
+
+    /// Set L. Only called on a kernel whose [`Kernel::adaptable`] says it
+    /// has one.
+    fn set_trajectory_length(&mut self, _l: f64) -> anyhow::Result<()> {
+        anyhow::bail!("{} has no trajectory length to set", self.name())
+    }
+
+    /// Every component's trajectory length, with its path in the kernel tree
+    /// (as [`Kernel::tunings`]); empty when none has one.
+    fn lengths(&self) -> Vec<(String, f64)> {
+        self.trajectory_length()
+            .map(|l| vec![(self.name().to_string(), l)])
+            .unwrap_or_default()
     }
 
     /// Every component's tuning, each with its path in the kernel tree

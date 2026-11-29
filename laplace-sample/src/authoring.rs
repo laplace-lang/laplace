@@ -91,6 +91,7 @@ pub fn check_kernel(path: &Path) -> anyhow::Result<String> {
                 let what = match a {
                     crate::lapkernel::check::AdaptKind::StepSize => "step size",
                     crate::lapkernel::check::AdaptKind::Metric => "metric",
+                    crate::lapkernel::check::AdaptKind::TrajectoryLength => "trajectory length",
                 };
                 format!("{} ({what})", t.name)
             })

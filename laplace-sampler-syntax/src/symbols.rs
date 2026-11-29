@@ -212,6 +212,31 @@ covariance well in a normal warmup; a random walk needs a long one to \
 benefit. With HMC, jitter the number of leapfrog steps.
 - Takes no arguments.",
         },
+        AdaptTag {
+            name: "trajectory_length",
+            signature: "real<lower=0> L = sqrt(dim) @adapt(trajectory_length, from = \"ess\");",
+            doc: "\
+*Experimental (sampler extensions E6).* Sets a `real` trajectory length \
+(MCLMC's momentum-decoherence length L) from the warmup draws' \
+autocorrelation, by BlackJAX's rule (`mclmc_find_L_and_step_size`, stage 3):
+
+```lapkernel
+@adapt(trajectory_length, from = \"ess\")
+@adapt(trajectory_length, from = \"ess\", factor = 0.4)
+```
+
+- Warmup then has a **length stage**: Stan's windows (step size, metric) \
+run over the first 90% of warmup, and the last 10% (BlackJAX's \
+`frac_tune3`) runs with everything frozen and keeps `q`.
+- At the end of warmup, `L = factor * eps * mean_j(n / ESS_j)`: `eps` the \
+adapted step size, `n` the stage's draws, `ESS_j` coordinate `j`'s \
+single-chain, unsplit ESS (equal to BlackJAX's `effective_sample_size`), \
+the mean over coordinates where it is finite. Fewer than 2 draws, or no \
+finite coordinate, leave L at its default.
+- `factor` (positive, default 0.4: BlackJAX's `l_factor`).
+- Needs an `@adapt(step_size)` value, and is set once: never after warmup. \
+The CSV records it as `# laplace_trajectory_length = ...` after warmup.",
+        },
     ]
 }
 
