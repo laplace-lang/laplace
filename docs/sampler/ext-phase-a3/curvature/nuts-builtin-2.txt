@@ -1,0 +1,18 @@
+settings: curv.test.toml; seed 2
+laplace sampler test: nuts
+
+target            tier         verdict           max|z|   R-hat min ESS      grads      logps  ESS/grad     ESS/s  vs NUTS  (per s)
+funnel_10         report only  did-not-converge    7.02  1.4956       8    1080498          0   0.00001         9      n/a      n/a
+banana_2          report only  pass                0.41  1.0047     682     357641          0   0.00191      3264      n/a      n/a
+mixture_2         report only  pass                0.86  1.0029     814     215762          0   0.00377      3977      n/a      n/a
+
+ESS = minimum bulk ESS over the checked quantities; grads and logps = gradient and density-only evaluations while sampling; ESS/s = per second of sampling, summed over chains; vs NUTS = ESS/grad ratio to plain NUTS on the same target (then ESS/s). Ratios are information, never a threshold.
+
+funnel_10 did not converge (4 chains x 20000 draws, thin 10): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.funnel_10]
+  draws = 200000
+  thin = 100
+  E[v]: estimate 0.1523, truth 0.0000, z 0.16, R-hat 1.4956, bulk ESS 8
+  E[v^2]: estimate 6.8612, truth 9.0000, z -7.02, R-hat 1.0751, bulk ESS 39
+
+result: a must-pass target did not pass (or the sampler runs on none of them: test its kernels instead)

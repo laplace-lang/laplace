@@ -1,0 +1,27 @@
+settings: curv.test.toml; seed 1
+laplace sampler test: mala
+
+target            tier         verdict           max|z|   R-hat min ESS      grads      logps  ESS/grad     ESS/s  vs NUTS  (per s)
+funnel_10         report only  did-not-converge    3.33  1.2430      13      80000          0   0.00016       170      n/a      n/a
+banana_2          report only  FAIL                4.79  1.0077     568      80000          0   0.00710     12146      n/a      n/a
+mixture_2         report only  did-not-converge    0.36  1.0313      90      80000          0   0.00113      1362      n/a      n/a
+
+ESS = minimum bulk ESS over the checked quantities; grads and logps = gradient and density-only evaluations while sampling; ESS/s = per second of sampling, summed over chains; vs NUTS = ESS/grad ratio to plain NUTS on the same target (then ESS/s). Ratios are information, never a threshold.
+
+funnel_10 did not converge (4 chains x 20000 draws, thin 10): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.funnel_10]
+  draws = 200000
+  thin = 100
+  E[v]: estimate 0.8234, truth 0.0000, z 1.42, R-hat 1.2430, bulk ESS 13
+  E[v^2]: estimate 4.9608, truth 9.0000, z -3.33, R-hat 1.0459, bulk ESS 121
+
+banana_2 FAILED: healthy chains, wrong answer (|z| >= 4) -- the kernel does not target the right distribution:
+  E[x2^2]: estimate 2.2216, truth 3.2500, z -4.79, R-hat 1.0063, bulk ESS 893
+
+mixture_2 did not converge (4 chains x 20000 draws, thin 10): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.mixture_2]
+  draws = 200000
+  thin = 100
+  P[x.1 + x.2 > 0]: estimate 0.4811, truth 0.5000, z -0.36, R-hat 1.0313, bulk ESS 90
+
+result: a must-pass target did not pass (or the sampler runs on none of them: test its kernels instead)

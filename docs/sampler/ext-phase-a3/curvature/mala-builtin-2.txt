@@ -1,0 +1,33 @@
+settings: curv.test.toml; seed 2
+laplace sampler test: mala
+
+target            tier         verdict           max|z|   R-hat min ESS      grads      logps  ESS/grad     ESS/s  vs NUTS  (per s)
+funnel_10         report only  did-not-converge    3.67  1.0948      34      80000          0   0.00042       447      n/a      n/a
+banana_2          report only  did-not-converge    0.50  1.0136     240      80000          0   0.00299      5084      n/a      n/a
+mixture_2         report only  did-not-converge    1.26  1.0139     173      80000          0   0.00217      2611      n/a      n/a
+
+ESS = minimum bulk ESS over the checked quantities; grads and logps = gradient and density-only evaluations while sampling; ESS/s = per second of sampling, summed over chains; vs NUTS = ESS/grad ratio to plain NUTS on the same target (then ESS/s). Ratios are information, never a threshold.
+
+funnel_10 did not converge (4 chains x 20000 draws, thin 10): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.funnel_10]
+  draws = 200000
+  thin = 100
+  E[v]: estimate 1.3758, truth 0.0000, z 3.67, R-hat 1.0948, bulk ESS 34
+  E[v^2]: estimate 6.2677, truth 9.0000, z -2.19, R-hat 1.0318, bulk ESS 75
+
+banana_2 did not converge (4 chains x 20000 draws, thin 10): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.banana_2]
+  draws = 200000
+  thin = 100
+  E[x1]: estimate 0.0328, truth 0.0000, z 0.50, R-hat 1.0108, bulk ESS 240
+  E[x1^2]: estimate 1.0308, truth 1.0000, z 0.28, R-hat 1.0136, bulk ESS 340
+  E[x2]: estimate 1.0327, truth 1.0000, z 0.28, R-hat 1.0125, bulk ESS 313
+  E[x2^2]: estimate 3.3218, truth 3.2500, z 0.10, R-hat 1.0115, bulk ESS 338
+
+mixture_2 did not converge (4 chains x 20000 draws, thin 10): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.mixture_2]
+  draws = 200000
+  thin = 100
+  P[x.1 + x.2 > 0]: estimate 0.4524, truth 0.5000, z -1.26, R-hat 1.0139, bulk ESS 173
+
+result: a must-pass target did not pass (or the sampler runs on none of them: test its kernels instead)
