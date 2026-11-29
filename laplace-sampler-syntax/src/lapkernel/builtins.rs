@@ -124,6 +124,41 @@ impl Registry {
             kind: Kind::Value { ty: dim_vector },
         });
 
+        // ---- warmup-only state (E4) ---------------------------------------
+        entries.push(Entry {
+            name: "is_warmup",
+            signatures: &["int is_warmup"],
+            doc: IS_WARMUP_DOC,
+            rng: "none",
+            needs_chain: true,
+            kind: Kind::Value { ty: |_| Ty::Int },
+        });
+        entries.push(Entry {
+            name: "iteration",
+            signatures: &["int iteration"],
+            doc: ITERATION_DOC,
+            rng: "none",
+            needs_chain: true,
+            kind: Kind::Value { ty: |_| Ty::Int },
+        });
+        entries.push(Entry {
+            name: "append",
+            signatures: &["void append(array[] T a, T x)"],
+            doc: APPEND_DOC,
+            rng: "none",
+            // Reserved (it writes its first argument), and like every
+            // writing statement not allowed in a tuning default.
+            needs_chain: true,
+            kind: Kind::Function {
+                sig: |a, _, _| match a {
+                    [Ty::Array(t), x] if t.accepts(x) => Ok(Ty::Void),
+                    [Ty::Array(t), x] => Err(format!("a holds {t}, x is {x}")),
+                    _ => Err(bad_args("append(array[] T a, T x)", a)),
+                },
+                terminal: false,
+            },
+        });
+
         // ---- context functions -------------------------------------------
         entries.push(Entry {
             name: "log_density",
@@ -806,6 +841,34 @@ all. A kernel that never reads it runs density-only (counted in the CSV's \
 - Under a block, the partial derivatives for that block's coordinates only.
 - The gradient at a proposal comes from `log_density_grad(q_new)`.";
 
+const IS_WARMUP_DOC: &str = "\
+*Experimental (sampler extensions A4).* 1 during warmup, 0 after it.
+
+- Warmup ends once per chain, at the same point for every kernel of a \
+combinator, just before the first saved draw.
+- A `state` field marked `@warmup` may only be written while this is 1: \
+see `@warmup`.";
+
+const ITERATION_DOC: &str = "\
+*Experimental (sampler extensions A4).* How many times this kernel has run \
+`step { }`, counting the one running now: 1 on the first step, warmup \
+included.
+
+- Under `cycle(...)` or `seq(...)` that is the chain's iteration. Under \
+`mixture(...)`, which runs one kernel per iteration, it counts only this \
+kernel's own steps.
+- 0 in `init { }`.";
+
+const APPEND_DOC: &str = "\
+*Experimental (sampler extensions A4).* Adds `x` at the end of the growable \
+array `a`, so `size(a)` grows by one and `a[size(a)]` is `x`.
+
+- `a` must be a variable the kernel may write: a local, or a `state` field \
+(a `@warmup` one only during warmup).
+- `x` must have `a`'s element type, sizes included: an `array[] vector[dim]` \
+only takes `vector[dim]` values. An `int` appended to an `array[] real` \
+becomes a real, as in any assignment.";
+
 const DIM_DOC: &str = "\
 The number of coordinates this kernel updates: the size of `q`, `grad` and \
 `metric`.
@@ -984,6 +1047,13 @@ mod tests {
     /// dropped: the rule is checked without a dimension).
     fn alternatives(param: &str) -> Vec<Ty> {
         let ty = param.rsplit_once(' ').map_or(param, |(t, _)| t);
+        // `array[] T a`: an array of each alternative for the element.
+        if let Some(elem) = ty.strip_prefix("array[] ") {
+            return alternatives(&format!("{elem} _"))
+                .into_iter()
+                .map(|t| Ty::Array(Box::new(t)))
+                .collect();
+        }
         ty.split('|')
             .map(|t| match t.split('[').next().unwrap() {
                 "int" => Ty::Int,
@@ -991,6 +1061,8 @@ mod tests {
                 "vector" => Ty::Vector(Size::Unknown),
                 "matrix" => Ty::Matrix(Size::Unknown, Size::Unknown),
                 "string" => Ty::Str,
+                // A generic element type: checked at one instance.
+                "T" => Ty::Real,
                 other => panic!("unknown type `{other}` in a signature"),
             })
             .collect()

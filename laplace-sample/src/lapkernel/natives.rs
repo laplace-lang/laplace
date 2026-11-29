@@ -30,6 +30,26 @@ pub struct Ctx<'a, 't> {
     pub rng: Option<&'a mut ChainRng>,
     /// The `@adapt(metric)` value: a vector (diagonal) or a matrix (dense).
     pub metric: Option<&'a Value>,
+    /// `is_warmup` and `iteration` (E4).
+    pub phase: Phase,
+}
+
+/// Where the chain is (E4): the kernel keeps it, the runner moves it on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Phase {
+    pub is_warmup: bool,
+    /// The kernel's own step count, the running step included: 0 in
+    /// `init { }`, 1 on the first step.
+    pub iteration: i64,
+}
+
+impl Default for Phase {
+    fn default() -> Self {
+        Phase {
+            is_warmup: true,
+            iteration: 0,
+        }
+    }
 }
 
 impl<'a, 't> Ctx<'a, 't> {
@@ -102,6 +122,14 @@ impl Natives {
             }),
         ));
         entries.push(("dim", Native::Value(|c| Ok(Value::Int(c.dim as i64)))));
+        entries.push((
+            "is_warmup",
+            Native::Value(|c| Ok(Value::Int(c.phase.is_warmup as i64))),
+        ));
+        entries.push((
+            "iteration",
+            Native::Value(|c| Ok(Value::Int(c.phase.iteration))),
+        ));
         entries.push((
             "metric",
             Native::Value(|c| {
@@ -687,6 +715,7 @@ mod tests {
             ev: None,
             rng: None,
             metric: None,
+            phase: Default::default(),
         };
         match Natives::standard().get(name) {
             Some(Native::Function(f)) => f(&mut c, args).unwrap(),
@@ -829,6 +858,7 @@ mod tests {
                 ev: None,
                 rng: None,
                 metric: None,
+                phase: Default::default(),
             };
             let Some(Native::Function(f)) = Natives::standard().get(name) else {
                 panic!()
@@ -866,7 +896,7 @@ mod tests {
                 ) => {}
                 (Kind::Function { terminal: true, .. }, None) => {}
                 // E3: the interpreter records stat() itself, like a terminal.
-                (Kind::Function { .. }, None) if e.name == "stat" => {}
+                (Kind::Function { .. }, None) if e.name == "stat" || e.name == "append" => {}
                 (_, got) => panic!(
                     "`{}`: registry kind and implementation disagree (implementation present: {})",
                     e.name,

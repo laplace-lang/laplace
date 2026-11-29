@@ -54,6 +54,7 @@ fn call(name: &str, args: &[Value], seed: u64) -> (Value, ChainRng, u64) {
             ev: Some(&mut ev),
             rng: Some(&mut r),
             metric: Some(&metric),
+            phase: Default::default(),
         };
         match Natives::standard().get(name) {
             Some(Native::Function(f)) => f(&mut ctx, args).unwrap(),
@@ -104,12 +105,8 @@ fn registry_entries_are_unique_and_documented() {
         assert!(reg.get(required).is_some(), "missing {required}");
     }
     // Post-v1 candidates are deliberately absent (open-questions.md).
-    for later in [
-        "hessian",
-        "hessian_vector_product",
-        "is_warmup",
-        "iteration",
-    ] {
+    // `is_warmup` and `iteration` were on this list until extensions A4 (E4).
+    for later in ["hessian", "hessian_vector_product"] {
         assert!(reg.get(later).is_none(), "{later} is post-v1");
     }
 }
@@ -140,6 +137,7 @@ fn metric_defaults_to_ones_without_an_adapted_one() {
         ev: None,
         rng: None,
         metric: None,
+        phase: Default::default(),
     };
     assert_eq!(vec_of(&get(&ctx).unwrap()), vec![1.0, 1.0]);
 }
@@ -338,6 +336,7 @@ fn run(src: &str, steps: usize, seed: u64) -> (Vec<Value>, Vec<Outcome>) {
         ev: Some(&mut ev),
         rng: Some(&mut r),
         metric: None,
+        phase: Default::default(),
     };
     let mut vars = interp.init_state(&mut ctx, &tuning).unwrap();
     let outcomes = (0..steps)
@@ -360,6 +359,7 @@ fn run_err(src: &str) -> String {
         ev: Some(&mut ev),
         rng: Some(&mut r),
         metric: None,
+        phase: Default::default(),
     };
     let mut vars = interp.init_state(&mut ctx, &tuning).unwrap();
     interp
@@ -1019,6 +1019,7 @@ fn draws(name: &str, args: &[Value], n: usize) -> Vec<f64> {
         ev: Some(&mut ev),
         rng: Some(&mut r),
         metric: None,
+        phase: Default::default(),
     };
     let Some(Native::Function(f)) = Natives::standard().get(name) else {
         panic!("{name}")
@@ -1126,6 +1127,7 @@ fn stdlib_vector_rngs_and_multivariate() {
         ev: Some(&mut ev),
         rng: Some(&mut r),
         metric: None,
+        phase: Default::default(),
     };
     let Some(Native::Function(f)) = Natives::standard().get("multi_normal_rng") else {
         panic!()

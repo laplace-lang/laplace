@@ -196,6 +196,14 @@ fn build_bounds(p: Pair<Rule>) -> Bounds {
 fn build_sized_type(p: Pair<Rule>) -> (TypeExpr, Bounds) {
     let inner = p.into_inner().next().expect("type");
     let rule = inner.as_rule();
+    if rule == Rule::array_type {
+        let elem = inner
+            .into_inner()
+            .find(|c| c.as_rule() == Rule::sized_type)
+            .expect("element type");
+        let (t, b) = build_sized_type(elem);
+        return (TypeExpr::Array(Box::new(t)), b);
+    }
     let mut bounds = Bounds::default();
     let mut exprs = vec![];
     let mut tuple = vec![];
@@ -230,6 +238,12 @@ fn build_fun_type(p: Pair<Rule>) -> TypeExpr {
         Rule::kw_real => TypeExpr::Real,
         Rule::kw_vector => TypeExpr::Vector(None),
         Rule::kw_matrix => TypeExpr::Matrix(None),
+        Rule::fun_array_type => TypeExpr::Array(Box::new(build_fun_type(
+            inner
+                .into_inner()
+                .find(|c| c.as_rule() == Rule::fun_type)
+                .expect("element type"),
+        ))),
         Rule::fun_tuple_type => TypeExpr::Tuple(
             inner
                 .into_inner()
@@ -248,8 +262,10 @@ fn build_decl(p: Pair<Rule>) -> Decl {
     let name = it.next().expect("name").as_str().to_string();
     let mut init = None;
     let mut adapt = None;
+    let mut warmup = None;
     for c in it {
         match c.as_rule() {
+            Rule::warmup_tag => warmup = Some(span(&c)),
             Rule::expr => init = Some(build_expr(c)),
             Rule::adapt_tag => {
                 let tsp = span(&c);
@@ -277,6 +293,7 @@ fn build_decl(p: Pair<Rule>) -> Decl {
         name,
         init,
         adapt,
+        warmup,
         span: sp,
     }
 }

@@ -20,7 +20,7 @@ use super::ast::*;
 use super::builtins::{Kind, Registry};
 use super::check::{AdaptKind, Checked};
 use super::natives::{Ctx, Native, Natives};
-use super::types::Value;
+use super::types::{Size, Ty, Value};
 use super::LapError;
 
 /// How a step ended (the terminal statement and its arguments).
@@ -55,6 +55,9 @@ pub struct Interp {
     funs: HashMap<String, usize>,
     /// `stat()` values reported by the step running now (E3).
     stats: std::cell::RefCell<Vec<(String, f64)>>,
+    /// How deep in user-function calls the interpreter is: a function sees
+    /// only its parameters, so only at depth 0 is `scopes[1]` the state.
+    fn_depth: std::cell::Cell<usize>,
 }
 
 impl Interp {
@@ -72,6 +75,7 @@ impl Interp {
             natives: Natives::standard(),
             funs,
             stats: Default::default(),
+            fn_depth: Default::default(),
         }
     }
 
@@ -90,6 +94,7 @@ impl Interp {
             ev: None,
             rng: None,
             metric: None,
+            phase: Default::default(),
         };
         let mut scopes: Vec<Scope> = vec![Scope::new()];
         let mut out = vec![];
@@ -128,6 +133,7 @@ impl Interp {
             ev: None,
             rng: None,
             metric: None,
+            phase: Default::default(),
         };
         let mut scopes = vec![Scope::new()];
         let v = self
@@ -282,6 +288,33 @@ impl Interp {
             Stmt::Block(b) => self.block(b, scopes, ctx),
             Stmt::Expr(e) => {
                 if let ExprKind::Call { name, args, .. } = &e.kind {
+                    if name == "append" {
+                        // Checked: append(variable, value of its element type).
+                        let ExprKind::Var(a) = &args[0].kind else {
+                            return Err(self.err(e.span, "append(): needs an array variable"));
+                        };
+                        let x = self.eval(&args[1], scopes, ctx)?;
+                        self.warmup_guard(a, scopes, ctx, e.span)?;
+                        let slot = scopes
+                            .iter_mut()
+                            .rev()
+                            .find_map(|s| s.get_mut(a))
+                            .ok_or_else(|| self.err(e.span, format!("unknown variable `{a}`")))?;
+                        let Value::Array { elem, items } = slot else {
+                            return Err(self.err(e.span, format!("`{a}` is not an array")));
+                        };
+                        if !elem.accepts(&x.ty()) {
+                            return Err(self.err(
+                                args[1].span,
+                                format!("append(): `{a}` holds {elem}, this is a {}", x.ty()),
+                            ));
+                        }
+                        items.push(match (&*elem, x) {
+                            (Ty::Real, Value::Int(i)) => Value::Real(i as f64),
+                            (_, x) => x,
+                        });
+                        return Ok(Flow::Normal);
+                    }
                     if name == "stat" {
                         // Checked: stat("literal name", real).
                         let ExprKind::Str(stat) = &args[0].kind else {
@@ -448,12 +481,31 @@ impl Interp {
             let mut sc = scopes.to_vec();
             self.indices(&lv.index, &mut sc, ctx)?
         };
+        self.warmup_guard(&lv.name, scopes, ctx, lv.span)?;
         let slot = scopes
             .iter_mut()
             .rev()
             .find_map(|s| s.get_mut(&lv.name))
             .ok_or_else(|| self.err(lv.span, format!("unknown variable `{}`", lv.name)))?;
+        // E4: a[i] = x replaces an element, a[i, ...] = x indexes into it.
+        let (slot, idx) = self.array_slot(slot, &idx, lv.span)?;
         if idx.is_empty() {
+            // A whole array: every element must fit the declared element
+            // type, which the variable keeps.
+            if let Value::Array { elem, .. } = &*slot {
+                let Value::Array { items, .. } = v else {
+                    return Err(self.err(lv.span, format!("`{}` is an array", lv.name)));
+                };
+                if let Some(x) = items.iter().find(|x| !elem.accepts(&x.ty())) {
+                    return Err(self.err(
+                        lv.span,
+                        format!("`{}` holds {elem}, the value has a {}", lv.name, x.ty()),
+                    ));
+                }
+                let elem = elem.clone();
+                *slot = Value::Array { elem, items };
+                return Ok(());
+            }
             let same_shape = match (&*slot, &v) {
                 (Value::Vector(a), Value::Vector(b)) => a.len() == b.len(),
                 (Value::Matrix(a), Value::Matrix(b)) => a.shape() == b.shape(),
@@ -471,7 +523,7 @@ impl Interp {
         let x = v
             .as_real()
             .ok_or_else(|| self.err(lv.span, "an indexed element must be assigned a number"))?;
-        match (slot, idx.as_slice()) {
+        match (slot, idx) {
             (Value::Vector(vec), [i]) => {
                 let i = self.pos(*i, vec.len(), lv.span)?;
                 vec[i] = x;
@@ -486,6 +538,84 @@ impl Interp {
             _ => return Err(self.err(lv.span, "bad index")),
         }
         Ok(())
+    }
+
+    /// E4: a write to a `@warmup` state field after warmup is an error
+    /// naming the kernel, the field and the iteration. Only the step's own
+    /// scopes can hold the state (a function sees just its parameters, and
+    /// `init { }` runs before warmup), so a local of the same name in an
+    /// inner scope shadows it and is fine to write.
+    fn warmup_guard(
+        &self,
+        name: &str,
+        scopes: &[Scope],
+        ctx: &Ctx<'_, '_>,
+        span: Span,
+    ) -> Result<(), LapError> {
+        if ctx.phase.is_warmup
+            || self.fn_depth.get() > 0
+            || !self.checked.warmup_fields.iter().any(|f| f == name)
+        {
+            return Ok(());
+        }
+        let holder = scopes.iter().rposition(|s| s.contains_key(name));
+        if holder == Some(1) && scopes.len() >= 2 {
+            return Err(self.err(
+                span,
+                format!(
+                    "kernel `{}`: `{name}` is a @warmup field, written at iteration {} after \
+                     warmup ended. A @warmup field is frozen once warmup ends, so the draws come \
+                     from one fixed kernel; guard the write with `if (is_warmup)`",
+                    self.checked.kernel.name, ctx.phase.iteration
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Walks `idx` into nested arrays: the element slot the remaining
+    /// (vector or matrix) indices apply to.
+    fn array_slot<'v, 'i>(
+        &self,
+        slot: &'v mut Value,
+        idx: &'i [i64],
+        span: Span,
+    ) -> Result<(&'v mut Value, &'i [i64]), LapError> {
+        match (slot, idx) {
+            (Value::Array { items, .. }, [i, rest @ ..]) => {
+                let p = self.pos(*i, items.len(), span)?;
+                self.array_slot(&mut items[p], rest, span)
+            }
+            (slot, idx) => Ok((slot, idx)),
+        }
+    }
+
+    /// A declared type with its sizes evaluated: an array's element type,
+    /// kept so an empty array still knows what it holds.
+    fn runtime_ty(
+        &self,
+        t: &TypeExpr,
+        scopes: &mut Vec<Scope>,
+        ctx: &mut Ctx<'_, '_>,
+    ) -> Result<Ty, LapError> {
+        Ok(match t {
+            TypeExpr::Void => Ty::Void,
+            TypeExpr::Int => Ty::Int,
+            TypeExpr::Real => Ty::Real,
+            TypeExpr::Vector(Some(n)) => Ty::Vector(Size::Known(self.size_of(n, scopes, ctx)?)),
+            TypeExpr::Vector(None) => Ty::Vector(Size::Unknown),
+            TypeExpr::Matrix(Some((r, c))) => Ty::Matrix(
+                Size::Known(self.size_of(r, scopes, ctx)?),
+                Size::Known(self.size_of(c, scopes, ctx)?),
+            ),
+            TypeExpr::Matrix(None) => Ty::Matrix(Size::Unknown, Size::Unknown),
+            TypeExpr::Tuple(ts) => Ty::Tuple(
+                ts.iter()
+                    .map(|t| self.runtime_ty(t, scopes, ctx))
+                    .collect::<Result<_, _>>()?,
+            ),
+            TypeExpr::Array(t) => Ty::Array(Box::new(self.runtime_ty(t, scopes, ctx)?)),
+        })
     }
 
     // ---- values ------------------------------------------------------------------
@@ -538,6 +668,19 @@ impl Interp {
                 }
                 Ok(Value::Matrix(m))
             }
+            (TypeExpr::Array(_), Value::Array { items, .. }) => {
+                let elem = self.runtime_ty(ty, scopes, ctx)?;
+                let Ty::Array(elem) = elem else {
+                    unreachable!()
+                };
+                if let Some(x) = items.iter().find(|x| !elem.accepts(&x.ty())) {
+                    return Err(self.err(
+                        span,
+                        format!("`{name}` holds {elem}, the value has a {}", x.ty()),
+                    ));
+                }
+                Ok(Value::Array { elem: *elem, items })
+            }
             (TypeExpr::Tuple(ts), Value::Tuple(vs)) => Ok(Value::Tuple(
                 ts.iter()
                     .zip(vs)
@@ -570,6 +713,10 @@ impl Interp {
                     .map(|t| self.zero(t, scopes, ctx, span))
                     .collect::<Result<_, _>>()?,
             ),
+            TypeExpr::Array(t) => Value::Array {
+                elem: self.runtime_ty(t, scopes, ctx)?,
+                items: vec![],
+            },
             _ => return Err(self.err(span, "cannot create a value of this type")),
         })
     }
@@ -673,6 +820,14 @@ impl Interp {
 
     fn index(&self, base: &Value, idx: &[i64], span: Span) -> Result<Value, LapError> {
         match (base, idx) {
+            (Value::Array { items, .. }, [i, rest @ ..]) => {
+                let x = &items[self.pos(*i, items.len(), span)?];
+                if rest.is_empty() {
+                    Ok(x.clone())
+                } else {
+                    self.index(x, rest, span)
+                }
+            }
             (Value::Vector(v), [i]) => Ok(Value::Real(v[self.pos(*i, v.len(), span)?])),
             (Value::Matrix(m), [i, j]) => Ok(Value::Real(
                 m[(
@@ -799,7 +954,10 @@ impl Interp {
             })
             .collect();
         let mut scopes = vec![scope];
-        match self.block(&f.body, &mut scopes, ctx)? {
+        self.fn_depth.set(self.fn_depth.get() + 1);
+        let flow = self.block(&f.body, &mut scopes, ctx);
+        self.fn_depth.set(self.fn_depth.get() - 1);
+        match flow? {
             Flow::Return(v) => Ok(match (&f.ret, v) {
                 (TypeExpr::Real, Value::Int(i)) => Value::Real(i as f64),
                 (_, v) => v,

@@ -129,8 +129,9 @@ pub(super) fn push(entries: &mut Vec<Entry>) {
             "v filled into r rows and c columns in column-major order (as Stan); one column if no \
              sizes are given. A matrix is reshaped the same way. r * c must equal the number of elements",
             NONE, to_matrix_sig),
-        ("size", &["int size(vector v)", "int size(matrix m)"],
-            "number of elements (rows * cols for a matrix)", NONE, size_sig),
+        ("size", &["int size(vector v)", "int size(matrix m)", "int size(array[] T a)"],
+            "number of elements (rows * cols for a matrix); for a growable array, its \
+             length", NONE, size_or_length_sig),
         ("num_elements", &["int num_elements(vector v)", "int num_elements(matrix m)"],
             "number of elements (rows * cols for a matrix)", NONE, size_sig),
         // ---- reductions --------------------------------------------------------
@@ -405,6 +406,17 @@ fn size_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
     match a {
         [Ty::Vector(_) | Ty::Matrix(..)] => Ok(Ty::Int),
         _ => Err(bad_args("f(vector v) or f(matrix m)", a)),
+    }
+}
+
+fn size_or_length_sig(a: &[Ty], k: Consts, d: Option<usize>) -> Result<Ty, String> {
+    match a {
+        [Ty::Array(_)] => Ok(Ty::Int),
+        [Ty::Vector(_) | Ty::Matrix(..)] => size_sig(a, k, d),
+        _ => Err(bad_args(
+            "size(vector v), size(matrix m) or size(array[] T a)",
+            a,
+        )),
     }
 }
 

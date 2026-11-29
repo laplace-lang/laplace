@@ -7,7 +7,7 @@ use nalgebra::DVector;
 
 use super::check::{AdaptKind, Checked};
 use super::interp::{Interp, Outcome};
-use super::natives::Ctx;
+use super::natives::{Ctx, Phase};
 use super::types::Value;
 use crate::kernel::{mh_accept, ChainRng, Cost, InvMetric, Kernel, StepInfo, Tuning};
 use crate::state::{ChainState, Evaluator};
@@ -24,6 +24,8 @@ pub struct InterpretedKernel {
     dim: usize,
     tuning: Vec<Value>,
     state: Vec<Value>,
+    /// `is_warmup` and `iteration` (E4).
+    phase: Phase,
 }
 
 impl InterpretedKernel {
@@ -47,6 +49,7 @@ impl InterpretedKernel {
             dim,
             tuning,
             state: vec![],
+            phase: Phase::default(),
         };
         for (name, value) in sets {
             k.set_named(name, *value)?;
@@ -155,6 +158,7 @@ impl Kernel for InterpretedKernel {
         ev: &mut Evaluator,
         rng: &mut ChainRng,
     ) -> anyhow::Result<()> {
+        self.phase = Phase::default();
         let metric = self.metric_value();
         let mut state = state.clone();
         if self.interp.checked.uses_grad {
@@ -166,6 +170,7 @@ impl Kernel for InterpretedKernel {
             ev: Some(ev),
             rng: Some(rng),
             metric: metric.as_ref(),
+            phase: self.phase,
         };
         self.state = self
             .interp
@@ -181,6 +186,7 @@ impl Kernel for InterpretedKernel {
         rng: &mut ChainRng,
     ) -> anyhow::Result<StepInfo> {
         let before = Cost::now(ev);
+        self.phase.iteration += 1;
         let metric = self.metric_value();
         if self.interp.checked.uses_grad {
             state.grad(ev)?;
@@ -192,6 +198,7 @@ impl Kernel for InterpretedKernel {
                 ev: Some(&mut *ev),
                 rng: Some(&mut *rng),
                 metric: metric.as_ref(),
+                phase: self.phase,
             };
             crate::profile::time(
                 || "step (interpreted)".into(),
@@ -264,6 +271,11 @@ impl Kernel for InterpretedKernel {
                 _ => None,
             }),
         }
+    }
+
+    fn end_warmup(&mut self) -> anyhow::Result<()> {
+        self.phase.is_warmup = false;
+        Ok(())
     }
 
     fn set_tuning(&mut self, t: &Tuning) -> anyhow::Result<()> {

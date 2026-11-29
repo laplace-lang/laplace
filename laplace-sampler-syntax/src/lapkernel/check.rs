@@ -71,6 +71,8 @@ pub struct Checked {
     pub step_objective: Option<StepObjective>,
     /// The names the step reports with `stat("name", v)`, sorted.
     pub stats: Vec<String>,
+    /// The `@warmup` state fields (E4), in declaration order.
+    pub warmup_fields: Vec<String>,
     /// The kernel reads the built-in `grad` (the gradient at `q`). When it
     /// does not, the chain never pays for a gradient on its behalf.
     pub uses_grad: bool,
@@ -162,6 +164,8 @@ struct Checker<'r> {
     /// The step calls `propose()` / `move()` somewhere.
     has_propose: bool,
     has_move: bool,
+    /// `@warmup` state fields (E4).
+    warmup_fields: Vec<String>,
 }
 
 /// Check a parsed kernel. `dim` is the size of the block it will update,
@@ -188,6 +192,7 @@ pub fn check(
         stats: vec![],
         has_propose: false,
         has_move: false,
+        warmup_fields: vec![],
     };
     let checked = c.kernel(k);
     if c.errors.is_empty() {
@@ -246,6 +251,22 @@ impl<'r> Checker<'r> {
         for d in &k.tuning {
             self.ctx = Ctx::TuningDefault;
             let ty = self.declared_ty(&d.ty, d.span);
+            if let Some(sp) = d.warmup {
+                self.err(
+                    sp,
+                    "@warmup is only allowed on state fields: tuning values are never written \
+                     by the kernel",
+                );
+            }
+            if matches!(ty, Ty::Array(_)) {
+                self.err(
+                    d.span,
+                    format!(
+                        "tuning value `{}` cannot be an array: arrays are for state and locals",
+                        d.name
+                    ),
+                );
+            }
             self.bounds(&d.bounds);
             let adapt = d.adapt.as_ref().and_then(|t| self.adapt_tag(t, d, &ty));
             match adapt {
@@ -359,6 +380,7 @@ impl<'r> Checker<'r> {
             target_accept,
             step_objective: objective.map(|(o, _)| o),
             stats,
+            warmup_fields: self.warmup_fields.clone(),
             uses_grad: self.uses_grad,
             uses_hessian: self.uses_hessian,
         }
@@ -736,6 +758,7 @@ impl<'r> Checker<'r> {
             TypeExpr::Tuple(ts) => {
                 Ty::Tuple(ts.iter().map(|t| self.declared_ty(t, span)).collect())
             }
+            TypeExpr::Array(t) => Ty::Array(Box::new(self.declared_ty(t, span))),
         }
     }
 
@@ -747,6 +770,7 @@ impl<'r> Checker<'r> {
             TypeExpr::Vector(_) => Ty::Vector(Size::Unknown),
             TypeExpr::Matrix(_) => Ty::Matrix(Size::Unknown, Size::Unknown),
             TypeExpr::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.unsized_ty(t)).collect()),
+            TypeExpr::Array(t) => Ty::Array(Box::new(self.unsized_ty(t))),
         }
     }
 
@@ -772,10 +796,29 @@ impl<'r> Checker<'r> {
         if let Some(t) = &d.adapt {
             self.err(t.span, "@adapt(...) is only allowed on tuning declarations");
         }
+        match (d.warmup, what) {
+            (Some(_), "state variable") => self.warmup_fields.push(d.name.clone()),
+            (Some(sp), _) => self.err(
+                sp,
+                "@warmup is only allowed on state fields: it marks one that may only be \
+                 written during warmup",
+            ),
+            (None, _) => {}
+        }
         if d.bounds.lower.is_some() || d.bounds.upper.is_some() {
             self.bounds(&d.bounds);
         }
         let ty = self.declared_ty(&d.ty, d.span);
+        if matches!(ty, Ty::Array(_)) && (d.bounds.lower.is_some() || d.bounds.upper.is_some()) {
+            self.err(
+                d.span,
+                format!(
+                    "`{}`: a growable array cannot have bounds; check its elements where \
+                     they are computed",
+                    d.name
+                ),
+            );
+        }
         if let Some(e) = &d.init {
             if let Some(t) = self.expr(e) {
                 self.assignable(&ty, &t, e.span, &format!("`{}`", d.name));
@@ -1016,6 +1059,9 @@ impl<'r> Checker<'r> {
         }
         match (base, idx.len()) {
             (Ty::Vector(_), 1) | (Ty::Matrix(_, _), 2) => Some(Ty::Real),
+            // E4: a[i] is an element; a[i, ...] indexes into it.
+            (Ty::Array(t), 1) => Some(t.as_ref().clone()),
+            (Ty::Array(t), _) => self.index_ty(t, &idx[1..], span),
             (t, n) => {
                 self.err(
                     span,
@@ -1226,6 +1272,9 @@ impl<'r> Checker<'r> {
         if name == "stat" {
             self.stat_call(args, span);
         }
+        if name == "append" {
+            self.append_call(args, span);
+        }
         if terminal && self.ctx != Ctx::Step {
             self.err(
                 span,
@@ -1242,6 +1291,31 @@ impl<'r> Checker<'r> {
                     .replace(" or f(", &format!(" or {name}("));
                 self.err(span, format!("{name}: {m}"));
                 None
+            }
+        }
+    }
+
+    /// `append(a, x)` (E4): `a` must be a variable the kernel may write.
+    /// The types are the registry's rule.
+    fn append_call(&mut self, args: &[Expr], span: Span) {
+        let Some(Expr {
+            kind: ExprKind::Var(n),
+            ..
+        }) = args.first()
+        else {
+            self.err(
+                span,
+                "append(a, x) needs an array variable as its first argument",
+            );
+            return;
+        };
+        if let Some(v) = self.lookup(n) {
+            if !v.writable {
+                let what = v.what;
+                self.err(
+                    span,
+                    format!("cannot append to `{n}`: it is a read-only {what}"),
+                );
             }
         }
     }
@@ -1929,6 +2003,58 @@ mod tests {
             .contains("is not a statistic name"));
         // A string is nothing but a name.
         assert!(e(&kernel("    real x = \"a\";\n    propose(q, 0);")).contains("string"));
+    }
+
+    /// Extensions A4 (E4): growable arrays, `@warmup`, `is_warmup`,
+    /// `iteration`.
+    #[test]
+    fn warmup_state_and_arrays() {
+        let ok = |src: &str| {
+            let c = run(src, Some(3)).unwrap_or_else(|e| panic!("{e:?}"));
+            c.warmup_fields
+        };
+        let src = "kernel k {\n  state {\n    array[] vector[dim] a @warmup;\n    real s @warmup;\n    int n;\n  }\n  step {\n    array[] array[] real xs;\n    array[] real x;\n    append(x, 1);\n    append(xs, x);\n    real y = xs[1, 1] + x[size(x)];\n    vector[dim] v = a[1];\n    real w = a[1, 2];\n    if (is_warmup == 1 && iteration > 1) {\n      append(a, q);\n      s = y + w;\n    }\n    n = size(a);\n    propose(q + v, 0);\n  }\n}\n";
+        assert_eq!(ok(src), ["a", "s"]);
+        // Functions take and return arrays.
+        let src = "kernel k {\n  functions {\n    array[] real two(array[] real a) {\n      array[] real b = a;\n      append(b, 2);\n      return b;\n    }\n  }\n  step {\n    array[] real a;\n    a = two(a);\n    propose(q, a[1]);\n  }\n}\n";
+        assert!(ok(src).is_empty());
+
+        let e = |src: &str| one_error(src, None);
+        assert!(e(&kernel("    real x @warmup;\n    propose(q, 0);"))
+            .contains("@warmup is only allowed on state fields"));
+        let src = "kernel k {\n  tuning {\n    real eps = 1 @warmup;\n  }\n  step { propose(q, 0); }\n}\n";
+        assert!(
+            e(src).contains("tuning values are never written"),
+            "{}",
+            e(src)
+        );
+        let src =
+            "kernel k {\n  tuning {\n    array[] real eps;\n  }\n  step { propose(q, 0); }\n}\n";
+        let all = format!("{:?}", run(src, None).unwrap_err());
+        assert!(all.contains("cannot be an array"), "{all}");
+        assert!(
+            e(&kernel("    array[] real<lower=0> x;\n    propose(q, 0);"))
+                .contains("cannot have bounds")
+        );
+        assert!(e(&kernel(
+            "    array[] vector[dim] x;\n    append(x, 1.0);\n    propose(q, 0);"
+        ))
+        .contains("append: a holds vector, x is real"));
+        assert!(e(&kernel(
+            "    array[] array[] real x;\n    append(x[1], 1.0);\n    propose(q, 0);"
+        ))
+        .contains("needs an array variable"));
+        assert!(e(&kernel("    append(q, 1.0);\n    propose(q, 0);")).contains("append"));
+        // No promotion of a whole array.
+        assert!(e(&kernel(
+            "    array[] int i;\n    array[] real r = i;\n    propose(q, 0);"
+        ))
+        .contains("array[] int"));
+        // Reserved: a kernel cannot declare them.
+        assert!(e(&kernel("    int iteration = 1;\n    propose(q, 0);")).contains("iteration"));
+        // Not in a tuning default (no chain there).
+        let src = "kernel k {\n  tuning {\n    real eps = iteration;\n  }\n  step { propose(q, 0); }\n}\n";
+        assert!(e(src).contains("iteration"), "{}", e(src));
     }
 
     #[test]

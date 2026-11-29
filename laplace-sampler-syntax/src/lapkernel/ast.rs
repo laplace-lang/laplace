@@ -70,6 +70,9 @@ pub enum TypeExpr {
     Vector(Option<Box<Expr>>),
     Matrix(Option<(Box<Expr>, Box<Expr>)>),
     Tuple(Vec<TypeExpr>),
+    /// `array[] T` (E4): growable, one index. Bounds on a declaration
+    /// apply to every element.
+    Array(Box<TypeExpr>),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -93,6 +96,8 @@ pub struct Decl {
     pub name: String,
     pub init: Option<Expr>,
     pub adapt: Option<AdaptTag>,
+    /// `@warmup` (E4): where it is written.
+    pub warmup: Option<Span>,
     pub span: Span,
 }
 

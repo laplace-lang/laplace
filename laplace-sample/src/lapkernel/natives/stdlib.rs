@@ -118,7 +118,10 @@ pub(super) fn push(entries: &mut Vec<(&'static str, Native)>) {
             }
             Ok(Value::Matrix(DMatrix::from_column_slice(r, c, x)))
         }),
-        ("size", |_, a| Ok(Value::Int(elems(&a[0])?.len() as i64))),
+        ("size", |_, a| match &a[0] {
+            Value::Array { items, .. } => Ok(Value::Int(items.len() as i64)),
+            v => Ok(Value::Int(elems(v)?.len() as i64)),
+        }),
         ("num_elements", |_, a| {
             Ok(Value::Int(elems(&a[0])?.len() as i64))
         }),
