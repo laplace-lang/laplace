@@ -96,6 +96,7 @@ fn measure(sampler: &str, warmup: u64, seed: u64) -> (f64, f64, f64) {
         warmup,
         draws: 5000,
         thin: 1,
+        population: None,
     };
     let d = suite::run(&m, &s, n, seed).unwrap();
     let rows = suite::moments(&t, &d).unwrap();

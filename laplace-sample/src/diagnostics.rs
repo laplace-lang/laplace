@@ -347,8 +347,13 @@ pub struct Moment {
     pub z: f64,
     /// Rank-normalised R-hat ([`rhat`]).
     pub rhat: f64,
-    /// Bulk ESS ([`ess_bulk`]).
+    /// Bulk ESS ([`ess_bulk`]); for a population run, the population ESS
+    /// ([`population_ess`]).
     pub ess_bulk: f64,
+    /// The R-hat this row must stay below: [`MAX_RHAT`], or for a
+    /// population run the nested R-hat threshold
+    /// ([`nested_rhat_threshold`]).
+    pub rhat_max: f64,
 }
 
 /// `z = (estimate - truth) / MCSE` for the mean of `f(x)` over the draws.
@@ -364,6 +369,74 @@ pub fn moment(name: &str, chains: &[Vec<f64>], truth: f64) -> Moment {
         z: (estimate - truth) / mcse,
         rhat: rhat(chains),
         ess_bulk: ess_bulk(chains),
+        rhat_max: MAX_RHAT,
+    }
+}
+
+/// Like [`moment`] for a population run (C3): `pops[k][j]` is member j's
+/// draws in population k. Populations are the independent units, so the
+/// MCSE comes from the population ESS ([`population_ess`]), R-hat is
+/// nested R-hat on rank-normalized draws ([`nested_rhat`]), and its limit
+/// is [`nested_rhat_threshold`] for `MIN_ESS_BULK`.
+pub fn population_moment(name: &str, pops: &[Vec<Vec<f64>>], truth: f64) -> Moment {
+    let all: Vec<f64> = pops.iter().flatten().flatten().copied().collect();
+    let estimate = mean(&all);
+    let ess = population_ess(pops);
+    let mcse = (var(&all) / ess).sqrt();
+    let members = pops.first().map_or(0, Vec::len);
+    let draws = pops.first().and_then(|p| p.first()).map_or(0, Vec::len);
+    Moment {
+        name: name.to_string(),
+        estimate,
+        truth,
+        mcse,
+        z: (estimate - truth) / mcse,
+        rhat: nested_rhat(pops),
+        ess_bulk: ess,
+        rhat_max: nested_rhat_threshold(members, draws, MIN_ESS_BULK),
+    }
+}
+
+/// [`population_moment`] against a reference with its own Monte Carlo
+/// error, as [`moment_vs_reference`].
+pub fn population_moment_vs_reference(
+    name: &str,
+    pops: &[Vec<Vec<f64>>],
+    reference: f64,
+    reference_mcse: f64,
+) -> Moment {
+    let mut m = population_moment(name, pops, reference);
+    m.z = (m.estimate - reference) / (m.mcse * m.mcse + reference_mcse * reference_mcse).sqrt();
+    m
+}
+
+/// The nested R-hat threshold of Margossian, Hoffman, Sountsov,
+/// Riou-Durand, Vehtari and Gelman, "Nested R-hat: assessing the
+/// convergence of Markov chain Monte Carlo when running many short chains",
+/// Bayesian Analysis (2024), arXiv:2110.13017v6, section 3.4:
+///
+/// - with one draw per chain (`draws == 1`), eq. (29):
+///   `nR-hat <= sqrt(1 + 1/M + tau)`, M the members (subchains) per
+///   population (superchain);
+/// - with longer chains, `sqrt(1 + tau)`, which the paper calls
+///   conservative ("the persistent variance doesn't completely vanish"):
+///   at stationarity B/W still carries about `1 / ESS` of one population's
+///   mean, so passing takes a large ESS per population.
+///
+/// `tau` bounds the nonstationary variance relative to the posterior
+/// variance (eq. 28). Section 4.2 sets it to a fifth of the squared
+/// relative error tolerated at the target ESS, `tau = 1 / (5 * ESS)`
+/// (their ESS 2000 gives tau = 1e-4 and a threshold of about 1.004 at
+/// M = 128); here the target is the suite's ESS rule, so
+/// `tau = 1 / (5 * 400)` and the threshold for `draws > 1` is
+/// `sqrt(1.0005)`, about 1.00025. The threshold does not depend on the
+/// number of populations K; section 5 recommends K between 8 and 256.
+pub fn nested_rhat_threshold(members: usize, draws: usize, target_ess: f64) -> f64 {
+    let tau = 1.0 / (5.0 * target_ess);
+    if draws <= 1 {
+        (1.0 + 1.0 / members.max(1) as f64 + tau).sqrt()
+    } else {
+        (1.0 + tau).sqrt()
     }
 }
 
@@ -413,7 +486,7 @@ impl Verdict {
 
 /// Is this row's chain health acceptable?
 pub fn healthy(m: &Moment) -> bool {
-    m.rhat.is_finite() && m.ess_bulk.is_finite() && m.rhat < MAX_RHAT && m.ess_bulk > MIN_ESS_BULK
+    m.rhat.is_finite() && m.ess_bulk.is_finite() && m.rhat < m.rhat_max && m.ess_bulk > MIN_ESS_BULK
 }
 
 /// Judge a moment check: did-not-converge if any row is unhealthy, else
@@ -486,6 +559,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// C3: the paper's thresholds (arXiv:2110.13017v6 eq. 29 and section
+    /// 4.2), and a population row judged by its own limit.
+    #[test]
+    fn nested_rhat_threshold_follows_the_paper() {
+        // Section 4.2: ESS 2000, M = 128, one draw: about 1.004.
+        let t = nested_rhat_threshold(128, 1, 2000.0);
+        assert!((t - (1.0f64 + 1.0 / 128.0 + 1e-4).sqrt()).abs() < 1e-15);
+        assert!((t - 1.004).abs() < 1e-4, "{t}");
+        // The suite: ESS 400, long chains.
+        let t = nested_rhat_threshold(20, 1000, MIN_ESS_BULK);
+        assert_eq!(t, 1.0005f64.sqrt());
+        // A population row with nested R-hat 1.001 is unhealthy (it would
+        // pass the ordinary 1.01).
+        let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(9);
+        let pops: Vec<Vec<Vec<f64>>> = (0..8)
+            .map(|_| (0..10).map(|_| ar1(0.0, 6000, &mut rng)).collect())
+            .collect();
+        let m = population_moment("x", &pops, 0.0);
+        assert_eq!(m.rhat_max, 1.0005f64.sqrt());
+        assert!(healthy(&m) && m.z.abs() < 4.0, "{m:?}");
+        let mut bad = m.clone();
+        bad.rhat = 1.001;
+        assert!(!healthy(&bad));
     }
 
     /// C2: nested R-hat by hand on a small case, and its behaviour.
@@ -621,6 +719,7 @@ mod tests {
             z,
             rhat,
             ess_bulk,
+            rhat_max: MAX_RHAT,
         };
         assert_eq!(verdict(&[row(1.0, 1.001, 900.0)]), Verdict::Pass);
         assert_eq!(verdict(&[row(5.0, 1.001, 900.0)]), Verdict::Fail);

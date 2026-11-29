@@ -13,6 +13,13 @@
 //! - **Ranks:** one chain per replicate, `L = 99` kept draws (thinned to keep
 //!   them close to independent), rank = number of kept draws below the true
 //!   value, so 0..=L.
+//! - **Population samplers** (C3): a replicate is one population of the
+//!   sampler's `size` members, on one thread (the replicates fill the
+//!   cores), seeded per replicate. Kept draw l (of L) is member
+//!   `l mod N`'s l-th kept draw, so the L ranked draws rotate over the
+//!   members as well as over time: each member is a posterior draw at
+//!   stationarity, and rotating keeps successive kept draws close to
+//!   independent.
 //! - **Uniformity:** simultaneous ECDF bands (Säilynoja, Bürkner & Vehtari
 //!   2022, "Graphical test for discrete uniformity and its applications in
 //!   goodness-of-fit evaluation and multiple sample comparison"). With
@@ -121,6 +128,9 @@ fn replicate(
     r: usize,
 ) -> anyhow::Result<Vec<usize>> {
     let d = prior_draw(s.seed, r);
+    if let (Some(pop), Sampler::Composite(file)) = (sampler.population(), sampler) {
+        return replicate_population(lib, sampler, file, pop, s, r, &d);
+    }
     let model = Model::new(
         lib.clone(),
         Some(CString::new(data_json(&d.y))?),
@@ -163,6 +173,56 @@ fn replicate(
             Ok(())
         },
     )?;
+    Ok(below)
+}
+
+/// [`replicate`] for a population sampler (see the module docs).
+fn replicate_population(
+    lib: &Arc<StanLibrary>,
+    sampler: &Sampler,
+    file: &crate::lapsampler::SamplerFile,
+    pop: crate::lapsampler::PopulationSettings,
+    s: &SbcSettings,
+    r: usize,
+    d: &Draw,
+) -> anyhow::Result<Vec<usize>> {
+    let dir = crate::model::cache_root()?.join("suite").join("sbc-data");
+    std::fs::create_dir_all(&dir)?;
+    // The runner reads data from a file; one per replicate and process.
+    let data = dir.join(format!("{}-{r}.json", std::process::id()));
+    std::fs::write(&data, data_json(&d.y))?;
+    let n = pop.size as usize;
+    let o = crate::population::run_population(crate::population::Inputs {
+        spec: sampler,
+        file,
+        pop,
+        run: crate::sample::Run {
+            warmup: s.warmup,
+            draws: L as u64 * s.thin,
+            thin: s.thin,
+        },
+        init: &crate::sample::InitSpec::Radius(2.0),
+        // Member streams depend on (population, member) only, so each
+        // replicate gets its own seed.
+        seed: s.seed.wrapping_add(1_000_003 * (1 + r as u64)),
+        lib,
+        data: Some(data.clone()),
+        parallel: Some(1),
+        hessian: s.hessian,
+        populations: 1,
+        sink: crate::population::Sink::Memory,
+        quiet: true,
+    });
+    let _ = std::fs::remove_file(&data);
+    let o = o?;
+    let members = &o.draws[0];
+    let mut below = vec![0usize; 2 + J];
+    for l in 0..L {
+        let x = &members[l % n][l];
+        for (k, v) in x.iter().take(2 + J).enumerate() {
+            below[k] += usize::from(*v < d.truth[k]);
+        }
+    }
     Ok(below)
 }
 

@@ -40,6 +40,7 @@ use crate::csv::Header;
 use crate::kernel::ChainRng;
 use crate::kernel::{Kernel, Node, StepInfo};
 use crate::lapkernel::natives::PopulationContext;
+use crate::lapkernel::types::Value;
 use crate::lapsampler::{
     ArchiveSize, PopulationAdapt, PopulationSettings, SamplerFile, SamplerRuntime,
 };
@@ -47,6 +48,7 @@ use crate::model;
 use crate::runner::{chain_rng, gq_seed, initial_state, Init, Sampler};
 use crate::sample::{data_arg, model_params, ChainOutput, InitSpec, Layout, Run, SampleArgs};
 use crate::state::{ChainState, Evaluator};
+use crate::suite::Cost;
 use crate::target::{BridgeStanTarget, Target};
 
 /// The kernel stream of member `j` (1-based) of population `k` (1-based):
@@ -198,11 +200,18 @@ struct Shared {
     /// Per population, per node: the tuning changes of this iteration.
     ops: Vec<Mutex<Vec<Vec<TuningOp>>>>,
     /// Per population, per population line: the archive members read.
-    archives: Vec<Mutex<Vec<Arc<DMatrix<f64>>>>>,
+    archives: Vec<Mutex<Vec<Arc<Value>>>>,
     /// Per worker: seconds spent at barriers.
     waits: Vec<Mutex<f64>>,
-    /// Per population: warmup and draw cost, summed over members.
-    costs: Vec<Mutex<[u64; 4]>>,
+    /// Per population: cost summed over members, as
+    /// [`Member::cost`].
+    costs: Vec<Mutex<[u64; 6]>>,
+    /// Per member, with [`Sink::Memory`]: the kept constrained draws.
+    kept: Vec<Mutex<Vec<Vec<f64>>>>,
+    /// The constrained quantity names (with [`Sink::Memory`]).
+    names: Mutex<Vec<String>>,
+    /// When worker 0 started the first sampling iteration.
+    sampling: Mutex<Option<std::time::Instant>>,
 }
 
 impl Shared {
@@ -226,9 +235,54 @@ impl Shared {
     }
 }
 
+/// Where members' draws go.
+pub(crate) enum Sink {
+    /// `<dir>/<stem>-<k>-<j>.csv`, as `laplace-sample sample` writes them.
+    Csv { dir: PathBuf, stem: String },
+    /// Constrained parameters and transformed parameters (no generated
+    /// quantities), every `thin`-th draw, for `laplace sampler test`.
+    Memory,
+}
+
+/// A population run's inputs (`laplace-sample sample` and the suite).
+pub(crate) struct Inputs<'a> {
+    pub spec: &'a Sampler,
+    pub file: &'a SamplerFile,
+    pub pop: PopulationSettings,
+    pub run: Run,
+    pub init: &'a InitSpec,
+    pub seed: u64,
+    pub lib: &'a Arc<StanLibrary>,
+    pub data: Option<PathBuf>,
+    pub parallel: Option<u64>,
+    pub hessian: Option<model::HessianMode>,
+    pub populations: u64,
+    pub sink: Sink,
+    /// No warnings on stderr (the suite reports its own way).
+    pub quiet: bool,
+}
+
+/// What a run returns besides its CSVs.
+pub(crate) struct Outcome {
+    /// With [`Sink::Memory`]: `draws[k][j]` is member j+1 of population
+    /// k+1's kept draws, each in `names` order.
+    pub draws: Vec<Vec<Vec<Vec<f64>>>>,
+    pub names: Vec<String>,
+    /// Sampling-phase cost over every member; `secs` is the sampling
+    /// phase's wall time times the workers (thread-seconds, barrier waits
+    /// included, as the suite sums ordinary chains' seconds).
+    pub cost: Cost,
+    /// Per population: `[grad warmup, grad draws, logp warmup, logp draws,
+    /// hess warmup, hess draws]`.
+    pub per_population: Vec<[u64; 6]>,
+    pub workers: usize,
+    pub wall: f64,
+    /// Mean and worst worker's share of wall time spent at barriers.
+    pub wait: (f64, f64),
+}
+
 /// Everything fixed for the run.
 struct Plan<'a> {
-    args: &'a SampleArgs,
     spec: &'a Sampler,
     file: &'a SamplerFile,
     pop: PopulationSettings,
@@ -236,7 +290,10 @@ struct Plan<'a> {
     init: &'a InitSpec,
     seed: u64,
     lib: &'a Arc<StanLibrary>,
-    stem: &'a str,
+    data: Option<PathBuf>,
+    hessian: Option<model::HessianMode>,
+    sink: Sink,
+    quiet: bool,
     populations: u64,
     workers: usize,
 }
@@ -275,10 +332,53 @@ struct Member<'t> {
     state: ChainState,
     rng: ChainRng,
     gq_rng: bridgestan::Rng<Arc<StanLibrary>>,
-    output: ChainOutput,
+    output: Output,
     infos: Vec<StepInfo>,
     tuning: crate::kernel::Tuning,
-    cost: [u64; 4],
+    /// `[grad warmup, grad draws, logp warmup, logp draws, hess warmup,
+    /// hess draws]`.
+    cost: [u64; 6],
+}
+
+/// A member's draws: its CSV, or kept in memory.
+enum Output {
+    Csv(ChainOutput),
+    Memory {
+        kept: Vec<Vec<f64>>,
+        buf: Vec<f64>,
+        i: u64,
+        thin: u64,
+    },
+}
+
+impl Output {
+    fn end_of_warmup(&mut self, seq: &Seq) -> anyhow::Result<()> {
+        match self {
+            Output::Csv(c) => c.end_of_warmup(seq),
+            Output::Memory { .. } => Ok(()),
+        }
+    }
+
+    fn draw(
+        &mut self,
+        model: &Model<Arc<StanLibrary>>,
+        state: &ChainState,
+        info: &StepInfo,
+        tuning: &crate::kernel::Tuning,
+        gq_rng: &mut bridgestan::Rng<Arc<StanLibrary>>,
+    ) -> anyhow::Result<()> {
+        match self {
+            Output::Csv(c) => c.draw(model, state, info, tuning, gq_rng),
+            Output::Memory { kept, buf, i, thin } => {
+                if i.is_multiple_of(*thin) {
+                    model.param_constrain::<&StanLibrary>(&state.q, true, false, buf, None)?;
+                    kept.push(buf.clone());
+                }
+                *i += 1;
+                Ok(())
+            }
+        }
+    }
 }
 
 /// `laplace-sample sample` for a sampler with `population { }`: K
@@ -297,32 +397,87 @@ pub(crate) fn sample(
     stem: &str,
     populations: u64,
 ) -> anyhow::Result<Vec<PathBuf>> {
-    if let InitSpec::Files(files) = init {
-        anyhow::ensure!(
-            files.windows(2).all(|w| w[0] == w[1]),
-            "a population run takes one --init (a radius, or one JSON file for every member, \
-             jittered by population {{ init_jitter }}); one file per chain does not apply"
-        );
-    }
     if populations < 2 {
         eprintln!(
             "warning: --chains 1 runs one population: nested R-hat compares populations, so it \
              needs --chains 2 or more"
         );
     }
-    let members = populations * pop.size;
-    let plan = Plan {
-        args,
+    let n = pop.size;
+    let o = run_population(Inputs {
         spec,
         file,
+        pop,
         run,
         init,
         seed,
         lib,
-        stem,
+        data: args.data.clone(),
+        parallel: args.parallel_chains,
+        hessian: args.hessian,
         populations,
-        workers: workers(args.parallel_chains, members),
-        pop,
+        sink: Sink::Csv {
+            dir: args.output_dir.clone(),
+            stem: stem.to_string(),
+        },
+        quiet: false,
+    })?;
+    for (k, c) in o.per_population.iter().enumerate() {
+        eprintln!(
+            "population {}: {} members, {} warmup + {} draws, {} + {} gradient and {} + {} \
+             density-only evaluations",
+            k + 1,
+            n,
+            run.warmup,
+            run.draws,
+            c[0],
+            c[1],
+            c[2],
+            c[3]
+        );
+    }
+    eprintln!(
+        "population: {} x {} members on {} workers, {:.2} s; barrier wait {:.0}% of wall time, \
+         worst worker {:.0}%",
+        populations,
+        n,
+        o.workers,
+        o.wall,
+        100.0 * o.wait.0,
+        100.0 * o.wait.1
+    );
+    eprintln!("{POPULATION_NOTE}");
+    Ok((1..=populations)
+        .flat_map(|k| (1..=n).map(move |j| (k, j)))
+        .map(|(k, j)| args.output_dir.join(format!("{stem}-{k}-{j}.csv")))
+        .collect())
+}
+
+/// Run K populations (see the module docs).
+pub(crate) fn run_population(inp: Inputs) -> anyhow::Result<Outcome> {
+    if let InitSpec::Files(files) = inp.init {
+        anyhow::ensure!(
+            files.windows(2).all(|w| w[0] == w[1]),
+            "a population run takes one --init (a radius, or one JSON file for every member, \
+             jittered by population {{ init_jitter }}); one file per chain does not apply"
+        );
+    }
+    let populations = inp.populations;
+    let members = populations * inp.pop.size;
+    let plan = Plan {
+        spec: inp.spec,
+        file: inp.file,
+        run: inp.run,
+        init: inp.init,
+        seed: inp.seed,
+        lib: inp.lib,
+        data: inp.data,
+        hessian: inp.hessian,
+        sink: inp.sink,
+        quiet: inp.quiet,
+        populations,
+        workers: workers(inp.parallel, members),
+        pop: inp.pop,
     };
     let shared = Shared {
         barrier: Barrier::new(plan.workers),
@@ -334,7 +489,10 @@ pub(crate) fn sample(
         ops: (0..populations).map(|_| Mutex::default()).collect(),
         archives: (0..populations).map(|_| Mutex::default()).collect(),
         waits: (0..plan.workers).map(|_| Mutex::new(0.0)).collect(),
-        costs: (0..populations).map(|_| Mutex::new([0; 4])).collect(),
+        costs: (0..populations).map(|_| Mutex::new([0; 6])).collect(),
+        kept: (0..members).map(|_| Mutex::default()).collect(),
+        names: Mutex::default(),
+        sampling: Mutex::new(None),
     };
     let started = std::time::Instant::now();
     std::thread::scope(|s| {
@@ -348,46 +506,42 @@ pub(crate) fn sample(
         return Err(e.context(format!("population {k}, member {j}")));
     }
     let wall = started.elapsed().as_secs_f64();
-    for (k, c) in shared.costs.iter().enumerate() {
-        let c = c.lock().unwrap();
-        eprintln!(
-            "population {}: {} members, {} warmup + {} draws, {} + {} gradient and {} + {} \
-             density-only evaluations",
-            k + 1,
-            plan.n(),
-            run.warmup,
-            run.draws,
-            c[0],
-            c[1],
-            c[2],
-            c[3]
-        );
-    }
+    let per_population: Vec<[u64; 6]> = shared
+        .costs
+        .into_iter()
+        .map(|c| c.into_inner().unwrap())
+        .collect();
     let waits: Vec<f64> = shared
         .waits
-        .iter()
-        .map(|w| *w.lock().unwrap() / wall.max(1e-12))
+        .into_iter()
+        .map(|w| w.into_inner().unwrap() / wall.max(1e-12))
         .collect();
     let mean = waits.iter().sum::<f64>() / waits.len() as f64;
     let worst = waits.iter().cloned().fold(0.0, f64::max);
-    eprintln!(
-        "population: {} x {} members on {} workers, {:.2} s; barrier wait {:.0}% of wall time, \
-         worst worker {:.0}%",
-        populations,
-        plan.n(),
-        plan.workers,
+    let sampling_secs = shared
+        .sampling
+        .into_inner()
+        .unwrap()
+        .map_or(0.0, |t| t.elapsed().as_secs_f64());
+    let mut kept = shared.kept.into_iter().map(|m| m.into_inner().unwrap());
+    let draws = (0..populations)
+        .map(|_| (0..plan.n()).map(|_| kept.next().unwrap()).collect())
+        .collect();
+    let cost = Cost {
+        grads: per_population.iter().map(|c| c[1]).sum(),
+        logps: per_population.iter().map(|c| c[3]).sum(),
+        hess: per_population.iter().map(|c| c[5]).sum(),
+        secs: sampling_secs * plan.workers as f64,
+    };
+    Ok(Outcome {
+        draws,
+        names: shared.names.into_inner().unwrap(),
+        cost,
+        per_population,
+        workers: plan.workers,
         wall,
-        100.0 * mean,
-        100.0 * worst
-    );
-    eprintln!("{POPULATION_NOTE}");
-    let mut paths = vec![];
-    for k in 1..=populations {
-        for j in 1..=plan.n() {
-            paths.push(member_path(&plan, k, j));
-        }
-    }
-    Ok(paths)
+        wait: (mean, worst),
+    })
 }
 
 /// What `sample` prints after a population run (and what cmdlaplacer's
@@ -399,12 +553,6 @@ across members are not meaningful; compare populations (nested R-hat) instead";
 pub const ENSEMBLE_LINE: &str = "laplace_ensemble = population (members of a population \
 interact: R-hat across members is not meaningful; compare populations)";
 
-fn member_path(plan: &Plan, k: u64, j: u64) -> PathBuf {
-    plan.args
-        .output_dir
-        .join(format!("{}-{k}-{j}.csv", plan.stem))
-}
-
 /// One worker: its members, start to finish. A failure is recorded in
 /// `shared` at once; the worker then skips its members' work but keeps
 /// the barrier schedule, so every worker stops at the same next barrier.
@@ -414,11 +562,7 @@ fn worker(w: usize, plan: &Plan, shared: &Shared) {
         .collect();
     // ---- setup ------------------------------------------------------------
     let setup = (|| -> anyhow::Result<_> {
-        let model = Model::new(
-            plan.lib.clone(),
-            data_arg(&plan.args.data)?,
-            plan.seed as u32,
-        )?;
+        let model = Model::new(plan.lib.clone(), data_arg(&plan.data)?, plan.seed as u32)?;
         let param_names = crate::sample::names(model.param_names(true, true));
         let params = model_params(&model)?;
         let model_name = model.name()?.to_string();
@@ -495,8 +639,16 @@ fn worker(w: usize, plan: &Plan, shared: &Shared) {
             *shared.adapters[(m.k - 1) as usize].lock().unwrap() = Some(adapters);
         }
     }
-    if w == 0 {
+    if w == 0 && !plan.quiet {
         population_warnings(plan, &lines, &blocks);
+    }
+    if w == 0 && matches!(plan.sink, Sink::Memory) {
+        *shared.names.lock().unwrap() = target
+            .model
+            .param_names(true, false)
+            .split(',')
+            .map(str::to_owned)
+            .collect();
     }
     if shared.wait(w) {
         return;
@@ -515,6 +667,9 @@ fn worker(w: usize, plan: &Plan, shared: &Shared) {
         *dead = true;
     };
     for it in 0..plan.run.warmup + plan.run.draws {
+        if it == plan.run.warmup && w == 0 {
+            *shared.sampling.lock().unwrap() = Some(std::time::Instant::now());
+        }
         if it == plan.run.warmup && !dead {
             for m in members.iter_mut() {
                 if let Err(e) = m
@@ -615,12 +770,11 @@ fn worker(w: usize, plan: &Plan, shared: &Shared) {
         // ---- the iteration's statistics and rows ----------------------------
         for m in members.iter_mut().filter(|_| !dead) {
             let info = fold(&m.infos);
-            if it < plan.run.warmup {
-                m.cost[0] += info.n_grad;
-                m.cost[2] += info.n_logp;
-            } else {
-                m.cost[1] += info.n_grad;
-                m.cost[3] += info.n_logp;
+            let d = usize::from(it >= plan.run.warmup);
+            m.cost[d] += info.n_grad;
+            m.cost[2 + d] += info.n_logp;
+            m.cost[4 + d] += info.n_hess;
+            if d == 1 {
                 if let Err(e) =
                     m.output
                         .draw(&target.model, &m.state, &info, &m.tuning, &mut m.gq_rng)
@@ -642,9 +796,14 @@ fn worker(w: usize, plan: &Plan, shared: &Shared) {
             }
         }
         let g = m.g;
-        if let Err(e) = m.output.finish() {
-            shared.fail(g, e);
-            return;
+        match m.output {
+            Output::Csv(c) => {
+                if let Err(e) = c.finish() {
+                    shared.fail(g, e);
+                    return;
+                }
+            }
+            Output::Memory { kept, .. } => *shared.kept[(g - 1) as usize].lock().unwrap() = kept,
         }
     }
 }
@@ -812,18 +971,26 @@ fn new_member<'t>(
         settings: plan.spec.settings_text(),
         kernels: built.lines,
         dense_metric: plan.spec.dense_metric(),
-        hessian: hess.then_some(plan.args.hessian.unwrap_or(model::HessianMode::FiniteDiff)),
+        hessian: hess.then_some(plan.hessian.unwrap_or(model::HessianMode::FiniteDiff)),
         init: init_lines,
     };
-    let output = ChainOutput::create(
-        &member_path(plan, k, j),
-        &header,
-        layout,
-        hess,
-        plan.spec.adapts(),
-        plan.run,
-        param_names,
-    )?;
+    let output = match &plan.sink {
+        Sink::Csv { dir, stem } => Output::Csv(ChainOutput::create(
+            &dir.join(format!("{stem}-{k}-{j}.csv")),
+            &header,
+            layout,
+            hess,
+            plan.spec.adapts(),
+            plan.run,
+            param_names,
+        )?),
+        Sink::Memory => Output::Memory {
+            kept: vec![],
+            buf: vec![0.0; target.model.param_num(true, false)],
+            i: 0,
+            thin: plan.run.thin.max(1),
+        },
+    };
     Ok((
         Member {
             g,
@@ -840,7 +1007,7 @@ fn new_member<'t>(
                 step_size: None,
                 inv_metric: None,
             },
-            cost: [0; 4],
+            cost: [0; 6],
         },
         lines,
         nodes,
@@ -923,12 +1090,8 @@ fn context(
         .unwrap()
         .get(pl.line)
         .cloned()
-        .unwrap_or_else(|| Arc::new(DMatrix::zeros(d, 0)));
-    Arc::new(PopulationContext {
-        others,
-        others_lp: lps,
-        shared_archive: archive,
-    })
+        .unwrap_or_else(|| Arc::new(Value::Matrix(DMatrix::zeros(d, 0))));
+    Arc::new(PopulationContext::new(others, lps, archive))
 }
 
 /// The coordinator's own state (worker 0).
@@ -951,15 +1114,15 @@ impl Coordinator {
         for k in 1..=plan.populations {
             let mut rng = chain_rng(plan.seed, population_stream(k));
             let mut per_line: Vec<Option<Archive>> = vec![None; blocks.len()];
-            let mut published: Vec<Arc<DMatrix<f64>>> = blocks
+            let mut published: Vec<Arc<Value>> = blocks
                 .iter()
-                .map(|b| Arc::new(DMatrix::zeros(b.dim(), 0)))
+                .map(|b| Arc::new(Value::Matrix(DMatrix::zeros(b.dim(), 0))))
                 .collect();
             for l in lines.iter().filter(|l| l.archived) {
                 let size = plan.pop.archive.expect("archived").resolve(l.indices.len());
                 let starts = positions(plan, shared, k, &l.indices);
                 let a = Archive::seed(size, &starts, &mut rng);
-                published[l.line] = Arc::new(a.matrix());
+                published[l.line] = Arc::new(Value::Matrix(a.matrix()));
                 per_line[l.line] = Some(a);
             }
             *shared.archives[(k - 1) as usize].lock().unwrap() = published;
@@ -1025,7 +1188,7 @@ impl Coordinator {
                 let mut published = shared.archives[ki].lock().unwrap();
                 for l in &self.lines {
                     if let Some(a) = &self.archives[ki][l.line] {
-                        published[l.line] = Arc::new(a.matrix());
+                        published[l.line] = Arc::new(Value::Matrix(a.matrix()));
                     }
                 }
             }

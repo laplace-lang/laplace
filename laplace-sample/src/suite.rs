@@ -28,7 +28,10 @@ use std::sync::Arc;
 
 use bridgestan::{Model, StanLibrary};
 
-use crate::diagnostics::{moment, moment_vs_reference, verdict, Moment, Verdict};
+use crate::diagnostics::{
+    moment, moment_vs_reference, population_moment, population_moment_vs_reference, verdict,
+    Moment, Verdict,
+};
 use crate::runner::{chain_rng, run_chain, BuiltIn, Init, Sampler};
 use crate::target::{BridgeStanTarget, Target};
 
@@ -205,10 +208,15 @@ pub fn targets() -> Vec<SuiteTarget> {
 /// Draw counts for one run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Counts {
+    /// Chains; for a population sampler (C3), populations (K).
     pub chains: u64,
     pub warmup: u64,
     pub draws: u64,
     pub thin: u64,
+    /// A population sampler's members per population (N), overriding its
+    /// `population { size }`; `None`: the sampler file's.
+    #[serde(default)]
+    pub population: Option<u64>,
 }
 
 impl Default for Counts {
@@ -218,9 +226,15 @@ impl Default for Counts {
             warmup: 1000,
             draws: 1000,
             thin: 1,
+            population: None,
         }
     }
 }
+
+/// Populations (K) for a population sampler when the test config sets no
+/// `chains`: Margossian et al. 2024 (arXiv:2110.13017v6, section 5)
+/// recommend K between 8 and 256 for nested R-hat.
+pub const DEFAULT_POPULATIONS: u64 = 8;
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -229,6 +243,7 @@ struct PartialCounts {
     warmup: Option<u64>,
     draws: Option<u64>,
     thin: Option<u64>,
+    population: Option<u64>,
 }
 
 impl PartialCounts {
@@ -238,6 +253,7 @@ impl PartialCounts {
             warmup: self.warmup.unwrap_or(base.warmup),
             draws: self.draws.unwrap_or(base.draws),
             thin: self.thin.unwrap_or(base.thin),
+            population: self.population.or(base.population),
         }
     }
 }
@@ -248,6 +264,8 @@ impl PartialCounts {
 /// kernel = "mala"          # informational
 /// adapt = true             # wrap in adapt() (Level 1's default); false: as given
 /// [defaults]               # chains, warmup, draws, thin (4, 1000, 1000, 1)
+/// population = 32          # population samplers only: members per population
+///                          # (chains = populations, default 8)
 /// draws = 2000
 /// [set]                    # tuning values / settings, as `--set` takes them
 /// eps = 0.1
@@ -289,7 +307,17 @@ impl TestConfig {
     }
 
     pub fn counts(&self, target: &str) -> Counts {
-        let base = self.defaults.over(Counts::default());
+        self.counts_for(target, false)
+    }
+
+    /// [`TestConfig::counts`]; for a population sampler, `chains` defaults
+    /// to [`DEFAULT_POPULATIONS`].
+    pub fn counts_for(&self, target: &str, population: bool) -> Counts {
+        let mut start = Counts::default();
+        if population {
+            start.chains = DEFAULT_POPULATIONS;
+        }
+        let base = self.defaults.over(start);
         self.targets.get(target).map_or(base, |t| t.over(base))
     }
 
@@ -369,6 +397,9 @@ pub struct Draws {
     pub names: Vec<String>,
     pub draws: Vec<Vec<Vec<f64>>>,
     pub cost: Cost,
+    /// A population run (C3): `draws` holds every member as a chain,
+    /// population by population, this many members each.
+    pub members: Option<usize>,
 }
 
 /// A compiled reference model and its data, ready for chains.
@@ -414,6 +445,9 @@ type ChainDraws = (Vec<String>, Vec<Vec<f64>>, Cost);
 /// Run `n.chains` chains in parallel; keep every `thin`-th constrained
 /// draw; count every sampling iteration's cost.
 pub fn run(m: &Compiled, sampler: &Sampler, n: Counts, seed: u64) -> anyhow::Result<Draws> {
+    if let (Some(pop), Sampler::Composite(file)) = (sampler.population(), sampler) {
+        return run_population(m, sampler, file, pop, n, seed);
+    }
     let per_chain: Vec<anyhow::Result<ChainDraws>> = std::thread::scope(|s| {
         let hs: Vec<_> = (1..=n.chains)
             .map(|chain| {
@@ -492,7 +526,60 @@ pub fn run(m: &Compiled, sampler: &Sampler, n: Counts, seed: u64) -> anyhow::Res
         cost.hess += c.hess;
         cost.secs += c.secs;
     }
-    Ok(Draws { names, draws, cost })
+    Ok(Draws {
+        names,
+        draws,
+        cost,
+        members: None,
+    })
+}
+
+/// [`run`] for a population sampler: `n.chains` populations of
+/// `n.population` (else the file's `size`) members, through the same
+/// runner as `laplace-sample sample`, draws kept in memory. Every member
+/// starts from the radius-2 random start ordinary suite chains use.
+fn run_population(
+    m: &Compiled,
+    sampler: &Sampler,
+    file: &crate::lapsampler::SamplerFile,
+    mut pop: crate::lapsampler::PopulationSettings,
+    n: Counts,
+    seed: u64,
+) -> anyhow::Result<Draws> {
+    if let Some(size) = n.population {
+        anyhow::ensure!(
+            size >= 2 * crate::lapsampler::MIN_HALF,
+            "test config: population = {size}: each half needs at least {} members (E11)",
+            crate::lapsampler::MIN_HALF
+        );
+        pop.size = size;
+    }
+    let members = pop.size as usize;
+    let o = crate::population::run_population(crate::population::Inputs {
+        spec: sampler,
+        file,
+        pop,
+        run: crate::sample::Run {
+            warmup: n.warmup,
+            draws: n.draws,
+            thin: n.thin,
+        },
+        init: &crate::sample::InitSpec::Radius(2.0),
+        seed,
+        lib: &m.lib,
+        data: m.data.clone(),
+        parallel: None,
+        hessian: None,
+        populations: n.chains,
+        sink: crate::population::Sink::Memory,
+        quiet: true,
+    })?;
+    Ok(Draws {
+        names: o.names,
+        draws: o.draws.into_iter().flatten().collect(),
+        cost: o.cost,
+        members: Some(members),
+    })
 }
 
 fn stat_chains(d: &Draws, stat: &Stat) -> anyhow::Result<Vec<Vec<f64>>> {
@@ -524,12 +611,22 @@ fn stat_chains(d: &Draws, stat: &Stat) -> anyhow::Result<Vec<Vec<f64>>> {
     })
 }
 
-/// The checks of `t` on `d`.
+/// The checks of `t` on `d`. For a population run, populations are the
+/// independent units: nested R-hat and the population ESS (C3).
 pub fn moments(t: &SuiteTarget, d: &Draws) -> anyhow::Result<Vec<Moment>> {
     t.checks
         .iter()
         .map(|c| {
             let chains = stat_chains(d, &c.stat)?;
+            if let Some(n) = d.members {
+                let pops: Vec<Vec<Vec<f64>>> = chains.chunks(n).map(<[_]>::to_vec).collect();
+                return Ok(match c.truth {
+                    Truth::Exact(v) => population_moment(&c.label, &pops, v),
+                    Truth::Reference(v, mcse) => {
+                        population_moment_vs_reference(&c.label, &pops, v, mcse)
+                    }
+                });
+            }
             Ok(match c.truth {
                 Truth::Exact(v) => moment(&c.label, &chains, v),
                 Truth::Reference(v, mcse) => moment_vs_reference(&c.label, &chains, v, mcse),
@@ -560,6 +657,9 @@ pub struct Outcome {
     pub nuts: Option<(f64, Cost)>,
     /// The unhealthy or failing checks, for the report.
     pub notes: Vec<String>,
+    /// A population run: R-hat is nested R-hat with this limit, and ESS
+    /// the population ESS (C3).
+    pub nested_limit: Option<f64>,
 }
 
 impl Outcome {
@@ -577,10 +677,18 @@ fn outcome(rows: &[Moment], cost: Cost) -> Outcome {
         .iter()
         .filter(|m| !crate::diagnostics::healthy(m) || m.z.abs() >= crate::diagnostics::MAX_ABS_Z)
         .map(|m| {
-            format!(
-                "{}: estimate {:.4}, truth {:.4}, z {:.2}, R-hat {:.4}, bulk ESS {:.0}",
-                m.name, m.estimate, m.truth, m.z, m.rhat, m.ess_bulk
-            )
+            if m.rhat_max == crate::diagnostics::MAX_RHAT {
+                format!(
+                    "{}: estimate {:.4}, truth {:.4}, z {:.2}, R-hat {:.4}, bulk ESS {:.0}",
+                    m.name, m.estimate, m.truth, m.z, m.rhat, m.ess_bulk
+                )
+            } else {
+                format!(
+                    "{}: estimate {:.4}, truth {:.4}, z {:.2}, nested R-hat {:.5} (limit {:.5}), \
+                     population ESS {:.0}",
+                    m.name, m.estimate, m.truth, m.z, m.rhat, m.rhat_max, m.ess_bulk
+                )
+            }
         })
         .collect();
     Outcome {
@@ -594,6 +702,10 @@ fn outcome(rows: &[Moment], cost: Cost) -> Outcome {
         cost,
         nuts: None,
         notes,
+        nested_limit: rows
+            .first()
+            .map(|m| m.rhat_max)
+            .filter(|l| *l != crate::diagnostics::MAX_RHAT),
     }
 }
 
@@ -621,7 +733,9 @@ pub fn run_suite(req: &Request, mut progress: impl FnMut(&str)) -> anyhow::Resul
             continue;
         }
         progress(t.name);
-        let counts = req.config.counts(t.name);
+        let counts = req
+            .config
+            .counts_for(t.name, req.sampler.population().is_some());
         let m = compile_for(&t, hessian)?;
         let outcome = match run(&m, req.sampler, counts, req.seed) {
             // A .lapsampler written for one model names parameters the other
@@ -777,12 +891,18 @@ pub fn render(name: &str, rows: &[Row]) -> String {
                     .and_then(|(e, c)| (c.grads > 0).then(|| e / c.grads as f64));
                 let nuts_s = o.nuts.map(|(e, c)| e / c.secs);
                 out += &format!(
-                    "{:<17} {:<12} {:<17} {:>6.2} {:>7.4} {:>7.0} {:>10} {:>10} {:>9} {:>9.0} {:>8} {:>8}\n",
+                    "{:<17} {:<12} {:<17} {:>6.2} {:>7} {:>7.0} {:>10} {:>10} {:>9} {:>9.0} {:>8} {:>8}\n",
                     r.target,
                     r.tier.label(),
                     o.verdict.label(),
                     o.max_abs_z,
-                    o.max_rhat,
+                    // Nested R-hat's limit is about 1.00025: show the
+                    // digit that decides it.
+                    if o.nested_limit.is_some() {
+                        format!("{:.5}", o.max_rhat)
+                    } else {
+                        format!("{:.4}", o.max_rhat)
+                    },
                     o.min_ess,
                     o.cost.grads,
                     o.cost.logps,
@@ -798,6 +918,19 @@ pub fn render(name: &str, rows: &[Row]) -> String {
             density-only evaluations while sampling; ESS/s = per second of sampling, summed over chains; \
             vs NUTS = ESS/grad ratio to plain NUTS on the same target (then ESS/s). Ratios are \
             information, never a threshold.\n";
+    if let Some(limit) = rows
+        .iter()
+        .find_map(|r| r.outcome.as_ref().ok().and_then(|o| o.nested_limit))
+    {
+        out += &format!(
+            "Population sampler: chains = populations. R-hat is nested R-hat across populations \
+             (rank-normalized; healthy below {limit:.5}, the threshold sqrt(1 + 1/(5 ESS)) of \
+             Margossian et al. 2024, section 3.4, for ESS {:.0}), and ESS is the population ESS \
+             from the population-mean series; members interact, so neither is computed across \
+             members. ESS/s counts the workers' seconds, barrier waits included.\n",
+            crate::diagnostics::MIN_ESS_BULK
+        );
+    }
     // E2: Hessian calls are their own cost, not in `grads` (each is about
     // 2 * dim gradients with finite differences).
     let hess: Vec<String> = rows
@@ -950,6 +1083,7 @@ mod tests {
                 },
                 nuts: None,
                 notes: vec![],
+                nested_limit: None,
             }),
         };
         let out = render("k", &[row("a", 0), row("b", 8000)]);
@@ -971,6 +1105,7 @@ mod tests {
                 cost: Cost::default(),
                 nuts: None,
                 notes: vec![],
+                nested_limit: None,
             })
         };
         let row = |tier, outcome| Row {

@@ -907,6 +907,10 @@ impl Interp {
                     if let Some(v) = scopes.iter().rev().find_map(|s| s.get(n)) {
                         return self.index(v, &idx, e.span);
                     }
+                    // C3: `others[i, j]`, `shared_archive[...]` in place.
+                    if let Some(v) = ctx.population.and_then(|p| p.get(n)) {
+                        return self.index(v, &idx, e.span);
+                    }
                     let base = self.eval(b, scopes, ctx)?;
                     return self.index(&base, &idx, e.span);
                 }
@@ -954,6 +958,24 @@ impl Interp {
                 } else {
                     self.binop(*op, va, vb, e.span)
                 }
+            }
+            ExprKind::Call { name, args, .. }
+                if name == "col"
+                    && args.len() == 2
+                    && matches!(&args[0].kind, ExprKind::Var(n)
+                        if ctx.population.is_some_and(|p| p.get(n).is_some())
+                            && !scopes.iter().any(|s| s.get(n).is_some())) =>
+            {
+                // C3: `col(others, r)` / `col(shared_archive, r)` without
+                // copying the matrix (a population name cannot be
+                // redeclared, so it is never shadowed; checked anyway).
+                let ExprKind::Var(n) = &args[0].kind else {
+                    unreachable!()
+                };
+                let j = self.eval(&args[1], scopes, ctx)?;
+                let m = ctx.population.and_then(|p| p.get(n)).expect("matched");
+                crate::lapkernel::natives::col(m, &j)
+                    .map_err(|msg| self.err(e.span, format!("`col`: {msg}")))
             }
             ExprKind::Call { name, args, .. } => {
                 // size() of an array variable, without copying the array.

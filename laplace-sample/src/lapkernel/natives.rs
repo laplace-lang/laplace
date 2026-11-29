@@ -42,27 +42,63 @@ pub struct Ctx<'a, 't> {
 /// and the kernel only reads it.
 #[derive(Clone, Debug)]
 pub struct PopulationContext {
-    /// `others`: the other half's block positions, one column per member.
-    pub others: DMatrix<f64>,
-    /// `others_lp`: their log densities.
-    pub others_lp: DVector<f64>,
+    /// `others`: the other half's block positions, one column per member
+    /// (a [`Value::Matrix`]).
+    pub others: Value,
+    /// `others_lp`: their log densities (a [`Value::Vector`]).
+    pub others_lp: Value,
     /// `shared_archive`: `dim` x entries, oldest first (0 columns without
-    /// one).
-    pub shared_archive: std::sync::Arc<DMatrix<f64>>,
+    /// one); a [`Value::Matrix`], published once per archive update and
+    /// shared by every member that reads it.
+    pub shared_archive: std::sync::Arc<Value>,
 }
 
 impl PopulationContext {
+    pub fn new(
+        others: DMatrix<f64>,
+        others_lp: DVector<f64>,
+        shared_archive: std::sync::Arc<Value>,
+    ) -> Self {
+        Self {
+            others: Value::Matrix(others),
+            others_lp: Value::Vector(others_lp),
+            shared_archive,
+        }
+    }
+
+    /// A population matrix or vector, borrowed: indexing it or taking a
+    /// column (C3) reads it in place instead of copying the whole matrix.
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        match name {
+            "others" => Some(&self.others),
+            "others_lp" => Some(&self.others_lp),
+            "shared_archive" => Some(&self.shared_archive),
+            _ => None,
+        }
+    }
+
+    fn columns(v: &Value) -> i64 {
+        match v {
+            Value::Matrix(m) => m.ncols() as i64,
+            _ => 0,
+        }
+    }
+
     /// The value of a population context name, `None` for any other name.
     pub fn value(&self, name: &str) -> Option<Value> {
         Some(match name {
-            "others" => Value::Matrix(self.others.clone()),
-            "others_lp" => Value::Vector(self.others_lp.clone()),
-            "n_others" => Value::Int(self.others.ncols() as i64),
-            "shared_archive" => Value::Matrix((*self.shared_archive).clone()),
-            "n_shared_archive" => Value::Int(self.shared_archive.ncols() as i64),
-            _ => return None,
+            "n_others" => Value::Int(Self::columns(&self.others)),
+            "n_shared_archive" => Value::Int(Self::columns(&self.shared_archive)),
+            other => self.get(other)?.clone(),
         })
     }
+}
+
+/// `col(m, j)` (C3: also the in-place fast path for population matrices).
+pub fn col(m: &Value, j: &Value) -> Result<Value, String> {
+    let m = mat_arg(m)?;
+    let j = line_index("column", j, m.ncols())?;
+    Ok(Value::Vector(m.column(j).into_owned()))
 }
 
 /// Where the chain is (E4): the kernel keeps it, the runner moves it on.
@@ -422,11 +458,7 @@ impl Natives {
                 Value::Matrix(m) => Ok(Value::Int(m.ncols() as i64)),
                 other => vec_arg(other).map(|_| Value::Int(1)),
             }),
-            ("col", |_, a| {
-                let m = mat_arg(&a[0])?;
-                let j = line_index("column", &a[1], m.ncols())?;
-                Ok(Value::Vector(m.column(j).into_owned()))
-            }),
+            ("col", |_, a| col(&a[0], &a[1])),
             ("row", |_, a| {
                 let m = mat_arg(&a[0])?;
                 let i = line_index("row", &a[1], m.nrows())?;

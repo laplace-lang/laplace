@@ -264,6 +264,7 @@ mod bridgestan {
                     warmup,
                     draws: 5000,
                     thin: 1,
+                    population: None,
                 };
                 for seed in [101, 202, 303] {
                     let (a, za, ea) = ess_per_s(diag, "corr_gauss_10", n, seed);
@@ -294,6 +295,7 @@ mod bridgestan {
             warmup: 10000,
             draws: 5000,
             thin: 1,
+            population: None,
         };
         for seed in [101, 202, 303] {
             let (diag, zd, ed) = ess_per_s("am_diag", "corr_gauss_10", n, seed);
