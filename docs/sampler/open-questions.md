@@ -5,6 +5,53 @@ and a recommendation. Answered questions move to the bottom with the answer.
 
 ## Open
 
+### Q32 — What `iteration` counts (extensions A4)
+E4 says "`iteration`" and nothing more. A4 made it **this kernel's own
+step count**: 1 on its first step, warmup included, 0 in `init { }`. The
+kernel keeps it, so no `Kernel` trait change was needed.
+- Under `seq(...)` that equals the chain's iteration.
+- Under `repeat(k, n)` it grows by n per chain iteration.
+- Under `mix(...)` it counts only the steps this kernel was chosen for.
+
+The alternative is the **chain's** iteration, passed down by the runner,
+which every kernel of a `.lapsampler` would see alike. That needs the
+iteration on `Kernel::step` (11 implementations).
+
+**Recommendation:** keep the kernel's own count. What a kernel does with
+`iteration` ("archive every 10th of my steps") is about its own steps;
+the chain's iteration under `mix` would make "every 10th" random. Revisit
+if a kernel needs the chain's.
+
+### Q33 — A checker warning for an unguarded `@warmup` write (extensions A4)
+The after-warmup write is a run-time error (E4), because whether a write
+runs depends on the kernel's own conditions. The common mistake, though,
+is visible in the text: a write to a `@warmup` field that is not inside an
+`if` whose condition mentions `is_warmup`. A `Severity::Warning` for that
+would catch it in the editor, before a run fails at iteration 1001.
+- It can't be an error: `if (n < 100) append(a, q);` may be correct when
+  the author knows `n` stops growing in warmup.
+- It needs no expression interpretation: "the condition mentions
+  `is_warmup`" is a name search.
+
+**Recommendation:** add it as a warning, the first the checker emits
+(`Severity::Warning` already exists for this). Not done in A4 because it
+is a new diagnostic class and the plan did not ask for it.
+
+### Q34 — Chains with different frozen archives (extensions A4)
+Single-chain DE-MC-Z freezes each chain's archive at the end of its own
+warmup. After warmup the four chains are four *different* fixed kernels,
+each exact for the posterior. R-hat still means what it means (do the
+chains agree?), and SBC passes, but a chain whose archive came from a poor
+warmup mixes worse for the whole run.
+- Measured: at 1000 + 10000 draws thinned 1:10 nothing converged on 3
+  seeds (R-hat 1.01–1.06). At 2000–5000 warmup and 40000–100000 draws it
+  passes on 4 seeds (A4 report §2).
+- This is what population mode (Part C) addresses: one archive shared by
+  all chains.
+
+**Recommendation:** nothing for A4. Record it as the motivating case for
+Part C's shared state.
+
 ### Q11 — Post-v1 built-ins for the kernel context (Phase 2.3)
 The built-in kernel context is one registry
 (`laplace-sample/src/lapkernel/builtins.rs`). Each entry is a name, a type
@@ -24,7 +71,10 @@ addition. **Not in v1**, recorded as candidates:
 **Recommendation:** add them only when a kernel needs one, each with
 registry unit tests (value and RNG use) like the v1 entries.
 (`laplace_sampler_extensions.md` schedules all four: Hessians in A2,
-`is_warmup` and `iteration` in A4.)
+`is_warmup` and `iteration` in A4.) **Status:** the Hessian built-ins
+shipped in A2 as `log_density_hessian` and `hessian_vector`; `is_warmup`
+and `iteration` shipped in A4 (experimental, Q32 for what `iteration`
+counts). The invariance caution is now enforced for `@warmup` fields.
 
 ### Q28 — Shrinking a poor dense metric toward its diagonal (extensions A1 review)
 A1's dense estimate is Stan's: `n/(n+5) * cov + 1e-3 * 5/(n+5) * I`, with

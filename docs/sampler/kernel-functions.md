@@ -156,7 +156,7 @@ a matrix as well, over all its elements.
 | `to_int(x)` | `int`: x truncated toward zero | an error for NaN, ±inf or out of the 64-bit range |
 | `int_step(x)` | `int`: 1 if x > 0, else 0 | |
 | `choose(n, k)` | `int`: binomial coefficient | exact; an error on overflow |
-| `size(x)`, `num_elements(x)` | `int`: number of elements | rows · cols for a matrix; the length of a growable array (`array[] T`, *experimental*, A4) |
+| `size(x)`, `num_elements(x)` | `int`: number of elements | rows · cols for a matrix; for `size` only, the length of a growable array (`array[] T`, *experimental*, A4) |
 | `to_vector(m)` | the elements of m, column-major | as Stan; also a vector or a real |
 | `to_matrix(v, r, c)` | v filled column-major into r × c | `to_matrix(v)` is one column; a matrix is reshaped the same way |
 
