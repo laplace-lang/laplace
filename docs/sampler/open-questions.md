@@ -5,23 +5,6 @@ and a recommendation. Answered questions move to the bottom with the answer.
 
 ## Open
 
-### Q32 — What `iteration` counts (extensions A4)
-E4 says "`iteration`" and nothing more. A4 made it **this kernel's own
-step count**: 1 on its first step, warmup included, 0 in `init { }`. The
-kernel keeps it, so no `Kernel` trait change was needed.
-- Under `seq(...)` that equals the chain's iteration.
-- Under `repeat(k, n)` it grows by n per chain iteration.
-- Under `mix(...)` it counts only the steps this kernel was chosen for.
-
-The alternative is the **chain's** iteration, passed down by the runner,
-which every kernel of a `.lapsampler` would see alike. That needs the
-iteration on `Kernel::step` (11 implementations).
-
-**Recommendation:** keep the kernel's own count. What a kernel does with
-`iteration` ("archive every 10th of my steps") is about its own steps;
-the chain's iteration under `mix` would make "every 10th" random. Revisit
-if a kernel needs the chain's.
-
 ### Q33 — A checker warning for an unguarded `@warmup` write (extensions A4)
 The after-warmup write is a run-time error (E4), because whether a write
 runs depends on the kernel's own conditions. The common mistake, though,
@@ -36,21 +19,6 @@ would catch it in the editor, before a run fails at iteration 1001.
 **Recommendation:** add it as a warning, the first the checker emits
 (`Severity::Warning` already exists for this). Not done in A4 because it
 is a new diagnostic class and the plan did not ask for it.
-
-### Q34 — Chains with different frozen archives (extensions A4)
-Single-chain DE-MC-Z freezes each chain's archive at the end of its own
-warmup. After warmup the four chains are four *different* fixed kernels,
-each exact for the posterior. R-hat still means what it means (do the
-chains agree?), and SBC passes, but a chain whose archive came from a poor
-warmup mixes worse for the whole run.
-- Measured: at 1000 + 10000 draws thinned 1:10 nothing converged on 3
-  seeds (R-hat 1.01–1.06). At 2000–5000 warmup and 40000–100000 draws it
-  passes on 4 seeds (A4 report §2).
-- This is what population mode (Part C) addresses: one archive shared by
-  all chains.
-
-**Recommendation:** nothing for A4. Record it as the motivating case for
-Part C's shared state.
 
 ### Q11 — Post-v1 built-ins for the kernel context (Phase 2.3)
 The built-in kernel context is one registry
@@ -107,6 +75,44 @@ shrinkage ≥ diagonal on every seed). Option 3 would make laplace's dense
 metric differ from CmdStan's, which the docs currently say it equals.
 
 ## Answered
+
+### Q34 — Chains with different frozen archives (extensions A4)
+Single-chain DE-MC-Z freezes each chain's archive at the end of its own
+warmup. After warmup the four chains are four *different* fixed kernels,
+each exact for the posterior. R-hat still means what it means (do the
+chains agree?), and SBC passes, but a chain whose archive came from a poor
+warmup mixes worse for the whole run.
+- Measured: at 1000 + 10000 draws thinned 1:10 nothing converged on 3
+  seeds (R-hat 1.01–1.06). At 2000–5000 warmup and 40000–100000 draws it
+  passes on 4 seeds (A4 report §2).
+- This is what population mode (Part C) addresses: one archive shared by
+  all chains.
+
+**Recommendation:** nothing for A4. Record it as the motivating case for
+Part C's shared state.
+**Answer (A4 review):** recorded. The C1 design must cover a shared,
+population-wide `@warmup` archive next to `others`: every member appends
+to it during warmup and reads it after, frozen, so the members after
+warmup are one kernel, not N.
+
+### Q32 — What `iteration` counts (extensions A4)
+E4 says "`iteration`" and nothing more. A4 made it **this kernel's own
+step count**: 1 on its first step, warmup included, 0 in `init { }`. The
+kernel keeps it, so no `Kernel` trait change was needed.
+- Under `seq(...)` that equals the chain's iteration.
+- Under `repeat(k, n)` it grows by n per chain iteration.
+- Under `mix(...)` it counts only the steps this kernel was chosen for.
+
+The alternative is the **chain's** iteration, passed down by the runner,
+which every kernel of a `.lapsampler` would see alike. That needs the
+iteration on `Kernel::step` (11 implementations).
+
+**Recommendation:** keep the kernel's own count. What a kernel does with
+`iteration` ("archive every 10th of my steps") is about its own steps;
+the chain's iteration under `mix` would make "every 10th" random. Revisit
+if a kernel needs the chain's.
+**Answer (A4 review):** keep it per kernel. Documented (hover doc, wiki
+L3): under `repeat` and `mix` it counts this kernel's own steps.
 
 ### Q31 — Dual-averaging gain for a statistic that is not an acceptance rate (extensions A3)
 Q23 (b) feeds dual averaging `clamp(ln(stat / target), -1, 1)`. It works:
