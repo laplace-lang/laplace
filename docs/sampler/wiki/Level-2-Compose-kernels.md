@@ -93,7 +93,7 @@ to plain NUTS is in the table) before switching a model to a hybrid.
 sampler from_modes {
   kernel { rest : adapt(rwm()) }
   init {
-    optimize(starts = 4, iterations = 2000, on_failure = restart);
+    optimize(starts = 4, iterations = 2000, on_failure = restart);   // all defaults but starts
   }
 }
 ```
@@ -111,9 +111,9 @@ from there to a mode, and then warms up and samples from that mode.
 - **`iterations`** (default 2000, Stan's): a start that has not converged
   by then fails.
 - **`on_failure`**:
-  - `error` (default) stops the run, naming the reason;
-  - `restart` draws a new random start from the chain's own stream, up to
-    10 times.
+  - `restart` (default) draws a new random start from the chain's own
+    stream, up to 3 times per chain;
+  - `error` stops the run at the first failure, naming the reason.
 - **Settings are Stan's defaults** and not configurable yet: history 5,
   gradient tolerance 1e-8, objective tolerance 1e-12. A line search that
   can make no more progress counts as converged only where the gradient is
@@ -124,8 +124,9 @@ from there to a mode, and then warms up and samples from that mode.
   - `# laplace_init = optimize(...)`, the settings in full;
   - `# laplace_ensemble = optimize (...)`;
   - `# laplace_optimum_lp`, `# laplace_optimum_iterations` (with how it
-    stopped, the gradient evaluations and any failed starts) and
-    `# laplace_optimum_unconstrained`.
+    stopped and the gradient evaluations, failed starts included),
+    `# laplace_optimum_restarts` (`0`, or how many starts were redrawn and
+    why each failed) and `# laplace_optimum_unconstrained`.
 - **Cross-chain R-hat is not meaningful here.** Chains that start at
   different modes may stay there, which R-hat would report as poor mixing.
   The chains are an ensemble of local explorations, not independent draws

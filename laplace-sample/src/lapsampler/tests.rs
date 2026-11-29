@@ -564,19 +564,19 @@ fn optimize_settings_default_and_parse() {
         Some(OptimizeSettings {
             starts: None,
             iterations: DEFAULT_OPTIMIZE_ITERATIONS,
-            restart: false,
+            restart: true,
             metric_hessian: false,
         })
     );
     let f = load(&with_init(
-        "optimize(method = lbfgs, starts = 8, iterations = 500, on_failure = restart);",
+        "optimize(method = lbfgs, starts = 8, iterations = 500, on_failure = error);",
     ))
     .unwrap();
     let o = f.optimize().unwrap();
-    assert_eq!((o.starts, o.iterations, o.restart), (Some(8), 500, true));
+    assert_eq!((o.starts, o.iterations, o.restart), (Some(8), 500, false));
     assert_eq!(
         o.text(),
-        "optimize(method = lbfgs, starts = 8, iterations = 500, on_failure = restart)"
+        "optimize(method = lbfgs, starts = 8, iterations = 500, on_failure = error)"
     );
     assert_eq!(load(PLAN).unwrap().optimize(), None);
     // B1: metric = hessian.
@@ -585,7 +585,7 @@ fn optimize_settings_default_and_parse() {
     assert!(o.metric_hessian && f.uses_hessian());
     assert_eq!(
         o.text(),
-        "optimize(method = lbfgs, starts = 2, iterations = 2000, on_failure = error); metric = hessian"
+        "optimize(method = lbfgs, starts = 2, iterations = 2000, on_failure = restart); metric = hessian"
     );
 }
 

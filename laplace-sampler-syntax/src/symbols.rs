@@ -330,7 +330,7 @@ pub struct InitItem {
 
 const INIT_ITEMS: &[InitItem] = &[InitItem {
     name: "optimize",
-    signature: "optimize(method = lbfgs, starts = N, iterations = 2000, on_failure = error)",
+    signature: "optimize(method = lbfgs, starts = N, iterations = 2000, on_failure = restart)",
     doc: "\
 *Experimental (sampler extensions E5).* Each chain starts at a **mode**: \
 L-BFGS from the chain's random start (the usual `--init` radius), then \
@@ -343,10 +343,12 @@ which drops the Jacobian.
 with another value is an error. Without `starts`, `--chains` decides.
 - **`iterations`** (default 2000): at most this many L-BFGS iterations; not \
 converging by then fails the start.
-- **`on_failure = error | restart`**: a failed start (not converged, a \
+- **`on_failure = restart | error`**: a failed start (not converged, a \
 non-finite density on the way, a line search that stalls away from a mode) \
-stops the run, naming the reason, or with `restart` is redrawn from the \
-chain's own stream, up to 10 times.
+is redrawn from the chain's own stream, up to 3 times (`restart`, the \
+default), or stops the run, naming the reason (`error`). The CSV header \
+records the redrawn starts and why each failed \
+(`laplace_optimum_restarts`).
 - The CSV header records each chain's optimum (`laplace_optimum_*`) and \
 labels the run an optimization-started ensemble: chains that start at \
 different modes may stay there, so cross-chain R-hat is not meaningful.
@@ -363,7 +365,7 @@ definite at the optimum is an error.",
         ("iterations", &[]),
         ("on_failure", &["error", "restart"]),
     ],
-    example: "optimize(starts = 4, iterations = 1000, on_failure = restart);",
+    example: "optimize(starts = 4, iterations = 1000, on_failure = error);",
 }];
 
 /// What an `init { }` block may contain.

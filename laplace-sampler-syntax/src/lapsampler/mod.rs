@@ -28,7 +28,7 @@ use parse::{Arg, ArgValue, InitBlock, KExpr, LineTarget, SamplerAst, WordValue};
 /// `optimize(iterations = ...)` when not given: Stan's `optimize` default.
 pub const DEFAULT_OPTIMIZE_ITERATIONS: u64 = 2000;
 /// `on_failure = restart`: new random starts tried after the first, at most.
-pub const MAX_OPTIMIZE_RESTARTS: u64 = 10;
+pub const MAX_OPTIMIZE_RESTARTS: u64 = 3;
 
 /// `init { optimize(...) }` (extensions E5), checked.
 #[derive(Clone, Debug, PartialEq)]
@@ -38,8 +38,9 @@ pub struct OptimizeSettings {
     /// L-BFGS iterations at most; reaching it without converging fails the
     /// start.
     pub iterations: u64,
-    /// `on_failure = restart`: a failed start is redrawn from the chain's own
-    /// stream, up to [`MAX_OPTIMIZE_RESTARTS`] times. Otherwise an error.
+    /// `on_failure = restart` (the default since the B1 review): a failed
+    /// start is redrawn from the chain's own stream, up to
+    /// [`MAX_OPTIMIZE_RESTARTS`] times. `on_failure = error`: an error.
     pub restart: bool,
     /// `metric = hessian;` (B1): each chain's dense metric starts at
     /// -H^-1, the Hessian at its optimum.
@@ -75,7 +76,7 @@ fn check_init(c: &mut Ctx, init: &InitBlock) -> Option<OptimizeSettings> {
     let mut settings = OptimizeSettings {
         starts: None,
         iterations: DEFAULT_OPTIMIZE_ITERATIONS,
-        restart: false,
+        restart: true,
         metric_hessian: false,
     };
     if init.optimize.is_empty() && init.settings.is_empty() {
@@ -147,8 +148,8 @@ fn check_init(c: &mut Ctx, init: &InitBlock) -> Option<OptimizeSettings> {
                     format!("`iterations` must be a whole number >= 1, got {v}"),
                 ),
             },
-            ("on_failure", WordValue::Word(w)) if w == "error" => {}
-            ("on_failure", WordValue::Word(w)) if w == "restart" => settings.restart = true,
+            ("on_failure", WordValue::Word(w)) if w == "error" => settings.restart = false,
+            ("on_failure", WordValue::Word(w)) if w == "restart" => {}
             ("on_failure", v) => c.err(
                 a.span,
                 format!("`on_failure = {v}`: expected error or restart"),

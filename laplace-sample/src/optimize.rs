@@ -51,6 +51,8 @@ pub struct Optimum {
     pub gradients: u64,
     /// Failed starts before this one (`on_failure = restart`).
     pub restarts: u64,
+    /// Why each of them failed, in order.
+    pub failures: Vec<String>,
     /// Why L-BFGS stopped: `converged` or `line search stopped`.
     pub stop: &'static str,
 }
@@ -159,6 +161,7 @@ pub fn optimize(
                     iterations,
                     gradients: ev.borrow().n_grad(),
                     restarts: failures.len() as u64,
+                    failures: failures.clone(),
                     stop,
                 })
             }
@@ -176,7 +179,7 @@ pub fn optimize(
                     let hint = if settings.restart || fixed {
                         ""
                     } else {
-                        "; `optimize(on_failure = restart)` tries new random starts"
+                        "; `optimize(on_failure = restart)`, the default, tries new random starts"
                     };
                     anyhow::bail!(
                         "optimize: {tried} failed: {}{hint}",
@@ -252,6 +255,14 @@ optimize }): they are an ensemble of local explorations, and cross-chain R-hat i
 meaningful for them (a high R-hat can mean the chains sit in different modes, not that they \
 have not converged)";
 
+/// `0`, or the number of failed starts redrawn and why each failed.
+fn restarts_text(o: &Optimum) -> String {
+    if o.failures.is_empty() {
+        return "0".to_string();
+    }
+    format!("{} ({})", o.failures.len(), o.failures.join("; "))
+}
+
 /// The CSV header lines for one chain's optimum (`# laplace_...`), every
 /// value written in full precision so equal runs give equal bytes.
 pub fn header_lines(settings: &OptimizeSettings, o: &Optimum) -> Vec<String> {
@@ -263,9 +274,10 @@ pub fn header_lines(settings: &OptimizeSettings, o: &Optimum) -> Vec<String> {
             .to_string(),
         format!("laplace_optimum_lp = {:?}", o.lp),
         format!(
-            "laplace_optimum_iterations = {} ({}; {} gradient evaluations, {} failed start(s))",
-            o.iterations, o.stop, o.gradients, o.restarts
+            "laplace_optimum_iterations = {} ({}; {} gradient evaluations, failed starts included)",
+            o.iterations, o.stop, o.gradients
         ),
+        format!("laplace_optimum_restarts = {}", restarts_text(o)),
         format!("laplace_optimum_unconstrained = {}", q.join(",")),
     ]
 }
@@ -423,6 +435,32 @@ mod tests {
         assert_eq!(os, optima(11));
     }
 
+    /// B1 review: the header records redrawn starts, and why each failed.
+    #[test]
+    fn the_header_records_restarts() {
+        let o = |failures: Vec<String>| Optimum {
+            q: vec![0.0],
+            lp: 0.0,
+            iterations: 3,
+            gradients: 9,
+            restarts: failures.len() as u64,
+            failures,
+            stop: "converged",
+        };
+        let line = |o: &Optimum| {
+            header_lines(&settings(true), o)
+                .into_iter()
+                .find(|l| l.starts_with("laplace_optimum_restarts = "))
+                .unwrap()
+        };
+        assert_eq!(line(&o(vec![])), "laplace_optimum_restarts = 0");
+        assert_eq!(
+            line(&o(vec!["a".into(), "b".into()])),
+            "laplace_optimum_restarts = 2 (a; b)"
+        );
+        assert_eq!(MAX_OPTIMIZE_RESTARTS, 3);
+    }
+
     #[test]
     fn iteration_cap_fails_the_start_and_restart_is_bounded() {
         let t = DiagGaussian {
@@ -443,7 +481,7 @@ mod tests {
         let s = OptimizeSettings { restart: true, ..s };
         let e = optimize(&t, &Init::Radius(2.0), &s, &mut chain_rng(1, 1)).unwrap_err();
         assert!(
-            e.to_string().contains("all 11 starts (the last) failed"),
+            e.to_string().contains("all 4 starts (the last) failed"),
             "{e}"
         );
     }

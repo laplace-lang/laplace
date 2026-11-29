@@ -58,8 +58,9 @@ fn chains_start_at_modes_recorded_in_the_header() {
     for p in &csvs {
         assert_eq!(
             header(p, "laplace_init"),
-            "optimize(method = lbfgs, starts = 6, iterations = 200, on_failure = error)"
+            "optimize(method = lbfgs, starts = 6, iterations = 200, on_failure = restart)"
         );
+        assert_eq!(header(p, "laplace_optimum_restarts"), "0");
         assert!(header(p, "laplace_ensemble").contains("cross-chain R-hat is not meaningful"));
         let q: Vec<f64> = header(p, "laplace_optimum_unconstrained")
             .split(',')
