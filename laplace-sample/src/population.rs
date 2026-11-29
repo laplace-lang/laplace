@@ -304,6 +304,12 @@ pub(crate) fn sample(
              jittered by population {{ init_jitter }}); one file per chain does not apply"
         );
     }
+    if populations < 2 {
+        eprintln!(
+            "warning: --chains 1 runs one population: nested R-hat compares populations, so it \
+             needs --chains 2 or more"
+        );
+    }
     let members = populations * pop.size;
     let plan = Plan {
         args,

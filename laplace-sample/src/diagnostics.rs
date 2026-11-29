@@ -243,6 +243,93 @@ pub fn rhat(chains: &[Vec<f64>]) -> f64 {
     bulk.max(tail)
 }
 
+// ---- population mode (extensions C2, E10; design §7.2) ----------------------
+//
+// `pops[k][j]` is member j's draws in population k. The members of one
+// population interact, so populations are the independent units.
+
+/// Nested R-hat (Margossian et al. 2024) on draws as given: populations are
+/// the superchains, members the subchains. `sqrt(1 + B / W)` with B the
+/// variance of the population means and W the mean over populations of
+/// (the variance of its members' means + its members' mean within-member
+/// variance). `NaN` with fewer than 2 populations.
+pub fn nested_rhat_raw(pops: &[Vec<Vec<f64>>]) -> f64 {
+    let k = pops.len();
+    if k < 2 || pops.iter().any(|p| p.is_empty()) {
+        return f64::NAN;
+    }
+    let pop_means: Vec<f64> = pops
+        .iter()
+        .map(|p| mean(&p.iter().map(|m| mean(m)).collect::<Vec<_>>()))
+        .collect();
+    let b = var(&pop_means);
+    let w = pops
+        .iter()
+        .map(|p| {
+            let member_means: Vec<f64> = p.iter().map(|m| mean(m)).collect();
+            let between = if p.len() > 1 { var(&member_means) } else { 0.0 };
+            let within = p
+                .iter()
+                .map(|m| if m.len() > 1 { var(m) } else { 0.0 })
+                .sum::<f64>()
+                / p.len() as f64;
+            between + within
+        })
+        .sum::<f64>()
+        / k as f64;
+    (1.0 + b / w).sqrt()
+}
+
+/// Nested R-hat on rank-normalized draws (as [`rhat`]'s bulk part): the
+/// population-mode R-hat (decided at the C1 review, §11 C1).
+pub fn nested_rhat(pops: &[Vec<Vec<f64>>]) -> f64 {
+    let flat: Vec<Vec<f64>> = pops.iter().flatten().cloned().collect();
+    let z = rank_normalize(&flat);
+    let mut it = z.into_iter();
+    let zp: Vec<Vec<Vec<f64>>> = pops
+        .iter()
+        .map(|p| (0..p.len()).map(|_| it.next().unwrap()).collect())
+        .collect();
+    nested_rhat_raw(&zp)
+}
+
+/// Option (a) of design §7.2, `ess_members`: bulk ESS over every member as
+/// if they were independent chains (the members' autocorrelations averaged,
+/// as emcee does). Overstates the ESS when members are correlated.
+pub fn ess_members(pops: &[Vec<Vec<f64>>]) -> f64 {
+    let flat: Vec<Vec<f64>> = pops.iter().flatten().cloned().collect();
+    ess_bulk(&flat)
+}
+
+/// Option (b) of design §7.2, the population ESS (decided at the C1
+/// review): from each population's mean series `m_k(t)`, on rank-normalized
+/// draws, `ESS_m * s^2 / s_m^2`, where `ESS_m` is the bulk ESS of the K
+/// mean series, `s^2` the pooled variance of the draws and `s_m^2` that of
+/// the means. Independent members give `s_m^2 = s^2 / N` and (a); members
+/// that move together give a larger `s_m^2` and a lower ESS, as they should.
+pub fn population_ess(pops: &[Vec<Vec<f64>>]) -> f64 {
+    let flat: Vec<Vec<f64>> = pops.iter().flatten().cloned().collect();
+    let z = rank_normalize(&flat);
+    let mut it = z.into_iter();
+    let means: Vec<Vec<f64>> = pops
+        .iter()
+        .map(|p| {
+            let members: Vec<Vec<f64>> = (0..p.len()).map(|_| it.next().unwrap()).collect();
+            let t = members.iter().map(Vec::len).min().unwrap_or(0);
+            (0..t)
+                .map(|i| members.iter().map(|m| m[i]).sum::<f64>() / members.len() as f64)
+                .collect()
+        })
+        .collect();
+    let all_z: Vec<f64> = rank_normalize(&flat).into_iter().flatten().collect();
+    let all_m: Vec<f64> = means.iter().flatten().copied().collect();
+    let (s2, sm2) = (var(&all_z), var(&all_m));
+    if sm2.is_nan() || sm2 <= 0.0 {
+        return f64::NAN;
+    }
+    ess_of_split(&split(&means)) * s2 / sm2
+}
+
 /// Monte Carlo standard error of the mean.
 pub fn mcse_mean(chains: &[Vec<f64>]) -> f64 {
     let all: Vec<f64> = chains.iter().flatten().copied().collect();
@@ -346,6 +433,120 @@ mod tests {
     use super::*;
     use rand::{RngExt, SeedableRng};
     use rand_distr::StandardNormal;
+
+    fn ar1(phi: f64, n: usize, rng: &mut rand::rngs::ChaCha8Rng) -> Vec<f64> {
+        let mut x = 0.0;
+        (0..n)
+            .map(|_| {
+                let e: f64 = rng.sample(StandardNormal);
+                x = phi * x + (1.0 - phi * phi).sqrt() * e;
+                x
+            })
+            .collect()
+    }
+
+    /// C2: nested R-hat and both population ESS estimators equal
+    /// posterior 1.7.0's (`rhat_nested`, `ess_bulk`, `ess_basic`) on the
+    /// same draws (`tests/fixtures/population_diagnostics.json`).
+    #[test]
+    fn population_diagnostics_match_posterior() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/population_diagnostics.json"
+        ))
+        .unwrap();
+        for c in fixture["cases"].as_array().unwrap() {
+            let pops: Vec<Vec<Vec<f64>>> = c["x"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    p.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|m| {
+                            m.as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|v| v.as_f64().unwrap())
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect();
+            for (got, key) in [
+                (nested_rhat_raw(&pops), "rhat_nested_raw"),
+                (nested_rhat(&pops), "rhat_nested_rank"),
+                (ess_members(&pops), "ess_members"),
+                (population_ess(&pops), "population_ess"),
+            ] {
+                let want = c[key].as_f64().unwrap();
+                assert!(
+                    (got - want).abs() < 1e-9 * want.abs().max(1.0),
+                    "{key}: {got} vs {want}"
+                );
+            }
+        }
+    }
+
+    /// C2: nested R-hat by hand on a small case, and its behaviour.
+    #[test]
+    fn nested_rhat_is_one_for_agreeing_populations_and_large_for_shifted_ones() {
+        // Two populations of two members of two draws: population means 1
+        // and 3 (B = 2); members' means 0, 2 and 2, 4 (between 2 each);
+        // within-member variances 2 (W = 2 + 2 = 4).
+        let pops = vec![
+            vec![vec![-1.0, 1.0], vec![1.0, 3.0]],
+            vec![vec![1.0, 3.0], vec![3.0, 5.0]],
+        ];
+        assert!((nested_rhat_raw(&pops) - (1.0f64 + 2.0 / 4.0).sqrt()).abs() < 1e-12);
+        assert!(nested_rhat_raw(&pops[..1]).is_nan());
+        let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(5);
+        let mut draw = |shift: f64| -> Vec<Vec<f64>> {
+            (0..8)
+                .map(|_| ar1(0.5, 400, &mut rng).iter().map(|x| x + shift).collect())
+                .collect()
+        };
+        let same: Vec<_> = (0..4).map(|_| draw(0.0)).collect();
+        let r = nested_rhat(&same);
+        assert!(r < 1.01, "{r}");
+        let shifted = vec![draw(0.0), draw(0.0), draw(0.0), draw(1.0)];
+        let r = nested_rhat(&shifted);
+        assert!(r > 1.1, "{r}");
+    }
+
+    /// C2: the population ESS matches the members' on independent AR(1)
+    /// members, with tau = (1 + phi) / (1 - phi), and is lower than the
+    /// members' when the members of a population move together.
+    #[test]
+    fn population_ess_is_the_members_for_independent_ones_and_lower_for_correlated() {
+        let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(6);
+        let (k, n, t, phi) = (4, 16, 2000, 0.6);
+        let pops: Vec<Vec<Vec<f64>>> = (0..k)
+            .map(|_| (0..n).map(|_| ar1(phi, t, &mut rng)).collect())
+            .collect();
+        let expect = (k * n * t) as f64 * (1.0 - phi) / (1.0 + phi);
+        let (a, b) = (ess_members(&pops), population_ess(&pops));
+        assert!((a / expect - 1.0).abs() < 0.15, "a {a} expect {expect}");
+        assert!((b / expect - 1.0).abs() < 0.3, "b {b} expect {expect}");
+        // A shared component per population: members are correlated at
+        // each iteration.
+        let shared: Vec<Vec<Vec<f64>>> = (0..k)
+            .map(|_| {
+                let common = ar1(phi, t, &mut rng);
+                (0..n)
+                    .map(|_| {
+                        let own = ar1(phi, t, &mut rng);
+                        own.iter()
+                            .zip(&common)
+                            .map(|(o, c)| 0.5 * o + 0.85 * c)
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        let (a, b) = (ess_members(&shared), population_ess(&shared));
+        assert!(b < 0.5 * a, "population {b} vs members {a}");
+    }
 
     /// E6: the unsplit single-chain ESS equals BlackJAX's on the same
     /// sequences (AR(1), phi in {0.9, 0.5, 0, -0.5}, n in {50, 200, 1000}).

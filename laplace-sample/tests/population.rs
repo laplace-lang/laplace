@@ -275,7 +275,7 @@ fn output_names_headers_and_refusals() {
     let json = init.join("init.json");
     std::fs::write(&json, format!("{{\"x\": [{}]}}", ["0.5"; 10].join(", "))).unwrap();
     let out = tmp("jitter");
-    sample(
+    let o = sample(
         "std_normal_10.stan",
         "copy_half.lapsampler",
         &out,
@@ -287,6 +287,8 @@ fn output_names_headers_and_refusals() {
         c.iter().any(|l| l == "# laplace_init_jitter = 0.1"),
         "{c:#?}"
     );
+    // One population: nothing to compare it with.
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--chains 1 runs one population"));
     // copy_half collapses the population onto member 5's start, which is
     // the file's point jittered: within 0.1 of 0.5 and not equal to it.
     let x = column(&out.join("std_normal_10-1-1.csv"), "x.1")[0];
