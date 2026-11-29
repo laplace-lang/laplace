@@ -131,6 +131,23 @@ evidence about real models:
 | Bimodal Gaussian mixture | `rwm` | passes (mass in each mode) | 9.9 |
 | Banana (Rosenbrock-type) | `hmc` | passes | 13.7 |
 
+**Population mode** (*experimental*, extensions C2–C3) runs `--chains K`
+populations of N interacting members, for density-only ensemble kernels
+(DE-MC, DE-MC-Z, the stretch move). It is for models whose gradients are
+expensive or unreliable (ODE models, simulators), for strong correlations
+(the kernels are affine invariant) and for separated modes. It is not for
+models NUTS already samples well, nor for high dimensions:
+
+| Model | Sampler | Result |
+| --- | --- | --- |
+| Lotka–Volterra ODE (8 parameters) | DE-MC-Z, K = 4, N = 32, 2000 draws | population ESS 4366, about 2× NUTS's ESS per core-second; nested R-hat 1.0006, above the strict 1.00025 limit |
+| axon example 7 (33-parameter network) | DE-MC / DE-MC-Z, K = 4, N = 72, 5000 draws | not converged (nested R-hat 1.011 / 1.014); NUTS: bulk ESS 369 |
+
+Its diagnostics compare populations: nested R-hat and the population ESS
+(R-hat across interacting members means nothing). See
+[Level 2, "Populations"](../docs/sampler/wiki/Level-2-Compose-kernels.md#populations-population---experimental)
+for when to use it, how to read nested R-hat and what the barriers cost.
+
 **Check before you trust a sampler.** Run `laplace sampler test` on it
 (below). The CSV header records exactly which kernels produced a run, and
 `n_grad__` / `n_logp__` record what it cost.
@@ -202,12 +219,21 @@ and a bimodal mixture.
 - **Draw counts:** each kernel's `tests/<kernel>.test.toml` (`laplace new
   kernel` writes one).
 - **Exit code:** non-zero when a must-pass target does not pass.
+- **Population samplers** (*experimental*, C3): `chains` counts
+  populations (default 8), `population = N` in the test file sets the
+  members. A row is judged by **nested R-hat across populations**, on
+  rank-normalized draws, below `sqrt(1 + 1/(5·400))` ≈ 1.00025 (Margossian
+  et al. 2024, §3.4), and by the **population ESS > 400**. The table says
+  so under it. That threshold needs a large ESS per population, so
+  population test files carry large draw counts (20000–60000 per member
+  for the fixtures).
 
 **Simulation-based calibration.** `--sbc N` draws N datasets from a
 built-in hierarchical normal model and checks that the ranks of the true
 values among the sampler's draws are uniform, with simultaneous ECDF
 bands. NUTS passes. A MALA with its Metropolis-Hastings correction dropped
-fails on every quantity (`tests/fixtures/broken_mala.lapkernel`).
+fails on every quantity (`tests/fixtures/broken_mala.lapkernel`). For a population sampler, each replicate is one population, and the
+ranked draws rotate over its members.
 
 **The release gate.** `laplace release` on a kernel package runs every
 kernel through the must-pass tier first. `--skip-sampler-tests` opts out,

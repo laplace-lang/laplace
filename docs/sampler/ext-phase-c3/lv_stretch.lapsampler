@@ -1,0 +1,6 @@
+sampler lv_stretch {
+  kernel { rest : ../../../laplace-sample/tests/fixtures/population/stretch.lapkernel }
+  population { size = 32; }
+  warmup { iterations = 2000; }
+  draws  { iterations = 2000; }
+}

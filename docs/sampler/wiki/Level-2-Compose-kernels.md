@@ -267,6 +267,99 @@ proposals.
     chains, with a message saying this. `laplace_population_summary(fit)`
     gives both numbers per variable.
 
+### When to use population mode (experimental, C3)
+
+**Use it when NUTS is not an option or not the right tool, not to speed up
+a model NUTS samples well.** Each member moves using the others' positions
+instead of a gradient, so it pays off where gradients are the problem:
+
+- **Expensive or unreliable gradients.** ODE models, simulators, models
+  with numerical solvers. DE-MC, DE-MC-Z and the stretch move use only
+  densities, so a gradient that is noisy, wrong or unavailable does not
+  matter to them. Through BridgeStan a density is *not* much cheaper than
+  a gradient: on a Lotka–Volterra ODE model (8 parameters, `ode_rk45`)
+  both cost about 237 µs. What a population wins there is mixing per
+  evaluation. DE-MC-Z at K = 4, N = 32, 2000 draws per member reached a
+  worst population ESS of 4366, 2.2× NUTS's ESS per evaluation and 2.1×
+  its ESS per core-second. Its nested R-hat, 1.0006, is still above the
+  strict limit below; it is about what Monte Carlo noise alone gives at
+  this length (C3 report §5).
+- **Strong linear correlations.** DE-MC, DE-MC-Z and the stretch move are
+  affine invariant: a correlated Gaussian costs them what a standard normal
+  does.
+- **Several separated modes.** An ensemble spread over the modes can carry
+  members between them through difference moves, which no local sampler
+  can. The suite does not test this yet. Confirm with nested R-hat across
+  populations that started apart.
+- **Not for high dimensions.** A population needs at least about 2·d
+  members (a warning below that, E11), and difference moves slow down as d
+  grows. On a 33-parameter neural network (axon example 7), DE-MC and
+  DE-MC-Z at N = 72 had not converged after 5000 draws per member (nested
+  R-hat 1.011 and 1.014), where NUTS reached bulk ESS 369 with R-hat
+  1.019.
+
+**Which kernel:**
+
+| Kernel | Moves along | Tuning | Notes |
+| --- | --- | --- | --- |
+| DE-MC (ter Braak 2006) | the difference of two other members | `scale`, adapted to 25% acceptance | the simplest; needs N > d |
+| DE-MC-Z (ter Braak and Vrugt 2008) | the difference of two archive entries | as DE-MC; `shared_archive { }` | the archive holds many past states, so N can be small; the best of the three on the ODE model |
+| stretch move (Goodman and Weare 2010) | the line through one other member | `a = 2`, not adapted | no tuning at all; mixed more slowly per iteration than DE-MC on the suite |
+
+The three are test fixtures (`laplace-sample/tests/fixtures/population/`)
+that pass the must-pass suite and SBC. Copy one as a starting point.
+
+### Reading nested R-hat
+
+Members of a population are not independent, so **compare populations**,
+not members. Nested R-hat (Margossian et al. 2024) is
+`sqrt(1 + B/W)`, where:
+- B is the variance between the K population means;
+- W is the variance within populations: between their members' means, plus
+  within each member.
+
+Populations that started apart and now agree give B ≈ 0 and nested R-hat
+close to 1.
+
+- **It is computed on rank-normalized draws**, as ordinary R-hat is
+  (`posterior::rhat_nested(posterior::z_scale(x))`). This differs from
+  `posterior::rhat_nested()` called directly, which uses the raw draws.
+- **Its threshold is much tighter than 1.01.**
+  - At stationarity, B still carries the Monte Carlo error of each
+    population's mean, about 1/ESS per population, so "close to 1" means
+    about `sqrt(1 + 1/ESS)`.
+  - The paper (§3.4, §4.2) asks for `nR-hat ≤ sqrt(1 + τ)`, with
+    `τ = 1/(5·ESS)` for the ESS you need. For the suite's ESS of 400 that
+    is **about 1.00025**.
+  - Meeting it takes roughly 10⁴ ESS per population, many more draws than
+    an ordinary chain needs. `laplace sampler test` uses this threshold.
+- **Use at least 8 populations** (`--chains 8`). The paper recommends K
+  between 8 and 256. With few populations B is estimated from few means,
+  so nested R-hat is noisy and can look fine by chance.
+- **The population ESS is the one to quote.** `ess_members`, which treats
+  members as independent, is printed beside it, and the gap shows how much
+  members move together. On axon example 7 the members' ESS was 3–6 times
+  the population ESS.
+
+### What the barriers cost
+
+Each half-step ends at a barrier, so every worker waits for the slowest
+member of the half. stderr reports the share of wall time spent waiting.
+
+- **On a cheap density** (microseconds), the work between barriers is
+  tiny. Adding workers stops helping at about 8: on a 10-d normal, 4
+  workers gave 3.2× and 8 or 16 gave 4×.
+- **On an expensive density with uneven cost** the waiting is load
+  imbalance, not the barrier itself. On the ODE model a density costs about
+  240 µs, but the adaptive solver takes more steps in some regions, and the
+  slowest member holds everyone up. DE-MC-Z scaled 2.9× on 4 workers, 4.3×
+  on 8 and 5.0× on 16, waiting 21%, 38% and 49% of the time. DE-MC, whose
+  members wandered into stiff regions, waited 77%.
+- **What helps:** more members per worker, which evens out the sum, and
+  `--parallel-chains` at or below the number of members in a half divided
+  by 4. None of this changes the output: the CSVs are byte-identical for
+  every `--parallel-chains`.
+
 ## The CSV
 
 With several blocks:

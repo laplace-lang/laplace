@@ -1,0 +1,6 @@
+sampler lv_demcz {
+  kernel { rest : adapt(../../../laplace-sample/tests/fixtures/population/demcz.lapkernel) }
+  population { size = 32; shared_archive { } }
+  warmup { iterations = 2000; }
+  draws  { iterations = 2000; }
+}

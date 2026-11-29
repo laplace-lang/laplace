@@ -175,6 +175,34 @@ Found by the C1 collision scan (design §2.4). Recorded, not fixed here.
   before the checker can run on it in CI. The `laplace-testbed` copies of
   the three survival samplers have one and pass.
 
+### Q39 — The release gate and population kernels (C3; not fixed)
+`laplace sampler test <kernel>` refuses a `uses population` kernel and
+asks for a `.lapsampler` with `population { size = N; }`. `laplace
+release` runs every kernel of a package through the must-pass tier, so a
+kernel package that ships a population kernel cannot pass its gate today.
+- **Options:** the gate wraps a population kernel in a default population
+  sampler (`rest : adapt(<kernel>)`, size from the kernel's test file, or
+  2·d), or the package ships a `<kernel>_suite.lapsampler` that the gate
+  runs instead, as the C3 fixtures do.
+- **Cost:** at the paper's threshold (1.00025) a population kernel needs
+  20000–60000 draws per member on the suite, 3–4 minutes per kernel on 16
+  cores.
+
+**Recommendation:** the second option, because the population size and
+the adaptation are the author's choices and no default fits every kernel.
+
+### Q40 — The default shared-archive size is small for long warmups (C3)
+DE-MC-Z on the ODE benchmark warned that the archive keeps only the last
+1000 of 6480 entries; on axon example 7 it kept 4000. A capped archive
+still targets the posterior, since the cap only forgets old states, but
+it loses part of what makes DE-MC-Z work with small N.
+**Recommendation:** report only. Revisit with a measurement of ESS
+against `max` on one target before changing the default.
+
+### Q37 follow-up (C3)
+Q37 asked for a measurement after C3. None was made: C3's budget went to
+the threshold-sized suite runs. It stays open.
+
 ## Answered
 
 ### Q33 — A checker warning for an unguarded `@warmup` write (extensions A4)
