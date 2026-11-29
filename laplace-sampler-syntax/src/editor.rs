@@ -21,7 +21,9 @@
 
 use std::path::Path;
 
+use crate::lapkernel::ast::{FunDef, TypeExpr};
 use crate::lapkernel::builtins::Registry;
+use crate::lapkernel::file::package_functions;
 use crate::lapkernel::{check, parse, LapError};
 use crate::lapsampler::SamplerFile;
 pub use crate::libraries::Project;
@@ -81,8 +83,11 @@ pub fn check_lapkernel(path: &str, source: &str, dim: Option<usize>) -> Vec<Diag
         // A syntax error stops parsing: there is exactly one.
         Err(e) => return vec![e.into()],
     };
+    // A5: the shared functions of the other files in its package, read
+    // from disk (only this file's text is the editor's).
+    let (package, _, _) = package_of(path);
     let (result, warnings) =
-        check::check_with_warnings(path, &parsed, &[], dim, &Registry::standard());
+        check::check_with_warnings(path, &parsed, &package, dim, &Registry::standard());
     let mut out: Vec<Diagnostic> = result
         .err()
         .unwrap_or_default()
@@ -95,6 +100,109 @@ pub fn check_lapkernel(path: &str, source: &str, dim: Option<usize>) -> Vec<Diag
     }));
     out.sort_by_key(|d| (d.line, d.column));
     out
+}
+
+/// The shared functions of the other `.lapkernel` files in `path`'s
+/// directory, its package (A5), named as `path` names its directory.
+fn package_of(path: &str) -> (Vec<FunDef>, Vec<(String, String)>, Vec<String>) {
+    let p = Path::new(path);
+    let parent = p.parent().filter(|d| !d.as_os_str().is_empty());
+    let label = |n: &str| match parent {
+        Some(d) => d.join(n).display().to_string(),
+        None => n.to_string(),
+    };
+    let own = p.file_name().map(|n| n.to_string_lossy().to_string());
+    package_functions(parent.unwrap_or(Path::new(".")), own.as_deref(), &label)
+}
+
+/// A package-level shared function (A5), for hover, completion and
+/// go-to-definition.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedFunction {
+    pub name: String,
+    /// As in a hover: `vector jump(vector x, real s)`.
+    pub signature: String,
+    /// Where it is defined: `file` is named as the `path` passed in names
+    /// its directory; 1-based line and column of the definition.
+    pub file: String,
+    pub line: usize,
+    pub column: usize,
+    /// The `//` comment lines right above the definition, without `//`.
+    pub doc: Option<String>,
+}
+
+/// Every shared function a kernel at `path` (whose text is `source`) can
+/// call: its package's and its own file's, by file, then by line. Empty if
+/// `source` does not parse.
+pub fn shared_functions(path: &str, source: &str) -> Vec<SharedFunction> {
+    let Ok(parsed) = parse::parse(path, source) else {
+        return vec![];
+    };
+    let (package, sources, _) = package_of(path);
+    let text_of = |file: &str| -> Option<&str> {
+        if file == path {
+            return Some(source);
+        }
+        sources
+            .iter()
+            .find(|(l, _)| l == file)
+            .map(|(_, s)| s.as_str())
+    };
+    let mut all: Vec<FunDef> = package.into_iter().chain(parsed.shared).collect();
+    all.sort_by(|a, b| a.origin.cmp(&b.origin).then(a.span.line.cmp(&b.span.line)));
+    all.into_iter()
+        .map(|f| {
+            let file = f.origin.clone().unwrap_or_else(|| path.to_string());
+            let doc = text_of(&file).and_then(|t| doc_above(t, f.span.line));
+            SharedFunction {
+                signature: signature(&f),
+                name: f.name,
+                file,
+                line: f.span.line,
+                column: f.span.col,
+                doc,
+            }
+        })
+        .collect()
+}
+
+fn signature(f: &FunDef) -> String {
+    fn ty(t: &TypeExpr) -> String {
+        match t {
+            TypeExpr::Void => "void".into(),
+            TypeExpr::Int => "int".into(),
+            TypeExpr::Real => "real".into(),
+            TypeExpr::Vector(_) => "vector".into(),
+            TypeExpr::Matrix(_) => "matrix".into(),
+            TypeExpr::Tuple(ts) => format!(
+                "tuple({})",
+                ts.iter().map(ty).collect::<Vec<_>>().join(", ")
+            ),
+            TypeExpr::Array(t) => format!("array[] {}", ty(t)),
+        }
+    }
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|(t, n)| format!("{} {n}", ty(t)))
+        .collect();
+    format!("{} {}({})", ty(&f.ret), f.name, params.join(", "))
+}
+
+/// The `//` comment lines directly above 1-based `line` (not `//@` ones).
+fn doc_above(text: &str, line: usize) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut doc = vec![];
+    let mut i = line.checked_sub(1)?;
+    while i > 0 {
+        match lines.get(i - 1)?.trim().strip_prefix("//") {
+            Some(c) if !c.starts_with('@') => doc.push(c.trim().to_string()),
+            _ => break,
+        }
+        i -= 1;
+    }
+    doc.reverse();
+    (!doc.is_empty()).then(|| doc.join("\n"))
 }
 
 /// Parse and check one `.lapsampler`: syntax, structure, run settings,
@@ -224,6 +332,94 @@ mod tests {
     /// Extensions A3: `stat()`, string literals and the generalized
     /// `@adapt(step_size, ...)` reach the editor: listed, documented, and
     /// diagnosed at the right place.
+    /// A5: shared functions in the editor. Diagnostics see the package on
+    /// disk; `shared_functions` gives hover and go-to-definition data.
+    #[test]
+    fn shared_functions_in_the_editor() {
+        let root = std::env::temp_dir().join(format!("laplace-a5-editor-{}", std::process::id()));
+        let (pkg, other) = (root.join("pkg"), root.join("other"));
+        for d in [&pkg, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let common = "functions {\n  // Half of s.\n  // Used by every walker.\n  real half(real s) {\n    return 0.5 * s;\n  }\n}\n";
+        std::fs::write(pkg.join("common.lapkernel"), common).unwrap();
+        let kernel =
+            "kernel rw {\n  step {\n    propose(q + half(1) * std_normal_rng(dim), 0);\n  }\n}\n";
+        // The edited file need not be saved: only its siblings are read.
+        let path = pkg.join("rw.lapkernel").display().to_string();
+        assert_eq!(check_lapkernel(&path, kernel, None), vec![]);
+        let ds = check_lapkernel(
+            &other.join("rw.lapkernel").display().to_string(),
+            kernel,
+            None,
+        );
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!((ds[0].line, ds[0].column), (3, 17));
+        assert_eq!(ds[0].message, "unknown function `half`");
+        // A clash is reported in the file it is in, naming the other.
+        let mine = kernel.replace(
+            "  step {",
+            "  functions {\n    real half(real s) {\n      return s;\n    }\n  }\n  step {",
+        );
+        let ds = check_lapkernel(&path, &mine, None);
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!((ds[0].file.as_str(), ds[0].line), (path.as_str(), 3));
+        assert!(ds[0]
+            .message
+            .contains("already a shared function of this package"));
+        assert!(ds[0]
+            .message
+            .contains(&format!("{}:4:3", pkg.join("common.lapkernel").display())));
+        // An error inside a sibling's shared function is that file's.
+        std::fs::write(
+            pkg.join("common.lapkernel"),
+            common.replace("0.5 * s", "0.5 * nope"),
+        )
+        .unwrap();
+        let ds = check_lapkernel(&path, kernel, None);
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!(
+            ds[0].file,
+            pkg.join("common.lapkernel").display().to_string()
+        );
+        assert_eq!(ds[0].line, 5);
+        std::fs::write(pkg.join("common.lapkernel"), common).unwrap();
+        // Hover / go-to-definition: the package's, then the file's own.
+        let own = format!("functions {{\n  int one() {{\n    return 1;\n  }}\n}}\n{kernel}");
+        let fs = shared_functions(&path, &own);
+        assert_eq!(
+            fs.iter()
+                .map(|f| (f.name.as_str(), f.signature.as_str(), f.line, f.column))
+                .collect::<Vec<_>>(),
+            [
+                ("half", "real half(real s)", 4, 3),
+                ("one", "int one()", 2, 3)
+            ]
+        );
+        assert_eq!(
+            fs[0].file,
+            pkg.join("common.lapkernel").display().to_string()
+        );
+        assert_eq!(
+            fs[0].doc.as_deref(),
+            Some("Half of s.\nUsed by every walker.")
+        );
+        assert_eq!(
+            (fs[1].file.as_str(), fs[1].doc.as_deref()),
+            (path.as_str(), None)
+        );
+        // A functions-only file checks on its own.
+        assert_eq!(
+            check_lapkernel(
+                &pkg.join("common.lapkernel").display().to_string(),
+                common,
+                None
+            ),
+            vec![]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn warmup_state_in_the_editor() {
         let dir = concat!(

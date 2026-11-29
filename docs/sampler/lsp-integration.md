@@ -121,6 +121,18 @@ let (kernels, problems) = kernel_index(&project, sampler_dir);
   - *experimental (A4):* `WARMUP_DOC` for `@warmup` on a state field, and
     `ARRAY_DOC` for the `array[] T` type. `array` is not a keyword: hover
     it only where `[]` follows.
+- **`shared_functions(path, source)`** (*experimental*, extensions A5):
+  the package-level shared functions a `.lapkernel` at `path` can call.
+  Those are the shared functions of every `.lapkernel` in its directory,
+  then its own file's.
+  - Each entry has `name`, `signature` (`real half(real s)`), `file`,
+    `line` and `column` (go-to-definition), and `doc` (the `//` lines just
+    above the definition).
+  - Offer them in completion inside that package only: they are private
+    to it.
+  - `check_lapkernel` reads the same sibling files from disk. Only the
+    edited file's text comes from the editor. An error inside a sibling's
+    shared function is reported with that sibling's `file`.
 - **`combinators()`:** `seq`, `mix`, `repeat`, `adapt` and `on`.
   - `settings` lists the named arguments after the kernel (`adapt` takes
     `target_accept`).
