@@ -156,10 +156,39 @@ pub fn sample(args: &SampleArgs) -> anyhow::Result<Vec<PathBuf>> {
     for (i, r) in results.into_inner().unwrap().into_iter().enumerate() {
         match r.expect("every chain ran") {
             Ok(p) => paths.push(p),
-            Err(e) => return Err(e.context(format!("chain {}", i + 1))),
+            Err(e) => {
+                let e = anyhow::anyhow!(model_paths(&format!("{e:#}"), &stan));
+                return Err(e.context(format!("chain {}", i + 1)));
+            }
         }
     }
     Ok(paths)
+}
+
+/// A Stan exception names the copy of the model compiled in the cache
+/// (`(in '<cache>/.build-<key>/m.stan', line 12, ...)`), which is gone by
+/// the time anyone reads the message: name the user's `stan` file instead.
+fn model_paths(msg: &str, stan: &std::path::Path) -> String {
+    let Some(name) = stan.file_name() else {
+        return msg.to_string();
+    };
+    let mut out = String::new();
+    let mut rest = msg;
+    while let Some(i) = rest.find("(in '") {
+        let start = i + "(in '".len();
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let Some(end) = rest.find('\'') else { break };
+        let quoted = std::path::Path::new(&rest[..end]);
+        if quoted.file_name() == Some(name) && quoted != stan {
+            out.push_str(&stan.display().to_string());
+        } else {
+            out.push_str(&rest[..end]);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn data_arg(data: &Option<PathBuf>) -> anyhow::Result<Option<CString>> {
@@ -427,6 +456,21 @@ fn saved_row_cost(
 mod cost_tests {
     use super::*;
     use crate::kernel::StepInfo;
+
+    #[test]
+    fn exceptions_name_the_users_model_file() {
+        let stan = std::path::Path::new("models/ex5.stan");
+        let msg = "the model threw: Exception: add: a (200, 8) and b (8, 8) must match in size \
+                   (in '/home/u/.laplace/cache/bridgestan/.build-ab12-7/ex5.stan', line 198, column 4 to column 44) \
+                   (in '/elsewhere/other.stan', line 3, column 1 to column 2)";
+        assert_eq!(
+            model_paths(msg, stan),
+            "the model threw: Exception: add: a (200, 8) and b (8, 8) must match in size \
+             (in 'models/ex5.stan', line 198, column 4 to column 44) \
+             (in '/elsewhere/other.stan', line 3, column 1 to column 2)"
+        );
+        assert_eq!(model_paths("no location", stan), "no location");
+    }
 
     #[test]
     fn thinned_rows_carry_the_cost_of_the_iterations_dropped_before_them() {

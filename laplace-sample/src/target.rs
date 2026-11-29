@@ -21,6 +21,13 @@ pub trait Target: Send + Sync {
     /// Writes the gradient into `grad` (length `dim`) and returns the log
     /// density. When the log density is `-inf` the gradient is unspecified.
     fn log_density_gradient(&self, q: &[f64], grad: &mut [f64]) -> anyhow::Result<f64>;
+    /// Why the density is not finite at `q`, in the model's own words: the
+    /// exception a Stan model threw there, as CmdStan prints it. `None` when
+    /// the model said nothing. Only called to explain a failure (at
+    /// initialisation), never while sampling, so it costs nothing then.
+    fn explain_failure(&self, _q: &[f64]) -> Option<String> {
+        None
+    }
     /// The log density alone, for kernels that use no gradient. Must equal
     /// the value [`Target::log_density_gradient`] returns, bit for bit. The
     /// default computes the gradient and drops it.
@@ -86,6 +93,20 @@ fn bridgestan_lp(r: Result<f64, bridgestan::BridgeStanError>) -> anyhow::Result<
     }
 }
 
+/// BridgeStan's exception text without its own prefix, and with Stan's
+/// nested `Exception: ` (one per function the error passed through) once.
+fn tidy_exception(m: &str) -> String {
+    let mut m = m.trim();
+    if let Some(i) = m.find("failed with exception: ") {
+        m = &m[i + "failed with exception: ".len()..];
+    }
+    let mut m = m.to_string();
+    while m.contains("Exception: Exception: ") {
+        m = m.replace("Exception: Exception: ", "Exception: ");
+    }
+    m
+}
+
 /// A BridgeStan model instance. Each chain gets its own instance built from
 /// one shared library (Phase 0.3: safe and bitwise reproducible).
 pub struct BridgeStanTarget {
@@ -99,6 +120,16 @@ impl Target for BridgeStanTarget {
 
     fn log_density_gradient(&self, q: &[f64], grad: &mut [f64]) -> anyhow::Result<f64> {
         bridgestan_lp(self.model.log_density_gradient(q, true, true, grad))
+    }
+
+    fn explain_failure(&self, q: &[f64]) -> Option<String> {
+        let mut g = vec![0.0; q.len()];
+        match self.model.log_density_gradient(q, true, true, &mut g) {
+            Err(bridgestan::BridgeStanError::EvaluationFailed(m)) => {
+                Some(tidy_exception(&m)).filter(|m| !m.is_empty())
+            }
+            _ => None,
+        }
     }
 
     /// BridgeStan's density-only call. With `propto = true` it still runs
@@ -158,6 +189,14 @@ impl BlockTarget {
 impl Target for BlockTarget {
     fn dim(&self) -> usize {
         self.indices.len()
+    }
+
+    fn explain_failure(&self, q: &[f64]) -> Option<String> {
+        let mut full = self.rest.lock().expect("rest lock").clone();
+        for (i, &j) in self.indices.iter().enumerate() {
+            full[j] = q[i];
+        }
+        self.full.explain_failure(&full)
     }
 
     fn log_density_gradient(&self, q: &[f64], grad: &mut [f64]) -> anyhow::Result<f64> {

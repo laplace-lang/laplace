@@ -63,7 +63,8 @@ pub fn initial_state(
             let s = ChainState::at(q.clone(), ev)?;
             anyhow::ensure!(
                 ok(&s),
-                "the log density or its gradient is not finite at the given initial values"
+                "the log density or its gradient is not finite at the given initial values; {}",
+                ev.explain(&s)
             );
             Ok(s)
         }
@@ -71,7 +72,8 @@ pub fn initial_state(
             let s = ChainState::at(vec![0.0; d], ev)?;
             anyhow::ensure!(
                 ok(&s),
-                "the log density or its gradient is not finite at zero"
+                "the log density or its gradient is not finite at zero; {}",
+                ev.explain(&s)
             );
             Ok(s)
         }
@@ -80,16 +82,21 @@ pub fn initial_state(
                 r.is_finite() && *r > 0.0,
                 "init radius must be >= 0, got {r}"
             );
+            let mut last = None;
             for _ in 0..MAX_INIT_TRIES {
                 let q: Vec<f64> = (0..d).map(|_| rng.random_range(-r..*r)).collect();
                 let s = ChainState::at(q, ev)?;
                 if ok(&s) {
                     return Ok(s);
                 }
+                last = Some(s);
             }
+            // Explained once, at the last point tried: the same RNG draws
+            // and evaluations as before for every chain that starts.
+            let why = last.map(|s| ev.explain(&s)).unwrap_or_default();
             anyhow::bail!(
                 "no finite log density after {MAX_INIT_TRIES} random initial points in (-{r}, {r}); \
-                 try --init with a JSON file or a smaller radius"
+                 at the last one, {why}; try --init with a JSON file or a smaller radius"
             )
         }
     }
@@ -619,6 +626,54 @@ mod tests {
         let e = initial_state(&Init::Radius(2.0), &mut ev, &mut chain_rng(1, 1)).unwrap_err();
         assert!(
             e.to_string().contains("no finite log density after 100"),
+            "{e}"
+        );
+        assert!(e.to_string().contains("the log density is -inf"), "{e}");
+    }
+
+    /// A model that throws: its own message reaches the init error, for
+    /// every kind of init, and under a block view.
+    #[test]
+    fn init_errors_carry_the_models_exception() {
+        struct Throws;
+        impl Target for Throws {
+            fn dim(&self) -> usize {
+                2
+            }
+            fn log_density_gradient(&self, _: &[f64], _: &mut [f64]) -> anyhow::Result<f64> {
+                Ok(f64::NEG_INFINITY)
+            }
+            fn explain_failure(&self, _: &[f64]) -> Option<String> {
+                Some("Exception: add: m1 (200, 8) and m2 (8, 8) must match in size".into())
+            }
+        }
+        let msg = "the model threw: Exception: add: m1 (200, 8) and m2 (8, 8) must match in size";
+        for init in [
+            Init::Radius(2.0),
+            Init::Radius(0.0),
+            Init::Point(vec![0.5, 0.5]),
+        ] {
+            let mut ev = Evaluator::new(&Throws);
+            let e = initial_state(&init, &mut ev, &mut chain_rng(1, 1)).unwrap_err();
+            assert!(e.to_string().contains(msg), "{init:?}: {e}");
+        }
+        // A finite density with a non-finite gradient says which coordinate.
+        struct BadGrad;
+        impl Target for BadGrad {
+            fn dim(&self) -> usize {
+                2
+            }
+            fn log_density_gradient(&self, _: &[f64], g: &mut [f64]) -> anyhow::Result<f64> {
+                g[0] = 0.0;
+                g[1] = f64::NAN;
+                Ok(0.0)
+            }
+        }
+        let mut ev = Evaluator::new(&BadGrad);
+        let e = initial_state(&Init::Radius(0.0), &mut ev, &mut chain_rng(1, 1)).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("the gradient is not finite (coordinate 2)"),
             "{e}"
         );
     }

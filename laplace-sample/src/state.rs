@@ -167,6 +167,26 @@ impl<'t> Evaluator<'t> {
         Ok(full)
     }
 
+    /// Why the density or gradient is not finite at `q`, for an error
+    /// message: the model's own exception if it threw one, else which value
+    /// is not finite. Not counted and not cached (a failure path only).
+    pub fn explain(&self, s: &ChainState) -> String {
+        let model = self
+            .full_position(&s.q)
+            .ok()
+            .and_then(|full| self.target.explain_failure(&full));
+        if let Some(m) = model {
+            return format!("the model threw: {m}");
+        }
+        if !s.lp.is_finite() {
+            return format!("the log density is {}", s.lp);
+        }
+        match s.grad.iter().flatten().position(|g| !g.is_finite()) {
+            Some(j) => format!("the gradient is not finite (coordinate {})", j + 1),
+            None => "the log density and gradient are finite".into(),
+        }
+    }
+
     /// Log density and gradient at `q`.
     pub fn eval(&mut self, q: &[f64]) -> anyhow::Result<(f64, Vec<f64>)> {
         let full = self.full_position(q)?;
