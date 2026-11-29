@@ -105,8 +105,9 @@ No common word is reserved (C1 review, item 5). In particular there is no
   without being declared.
 - They are read-only, like `q` and `lp`. Writing one is the existing
   read-only error.
-- `others` is a value, not a function. Indexing it, `col`, `cols` and
-  every matrix built-in work unchanged. Nothing new is needed in the
+- `others` is a value, not a function. Indexing it, `col`, `cols` (both
+  existing built-ins) and every matrix built-in work unchanged (checked at
+  C2). Nothing new is needed in the
   interpreter's type system: `matrix[dim, n]` already exists (E1).
 - A `uses population` kernel may still use `@warmup` state and every other
   feature. Its `@warmup` state stays **per member** (§6 explains the

@@ -582,3 +582,53 @@ one vector expression, `select(l, l ./ tanh(alpha * l), 1 / alpha)`:
 faster on eight schools than a loop over the eigenvalues. Helpers like it
 are kernel code, not built-ins
 ([`kernel-functions.md`](../kernel-functions.md#algorithm-specific-helpers-kernel-code-not-built-ins)).
+
+## Population kernels (experimental)
+
+*New in the sampler extensions, Phase C2 (E7); the names may change.*
+
+```lapkernel
+kernel demc uses population {
+  tuning {
+    real<lower=0> scale = 1 @adapt(step_size, target_accept = 0.25);
+  }
+  step {
+    int r1 = discrete_range_rng(1, n_others);
+    int r2 = discrete_range_rng(1, n_others - 1);
+    if (r2 >= r1) {
+      r2 += 1;
+    }
+    real gamma = scale * 2.38 / sqrt(2 * dim);
+    propose(q + gamma * (col(others, r1) - col(others, r2)) + 1e-4 * std_normal_rng(dim), 0);
+  }
+}
+```
+
+`uses population` makes a kernel read the other members of its population.
+It runs only from a `.lapsampler` with `population { }` (Level 2,
+"Populations"). `--sampler demc.lapkernel` alone is refused, and the
+message says how to run it.
+
+| Name | Type | What |
+| --- | --- | --- |
+| `others` | `matrix[dim, n_others]` | the other half's positions in this block, one member per column, in member order |
+| `others_lp` | `vector[n_others]` | their log densities |
+| `n_others` | `int` | how many (⌊N/2⌋ or ⌈N/2⌉) |
+| `shared_archive` | `matrix[dim, n_shared_archive]` | the population's archive, oldest first (0 columns without `shared_archive { }`) |
+| `n_shared_archive` | `int` | its size |
+
+- **Read-only, and fixed for the step.** `others` does not change while
+  a member steps, so for a proposal built from it,
+  `propose(q_new, log q(q | q_new) - log q(q_new | q))` is the usual
+  Metropolis–Hastings correction. A differential-evolution jump is
+  symmetric, so its correction is 0.
+- **Only in a `uses population` kernel** are these names special. In any
+  other kernel they are ordinary identifiers, and existing kernels that use
+  them keep working. Inside a population kernel they cannot be redeclared.
+- **No member index.** A kernel cannot tell which member it is, which keeps
+  every member's update the same kernel. A later tempering feature would
+  give each member a runtime-assigned value, such as a temperature,
+  instead.
+- **Its own random stream.** `discrete_range_rng` and the others draw
+  from the member's stream, so the run is deterministic for any thread
+  count.

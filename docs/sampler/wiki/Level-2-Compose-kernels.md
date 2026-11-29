@@ -183,6 +183,90 @@ init {
   `hessian_adapt`), and `# laplace_init_metric` records what each chain
   got and the condition number.
 
+## Populations: `population { }` (experimental)
+
+*New in the sampler extensions, Phase C2 (E7–E10); the rules may change.
+Design: [`population-design.md`](../population-design.md).*
+
+```text
+sampler demc {
+  kernel {
+    block(f) : adapt(./demc.lapkernel)     // a kernel that `uses population`
+    rest     : nuts()                      // ordinary blocks are fine too
+  }
+  population {
+    size = 32;                             // members per population, >= 6
+    adapt = shared;                        // or per_member
+    init_jitter = 0.1;                     // only used with a JSON --init
+    shared_archive { initial = 100; thin = 10; max = 1000; }   // optional
+  }
+}
+```
+
+`--chains K` now runs **K independent populations of `size` members**.
+The members of a population interact: a population kernel (Level 3,
+"Population kernels") reads the other members' positions, which is how
+ensemble methods such as differential-evolution MCMC (DE-MC) build their
+proposals.
+
+- **Two halves.** A population block updates half A (members
+  1..⌈N/2⌉) while it reads half B's current positions, then half B while
+  it reads A's new ones. Within a half, a member's `others` is fixed for
+  the step, so every update is a valid Metropolis–Hastings step and the
+  population as a whole keeps the right distribution. Ordinary blocks
+  update every member on its own.
+- **Adaptation.** `adapt = shared` (default) pools every member's warmup
+  steps, in member order, into one adaptation per population: all members
+  end warmup with the same step size and metric. `per_member` adapts each
+  member on its own, like an ordinary chain.
+- **Shared archive** (`shared_archive { }`, for kernels that read
+  `shared_archive`, such as DE-MC-Z):
+  - it starts as the members' initial positions plus jittered copies, up
+    to `initial` entries (default 10·d, for a block of dimension d);
+  - every `thin` warmup iterations (default 10) the members' positions are
+    appended, keeping at most `max` entries (default 1000·⌈d/10⌉), oldest
+    first;
+  - it is **frozen after warmup**, with any seed entries removed once
+    enough visited states exist, so every saved draw comes from one fixed
+    kernel.
+- **`--init`:** a radius works as usual, each member drawing its own
+  start. A JSON file gives every member the same point, which would leave
+  an ensemble move nothing to move along, so each member starts at the
+  point plus uniform(−`init_jitter`, `init_jitter`) on each unconstrained
+  coordinate. One file only.
+- **Threads.** A pool of `--parallel-chains` workers (default: the cores),
+  members assigned round-robin. **The CSVs are byte-identical for every
+  `--parallel-chains`.** stderr reports how long the workers waited at
+  the half-step barriers. For a cheap density that wait dominates, so
+  population mode is for expensive densities.
+- **Checks:**
+  - `size` must be at least 6 (halves of at least 3);
+  - a warning when it is less than twice a population block's dimension,
+    because the moves then span only part of the space (E11; shown at run
+    time and by `laplace sampler check --model`);
+  - a population kernel needs the section, and the section needs one;
+  - not with `init { optimize }` (yet).
+- **Output:** one CSV per member, `<model>-<k>-<j>.csv`, with
+  `# id = (k − 1)·N + j` and these header lines:
+  ```
+  # laplace_population = 2 (of K = 4)
+  # laplace_member = 13 (of N = 32; half A = 1..16)
+  # laplace_population_adapt = shared
+  # laplace_population_shared_archive = initial 100, thin 10, max 1000 (block f)
+  # laplace_ensemble = population (members of a population interact: ...)
+  ```
+- **R-hat and ESS across members are not meaningful**, because members
+  are not independent chains. Compare populations instead:
+  - **nested R-hat** (Margossian et al. 2024), with the populations as
+    superchains. It needs `--chains 2` or more, and a run with one
+    population warns.
+  - **The population ESS**, from each population's mean series. The ESS
+    computed as if members were independent is reported beside it, and the
+    gap shows how much they move together.
+  - In R, cmdlaplacer's `laplace_sample()` returns all K·N members as
+    chains, with a message saying this. `laplace_population_summary(fit)`
+    gives both numbers per variable.
+
 ## The CSV
 
 With several blocks:
