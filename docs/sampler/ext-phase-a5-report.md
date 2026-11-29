@@ -179,4 +179,73 @@ what was meant there.
 No new keyword. A grammar must accept a `.lapkernel` with no `kernel`
 block, and a `functions { }` block outside it.
 
-**STOP. Waiting for "go" before Phase B1.**
+## 8. B1 showcase: the model survey (nothing compared yet)
+
+The A4 review asked for the smallest axon model on which NUTS clearly
+struggles. I have only measured NUTS; the comparison waits for "go".
+
+**What there is to choose from.**
+- The axon repository (`R/laplace-axon`, release 0.1.2) holds only the
+  library, and nothing on this machine imports it.
+- So the candidates are the README's examples that are complete models
+  with simple data: 1, 2, 4, 5 and 7. Examples 3, 6, 8 and 9 need
+  pharmacokinetic or ODE data, `reduce_sum`, or have no likelihood.
+- All of them use simulated data: N = 200, P = 2, H = 8,
+  y = sin(2 x1) + 0.5 x2^2 - 0.5 + noise (sd 0.3), standardised. The
+  classifiers use a logit of 2 f.
+- I built them against axon as a path dependency and ran NUTS once: 4
+  chains, 1000 + 1000, seed 1.
+- Files are in `ext-phase-a5/axon-survey/`: the data script, the summary
+  script, the models and `results.txt`.
+
+**ESS is measured on identifiable quantities.** The networks' weights have
+sign and permutation symmetries, so R-hat and ESS on raw weights say
+nothing (R-hat up to 2.1). The table uses lp__, the scales and the fitted
+function values f instead.
+
+| Example | Unconstrained parameters | Mean depth (max) | Divergences | Gradients per draw | Worst bulk ESS (identifiable) | Sampling s per effective draw |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1: regression, `mlp1_tanh_block` (learned scale tau) | 35 | **8.22** (10; 1.9% at 10) | 3 | **431** | 1192 (lp__) | **0.165** |
+| 2: classifier, fixed scales | 33 | 4.32 (6) | 0 | 25 | 1741 (lp__) | 0.007 |
+| 4: deep residual classifier, L = 1 | 105 | 4.93 (5) | 0 | 30 | 1451 (lp__) | 0.024 |
+| 7: regression, fixed scale | 33 | 6.43 (8) | 4 | 115 | **66 (f[98]), R-hat 1.05** | **0.77** |
+| 5: own activation | — | — | — | — | does not initialize | — |
+
+"Sampling s per effective draw" is the sampling time summed over the
+chains, divided by the worst bulk ESS. Step sizes are 0.046–0.049 for
+example 1, against 0.19–0.26 for 2 and 4.
+
+**Recommendation: example 1.**
+- It is among the smallest models (35 parameters).
+- NUTS struggles there on exactly the criterion named:
+  - tree depth 8.2, reaching the cap of 10;
+  - 17 times the gradients per draw of the same-size classifier;
+  - 24 times the time per effective draw.
+- The cause is a funnel. The output weights are tau/sqrt(H) * v_raw with
+  tau learned, which is the geometry a position-dependent metric
+  (`metric = hessian`, SMMALA, the B1 kernels) is meant to handle.
+- NUTS does get there in the end: lp__ ESS 1192 and R-hat 1.002. A
+  comparison therefore measures cost per effective draw, against a correct
+  reference.
+
+**Example 7 is the alternative, and a different story.** It has a lower
+depth but the worst mixing of the fitted function (ESS 66, R-hat 1.05).
+That looks like chains sitting in different function-space modes. No
+local metric fixes that; it would showcase ensembles (C1) rather than
+B1.
+
+**Example 5 does not initialize. This is an axon bug, not a sampler bug.**
+- In axon 0.1.2, `layers.laplacelib:34`, the batch `affine(X, W, b)`
+  returns `X * W' + rep_matrix(b', rows(b))`. It should be `rows(X)`.
+- CmdStan's message: `add: m1 (200, 8) and m2 (8, 8) must match in size`.
+- It works only when N = H. Axon's own networks do not call it, so only
+  models that call `axon::affine` directly fail, as the README's example 5
+  does.
+- I have not touched the axon repository.
+
+**Also found: laplace-sample hides the exception.** At a fixed init it
+says only "the log density or its gradient is not finite at the given
+initial values". BridgeStan's exception text, which CmdStan prints, would
+have named the bug at once. This is a candidate small fix, not made.
+
+**STOP. Waiting for "go" before Phase B1, and for the showcase model.**

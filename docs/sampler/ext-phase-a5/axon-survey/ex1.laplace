@@ -1,0 +1,22 @@
+library {
+  import axon
+}
+
+@use axon::mlp1_tanh_block(f, X, N, P, H, normal(0, 1));
+
+data {
+  int<lower=1> N;
+  int<lower=1> P;
+  int<lower=1> H;
+  matrix[N, P] X;          // standardised inputs
+  vector[N] y;             // standardised outcome
+}
+parameters {
+  real alpha;
+  real<lower=0> sigma;
+}
+model {
+  alpha ~ normal(0, 0.5);
+  sigma ~ exponential(1);
+  y ~ normal(alpha + f, sigma);
+}

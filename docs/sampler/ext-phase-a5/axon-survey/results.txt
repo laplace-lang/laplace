@@ -1,0 +1,25 @@
+ex1 dim=267 mean_depth=8.22 max_depth=10 at_10=1.9% divergent=3 leapfrog=1724660 max_rhat=1.296 min_bulk=11 min_tail=16 stepsize=0.0457,0.0493,0.0461,0.0488
+  identifiable (204): max_rhat=1.002 min_bulk=1192 (lp__) median_bulk=2263 min_tail=2010 lp_bulk=1192
+chain 3: 1000 warmup + 1000 draws, 407935 + 409160 gradient evaluations; 46.54 s warmup, 46.63 s sampling
+chain 1: 1000 warmup + 1000 draws, 406997 + 425634 gradient evaluations; 46.15 s warmup, 48.36 s sampling
+chain 2: 1000 warmup + 1000 draws, 415490 + 430264 gradient evaluations; 47.08 s warmup, 49.00 s sampling
+chain 4: 1000 warmup + 1000 draws, 434678 + 459602 gradient evaluations; 49.66 s warmup, 52.56 s sampling
+ex2 dim=265 mean_depth=4.32 max_depth=6 at_10=0.0% divergent=0 leapfrog=101032 max_rhat=1.011 min_bulk=534 min_tail=673 stepsize=0.252,0.262,0.255,0.255
+  identifiable (201): max_rhat=1.001 min_bulk=1741 (lp__) median_bulk=3863 min_tail=2449 lp_bulk=1741
+chain 2: 1000 warmup + 1000 draws, 29652 + 25272 gradient evaluations; 3.49 s warmup, 3.05 s sampling
+chain 3: 1000 warmup + 1000 draws, 30549 + 25424 gradient evaluations; 3.56 s warmup, 3.04 s sampling
+chain 4: 1000 warmup + 1000 draws, 30930 + 24592 gradient evaluations; 3.70 s warmup, 2.98 s sampling
+chain 1: 1000 warmup + 1000 draws, 30954 + 25744 gradient evaluations; 3.63 s warmup, 3.09 s sampling
+ex4 dim=409 mean_depth=4.93 max_depth=5 at_10=0.0% divergent=0 leapfrog=121888 max_rhat=1.010 min_bulk=552 min_tail=846 stepsize=0.194,0.191,0.205,0.192
+  identifiable (201): max_rhat=1.002 min_bulk=1451 (lp__) median_bulk=3985 min_tail=2436 lp_bulk=1451
+chain 3: 1000 warmup + 1000 draws, 29064 + 29752 gradient evaluations; 8.09 s warmup, 8.44 s sampling
+chain 1: 1000 warmup + 1000 draws, 29210 + 30616 gradient evaluations; 8.11 s warmup, 8.66 s sampling
+chain 2: 1000 warmup + 1000 draws, 29707 + 30840 gradient evaluations; 8.29 s warmup, 8.77 s sampling
+chain 4: 1000 warmup + 1000 draws, 32082 + 30680 gradient evaluations; 8.94 s warmup, 8.74 s sampling
+ex7 dim=365 mean_depth=6.43 max_depth=8 at_10=0.0% divergent=4 leapfrog=461204 max_rhat=2.093 min_bulk=5 min_tail=12 stepsize=0.125,0.0856,0.103,0.107
+  identifiable (252): max_rhat=1.050 min_bulk=66 (f.98) median_bulk=1414 min_tail=367 lp_bulk=730
+chain 1: 1000 warmup + 1000 draws, 109942 + 102610 gradient evaluations; 12.03 s warmup, 11.36 s sampling
+chain 4: 1000 warmup + 1000 draws, 111187 + 116304 gradient evaluations; 12.15 s warmup, 12.84 s sampling
+chain 3: 1000 warmup + 1000 draws, 112422 + 122172 gradient evaluations; 12.41 s warmup, 13.62 s sampling
+chain 2: 1000 warmup + 1000 draws, 118359 + 120118 gradient evaluations; 12.93 s warmup, 13.26 s sampling
+ex5: fails to initialize (axon 0.1.2 affine bug, see report section 8)
