@@ -4,7 +4,11 @@ Branch `sampler-ext/phase-c1`, from the tip of `sampler-ext/phase-b1`
 (`6899635`, B1 review item 4). It is a design phase: **no feature code**,
 and the commits touch only `docs/`. Nothing pushed.
 
-**Short version.**
+**Revised after the C1 review.** §7 lists what changed and what is still
+open. The sections before it describe the first draft, with the token
+table (§6) updated to the revised names.
+
+**Short version (first draft).**
 - **`docs/sampler/population-design.md` is written,** covering every
   bullet in the plan's Phase C1:
 
@@ -25,7 +29,9 @@ and the commits touch only `docs/`. Nothing pushed.
   - The coordinator appends the members' positions in member order at the
     end-of-iteration barrier, during warmup only, every `every`
     iterations, keeping the last `max` entries.
-  - Frozen after warmup. Kernels read it as `archive` / `n_archive`.
+  - Frozen after warmup. Kernels read it as `shared_archive` /
+    `n_shared_archive` (renamed at the review from `archive` /
+    `n_archive`).
   - After warmup the population is therefore **one** fixed kernel, not N,
     which is what Q34's answer asked for.
 - **Axon example 7 is in the C3 benchmarks** (design §10, C3 item 5),
@@ -111,7 +117,8 @@ the three that most shape C2.
 
 | Commit | What |
 | --- | --- |
-| (this) | `population-design.md`, this report, Q36 |
+| `7e17af1` | `population-design.md`, this report, Q36 |
+| (this) | C1 review revision: design §2.4, §3.2, §4, §6.2, §7, §8, §10 and §11; Q36 answer; Q37; this report §6–7 |
 
 ## 5. Verification
 
@@ -129,21 +136,83 @@ It is listed so laplace_tools can plan; C2 will confirm or revise it.
 | `uses` | keyword | `.lapkernel`: `kernel name uses population { ... }` |
 | `population` | keyword after `uses`; and a `.lapsampler` section name, like `init` | both |
 | `others`, `others_lp`, `n_others` | read-only context names, like `q`, `lp`, `dim` | `.lapkernel`, only in a `uses population` kernel |
-| `archive`, `n_archive` | read-only context names | as above |
-| `member` | read-only context name | as above (design decision 9; may be dropped) |
+| `shared_archive`, `n_shared_archive` | read-only context names | as above |
 | `size`, `adapt` | setting names inside `population { }` | `.lapsampler` |
 | `shared`, `per_member` | setting values for `adapt` | `.lapsampler` |
-| `archive` (with `every`, `max`) | nested settings block inside `population { }` | `.lapsampler` |
+| `shared_archive` (with `initial`, `thin`, `max`) | nested settings block inside `population { }` | `.lapsampler` |
+
+No `member` context name: it is dropped pending design §11 C3. If kept,
+it would be `member_index`.
 
 Grammar notes:
-- `archive` is both a context name (in kernels) and a sub-block name (in
-  samplers). They live in different file types, so no ambiguity arises.
-  A highlighter keyed on file type handles it.
-- A4's DE-MC-Z fixture names its *own* `@warmup` field `archive`. In a
-  `uses population` kernel that would shadow the context name, which C2
-  makes a check error ("`archive` is the population's archive in a
-  `uses population` kernel; rename the field"). The fixture is not a
-  population kernel, so it keeps working.
+- `shared_archive` is both a context name (in kernels) and a sub-block
+  name (in samplers). They live in different file types, so no ambiguity
+  arises. A highlighter keyed on file type handles it.
+- The context names are special **only inside a `uses population`
+  kernel**. Elsewhere they are ordinary identifiers, and a highlighter
+  should not colour them there.
+- `adapt` becomes both the existing combinator and a setting name inside
+  `population { }`, and `thin` both a `draws` setting and an archive
+  setting. The enclosing section tells them apart, as it does for
+  `iterations` today.
 
-**STOP C1. Waiting for your review of the design.** No implementation
-before approval (plan, STOP C1).
+## 7. C1 review revision
+
+### What changed, per review item
+
+| Item | Change in `population-design.md` |
+| --- | --- |
+| 1. Archive | §6.2: `population { shared_archive { initial; thin; max; } }`, with defaults `10·d`, `10` and `1000·⌈d/10⌉`, written into the header with their resolved values. The seed is the N initial positions, then jittered copies up to `initial` from the population stream. Bounded FIFO, seed first. Remaining seed entries are removed at freeze. Two warnings, for entries dropped and for warmup too short to replace the seed. Memory bound in §8 |
+| 2. Fixed halves | §11 A2. The reshuffle option is **Q37**, with its cost simulated: the busiest worker's half-step load is ×1.47 with one population and ×1.24 with K = 4, at N = 72 and T = 8 |
+| 3. Pinning | §3.2: a pool of T workers (`--parallel-chains`, else the available cores, capped at K × N), with a static round-robin member → worker assignment. Never a thread per member, and not CPU affinity. §4.2 now proves the claim **for any static assignment**, so for every T. The state includes each member's generated-quantities RNG, and the shared `Model` is shown to be irrelevant |
+| 4. cmdlaplacer | §7.3: the exact note `laplace_sample()` prints on population runs, through the existing `ensemble_note()` |
+| 5. Reserved names | `archive` becomes `shared_archive`, `n_archive` becomes `n_shared_archive`, and `member` is dropped (§11 C3). The names are special only in `uses population` kernels. **Collision scan** (§2.4): 55 files |
+| 6. Other decisions | §11 B (decided) and §11 C (for you) |
+
+### Collision scan (item 5)
+
+- **Coverage:** all 55 `.lapkernel` and `.lapsampler` files under
+  `~/Data_Science_Projects`:
+  - this repository's shipped kernels, fixtures, targets and docs;
+  - the 8 nexus files;
+  - `laplace-langevin` and `laplace-testbed`;
+  - the laplace_tools fixtures;
+  - `R/test`.
+- **Today's checker:** 50 pass. The 5 failures are not syntax errors:
+  - four `import langevin` samplers checked without a `laplace.lock`
+    beside them (their `laplace-testbed` copies pass);
+  - one laplace_tools fixture pointing at a kernel path that does not
+    exist.
+- **Proposed tokens:** none collides.
+  - The only hit on an old proposal was `demcz.lapkernel`'s own `@warmup`
+    field `archive`, which the rename removes.
+  - In samplers, `adapt`, `thin` and `shared` occur only outside
+    `population { }`: the combinator, `draws { thin }`, and a directory
+    in a path.
+
+### Found while revising
+
+- **The first draft put timing in a CSV footer**, saying it was excluded
+  "as the 16-CSV check does". That was wrong. Today's CSVs have no timing
+  lines, and the check compares whole files (`cmp`). Worker count and
+  barrier waits now go to stderr only. The determinism test compares
+  whole files at T ∈ {1, 3, 8, 32}.
+- **The first draft's ESS was inconsistent.** It called summing
+  per-member ESS an overstatement, then proposed `K·N·T / τ̄`, which makes
+  the same independence assumption. §7.2 now gives both estimators, and
+  §11 C1 asks you to choose.
+- **A JSON `--init` can freeze a population.** N identical starts give a
+  stretch move nothing to move along. The first draft only warned, and
+  §11 C2 now offers options.
+
+### For you (design §11 C)
+
+| | Question | Affects | Recommendation |
+| --- | --- | --- | --- |
+| C1 | population ESS estimator, and R-hat | correctness of diagnostics | nested R-hat; ESS from the population-mean series, with the mean-ACF ESS beside it |
+| C2 | JSON `--init` with a population | correctness (stuck ensembles) | jitter each member by uniform(−0.1, 0.1) from its own stream, recorded in the header |
+| C3 | a member index in the context | syntax | drop it (later as `member_index` if needed) |
+| C4 | archive setting names | syntax | `shared_archive { initial; thin; max; }` |
+
+**STOP C1 (revised). Waiting for your go on C2 after you read the revised
+§11.** No implementation before then.

@@ -109,6 +109,54 @@ code is written. In short:
 9. `member` in the context.
 
 **Recommendation:** as written in §11.
+**Answer (C1 review), in part:**
+- 1–3 and 6 accepted, with changes: the archive gains `initial` / `thin`
+  / `max` with stated defaults; "pinned" means static assignment to a
+  worker pool, never a thread per member; cmdlaplacer prints a
+  population note.
+- No common word is reserved, so the archive context is `shared_archive`.
+- 4, 7 and the new seed and pool details are decided on the
+  recommendation (design §11 B).
+- Still open, with options in design §11 C:
+  - C1, the ESS estimator and R-hat;
+  - C2, JSON `--init`;
+  - C3, a member index;
+  - C4, the archive's setting names.
+
+### Q37 — Reshuffle the halves every iteration? (C1 review; not in v1)
+E8 fixes the halves: A = 1..⌈N/2⌉ for the whole run. emcee instead
+re-randomizes the split each iteration (`randomize_split`, on by
+default), so that no member always updates against the same partners.
+
+**How it would work:** at the end-of-iteration barrier, the coordinator
+draws a permutation of 1..N from the population stream (§4.1), and the
+first ⌈N/2⌉ members of it form half A for the next iteration. A random
+partition chosen independently of the state is a mixture of exact
+split-half updates, so it stays exact. It stays deterministic too: one
+stream, consumed in a fixed order by one thread.
+
+**Cost:**
+- **Compute:** a Fisher–Yates shuffle, N − 1 draws per iteration per
+  population. That is negligible next to N density evaluations.
+- **Load balance:** members stay on their workers (kernels are `!Send`),
+  so a worker's members are no longer split evenly between the halves,
+  and each half-step waits for the busiest worker.
+  - Simulated (4000 random splits, round-robin assignment, N = 72,
+    T = 8), the busiest worker's load in a half relative to the balanced
+    one is **1.47 with one population and 1.24 with K = 4**, since the
+    populations' imbalances partly cancel.
+  - So half-steps take about 25–45% longer than with fixed halves. This
+    is the real cost.
+- **Snapshots:** they are gathered through the permutation rather than
+  copied as one contiguous range: a copy of `dim × N/2` either way.
+- **Output:** nothing is needed for reproduction, since the same seed
+  gives the same permutations. Recording each member's half would be an
+  optional diagnostic column. Determinism is unaffected.
+- **Syntax:** `population { split = random; }` (default `fixed`).
+
+**Benefit:** unproven for DE-MC and the stretch move on the reference
+targets. C3's benchmarks could measure it once fixed halves work.
+**Recommendation:** not in v1. Revisit after C3 with a measurement.
 
 ## Answered
 

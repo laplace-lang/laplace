@@ -1,7 +1,7 @@
 # Population mode: design (Phase C1)
 
-*Status: design for review. **No feature code exists.** Nothing here is
-implemented before approval (plan, STOP C1).*
+*Status: design, revised after the C1 review (Q36 answers). **No feature
+code exists.** Nothing here is implemented before the go for C2.*
 
 ## Contents
 
@@ -85,17 +85,24 @@ sees the extra read-only context:
 | `others` | `matrix[dim, n_others]` | the other half's current positions **for this block**, one column per member, in member order |
 | `others_lp` | `vector[n_others]` | their current `lp__` (the full model's, Jacobian included) |
 | `n_others` | `int` | the other half's size |
-| `archive` | `matrix[dim, n_archive]` | the population's `@warmup` archive for this block (§6); `n_archive = 0` without one |
-| `n_archive` | `int` | the archive's size |
-| `member` | `int` | this member's index in its population, 1..N (for kernels that need to tell themselves apart; read-only) |
+| `shared_archive` | `matrix[dim, n_shared_archive]` | the population's shared `@warmup` archive for this block (§6); 0 columns without one |
+| `n_shared_archive` | `int` | the archive's size |
+
+No common word is reserved (C1 review, item 5). In particular there is no
+`member` index in the context (§11, C3) and the archive is
+`shared_archive`, not `archive`.
 
 `dim` is the block's dimension, as today.
 
 **Check rules for a `.lapkernel`:**
-- Any of the names above in a kernel without `uses population` is a check
-  error:
+- Any of the five names above in a kernel without `uses population` is a
+  check error:
   `` `others` is only defined in a kernel that `uses population` (kernel demc uses population { ... }) ``.
-  This replaces today's "unknown name" for these six names only.
+  This replaces today's "unknown name" for these five names only. In
+  an ordinary kernel they are *not* reserved: an ordinary kernel may
+  still declare a local or a field called `others` and it means what it
+  always meant. The error above fires only when such a name is used
+  without being declared.
 - They are read-only, like `q` and `lp`. Writing one is the existing
   read-only error.
 - `others` is a value, not a function. Indexing it, `col`, `cols` and
@@ -105,9 +112,9 @@ sees the extra read-only context:
   feature. Its `@warmup` state stays **per member** (§6 explains the
   difference from the archive).
 - In a `uses population` kernel, a `state` field, tuning value or local
-  named like one of the six context names is a check error at the
-  declaration. A4's DE-MC-Z fixture names its own `@warmup` field
-  `archive`. It is not a population kernel, so it keeps working.
+  named like one of the five context names is a check error at the
+  declaration (it would hide the context). Nothing shipped is affected
+  (§2.4).
 
 ### 2.2 Samplers (E9)
 
@@ -120,7 +127,7 @@ sampler ensemble {
   population {
     size = 32;
     adapt = shared;           // shared (default) | per_member
-    archive { every = 10; max = 5000; }   // optional, §6
+    shared_archive { initial = 330; thin = 10; max = 4000; }   // optional, §6
   }
 }
 ```
@@ -138,8 +145,10 @@ warmup, draws, init and the `hessian` statement.
 | `size` odd | allowed; the halves are `ceil(N/2)` and `floor(N/2)` | — |
 | `size < 2 × dim` for a population block | **warning** (E11) | `laplace sampler check --model`, and `sample` (needs the block's dimension, so not the model-free editor check) |
 | `adapt` other than `shared` / `per_member` | error, at the word | checker |
-| `archive { }` with no population kernel that reads `archive` | warning: an archive nobody reads still costs memory | checker (the kernel's use of `archive` is known statically) |
-| `archive.every`, `archive.max` | whole numbers ≥ 1; `max ≥ 2` | checker |
+| `shared_archive { }` with no population kernel that reads `shared_archive` | warning: an archive nobody reads still costs memory | checker (a kernel's use of the name is known statically) |
+| a population kernel reads `shared_archive` but the sampler has no `shared_archive { }` | warning: it has 0 columns | checker |
+| `initial`, `thin`, `max` | whole numbers ≥ 1, each optional (defaults in §6.2) | checker |
+| `max < initial` | error at `max` when both are written; when a default is involved it needs the block's dimension, so `sample` and `check --model` report it | checker / runtime |
 | `init { optimize(...) }` together with `population { }` | error (Q27's answer: undefined this round) | checker |
 | `--chains K` | K populations of `size` members each | runtime |
 | `--parallel-chains T` | the worker thread count, for populations too (§3.2) | runtime |
@@ -147,12 +156,48 @@ warmup, draws, init and the `hessian` statement.
 **Editor coverage** follows the existing pattern:
 - `sampler_sections()` gains `population`.
 - A new `population_settings()` lists `size`, `adapt` (`shared`,
-  `per_member`) and `archive` (`every`, `max`), with hover docs.
-- `builtins()` gains the six context names, each with `needs_population`,
+  `per_member`) and `shared_archive` (`initial`, `thin`, `max`), with
+  hover docs that state each default.
+- `builtins()` gains the five context names, each with `needs_population`,
   so completion offers them only inside a `uses population` kernel.
 - `kernel_index` marks population kernels, so completion in a
   `.lapsampler` can say so.
 - Errors are reported at the offending token, as everywhere else.
+
+### 2.4 Collision scan (C1 review, item 5)
+
+The proposed tokens were checked against every `.lapkernel` and
+`.lapsampler` under `~/Data_Science_Projects` (55 files): this repository's
+shipped kernels (`laplace-sample/kernels`), fixtures and targets, the
+docs' showcase and survival samplers, the nexus kernels
+(`R/laplace-nexus/laplace`, 8 files), `laplace-langevin`,
+`laplace-testbed`, the laplace_tools editor fixtures and `R/test`.
+
+1. **Today's checker** (`laplace-sample sampler check`): 50 of 55 pass.
+   The 5 that fail do so for reasons unrelated to syntax:
+   - four `import langevin` samplers checked outside a project with a
+     `laplace.lock` (the `laplace-testbed` copies of the same files, which
+     have one, pass);
+   - one laplace_tools fixture whose relative kernel path
+     (`../../kernels/mala.lapkernel`) does not exist on disk.
+2. **Identifiers in code** (comments and strings stripped), per file type:
+
+   | Proposed token | Where it would be special | Hits in code | Collision? |
+   | --- | --- | --- | --- |
+   | `others`, `others_lp`, `n_others` | `uses population` kernels | 0 | no |
+   | `shared_archive`, `n_shared_archive` | `uses population` kernels | 0 | no |
+   | `uses`, `population` | kernel header; sampler section | 0 (`uses` only in 3 comments) | no |
+   | `archive` (the old proposal) | — (no longer proposed) | `demcz.lapkernel`, its own `@warmup` field | would have been; the rename removes it |
+   | `member` (the old proposal) | — (dropped, §11 C3) | 0 | no |
+   | `size`, `adapt`, `shared`, `per_member`, `initial`, `thin`, `max` | settings inside `population { }` only | `adapt` is the existing `adapt(...)` combinator (17 files); `thin` is the existing `draws { thin }` (1 file); `shared` is a directory in a kernel path (1 file) | no: all are outside `population { }`, where these words would be setting names |
+
+   Two notes for laplace_tools: `adapt` becomes both a combinator and a
+   setting name, and `thin` both a draws setting and an archive setting.
+   Both pairs are told apart by the enclosing section, as `iterations`
+   already is between `warmup` and `draws`.
+
+C2 repeats the scan with the real checker once the names exist, as a
+test (§10).
 
 ---
 
@@ -210,17 +255,42 @@ end of iteration:
 
 ### 3.2 Threads, pinning, and the pool
 
-- **Members never move between threads.** Kernels are `!Send`, so each
+**What "pinned" means here.** A fixed pool of T worker threads runs the
+whole run, and every member is **statically assigned** to one worker
+before the first iteration. A worker runs its members one after another
+within each step. There is **never one OS thread per member**: K × N is
+typically 128–512 members, against a handful of cores.
+- **Pool size.** T = `--parallel-chains` when given, otherwise
+  `std::thread::available_parallelism()`, and in both cases at most
+  K × N.
+  - This differs from ordinary runs, where `--parallel-chains` defaults
+    to the number of chains (`sample.rs:159`). For a population that
+    default would be one thread per member, which is exactly what is
+    excluded.
+  - T is **not** written to the CSVs, since a CSV that recorded it would
+    differ between thread counts. The run's summary on stderr prints it
+    ("population: 4 x 72 members on 8 workers").
+- **"Pinned" is not CPU affinity.** laplace does not bind workers to
+  cores. The OS schedules the T workers as it likes. Pinning is
+  member → worker, and it exists because kernels cannot move between
+  threads.
+
+- **Members never move between workers.** Kernels are `!Send`, so each
   member's kernel tree, `Evaluator` and generated-quantities RNG are built
   inside the thread that will run it, and stay there for the whole run.
-- **The partition is static, round-robin over the global member index**
-  `g = (k − 1)·N + j` (population k, member j): thread `g mod T`.
+- **The assignment is round-robin over the global member index**
+  `g = (k − 1)·N + j` (population k, member j): worker `(g − 1) mod T`.
+  With K = 4, N = 72 and T = 8, each worker owns 36 members, 18 in each
+  half.
   Round-robin rather than contiguous ranges puts members of both halves,
   and of every population, on every thread. Each half's work therefore
   spreads across all T threads.
-- **One BridgeStan `Model` per thread,** shared by that thread's members
+- **One BridgeStan `Model` per worker,** shared by that worker's members
   in turn. Model evaluation is a pure function of the position, so which
-  members share a `Model` cannot change any number. Per-member models
+  members share a `Model` cannot change any number. The
+  generated-quantities RNG is per member: `bridgestan::Rng` is built from
+  the library, not from a `Model` (`sample.rs:269`), so sharing the
+  `Model` does not share it. Per-member models
   would cost N copies of the data (§8). Each member keeps its own
   `Evaluator`, whose gradient cache is position-keyed and per member.
 - **All K populations run in one lockstep** on the same T threads, with
@@ -228,7 +298,7 @@ end of iteration:
   other, so a shared barrier only costs waiting. The alternative,
   populations on disjoint thread groups, needs T to be a multiple of K
   and idles threads when K does not divide them.
-- **The pool** is `std::thread::scope` with T workers and one
+- **The pool** is `std::thread::scope` with the T workers and one
   `std::sync::Barrier` of size T, reused for every barrier. The
   coordinator is worker 0 after the end-of-iteration barrier, followed by
   a second barrier wait so that no worker reads the new tuning early.
@@ -250,18 +320,21 @@ Every barrier waits for the slowest member of the step before it.
 - **An ordinary NUTS block next to a population block** (C3's mixed
   sampler) is the bad case. NUTS's cost per iteration varies by up to
   2^10 gradients between members, and the barrier before the population
-  block makes every thread wait for the deepest tree in the population.
-  Measured per iteration, the expected cost is the **maximum** over
-  threads of the sum of its members' tree sizes, not the mean.
-  - **What C2 records:** `laplace_population_wait` in the CSV footer, the
-    seconds each thread spent waiting at barriers, so the cost is visible.
+  block makes every worker wait for the deepest tree in the population.
+  Per iteration, the cost is the **maximum** over workers of the sum of
+  their members' tree sizes, not the mean.
+  - **What C2 records:** the seconds each worker spent waiting at
+    barriers, in the run's summary on stderr (a line of the form
+    "barrier wait: X% of wall time, worst worker Y%"), so the cost is
+    visible. Not in the CSVs,
+    which carry no timing today and must not depend on T (§4.2).
   - **Mitigation, not proposed for C2:** nothing short of desynchronising
     the ordinary block helps. One such option is letting ordinary blocks
     run k iterations between population updates. That changes the
     sampler's definition and is a later decision.
-- **K × N > T** is the normal case: with 32 members and 8 threads, each
-  thread runs 2 members per half sequentially. That load-balances better
-  than one member per thread, because the variance of a sum is smaller
+- **K × N > T** is the normal case: with 32 members and 8 workers, each
+  worker runs 2 members per half sequentially. That load-balances better
+  than one member per worker, because the variance of a sum is smaller
   relative to its mean.
 
 ---
@@ -283,60 +356,86 @@ gq_seed(seed, member stream id)           (as today, on the new id)
 - **A member's stream is consumed only by that member's kernel**
   (initialisation first, as `initial_state` does today).
 - **Population-level randomness gets its own stream:**
-  `2^63 | (k << 32) | 0` (member index 0 is never a member). Today that
-  means nothing, since the halves are fixed (§11, decision 2), but C2
-  reserves it.
+  `2^63 | (k << 32) | 0` (member index 0 is never a member).
+  - It is consumed only by the coordinator, single-threaded and in a fixed
+    order.
+  - In v1 its one use is seeding the shared archive beyond the members'
+    initial positions (§6.2).
+  - A per-iteration reshuffle of the halves (Q37) would draw from the same
+    stream after that.
 
 ### 4.2 Proof sketch: the output does not depend on the thread count
 
 Claim: for a given seed, sampler, data and K, N, every CSV byte is the
-same for any thread count T ≥ 1.
+same for any worker count T ≥ 1, **and for any static assignment of
+members to workers.** The round-robin pool of §3.2 is one such
+assignment for each T, so T enters the run *only* through the assignment
+a : members → workers. It is enough to show that no state depends on a.
 
 Define the run's state after step s (one half-update, an ordinary sweep,
 or an end-of-iteration coordinator step) as:
-- every member's position, `lp`, kernel state, `Evaluator` cache and
-  random-stream position;
+- every member's position, `lp`, kernel state, `Evaluator` cache,
+  kernel random-stream position and generated-quantities RNG;
 - the shared tuning;
-- the archive.
+- the shared archive and the population stream's position.
+
+The state deliberately does not include the workers' BridgeStan `Model`s.
+A `Model` holds the data and has no state that one evaluation leaves for
+the next. An evaluation's result is a function of the position alone, so
+the `Model` that computes it is irrelevant.
 
 The claim follows by induction over steps.
 1. **Base.** Each member's initial state is a function of `(seed, k, j)`
-   only: its init is drawn from its own stream, or optimized from it
-   (`init { optimize }` is excluded, Q27). The archive starts as a
-   function of the members' initial positions in member order (§6). T
-   does not appear.
+   only:
+   - its init is drawn from its own stream (`init { optimize }` is
+     excluded, Q27);
+   - its generated-quantities RNG is seeded from its own stream id.
+
+   The archive's seed is a function of the members' initial positions in
+   member order and of the population stream (§6.2), and is computed by
+   the coordinator. a does not appear.
 2. **A half-update** of member m is a function of four things:
    - m's state;
    - the snapshot of the other half;
    - the shared tuning;
    - the archive.
+
    All four are fixed at the barrier that starts the step. They do not
-   depend on which thread runs m, or on when within the step it runs:
-   - m reads nothing written in the same step, since snapshots are
-     double-buffered and the archive is only appended by the coordinator;
-   - m writes only its own slots.
+   depend on which worker runs m, which members share that worker, or in
+   what order the worker runs them:
+   - m reads nothing written in the same step: snapshots are
+     double-buffered, and only the coordinator appends to the archive;
+   - m writes only its own slots;
+   - the worker's `Model` contributes only pure evaluations (above).
+
    So the state after the step is a function of the state before it.
+   Running a worker's members one after another, rather than one per
+   thread, changes only wall time.
 3. **An ordinary sweep** is the same argument without the snapshot.
-4. **The coordinator step** is single-threaded. It combines members'
-   statistics and positions **in member order**: Welford updates and
-   dual-averaging means are computed as sequential sums over j = 1..N,
-   never as a tree reduction over threads. Floating-point results are
-   therefore identical for every T.
-5. **Output.** Each member writes only its own CSV, from its own state.
-   The order of lines within a file is the iteration order. Files never
-   interleave, so wall-clock order between files is irrelevant. Timing
-   lines (`Elapsed`, `laplace_population_wait`) differ by nature. They
-   are footer comments and excluded from the comparison, exactly as the
-   16-CSV check excludes them today.
+4. **The coordinator step** is single-threaded and runs on whichever
+   worker is first after the barrier; nothing it computes depends on
+   which. It combines members' statistics and positions **in member
+   order**: Welford updates and dual-averaging means are sequential sums
+   over j = 1..N, never a reduction over workers. Floating-point results
+   are therefore identical for every a.
+5. **Output.** Each member writes only its own CSV, from its own state,
+   in iteration order. Files never interleave, so the wall-clock order
+   between files is irrelevant. Nothing written to a CSV mentions T,
+   workers or time (§7.1). The barrier waits and the worker count go to
+   stderr only.
 
 What would break it:
-- a reduction in thread order;
+- a reduction in worker order;
 - a member reading its own half;
-- a shared RNG;
-- a `HashMap` iteration in pooled code.
+- an RNG shared between members, or per worker;
+- per-worker state that survives an evaluation (a cache keyed on the
+  `Model` rather than the member);
+- a `HashMap` iteration in pooled code;
+- T or timings in a CSV.
 
-The determinism test (§10) runs T ∈ {1, 3, 8} and compares bytes.
-
+The determinism test (§10) runs T ∈ {1, 3, 8, 32} and compares whole
+files. T = 3 makes the assignment uneven, and T = 32 is more than the
+test's K·N = 16 members, which exercises the cap.
 ---
 
 ## 5. Adaptation: shared and per member (E9)
@@ -366,7 +465,7 @@ barrier, pools:
 - **Stan's schedule is unchanged** (window ends, DA restarts at window
   ends). The windows could be shortened by N, since N× the draws arrive
   per iteration, but that would change the schedule's meaning between
-  population and ordinary runs. **Not proposed** (§11, decision 4).
+  population and ordinary runs. **Not proposed** (§11, B1).
 - **Per block.** Each `adapt(...)` kernel line has its own shared adapter.
   An ordinary block under a population is pooled too: all members run the
   same ordinary kernel, and pooling its tuning is just as valid.
@@ -406,34 +505,81 @@ share one proposal distribution.
 
 ```stan
 population {
-  size = 16;
-  archive { every = 10; max = 5000; }
+  size = 72;
+  shared_archive {
+    initial = 330;   // default 10 x block dimension
+    thin    = 10;    // default 10: append every 10th warmup iteration
+    max     = 4000;  // default 1000 x ceil(block dimension / 10)
+  }
 }
 ```
 
-- **The runtime owns it, not the kernel.** One archive per population
-  block, per population. The kernel reads it as the context `archive`
-  (`matrix[dim, n_archive]`) and `n_archive`, read-only. No kernel ever
-  writes it.
-- **Start.** The members' initial positions for the block, in member
-  order: N columns. With N ≥ 6 there are always two different entries to
-  difference.
-- **Growth.** During warmup, at every `every`-th end-of-iteration barrier,
-  the coordinator appends each member's current block position in member
-  order. Appends happen only at the barrier, so within an iteration every
-  member reads the same archive.
-- **Cap.** When `n_archive` would exceed `max`, the oldest entries are
-  dropped (a FIFO window over the most recent entries). This matches A4's
-  `window`, and the early, unconverged entries leave first.
+`shared_archive { }` may be empty (`shared_archive { }`), which means all
+three defaults. Without the sub-block there is no archive.
+
+**Settings and defaults** (d is the dimension of the population block
+the archive belongs to):
+
+| Setting | Meaning | Default | d = 33 (example 7) |
+| --- | --- | --- | --- |
+| `initial` | entries in the archive before the first iteration | `10 · d` (DREAM(ZS)'s M0 = 10d, ter Braak and Vrugt 2008) | 330 |
+| `thin` | during warmup, append every `thin`-th iteration | `10` (DREAM(ZS)'s K = 10) | 10 |
+| `max` | the archive never holds more entries; the oldest leave first | `1000 · ⌈d / 10⌉` | 4000 |
+
+Defaults that depend on d are resolved per block when the sampler is
+built, and written into the header with their values (§7.1), so a CSV
+always says which archive produced it.
+
+- **The runtime owns it, not the kernel.** There is one archive per
+  population block, per population. The kernel reads it as the context
+  `shared_archive` (`matrix[dim, n_shared_archive]`) and
+  `n_shared_archive`, read-only. No kernel ever writes it.
+- **Seed (`initial`).** Before the first iteration, the coordinator builds
+  `max(initial, N)` entries:
+  1. Entries 1..N are the members' initial positions for the block, in
+     member order, so every member's start is in it.
+  2. Entries N+1..`initial` (if `initial > N`) are entry i = the initial
+     position of member `((i − 1) mod N) + 1`, plus a Gaussian jitter.
+     - The jitter's per-coordinate standard deviation is that of the N
+       initial positions, or 1 where those all agree.
+     - It is drawn from the population stream, in entry order (§4.1).
+     - This follows A4's fixture, which seeded its own archive as
+       `q + std_normal_rng(dim)`, but scales the jitter to the starts
+       instead of a fixed 1.
+- **Growth (`thin`).** During warmup, at the end-of-iteration barrier of
+  every `thin`-th iteration, the coordinator appends each member's
+  current block position in member order: N entries per append. Appends
+  happen only at the barrier, so within an iteration every member reads
+  the same archive.
+- **Bound (`max`).** When an append would take the archive past `max`
+  entries, the oldest are dropped first (FIFO). The jittered seed leaves
+  first, then the early, unconverged warmup entries. This matches A4's
+  `window`. Memory is therefore bounded by `max · d · 8` bytes per block,
+  per population (§8).
 - **Frozen after warmup.** At `end_warmup` the archive stops growing and
-  stays fixed for every draw. After warmup every member proposes from the
-  same fixed archive, with the same tuning, so the population is **one**
-  fixed kernel, symmetric and exact: Q34's requirement.
-  - *Not* DREAM(ZS)'s "keep appending while sampling". That is adaptive
-    MCMC, whose exactness needs diminishing-adaptation arguments. Frozen
-    is exact by construction, which is laplace's rule since A4.
-- **Determinism.** Every append is made by the coordinator, in member
-  order, at a barrier (§4.2, step 4).
+  stays fixed for every draw.
+  - **Any seed entries still present are then removed,** provided at
+    least `initial` appended entries remain. The frozen archive then
+    holds only states the members actually visited.
+  - After warmup every member proposes from the same fixed archive, with
+    the same tuning, so the population is **one** fixed kernel, symmetric
+    and exact: Q34's requirement.
+  - Removing the seed is a choice about efficiency, not correctness: any
+    fixed archive gives an exact kernel.
+  - The archive is *not* DREAM(ZS)'s "keep appending while sampling".
+    That is adaptive MCMC, whose exactness needs diminishing-adaptation
+    arguments. Frozen is exact by construction, which is laplace's rule
+    since A4.
+- **Warnings** (`sample` and `check --model`, which know d and the
+  warmup length):
+  - `initial + N · ⌊warmup / thin⌋ > max`: "the archive keeps only the
+    last `max` entries of `…`";
+  - `N · ⌊warmup / thin⌋ < initial`: "warmup appends fewer entries than
+    the seed, so the frozen archive keeps seed entries; lengthen warmup
+    or lower `thin`".
+- **Determinism.** The seed, every append, every drop and the removal at
+  freeze are done by the coordinator, in member order, at a barrier, with
+  the population stream as the only randomness (§4.2, steps 1 and 4).
 
 ### 6.3 Why not a `@shared` kernel field
 
@@ -449,11 +595,11 @@ own `append(...)`.
 - **No benefit for any known algorithm.** Every one stores the current
   positions, which the runtime already has.
 
-**Recommendation: the runtime-owned archive (§6.2).** If a kernel ever
-needs to store something other than positions, a `@shared` field can be
-added later, reusing the barrier-merge machinery.
+**Accepted at the C1 review: the runtime-owned archive (§6.2).** If a
+kernel ever needs to store something other than positions, a `@shared`
+field can be added later, reusing the barrier-merge machinery.
 
-### 6.4 Combining `others` and `archive`
+### 6.4 Combining `others` and `shared_archive`
 
 A DE-MC-Z kernel uses the archive. DREAM-style kernels mix both: a
 snooker update from current positions, and difference jumps from the
@@ -475,13 +621,15 @@ kernel may read both in one step.
   # laplace_population = 2 (of K = 4)
   # laplace_member = 13 (of N = 32; half A = 1..16)
   # laplace_population_adapt = shared
-  # laplace_population_archive = every 10, max 5000          (only with one)
+  # laplace_population_shared_archive = initial 330, thin 10, max 4000   (only with one; defaults resolved)
   # laplace_ensemble = population (members of a population interact: R-hat across members is not meaningful; compare populations)
   ```
   The `laplace_ensemble` line is the one B1 introduced. cmdlaplacer's
   `ensemble_note()` already gives a generic message for a kind other than
-  `optimize`, and C2 adds a specific one.
-- **Footer:** `laplace_population_wait` (§3.3) next to the elapsed times.
+  `optimize` (checked), and C2 adds the population-specific one (§7.3).
+- **Nothing timing-related or thread-related goes into a CSV.** Today's
+  CSVs carry no timing lines, and the 16-CSV check compares whole files.
+  Barrier waits and the worker count go to stderr (§3.2, §3.3).
 
 ### 7.2 R-hat and ESS across populations
 
@@ -498,14 +646,30 @@ through `others`, the shared tuning and the archive. The diagnostics treat
   - It needs K ≥ 2, so `laplace-sample` warns when a population run has
     `--chains 1`.
   - Rank-normalized, as `diagnostics::rhat` is today.
-- **ESS: from the population's mean autocorrelation** (Goodman and
-  Weare's integrated autocorrelation time, as emcee estimates it).
-  - For each population, the members' autocorrelation functions are
-    averaged, and τ is integrated with Geyer's initial monotone sequence
-    (as `ess_of_split`).
-  - ESS = K · N · T / τ̄.
-  - Summing per-member ESS would overstate it when members are
-    correlated, which they are early in a run.
+- **ESS: two candidate estimators. This is a decision for you (§11 C1),
+  because it decides whether the reported ESS can be too high.** T is the
+  number of draws per member.
+  - **(a) Mean autocorrelation** (emcee's default).
+    - Average the members' autocorrelation functions within each
+      population, integrate τ̄ with Geyer's initial monotone sequence (as
+      `ess_of_split`), and take ESS = K · N · T / τ̄.
+    - This is stable, but it assumes members are independent *at the
+      same iteration*. They are not exactly: they share an archive and
+      read each other. Early in a run and for small N, (a) overstates
+      ESS.
+  - **(b) The population-mean series** (Goodman and Weare 2010's
+    suggestion).
+    - For each population form `m_k(t) = mean_j f(x_kj(t))`, estimate its
+      autocorrelation time τ_m (averaged over the K series), and take
+      `ESS = K · T · s² / (s_m² · τ_m)`, where s² is the pooled variance
+      of f and s_m² the variance of the m_k(t).
+    - If members are independent at each iteration, `s_m² = s²/N` and (b)
+      equals (a). If they are positively correlated, s_m² is larger and
+      (b) is lower, as it should be.
+    - It is noisier with few populations.
+  - **Recommendation: (b), with (a) reported beside it** (`ess_members`)
+    so the gap is visible. Both on rank-normalized values, as bulk-ESS
+    is today.
 - **`laplace sampler test`** (C3) reports these two numbers for population
   kernels, in place of ordinary R-hat and ESS, and says so in its table
   header.
@@ -517,9 +681,25 @@ through `others`, the shared tuning and the archive. The diagnostics treat
 | 1. K × N chains, as is | a `CmdStanMCMC` with K·N chains | `$summary()`'s R-hat and ESS treat members as independent chains, which they are not: misleading by default |
 | 2. K merged chains | K CSVs written by interleaving each population's members | interleaving makes consecutive draws come from different members, so autocorrelation, and hence ESS, is badly overstated; writing CSVs cmdstanr did not get from a sampler is fragile |
 | 3. K chains of per-iteration population means | K CSVs of means | loses the posterior's spread; only usable for means |
-| **4. K × N chains, plus a population summary** | the `CmdStanMCMC` of option 1 (so `$draws()`, `$draws(format = "df")` with `.chain` = member, and every cmdstanr helper keep working), **plus** a `population` attribute (K, N, the member → population map) and `laplace_population_summary(fit)`, which computes nested R-hat and the population ESS (§7.2) for every variable; `laplace_sample()` messages that `$summary()`'s R-hat and ESS are not the population's and points to it | `$summary()` itself stays misleading if someone ignores the message |
+| **4. K × N chains, plus a population summary** | the `CmdStanMCMC` of option 1 (so `$draws()`, `$draws(format = "df")` with `.chain` = member, and every cmdstanr helper keep working), **plus** a `population` attribute (K, N, the member → population map) and `laplace_population_summary(fit)`, which computes nested R-hat and the population ESS (§7.2) for every variable; `laplace_sample()` prints a note (below) | `$summary()` itself stays misleading if someone ignores the note |
 
-**Recommendation: option 4.**
+**Accepted at the C1 review: option 4.** On every population run,
+`laplace_sample()` prints this note, through the existing `ensemble_note()`
+for `laplace_ensemble = population`:
+
+```
+This is a population run: 4 populations of 72 interacting members, read
+as 288 chains. R-hat and ESS in $summary() are computed across members,
+which are not independent chains, so they are not meaningful here. Use
+laplace_population_summary(fit) for R-hat across populations (nested
+R-hat) and the population ESS.
+```
+
+The note is a `message()`, like the `optimize` one, so `suppressMessages()`
+silences it. It names the counts read from the headers, so a mislabelled
+run is visible at once.
+
+Why option 4:
 - It never rewrites the sampler's output. The CSVs on disk are exactly
   what `laplace-sample` wrote.
 - Everything cmdstanr does keeps working. The one thing that would be
@@ -544,22 +724,22 @@ parameters:
 | kernel state (`state { }`, `@warmup`) | kernel-defined | — |
 | CSV writer buffer | 8 KB | 1 MB |
 | snapshot (per population block, both halves) | N · (d + 1) × 8 B per population | 0.1 MB |
-| BridgeStan `Model` | data size + Stan's model object, **per thread**, not per member | T copies |
+| BridgeStan `Model` | data size + Stan's model object, **per worker**, not per member | T copies |
 | shared adapter (dense metric) | d² × 8 B per block | 80 KB |
-| archive | `min(max, N + N · warmup / every)` · d × 8 B per population | `max = 5000`: 4 MB |
+| shared archive | at most `max · d × 8 B` per block, per population | default `max` = 10,000: 8 MB |
 
-- **The archive is the only item that can grow large.** Without `max`,
-  N = 128, warmup 2000, `every = 1` and d = 100 would be 205 MB per
-  population. Hence `max`, and a default when it is omitted:
-  `max = 1000 · ⌈d / 10⌉`, which is 10,000 at d = 100. The checker warns
-  when `N · warmup / every` exceeds it ("the archive keeps only the last
-  ..."). The default is to confirm at review.
+- **The archive is the only item that can grow large, and `max` bounds
+  it.** Unbounded, N = 128, warmup 2000, `thin = 1` and d = 100 would be
+  205 MB per population. With the defaults (`thin = 10`,
+  `max = 1000 · ⌈d / 10⌉`, §6.2) it is at most 8 MB per population at
+  d = 100, so 32 MB for K = 4. A warning says when the bound drops
+  entries (§6.2).
 - **Data copies.** A model with large data, for example 100 MB of
-  observations, costs T copies, not N. That is the reason for per-thread
-  models (§3.2).
+  observations, costs T copies, not N. That is the reason for one model
+  per worker (§3.2).
 
 **Time per iteration:**
-`max over threads of the members' work + B · barrier_cost`, where B is
+`max over workers of the members' work + B · barrier_cost`, where B is
 2 per population block, 1 before it when an ordinary block precedes, and 1
 at the end of a warmup iteration.
 - A `std::sync::Barrier` round costs about 5–20 µs for 8 threads on this
@@ -589,7 +769,7 @@ at the end of a warmup iteration.
 | Dense metric (E1) | pooled Welford covariance; `others` gives the kernel the ensemble directly too |
 | Hessian functions (E2) | available in population kernels; no interaction |
 | Trajectory length (E6) | pooled (§5) |
-| `--init` | one JSON per member is not supported: a radius or one JSON for every member (members then differ only by their streams after the first step; a warning, since identical starts make early DE differences zero) |
+| `--init` | one JSON per member is not supported. A JSON init with a population is decision C2 in §11: identical starts give the ensemble zero spread, and a stretch move from N identical members never moves |
 | `laplace sampler test` | C3: the population size comes from the test config (`[population] size = …`) |
 | SBC | C3: each replicate is one population, and the rank statistic uses the population's thinned draws pooled over members, with thinning by τ̄ |
 
@@ -603,9 +783,18 @@ byte-identical.
 **C2: syntax and checks** (unit tests and editor tests, one per rule in
 §2):
 - `uses population` parses.
-- The six context names are errors outside such a kernel, at the name.
-- `population { }` settings: `size`, `adapt` and `archive`, and their
-  errors at the value.
+- The five context names are errors outside such a kernel, at the name.
+  In an ordinary kernel they can still be declared and used as ordinary
+  names, so nothing is reserved.
+- In a `uses population` kernel, declaring one of them is an error at the
+  declaration.
+- `population { }` settings: `size`, `adapt` and `shared_archive`
+  (`initial`, `thin`, `max`), their errors at the value, `max < initial`,
+  and the two archive warnings of §6.2.
+- **The collision scan of §2.4, as a test.** Every `.lapkernel` and
+  `.lapsampler` in this repository checks exactly as before. The nexus
+  and laplace-langevin kernels are re-checked by hand at STOP C2 and
+  reported, since they live outside the repository.
 - The E11 limits: `size < 6` is an error; `size < 2 × dim` is a warning
   with `--model`.
 - A population kernel without `population { }`, and the reverse.
@@ -614,8 +803,11 @@ byte-identical.
 
 **C2: runner** (the plan's checks, and more):
 1. **Determinism:** a DE-MC population, K = 2, N = 8, with an ordinary
-   block too, run with T ∈ {1, 3, 8}. The CSVs are byte-identical apart
-   from the timing footers.
+   block and a shared archive too, run with T ∈ {1, 3, 8, 32} (32 > K·N
+   = 16, so the cap is exercised). The CSVs are byte-identical, whole
+   files compared with `cmp`, as the 16-CSV check does today. The stderr
+   summary names the worker count, and the test checks that this is the
+   only place it appears.
 2. **Reduction:** a `uses population` kernel that never reads `others`,
    run with `adapt = per_member`, gives exactly the ordinary kernel's
    draws for each member. This compares against an ordinary run on
@@ -630,11 +822,15 @@ byte-identical.
      concatenated in member order;
    - the pooled dual averaging equals one DA fed the members' mean error;
    - after warmup every member has bit-identical tuning.
-5. **Archive:**
-   - it starts as the initial positions;
-   - appends happen every `every` iterations, in member order;
-   - `max` drops the oldest;
-   - it is frozen after warmup (`n_archive` constant over draws);
+5. **Shared archive:**
+   - its seed: N initial positions in member order, then jittered copies
+     up to `initial`, with the defaults resolved from d;
+   - appends happen every `thin` iterations, N at a time, in member
+     order;
+   - `max` drops the oldest, seed first;
+   - at freeze the remaining seed entries are removed when enough
+     appended entries exist;
+   - after that it is frozen (`n_shared_archive` is constant over draws);
    - it is identical for T ∈ {1, 8}.
 6. **Output:**
    - file names and `id` follow §7.1;
@@ -645,7 +841,7 @@ byte-identical.
 7. **cmdlaplacer:**
    - `laplace_population_summary()` on a recorded K × N run;
    - the `population` attribute;
-   - the message.
+   - the population note (§7.3), with the counts from the headers.
 
 **C3: kernels and hardening:**
 1. **DE-MC (ter Braak 2006) and the stretch move (Goodman and Weare
@@ -660,7 +856,7 @@ byte-identical.
 3. **A mixed sampler:**
    - DE-MC on one block, NUTS on the other;
    - eight schools against the reference;
-   - report `laplace_population_wait` (§3.3).
+   - report the barrier wait from the stderr summary (§3.3).
 4. **`laplace sampler test`** with `[population] size` in the test
    config.
 5. **Benchmark, report only: axon README example 7** (regression, fixed
@@ -684,26 +880,105 @@ byte-identical.
 
 ---
 
-## 11. Decisions for review
+## 11. Decisions
 
-1. **The runtime owns the archive** (§6.3): a context `archive`, filled
-   at barriers and frozen after warmup, rather than a `@shared` kernel
-   field.
-2. **Fixed halves** (A = 1..⌈N/2⌉), exactly as E8 says. emcee
-   re-randomizes the split each iteration by default, which is cheap and
-   deterministic with the population stream (§4.1). It could become
-   `population { split = random; }` later, but it is not in C2.
-3. **Static round-robin pinning, one `Model` per thread, all K
-   populations in one lockstep** (§3.2).
-4. **Stan's warmup schedule is unchanged under shared adaptation** (§5),
-   even though N× the draws arrive per iteration.
-5. **Diagnostics: nested R-hat, and ESS from the mean autocorrelation**
-   (§7.2).
-6. **cmdlaplacer option 4** (§7.3).
-7. **The archive's default `max`** is `1000 · ⌈d / 10⌉`, with FIFO
-   dropping (§8).
-8. **`--init` gives every member the same start,** with a warning (§9).
-   An alternative is to jitter each member's start from its own stream.
-9. **`member` is in the context** (§2.1). It is needed only by kernels
-   that treat members differently, for example a parallel-tempering-like
-   kernel. It could be dropped if you would rather not invite that.
+### A. Accepted at the C1 review (Q36)
+
+1. **The runtime owns the archive** (§6), now named `shared_archive`, with
+   `initial`, `thin` and `max` in `population { shared_archive { } }`.
+   Defaults: `10 · d`, `10` and `1000 · ⌈d / 10⌉` (§6.2).
+2. **Fixed halves** (A = 1..⌈N/2⌉) for v1, exactly as E8 says. A
+   per-iteration reshuffle from the population stream, as emcee does
+   (`randomize_split`), is recorded with its cost as Q37.
+3. **One lockstep across all K populations,** on a static assignment of
+   members to a worker pool sized to the cores (§3.2), never one OS
+   thread per member. The proof in §4.2 covers any static assignment, and
+   hence every pool size.
+4. **cmdlaplacer option 4,** with the note of §7.3 on every population
+   run.
+5. **No common word is reserved.** The archive context is
+   `shared_archive`, while `others`, `others_lp` and `n_others` are kept.
+   The five names are special only inside a `uses population` kernel.
+   The collision scan of 55 files found nothing (§2.4).
+
+### B. Decided on my recommendation (no effect on correctness, determinism or syntax)
+
+1. **Stan's warmup schedule is unchanged under `adapt = shared`** (§5),
+   even though N× the draws arrive per iteration. It affects efficiency
+   only. Every draw after warmup is still from a fixed, exact kernel.
+2. **The archive is bounded FIFO,** and the default `max` is
+   `1000 · ⌈d / 10⌉` (§6.2, §8).
+3. **Archive seed details** (§6.2):
+   - the seed's jitter is scaled to the spread of the initial positions;
+   - seed entries are removed at freeze when at least `initial` appended
+     entries remain.
+
+   Any fixed archive gives an exact kernel, so neither choice affects
+   correctness. The seed uses the population stream in a fixed order, so
+   neither affects determinism.
+4. **Pool size** defaults to the available cores, capped at K × N
+   (§3.2). It is a CLI default, not syntax, and §4.2 shows it cannot
+   change output.
+5. **A correction made in this revision.** The first draft put timing in
+   a CSV footer and excused it "as the 16-CSV check does". That was
+   wrong: today's CSVs carry no timing, and the check compares whole
+   files. Worker count and barrier waits now go to stderr only (§3.2,
+   §3.3, §7.1), which the determinism requirement forces.
+
+### C. For you: these affect correctness, determinism or user-facing syntax
+
+**C1. The population ESS estimator, and R-hat** (§7.2). *Correctness of
+the reported diagnostics.*
+
+| Option | What it does | Risk |
+| --- | --- | --- |
+| (a) mean autocorrelation (emcee) | `K·N·T / τ̄` from member ACFs | overstates ESS when members are correlated (early, small N) |
+| **(b) population-mean series** | `K·T·s² / (s_m²·τ_m)` | noisier with few populations; equals (a) when members are independent |
+| (b) + (a) reported as `ess_members` | both, so the gap shows | one more column |
+
+R-hat: **nested R-hat** (Margossian et al. 2024), with populations as
+superchains. The alternative, ordinary R-hat on the K population-mean
+series, ignores within-population spread.
+
+**Recommendation:** nested R-hat, and ESS (b) with (a) beside it.
+
+**C2. A JSON `--init` with a population** (§9). *Correctness: identical
+starts give the ensemble zero spread. A stretch move from N identical
+members never moves, and DE-MC moves only by its small noise term.*
+
+| Option | Behaviour |
+| --- | --- |
+| (a) every member starts at the JSON point, with a warning | the first draft's choice; can leave a stretch-move population stuck forever |
+| **(b) jitter each member around the JSON point** | uniform(−0.1, 0.1) per coordinate on the unconstrained scale, drawn from the member's own stream (deterministic), recorded as `# laplace_init = <file> + jitter 0.1` |
+| (c) refuse | "a population needs distinct starts: use the default random init, or --init <radius>" |
+
+**Recommendation: (b).** It keeps JSON inits usable for hard-to-initialize
+models and stays deterministic. The jitter is fixed at 0.1 in v1, with no
+new flag, and recorded in the header. (c) is the conservative fallback.
+
+**C3. A member index in the context** (§2.1). *User-facing syntax.*
+
+| Option | Name |
+| --- | --- |
+| **(a) drop it** | none |
+| (b) keep, not as a common word | `member_index` |
+| (c) keep as first proposed | `member` (a common word, against review item 5) |
+
+**Recommendation: (a).** No v1 kernel (DE-MC, the stretch move, DE-MC-Z)
+needs it. It mainly invites kernels that treat members differently, which
+the product-posterior argument of §3.1 does not cover without care. It can
+be added later as `member_index` without breaking anything.
+
+**C4. The archive's setting names** (§6.2). *User-facing syntax.*
+
+| Option | Spelling |
+| --- | --- |
+| **(a) a sub-block** | `shared_archive { initial = 330; thin = 10; max = 4000; }` |
+| (b) a sub-block, other words | `shared_archive { seed = 330; every = 10; max = 4000; }` |
+| (c) flat keys | `shared_archive_initial = 330; shared_archive_thin = 10; …` in `population { }` |
+
+**Recommendation: (a).**
+- The sub-block's name is the context's name, so a reader connects them.
+- `thin` means "every k-th" exactly as in `draws { thin }`.
+- `initial` avoids `seed`, which already means the RNG seed everywhere in
+  laplace.
