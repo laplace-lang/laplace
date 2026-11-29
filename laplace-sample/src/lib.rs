@@ -21,6 +21,7 @@ pub mod kernels;
 pub mod lapkernel;
 pub mod lapsampler;
 pub mod model;
+pub mod profile;
 pub mod runner;
 pub mod sample;
 pub mod sbc;

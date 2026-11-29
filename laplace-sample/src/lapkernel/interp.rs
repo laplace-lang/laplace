@@ -747,16 +747,30 @@ impl Interp {
             ExprKind::Binary(op, a, b) => {
                 let va = self.eval(a, scopes, ctx)?;
                 let vb = self.eval(b, scopes, ctx)?;
-                self.binop(*op, va, vb, e.span)
+                // Operators on vectors and matrices are linear algebra.
+                if matches!(va, Value::Vector(_) | Value::Matrix(_))
+                    || matches!(vb, Value::Vector(_) | Value::Matrix(_))
+                {
+                    let (ta, tb) = (va.type_name(), vb.type_name());
+                    let label = || format!("op {ta} {} {tb}", op.symbol());
+                    crate::profile::time(label, move || self.binop(*op, va, vb, e.span))
+                } else {
+                    self.binop(*op, va, vb, e.span)
+                }
             }
             ExprKind::Call { name, args, .. } => {
                 let vals = self.args(args, scopes, ctx)?;
                 if let Some(&i) = self.funs.get(name.as_str()) {
-                    return self.call_user(&self.checked.kernel.functions[i], vals, ctx, e.span);
+                    let f = &self.checked.kernel.functions[i];
+                    return crate::profile::time(
+                        || format!("fn {} (inclusive)", f.name),
+                        || self.call_user(f, vals, ctx, e.span),
+                    );
                 }
                 match self.natives.get(name) {
                     Some(Native::Function(call)) => {
-                        call(ctx, &vals).map_err(|m| self.err(e.span, format!("{name}: {m}")))
+                        crate::profile::time(|| format!("native {name}"), || call(ctx, &vals))
+                            .map_err(|m| self.err(e.span, format!("{name}: {m}")))
                     }
                     _ => Err(self.err(e.span, format!("`{name}` cannot be called here"))),
                 }

@@ -193,9 +193,11 @@ impl Kernel for InterpretedKernel {
                 rng: Some(&mut *rng),
                 metric: metric.as_ref(),
             };
-            self.interp
-                .step(&mut ctx, &self.tuning, &mut self.state)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
+            crate::profile::time(
+                || "step (interpreted)".into(),
+                || self.interp.step(&mut ctx, &self.tuning, &mut self.state),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?
         };
         let stats = self.interp.take_stats();
         let accept_prob = match outcome {
