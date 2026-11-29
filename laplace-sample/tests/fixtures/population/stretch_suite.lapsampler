@@ -1,0 +1,8 @@
+// Extensions C3: stretch on the reference suite and SBC
+// (laplace sampler test; draw counts in stretch_suite.test.toml).
+sampler stretch_suite {
+  kernel {
+    rest : ./stretch.lapkernel
+  }
+  population { size = 20; }
+}

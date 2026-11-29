@@ -1,0 +1,11 @@
+// Extensions C3: demcz on the reference suite and SBC
+// (laplace sampler test; draw counts in demcz_suite.test.toml).
+sampler demcz_suite {
+  kernel {
+    rest : adapt(./demcz.lapkernel)
+  }
+  population {
+    size = 10;
+    shared_archive { }
+  }
+}

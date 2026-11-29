@@ -1,0 +1,7 @@
+# Extensions C3: the mixed sampler on eight schools (the other targets
+# lack its parameters: not applicable). chains = populations (K).
+kernel = "mixed_eight_schools"
+[defaults]
+chains = 8
+warmup = 2000
+draws = 20000

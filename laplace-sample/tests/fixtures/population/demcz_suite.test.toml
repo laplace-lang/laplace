@@ -1,0 +1,7 @@
+# Extensions C3: DE-MC-Z (shared archive) on the reference suite.
+# chains = populations (K); see demc_suite.test.toml.
+kernel = "demcz"
+[defaults]
+chains = 8
+warmup = 2000
+draws = 20000
