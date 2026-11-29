@@ -38,8 +38,9 @@ pub struct SampleArgs {
     pub init: Vec<String>,
     pub set: Vec<String>,
     pub output_dir: PathBuf,
-    /// `--hessian`: how the model's Hessian is computed (E2).
-    pub hessian: model::HessianMode,
+    /// `--hessian`: how the model's Hessian is computed (E2). `None`: the
+    /// `.lapsampler`'s `hessian = ...;`, else finite differences (Q29).
+    pub hessian: Option<model::HessianMode>,
 }
 
 /// Where each chain's inits come from.
@@ -142,8 +143,13 @@ pub fn sample(args: &SampleArgs) -> anyhow::Result<Vec<PathBuf>> {
     }
 
     let stan = model::stan_file_for(&args.model)?;
-    model::check_hessian_mode(args.hessian, spec.uses_hessian(), &args.sampler)?;
-    let prepared = model::prepare_for(&stan, args.hessian)?;
+    let hessian = spec.resolve_hessian(args.hessian)?;
+    let prepared = model::prepare_for(&stan, hessian)?;
+    // The chains see the resolved mode.
+    let args = &SampleArgs {
+        hessian: Some(hessian),
+        ..args.clone()
+    };
     if prepared.cache_hit {
         eprintln!("Using cached model build {}", prepared.library.display());
     }
@@ -304,7 +310,7 @@ fn run_one_chain(
         settings: spec.settings_text(),
         kernels: built.lines,
         dense_metric: spec.dense_metric(),
-        hessian: hess.then_some(args.hessian),
+        hessian: hess.then_some(args.hessian.unwrap_or(model::HessianMode::FiniteDiff)),
         init: init_lines,
     };
     let path = args.output_dir.join(format!("{stem}-{chain_id}.csv"));

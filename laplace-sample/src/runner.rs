@@ -392,6 +392,40 @@ impl Sampler {
     }
 
     /// A `.lapsampler`'s `init { optimize(...) }` (E5).
+    /// The `.lapsampler`'s `hessian = ...;` (B1, Q29); `None` without one.
+    pub fn hessian(&self) -> Option<crate::model::HessianMode> {
+        match self {
+            // The checker accepted it, so it parses.
+            Sampler::Composite(f) => f
+                .hessian()
+                .map(|h| crate::model::HessianMode::parse(h).expect("checked")),
+            _ => None,
+        }
+    }
+
+    /// How this run computes the Hessian (Q29): `--hessian` (`cli`), else the
+    /// `.lapsampler`'s `hessian = ...;`, else finite differences. Autodiff for
+    /// a sampler that never uses a Hessian is an error naming where it was
+    /// asked for.
+    pub fn resolve_hessian(
+        &self,
+        cli: Option<crate::model::HessianMode>,
+    ) -> anyhow::Result<crate::model::HessianMode> {
+        use crate::model::HessianMode;
+        let (mode, from) = match (cli, self.hessian()) {
+            (Some(m), _) => (m, "--hessian autodiff".to_string()),
+            (None, Some(m)) => (m, format!("`hessian = autodiff;` in {}", self.name())),
+            (None, None) => (HessianMode::FiniteDiff, String::new()),
+        };
+        anyhow::ensure!(
+            mode == HessianMode::FiniteDiff || self.uses_hessian(),
+            "{from}: `{}` never calls log_density_hessian or hessian_vector, so there is no \
+             Hessian to build for",
+            self.name()
+        );
+        Ok(mode)
+    }
+
     pub fn optimize(&self) -> Option<crate::optimize::OptimizeSettings> {
         match self {
             Sampler::Composite(f) => f.optimize(),

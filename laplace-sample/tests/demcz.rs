@@ -9,7 +9,6 @@
 
 use std::sync::Arc;
 
-use laplace_sample::model::HessianMode;
 use laplace_sample::runner::{chain_rng, run_chain, Init, Sampler};
 use laplace_sample::suite;
 use laplace_sample::target::analytic::DiagGaussian;
@@ -77,7 +76,7 @@ fn demcz_passes_the_must_pass_suite() {
         tier: Some(suite::Tier::MustPass),
         seed: 20261123,
         compare: false,
-        hessian: HessianMode::FiniteDiff,
+        hessian: None,
     };
     let rows = suite::run_suite(&req, |_| {}).unwrap();
     println!("{}", suite::render(&path, &rows));

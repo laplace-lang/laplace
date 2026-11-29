@@ -22,6 +22,8 @@ pub struct SamplerAst {
     pub draws: Vec<Setting>,
     /// `init { }` (E5), the first one if several (a duplicate is reported).
     pub init: Option<InitBlock>,
+    /// `hessian = autodiff;` (B1, Q29), the first one if several.
+    pub hessian: Option<WordSetting>,
     /// Sections in source order (for duplicate errors).
     pub sections: Vec<(&'static str, Span)>,
 }
@@ -186,6 +188,8 @@ fn rule_name(r: &Rule) -> String {
         Rule::draws_block => "`draws {`".into(),
         Rule::import => "`import <package>`".into(),
         Rule::init_block => "`init {`".into(),
+        Rule::hessian_setting => "`hessian = ...;`".into(),
+        Rule::hessian_mode => "finite-diff or autodiff".into(),
         Rule::optimize_stmt => "`optimize(...)`".into(),
         Rule::init_setting => "`name = value;`".into(),
         Rule::word_arg => "`name = value`".into(),
@@ -239,11 +243,27 @@ pub fn parse(file: &str, src: &str) -> Result<SamplerAst, LapError> {
         warmup: vec![],
         draws: vec![],
         init: None,
+        hessian: None,
         sections: vec![],
     };
     for s in it {
         let ssp = span(&s);
         match s.as_rule() {
+            Rule::hessian_setting => {
+                ast.sections.push(("hessian", ssp));
+                let v = s
+                    .into_inner()
+                    .find(|p| p.as_rule() == Rule::hessian_mode)
+                    .unwrap();
+                if ast.hessian.is_none() {
+                    ast.hessian = Some(WordSetting {
+                        name: "hessian".into(),
+                        value: v.as_str().to_string(),
+                        span: ssp,
+                        value_span: span(&v),
+                    });
+                }
+            }
             Rule::library_block => {
                 ast.sections.push(("library", ssp));
                 for imp in s.into_inner().filter(|p| p.as_rule() == Rule::import) {

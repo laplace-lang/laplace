@@ -146,6 +146,13 @@ let (kernels, problems) = kernel_index(&project, sampler_dir);
     accepts, e.g. `on_failure`: `error`, `restart`) and an `example` that
     checks.
   - `check_lapsampler` reports `init { }` errors at the argument.
+  - **`init_settings()`** (B1): the `name = word;` statements `init { }`
+    takes, with their words (`metric`: `hessian`). They are documented in
+    the `optimize` item's `doc`.
+- **`sampler_settings()`** (*experimental*, B1): the top-level
+  `name = word;` statements of a `.lapsampler`. Today there is one,
+  `hessian`, with words `finite-diff` and `autodiff` and a hover `doc`. An
+  unknown word is reported at the word.
 - **`kernel_index(project, from)`:** every kernel a `.lapsampler` in
   directory `from` can name.
   - The kinds:

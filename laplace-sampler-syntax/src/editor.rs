@@ -487,6 +487,29 @@ mod tests {
             )]
         );
         assert!(crate::symbols::sampler_sections().contains(&"init"));
+        // B1: `hessian = ...;`, every word checks; another is diagnosed at it.
+        let top = |h: &str| format!("sampler s {{\n  kernel {{ rest : rwm() }}\n  {h}\n}}\n");
+        for set in crate::symbols::sampler_settings() {
+            assert!(set.doc.contains("Experimental") && set.doc.contains("--hessian"));
+            for w in set.words {
+                assert_eq!(
+                    check_lapsampler(
+                        "s.lapsampler",
+                        &top(&format!("{} = {w};", set.name)),
+                        dir,
+                        &project
+                    ),
+                    vec![]
+                );
+            }
+        }
+        let ds = check_lapsampler("s.lapsampler", &top("hessian = exact;"), dir, &project);
+        assert_eq!(
+            ds.iter()
+                .map(|d| (d.line, d.column, d.message.as_str()))
+                .collect::<Vec<_>>(),
+            [(3, 13, "`hessian = exact`: expected finite-diff or autodiff")]
+        );
     }
 
     #[test]

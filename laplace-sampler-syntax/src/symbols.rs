@@ -383,6 +383,33 @@ pub fn sampler_sections() -> &'static [&'static str] {
     &["library", "kernel", "warmup", "draws", "init"]
 }
 
+/// The top-level `name = word;` statements of a `.lapsampler` (B1, Q29),
+/// with their words and hover docs.
+pub fn sampler_settings() -> &'static [SamplerSetting] {
+    &[SamplerSetting {
+        name: "hessian",
+        words: crate::lapsampler::HESSIAN_MODES,
+        doc: "\
+*Experimental (sampler extensions B1).* `hessian = autodiff;` or \
+`hessian = finite-diff;`: how the model's Hessian is computed for this \
+sampler's `log_density_hessian` / `hessian_vector` calls and \
+`init { metric = hessian; }`.
+
+- Precedence: `--hessian` on the command line, then this statement, then \
+finite differences.
+- `laplace sampler test` and `--sbc` use it too.
+- `autodiff` for a sampler that never uses a Hessian is an error.",
+    }]
+}
+
+/// A top-level `.lapsampler` statement (see [`sampler_settings`]).
+pub struct SamplerSetting {
+    pub name: &'static str,
+    pub words: &'static [&'static str],
+    /// Markdown.
+    pub doc: &'static str,
+}
+
 // ---- kernels -------------------------------------------------------------------
 
 /// Where a kernel comes from.

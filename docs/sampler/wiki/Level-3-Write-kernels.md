@@ -526,6 +526,12 @@ not to speed up ones that work.
   solvers) fails to build that way, and the error says so and suggests
   dropping the flag. The CSV header records the mode
   (`# laplace_hessian = finite_difference` or `autodiff`).
+- **In a `.lapsampler`** (*experimental*, B1), a top-level
+  `hessian = autodiff;` (or `finite-diff`) sets the mode for that sampler.
+  - Precedence: `--hessian`, then the file, then finite differences.
+  - `laplace sampler test` and `--sbc` take the file's value too.
+  - `autodiff` for a sampler that never uses a Hessian is an error, and
+    the message names where it was asked for.
 - **`n_hess__`.** The CSV gets an `n_hess__` column after `n_logp__`,
   counting real Hessian and Hessian-vector evaluations. It exists only
   for samplers that can make them, so other CSVs are unchanged. These

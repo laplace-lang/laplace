@@ -605,13 +605,14 @@ pub struct Request<'a> {
     pub seed: u64,
     /// Also run plain NUTS on each target for the ratios.
     pub compare: bool,
-    /// How the targets' Hessians are computed (E2).
-    pub hessian: crate::model::HessianMode,
+    /// `--hessian` (E2); `None`: the sampler file's, else finite
+    /// differences (Q29).
+    pub hessian: Option<crate::model::HessianMode>,
 }
 
 /// Run the suite. `progress` hears about each target as it starts.
 pub fn run_suite(req: &Request, mut progress: impl FnMut(&str)) -> anyhow::Result<Vec<Row>> {
-    crate::model::check_hessian_mode(req.hessian, req.sampler.uses_hessian(), &req.sampler.name())?;
+    let hessian = req.sampler.resolve_hessian(req.hessian)?;
     let nuts = Sampler::from_arg("nuts", &[])?;
     let nuts_config = builtin_config(BuiltIn::Nuts);
     let mut rows = vec![];
@@ -621,7 +622,7 @@ pub fn run_suite(req: &Request, mut progress: impl FnMut(&str)) -> anyhow::Resul
         }
         progress(t.name);
         let counts = req.config.counts(t.name);
-        let m = compile_for(&t, req.hessian)?;
+        let m = compile_for(&t, hessian)?;
         let outcome = match run(&m, req.sampler, counts, req.seed) {
             // A .lapsampler written for one model names parameters the other
             // targets lack: not applicable there (first reason, one line).

@@ -25,7 +25,7 @@ COMMENT    = _{ ("//" ~ (!"\n" ~ ANY)*) | ("/*" ~ (!"*/" ~ ANY)* ~ "*/") }
 file    = { SOI ~ sampler ~ EOI }
 sampler = { kw_sampler ~ ident ~ "{" ~ section* ~ "}" }
 
-section       = _{ library_block | kernel_block | warmup_block | draws_block | init_block }
+section       = _{ library_block | kernel_block | warmup_block | draws_block | init_block | hessian_setting }
 library_block =  { kw_library ~ "{" ~ import* ~ "}" }
 import        =  { kw_import ~ ident ~ ("@" ~ version)? ~ ";"? }
 version       = @{ (ASCII_ALPHANUMERIC | "." | "-" | "+")+ }
@@ -40,6 +40,11 @@ init_block    =  { kw_init ~ "{" ~ (optimize_stmt | init_setting)* ~ "}" }
 optimize_stmt =  { kw_optimize ~ "(" ~ (word_arg ~ ("," ~ word_arg)*)? ~ ")" ~ ";" }
 word_arg      =  { ident ~ "=" ~ (number | ident) }
 init_setting  =  { ident ~ "=" ~ ident ~ ";" }
+
+// Extensions B1 (Q29): how the Hessian is computed for this sampler;
+// `--hessian` overrides it, finite-diff is the default.
+hessian_setting = { kw_hessian ~ "=" ~ hessian_mode ~ ";" }
+hessian_mode    = @{ ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "_" | "-")* }
 
 kernel_line = { line_target ~ ":" ~ kexpr ~ ";"? }
 line_target = { kw_rest | block_ref ~ (kw_as ~ ident)? }
@@ -72,6 +77,7 @@ kw_import  = @{ "import" ~ !ident_char }
 kw_kernel  = @{ "kernel" ~ !ident_char }
 kw_warmup  = @{ "warmup" ~ !ident_char }
 kw_draws   = @{ "draws" ~ !ident_char }
+kw_hessian  = @{ "hessian" ~ !ident_char }
 kw_init     = @{ "init" ~ !ident_char }
 kw_optimize = @{ "optimize" ~ !ident_char }
 kw_rest    = @{ "rest" ~ !ident_char }

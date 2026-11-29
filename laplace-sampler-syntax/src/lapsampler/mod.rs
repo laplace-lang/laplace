@@ -66,6 +66,10 @@ impl OptimizeSettings {
     }
 }
 
+/// The values of a `.lapsampler`'s `hessian = ...;` (B1), as `--hessian`
+/// spells them.
+pub const HESSIAN_MODES: &[&str] = &["finite-diff", "autodiff"];
+
 /// The `init { }` block's checks; the settings when they pass.
 fn check_init(c: &mut Ctx, init: &InitBlock) -> Option<OptimizeSettings> {
     let mut settings = OptimizeSettings {
@@ -311,10 +315,20 @@ impl SamplerFile {
         // Structure.
         let mut seen: Vec<&str> = vec![];
         for (s, sp) in &ast.sections {
-            if seen.contains(s) {
+            if seen.contains(s) && *s == "hessian" {
+                c.err(*sp, "`hessian = ...;` is given twice");
+            } else if seen.contains(s) {
                 c.err(*sp, format!("duplicate `{s}` block"));
             }
             seen.push(s);
+        }
+        if let Some(h) = &ast.hessian {
+            if !HESSIAN_MODES.contains(&h.value.as_str()) {
+                c.err(
+                    h.value_span,
+                    format!("`hessian = {}`: expected finite-diff or autodiff", h.value),
+                );
+            }
         }
         match ast.kernel_block {
             None => c.err(
@@ -430,6 +444,12 @@ impl SamplerFile {
                 .sort_by_key(|e| (e.file.clone(), e.span.line, e.span.col));
             Err(c.errors)
         }
+    }
+
+    /// `hessian = finite-diff | autodiff;` (B1, Q29), as written; `None`
+    /// without one. `--hessian` overrides it.
+    pub fn hessian(&self) -> Option<&str> {
+        self.ast.hessian.as_ref().map(|h| h.value.as_str())
     }
 
     /// `init { optimize(...) }`, if the file has one (E5).

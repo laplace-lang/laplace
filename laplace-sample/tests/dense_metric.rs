@@ -317,7 +317,6 @@ mod bridgestan {
     #[test]
     #[ignore]
     fn a_dense_run_says_dense_e() {
-        use laplace_sample::model::HessianMode;
         use laplace_sample::sample::{sample, SampleArgs};
         let tmp = tempfile::tempdir().unwrap();
         let run = |sampler: String| {
@@ -338,7 +337,7 @@ mod bridgestan {
                 init: vec![],
                 set: vec![],
                 output_dir: tmp.path().to_path_buf(),
-                hessian: HessianMode::FiniteDiff,
+                hessian: None,
             };
             std::fs::read_to_string(&sample(&args).unwrap()[0]).unwrap()
         };

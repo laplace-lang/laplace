@@ -642,3 +642,46 @@ fn chains_and_starts() {
     );
     assert!(resolve_chains(Some(0), None).is_err());
 }
+
+/// B1 (Q29): `hessian = ...;` in the file, `--hessian` over it, finite
+/// differences without either.
+#[test]
+fn hessian_setting_and_precedence() {
+    use crate::model::HessianMode::{Autodiff, FiniteDiff};
+    use crate::runner::Sampler;
+    let src = |kernel: &str, h: &str| {
+        format!("sampler s {{\n  kernel {{ rest : {kernel} }}\n  {h}\n}}\n")
+    };
+    let probe = "./tests/fixtures/hessian_probe.lapkernel";
+    let sampler = |s: String| Sampler::Composite(std::sync::Arc::new(load(&s).unwrap()));
+    // Uses a Hessian.
+    let s = sampler(src(probe, "hessian = autodiff;"));
+    assert_eq!(s.hessian(), Some(Autodiff));
+    assert_eq!(s.resolve_hessian(None).unwrap(), Autodiff);
+    assert_eq!(s.resolve_hessian(Some(FiniteDiff)).unwrap(), FiniteDiff);
+    let s = sampler(src(probe, "hessian = finite-diff;"));
+    assert_eq!(s.resolve_hessian(None).unwrap(), FiniteDiff);
+    assert_eq!(s.resolve_hessian(Some(Autodiff)).unwrap(), Autodiff);
+    let s = sampler(src(probe, ""));
+    assert_eq!(s.hessian(), None);
+    assert_eq!(s.resolve_hessian(None).unwrap(), FiniteDiff);
+    // Uses none: autodiff is an error that says where it came from.
+    let s = sampler(src("rwm()", "hessian = autodiff;"));
+    let e = s.resolve_hessian(None).unwrap_err().to_string();
+    assert!(
+        e.starts_with("`hessian = autodiff;` in s") && e.contains("never calls"),
+        "{e}"
+    );
+    let e = s.resolve_hessian(Some(Autodiff)).unwrap_err().to_string();
+    assert!(e.starts_with("--hessian autodiff"), "{e}");
+    assert_eq!(s.resolve_hessian(Some(FiniteDiff)).unwrap(), FiniteDiff);
+    // Checker errors.
+    assert_eq!(
+        one_error(&src("rwm()", "hessian = exact;")),
+        "3:13: `hessian = exact`: expected finite-diff or autodiff"
+    );
+    assert_eq!(
+        one_error(&src("rwm()", "hessian = autodiff; hessian = autodiff;")),
+        "3:23: `hessian = ...;` is given twice"
+    );
+}

@@ -538,7 +538,7 @@ model {
             init: vec![],
             set: vec![],
             output_dir: tmp.path().to_path_buf(),
-            hessian,
+            hessian: Some(hessian),
         };
         let header = |p: &std::path::Path| -> (Vec<String>, Vec<Vec<String>>) {
             let text = std::fs::read_to_string(p).unwrap();

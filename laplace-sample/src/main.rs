@@ -80,9 +80,10 @@ enum Command {
         /// finite-diff (finite differences of the gradient; no rebuild,
         /// every model) or autodiff (rebuilds the model with nested
         /// autodiff, cached separately; not for ODE or algebra-solver
-        /// models). Experimental
-        #[arg(long, default_value = "finite-diff", value_parser = ["finite-diff", "autodiff"])]
-        hessian: String,
+        /// models). Overrides a .lapsampler's `hessian = ...;`; without
+        /// either, finite-diff. Experimental
+        #[arg(long, value_parser = ["finite-diff", "autodiff"])]
+        hessian: Option<String>,
     },
     /// Work with .lapsampler files and kernels
     Sampler {
@@ -175,9 +176,10 @@ enum SamplerAction {
         /// SBC: iterations per kept draw (99 kept draws per replicate)
         #[arg(long, default_value_t = 4)]
         sbc_thin: u64,
-        /// As `laplace sample --hessian`: finite-diff or autodiff
-        #[arg(long, default_value = "finite-diff", value_parser = ["finite-diff", "autodiff"])]
-        hessian: String,
+        /// As `laplace sample --hessian`: finite-diff or autodiff; overrides
+        /// a .lapsampler's `hessian = ...;`
+        #[arg(long, value_parser = ["finite-diff", "autodiff"])]
+        hessian: Option<String>,
     },
 }
 
@@ -224,7 +226,7 @@ fn main() -> ExitCode {
                     hessian,
                 },
         } => {
-            let hessian = HessianMode::parse(&hessian).expect("clap checked it");
+            let hessian = hessian.map(|h| HessianMode::parse(&h).expect("clap checked it"));
             match sbc {
                 Some(n) => sampler_sbc(
                     &sampler,
@@ -312,7 +314,7 @@ fn main() -> ExitCode {
                 init,
                 set,
                 output_dir,
-                hessian: HessianMode::parse(&hessian).expect("clap checked it"),
+                hessian: hessian.map(|h| HessianMode::parse(&h).expect("clap checked it")),
             };
             // Fail on a bad --sampler (or a .lapkernel / .lapsampler that
             // does not parse or check) before compiling anything.
@@ -344,7 +346,7 @@ fn sampler_test(
     tier: Option<&str>,
     seed: u64,
     compare: bool,
-    hessian: HessianMode,
+    hessian: Option<HessianMode>,
 ) -> ExitCode {
     use laplace_sample::suite;
     // A5: a file of shared functions has nothing to test on its own; its

@@ -97,7 +97,9 @@ it works for every model. `--hessian autodiff` (on `sample` and
 `sampler test`) builds the model a second time with nested autodiff,
 cached separately. That build fails for models whose functions lack
 forward-mode support (ODE integrators, algebra solvers). The CSV header
-records the mode (`# laplace_hessian = ...`). See
+records the mode (`# laplace_hessian = ...`). A `.lapsampler` may set it
+with a top-level `hessian = autodiff;`, which `--hessian` overrides
+(experimental, B1). See
 [Level 3, "Hessian"](../docs/sampler/wiki/Level-3-Write-kernels.md#hessian-experimental).
 
 ## When to use it, and when not
