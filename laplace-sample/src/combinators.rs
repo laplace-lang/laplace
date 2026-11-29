@@ -91,6 +91,9 @@ impl On {
 }
 
 impl Kernel for On {
+    fn visit(&mut self, f: &mut dyn FnMut(crate::kernel::Node<'_>)) {
+        self.inner.visit(f)
+    }
     fn name(&self) -> &'static str {
         "on"
     }
@@ -210,6 +213,9 @@ pub struct Seq {
 }
 
 impl Kernel for Seq {
+    fn visit(&mut self, f: &mut dyn FnMut(crate::kernel::Node<'_>)) {
+        self.items.iter_mut().for_each(|k| k.visit(f))
+    }
     fn name(&self) -> &'static str {
         "seq"
     }
@@ -328,6 +334,9 @@ impl Mix {
 }
 
 impl Kernel for Mix {
+    fn visit(&mut self, f: &mut dyn FnMut(crate::kernel::Node<'_>)) {
+        self.items.iter_mut().for_each(|k| k.visit(f))
+    }
     fn name(&self) -> &'static str {
         "mix"
     }
@@ -416,6 +425,9 @@ pub struct Repeat {
 }
 
 impl Kernel for Repeat {
+    fn visit(&mut self, f: &mut dyn FnMut(crate::kernel::Node<'_>)) {
+        self.inner.visit(f)
+    }
     fn name(&self) -> &'static str {
         "repeat"
     }

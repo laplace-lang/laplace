@@ -292,6 +292,11 @@ impl Sampler {
             )?));
         }
         let file = Arc::new(LapKernelFile::load(std::path::Path::new(arg))?);
+        anyhow::ensure!(
+            !file.uses_population(),
+            "{arg} is a population kernel (`uses population`): run it from a .lapsampler with \
+             `population {{ size = N; }}`, e.g. `rest : adapt({arg})`"
+        );
         let mut fs = FileSampler {
             file: file.clone(),
             sets: vec![],
@@ -429,6 +434,14 @@ impl Sampler {
     pub fn optimize(&self) -> Option<crate::optimize::OptimizeSettings> {
         match self {
             Sampler::Composite(f) => f.optimize(),
+            _ => None,
+        }
+    }
+
+    /// `population { }` (C2), for a `.lapsampler` that has one.
+    pub fn population(&self) -> Option<crate::lapsampler::PopulationSettings> {
+        match self {
+            Sampler::Composite(f) => f.population(),
             _ => None,
         }
     }

@@ -22,6 +22,7 @@ pub mod lapkernel;
 pub mod lapsampler;
 pub mod model;
 pub mod optimize;
+pub mod population;
 pub mod profile;
 pub mod runner;
 pub mod sample;

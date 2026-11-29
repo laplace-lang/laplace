@@ -55,6 +55,7 @@ fn call(name: &str, args: &[Value], seed: u64) -> (Value, ChainRng, u64) {
             rng: Some(&mut r),
             metric: Some(&metric),
             phase: Default::default(),
+            population: None,
         };
         match Natives::standard().get(name) {
             Some(Native::Function(f)) => f(&mut ctx, args).unwrap(),
@@ -138,6 +139,7 @@ fn metric_defaults_to_ones_without_an_adapted_one() {
         rng: None,
         metric: None,
         phase: Default::default(),
+        population: None,
     };
     assert_eq!(vec_of(&get(&ctx).unwrap()), vec![1.0, 1.0]);
 }
@@ -337,6 +339,7 @@ fn run(src: &str, steps: usize, seed: u64) -> (Vec<Value>, Vec<Outcome>) {
         rng: Some(&mut r),
         metric: None,
         phase: Default::default(),
+        population: None,
     };
     let mut vars = interp.init_state(&mut ctx, &tuning).unwrap();
     let outcomes = (0..steps)
@@ -360,6 +363,7 @@ fn run_err(src: &str) -> String {
         rng: Some(&mut r),
         metric: None,
         phase: Default::default(),
+        population: None,
     };
     let mut vars = interp.init_state(&mut ctx, &tuning).unwrap();
     interp
@@ -1020,6 +1024,7 @@ fn draws(name: &str, args: &[Value], n: usize) -> Vec<f64> {
         rng: Some(&mut r),
         metric: None,
         phase: Default::default(),
+        population: None,
     };
     let Some(Native::Function(f)) = Natives::standard().get(name) else {
         panic!("{name}")
@@ -1128,6 +1133,7 @@ fn stdlib_vector_rngs_and_multivariate() {
         rng: Some(&mut r),
         metric: None,
         phase: Default::default(),
+        population: None,
     };
     let Some(Native::Function(f)) = Natives::standard().get("multi_normal_rng") else {
         panic!()

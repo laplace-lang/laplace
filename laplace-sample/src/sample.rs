@@ -45,7 +45,7 @@ pub struct SampleArgs {
 
 /// Where each chain's inits come from.
 #[derive(Clone, Debug)]
-enum InitSpec {
+pub(crate) enum InitSpec {
     Radius(f64),
     Files(Vec<PathBuf>),
 }
@@ -74,7 +74,7 @@ fn parse_init(init: &[String], chains: u64) -> anyhow::Result<InitSpec> {
     }
 }
 
-fn names(s: &str) -> Vec<String> {
+pub(crate) fn names(s: &str) -> Vec<String> {
     if s.is_empty() {
         vec![]
     } else {
@@ -156,6 +156,23 @@ pub fn sample(args: &SampleArgs) -> anyhow::Result<Vec<PathBuf>> {
     let lib = Arc::new(bridgestan::open_library(&prepared.library)?);
     std::fs::create_dir_all(&args.output_dir)?;
 
+    // C2: `--chains K` independent populations of `size` members.
+    if let (Some(pop), Sampler::Composite(file)) = (spec.population(), &spec) {
+        return crate::population::sample(
+            args,
+            &spec,
+            file,
+            pop,
+            run,
+            &init,
+            seed,
+            &lib,
+            &prepared.stem,
+            chains,
+        )
+        .map_err(|e| anyhow::anyhow!(model_paths(&format!("{e:#}"), &stan)));
+    }
+
     let parallel = args.parallel_chains.unwrap_or(chains).clamp(1, chains) as usize;
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<anyhow::Result<PathBuf>>>> =
@@ -224,7 +241,7 @@ fn model_paths(msg: &str, stan: &std::path::Path) -> String {
     out
 }
 
-fn data_arg(data: &Option<PathBuf>) -> anyhow::Result<Option<CString>> {
+pub(crate) fn data_arg(data: &Option<PathBuf>) -> anyhow::Result<Option<CString>> {
     data.as_ref()
         .map(|p| Ok(CString::new(p.to_string_lossy().as_bytes())?))
         .transpose()
@@ -266,13 +283,20 @@ fn run_one_chain(
     let param_names = names(model.param_names(true, true));
     let params = model_params(&model)?;
     let model_name = model.name()?.to_string();
-    let mut gq_rng = bridgestan::Rng::new(lib.clone(), gq_seed(seed, chain_id))?;
+    // Test hook (C2's reduction check): run this chain on another stream,
+    // e.g. a population member's. Unset: the chain's own id, as always.
+    let stream = chain_id
+        + std::env::var("LAPLACE_SAMPLE_TEST_STREAM_OFFSET")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+    let mut gq_rng = bridgestan::Rng::new(lib.clone(), gq_seed(seed, stream))?;
     let target = Arc::new(BridgeStanTarget { model });
     let dyn_target: Arc<dyn Target> = target.clone();
     // E5: the start, then L-BFGS to a mode; the chain starts there. The
     // start's random numbers come first in the chain's stream, exactly as a
     // random init's; the optimizer draws none.
-    let mut rng = chain_rng(seed, chain_id);
+    let mut rng = chain_rng(seed, stream);
     let (init, init_lines, optimum) = match optimize {
         Some(o) => {
             let opt = crate::optimize::optimize(target.as_ref(), &init, o, &mut rng)?;
@@ -322,31 +346,19 @@ fn run_one_chain(
         init: init_lines,
     };
     let path = args.output_dir.join(format!("{stem}-{chain_id}.csv"));
-    let file = std::io::BufWriter::new(std::fs::File::create(&path)?);
-    // E2: `n_hess__` right after the standard columns, only for a sampler
-    // that can evaluate a Hessian (every other CSV keeps its columns).
-    let mut block_cols = if hess {
-        vec!["n_hess__".to_string()]
-    } else {
-        vec![]
-    };
-    if let Layout::Blocks(labels) = &layout {
-        block_cols.extend(block_columns(labels));
-    }
-    let w = std::cell::RefCell::new(Writer::with_block_columns(
-        file,
+    let output = std::cell::RefCell::new(ChainOutput::create(
+        &path,
         &header,
-        &block_cols,
+        layout,
+        hess,
+        spec.adapts(),
+        run,
         &param_names,
     )?);
-    let mut out = vec![0.0; param_names.len()];
-    let adapted = spec.adapts();
     // Wall-clock timing goes to stderr only: the CSV must stay
     // byte-identical across runs.
     let started = std::time::Instant::now();
     let warmup_done = std::cell::Cell::new(None);
-    let mut i = 0u64;
-    let mut since = (0, 0, 0);
     let summary = run_chain(
         target.as_ref(),
         kernel.as_mut(),
@@ -356,58 +368,15 @@ fn run_one_chain(
         &mut rng,
         |k| {
             warmup_done.set(Some(std::time::Instant::now()));
-            // CmdStan's adaptation block: the whole-model kernel's tuning,
-            // or the single block's.
-            let t = match &layout {
-                Layout::Whole if adapted => Some(k.tuning()),
-                Layout::SingleBlock => k
-                    .tunings()
-                    .into_iter()
-                    .next()
-                    .map(|(_, t)| t)
-                    .filter(|t| t.step_size.is_some() || t.inv_metric.is_some()),
-                _ => None,
-            };
-            if let (Some(t), true) = (t, run.warmup > 0) {
-                w.borrow_mut().comment_lines(&adaptation_lines(&t))?;
-            }
-            // E6: an adapted trajectory length, one line per kernel that has
-            // one (none: nothing written).
-            let lengths: Vec<String> = k
-                .lengths()
-                .into_iter()
-                .map(|(path, l)| format!("# laplace_trajectory_length = {l:?} ({path})"))
-                .collect();
-            if !lengths.is_empty() && run.warmup > 0 {
-                w.borrow_mut().comment_lines(&lengths)?;
-            }
-            Ok(())
+            output.borrow_mut().end_of_warmup(k)
         },
         |state, info, tuning| {
-            let keep = i.is_multiple_of(run.thin);
-            i += 1;
-            if let Some(info) = saved_row_cost(&mut since, info, keep) {
-                let info = &info;
-                target
-                    .model
-                    .param_constrain(&state.q, true, true, &mut out, Some(&mut gq_rng))?;
-                let mut cols = match &layout {
-                    Layout::Whole => sampler_values(state.lp, info, tuning),
-                    Layout::SingleBlock => single_block_values(state.lp, info),
-                    Layout::Blocks(_) => composite_values(state.lp, info),
-                };
-                if hess {
-                    cols.push(info.n_hess.to_string());
-                }
-                if let Layout::Blocks(labels) = &layout {
-                    cols.extend(block_values(info, labels));
-                }
-                w.borrow_mut().row(&cols, &out)?;
-            }
-            Ok(())
+            output
+                .borrow_mut()
+                .draw(&target.model, state, info, tuning, &mut gq_rng)
         },
     )?;
-    w.into_inner().finish()?;
+    output.into_inner().finish()?;
     let sampling = warmup_done.get().map_or(0.0, |t| t.elapsed().as_secs_f64());
     let warmup_secs = started.elapsed().as_secs_f64() - sampling;
     // Density-only evaluations (rwm, propose()/move()) are listed apart:
@@ -459,6 +428,19 @@ pub fn check_sampler(
         f.path,
         f.ast.lines.len()
     );
+    for w in &f.warnings {
+        out += &format!("\nwarning: {w}");
+    }
+    let population = f.population();
+    if let Some(p) = &population {
+        out += &format!(
+            "\npopulation: {} members per population (halves of {} and {}), adapt = {}",
+            p.size,
+            p.half_a(),
+            p.size - p.half_a(),
+            p.adapt.word()
+        );
+    }
     match model_path {
         None => {
             out +=
@@ -472,13 +454,35 @@ pub fn check_sampler(
             let model = Model::new(lib, data_arg(&data)?, 1)?;
             let params = model_params(&model)?;
             let blocks = f.blocks(&params).map_err(crate::lapsampler::errors)?;
-            for b in blocks {
+            for b in &blocks {
                 out += &format!(
                     "\n  block {}: {} ({} unconstrained coordinate(s))",
                     b.label,
                     b.params.join(", "),
                     b.dim()
                 );
+            }
+            // C2: E11 and the archive's resolved size need the dimensions.
+            if let Some(p) = &population {
+                for (i, archived) in f.population_lines() {
+                    let b = &blocks[i];
+                    let d = b.dim() as u64;
+                    if p.size < 2 * d {
+                        out += &format!(
+                            "\nwarning: population size {} is less than 2 x the dimension of block \
+                             `{}` ({d}) (E11)",
+                            p.size, b.label
+                        );
+                    }
+                    if let (Some(a), true) = (p.archive, archived) {
+                        let s = a.resolve(b.dim());
+                        crate::population::check_archive(p, &s, &b.label)?;
+                        out += &format!(
+                            "\n  shared archive of block {}: initial {}, thin {}, max {}",
+                            b.label, s.initial, s.thin, s.max
+                        );
+                    }
+                }
             }
             out += &format!(
                 "\nevery parameter of {} is in exactly one block",
@@ -490,13 +494,126 @@ pub fn check_sampler(
 }
 
 /// Which sampler columns a run writes (Phase 3.6).
-enum Layout {
+pub(crate) enum Layout {
     /// A kernel on the whole model (Level 1): the standard columns.
     Whole,
     /// One block covering the whole model: its statistics, unsuffixed.
     SingleBlock,
     /// Several blocks: per-block columns for these labels.
     Blocks(Vec<String>),
+}
+
+/// One chain's CSV (or one population member's, C2): the header, the
+/// adaptation block at the end of warmup, and one row per kept draw.
+pub(crate) struct ChainOutput {
+    w: Writer<std::io::BufWriter<std::fs::File>>,
+    layout: Layout,
+    out: Vec<f64>,
+    hess: bool,
+    adapted: bool,
+    run: Run,
+    /// Saved iterations so far, and the cost since the last kept one.
+    i: u64,
+    since: (u64, u64, u64),
+}
+
+impl ChainOutput {
+    pub(crate) fn create(
+        path: &Path,
+        header: &Header,
+        layout: Layout,
+        hess: bool,
+        adapted: bool,
+        run: Run,
+        param_names: &[String],
+    ) -> anyhow::Result<Self> {
+        let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+        // E2: `n_hess__` right after the standard columns, only for a
+        // sampler that can evaluate a Hessian (every other CSV keeps its
+        // columns).
+        let mut block_cols = if hess {
+            vec!["n_hess__".to_string()]
+        } else {
+            vec![]
+        };
+        if let Layout::Blocks(labels) = &layout {
+            block_cols.extend(block_columns(labels));
+        }
+        Ok(Self {
+            w: Writer::with_block_columns(file, header, &block_cols, param_names)?,
+            layout,
+            out: vec![0.0; param_names.len()],
+            hess,
+            adapted,
+            run,
+            i: 0,
+            since: (0, 0, 0),
+        })
+    }
+
+    /// CmdStan's adaptation block, and E6's trajectory lengths.
+    pub(crate) fn end_of_warmup(&mut self, k: &dyn crate::kernel::Kernel) -> anyhow::Result<()> {
+        // The whole-model kernel's tuning, or the single block's.
+        let t = match &self.layout {
+            Layout::Whole if self.adapted => Some(k.tuning()),
+            Layout::SingleBlock => k
+                .tunings()
+                .into_iter()
+                .next()
+                .map(|(_, t)| t)
+                .filter(|t| t.step_size.is_some() || t.inv_metric.is_some()),
+            _ => None,
+        };
+        if let (Some(t), true) = (t, self.run.warmup > 0) {
+            self.w.comment_lines(&adaptation_lines(&t))?;
+        }
+        // E6: an adapted trajectory length, one line per kernel that has
+        // one (none: nothing written).
+        let lengths: Vec<String> = k
+            .lengths()
+            .into_iter()
+            .map(|(path, l)| format!("# laplace_trajectory_length = {l:?} ({path})"))
+            .collect();
+        if !lengths.is_empty() && self.run.warmup > 0 {
+            self.w.comment_lines(&lengths)?;
+        }
+        Ok(())
+    }
+
+    /// A saved iteration: a row if thinning keeps it.
+    pub(crate) fn draw(
+        &mut self,
+        model: &Model<Arc<StanLibrary>>,
+        state: &crate::state::ChainState,
+        info: &crate::kernel::StepInfo,
+        tuning: &crate::kernel::Tuning,
+        gq_rng: &mut bridgestan::Rng<Arc<StanLibrary>>,
+    ) -> anyhow::Result<()> {
+        let keep = self.i.is_multiple_of(self.run.thin);
+        self.i += 1;
+        if let Some(info) = saved_row_cost(&mut self.since, info, keep) {
+            let info = &info;
+            model.param_constrain(&state.q, true, true, &mut self.out, Some(gq_rng))?;
+            let mut cols = match &self.layout {
+                Layout::Whole => sampler_values(state.lp, info, tuning),
+                Layout::SingleBlock => single_block_values(state.lp, info),
+                Layout::Blocks(_) => composite_values(state.lp, info),
+            };
+            if self.hess {
+                cols.push(info.n_hess.to_string());
+            }
+            if let Layout::Blocks(labels) = &self.layout {
+                cols.extend(block_values(info, labels));
+            }
+            self.w.row(&cols, &self.out)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> anyhow::Result<()> {
+        self.w.finish()?;
+        Ok(())
+    }
 }
 
 /// The statistics a saved row reports, or `None` for an iteration thinning

@@ -32,6 +32,37 @@ pub struct Ctx<'a, 't> {
     pub metric: Option<&'a Value>,
     /// `is_warmup` and `iteration` (E4).
     pub phase: Phase,
+    /// The population context of a `uses population` kernel (C2, E7);
+    /// `None` outside a population run.
+    pub population: Option<&'a PopulationContext>,
+}
+
+/// Extensions C2 (E7): what a `uses population` kernel reads of its
+/// population, for its block. The runtime builds one before each half-step
+/// and the kernel only reads it.
+#[derive(Clone, Debug)]
+pub struct PopulationContext {
+    /// `others`: the other half's block positions, one column per member.
+    pub others: DMatrix<f64>,
+    /// `others_lp`: their log densities.
+    pub others_lp: DVector<f64>,
+    /// `shared_archive`: `dim` x entries, oldest first (0 columns without
+    /// one).
+    pub shared_archive: std::sync::Arc<DMatrix<f64>>,
+}
+
+impl PopulationContext {
+    /// The value of a population context name, `None` for any other name.
+    pub fn value(&self, name: &str) -> Option<Value> {
+        Some(match name {
+            "others" => Value::Matrix(self.others.clone()),
+            "others_lp" => Value::Vector(self.others_lp.clone()),
+            "n_others" => Value::Int(self.others.ncols() as i64),
+            "shared_archive" => Value::Matrix((*self.shared_archive).clone()),
+            "n_shared_archive" => Value::Int(self.shared_archive.ncols() as i64),
+            _ => return None,
+        })
+    }
 }
 
 /// Where the chain is (E4): the kernel keeps it, the runner moves it on.
@@ -716,6 +747,7 @@ mod tests {
             rng: None,
             metric: None,
             phase: Default::default(),
+            population: None,
         };
         match Natives::standard().get(name) {
             Some(Native::Function(f)) => f(&mut c, args).unwrap(),
@@ -859,6 +891,7 @@ mod tests {
                 rng: None,
                 metric: None,
                 phase: Default::default(),
+                population: None,
             };
             let Some(Native::Function(f)) = Natives::standard().get(name) else {
                 panic!()

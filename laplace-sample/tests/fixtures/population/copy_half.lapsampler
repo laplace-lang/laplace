@@ -1,0 +1,9 @@
+// Extensions C2: the split-half order probe (see copy_half.lapkernel).
+sampler copy_half {
+  kernel {
+    rest : ./copy_half.lapkernel
+  }
+  population { size = 8; }
+  warmup { iterations = 1; }
+  draws  { iterations = 3; }
+}

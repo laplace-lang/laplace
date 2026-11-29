@@ -358,6 +358,46 @@ pub fn length_from_ess(draws: &[Vec<f64>], step: f64, factor: f64) -> Option<f64
     Some(factor * step * taus.iter().sum::<f64>() / taus.len() as f64)
 }
 
+/// The mean of `xs`, and exactly `xs[0]` for one value (so pooling one
+/// member's statistics changes no bit of an ordinary run).
+fn mean_exact(xs: &[f64]) -> f64 {
+    match xs {
+        [x] => *x,
+        _ => xs.iter().sum::<f64>() / xs.len() as f64,
+    }
+}
+
+/// [`length_from_ess`] over several members' draws (C2): per coordinate
+/// the mean over members of `n / ESS`, then BlackJAX's mean over
+/// coordinates. One member: exactly `length_from_ess`.
+pub fn length_from_ess_members(members: &[Vec<Vec<f64>>], step: f64, factor: f64) -> Option<f64> {
+    let members: Vec<&Vec<Vec<f64>>> = members.iter().filter(|d| d.len() >= 2).collect();
+    match members.as_slice() {
+        [] => None,
+        [one] => length_from_ess(one, step, factor),
+        many => {
+            let dim = many[0].first()?.len();
+            let taus: Vec<f64> = (0..dim)
+                .map(|j| {
+                    let per: Vec<f64> = many
+                        .iter()
+                        .map(|d| {
+                            let x: Vec<f64> = d.iter().map(|q| q[j]).collect();
+                            d.len() as f64 / crate::diagnostics::ess_single(&x)
+                        })
+                        .collect();
+                    per.iter().sum::<f64>() / per.len() as f64
+                })
+                .filter(|t| t.is_finite())
+                .collect();
+            if taus.is_empty() {
+                return None;
+            }
+            Some(factor * step * taus.iter().sum::<f64>() / taus.len() as f64)
+        }
+    }
+}
+
 /// Drives a kernel's tuning during warmup.
 pub struct Adapter {
     pub config: AdaptConfig,
@@ -372,7 +412,9 @@ pub struct Adapter {
     finished: bool,
     /// E6: the whole warmup, and the length stage's draws so far.
     warmup: u64,
-    length_draws: Vec<Vec<f64>>,
+    /// The length stage's draws, per member (one entry for a chain; C2
+    /// shared adaptation keeps one per population member).
+    length_draws: Vec<Vec<Vec<f64>>>,
     length_done: bool,
 }
 
@@ -424,11 +466,11 @@ impl Adapter {
             return Ok(());
         }
         self.length_done = true;
-        if self.length_draws.len() < 2 {
+        if self.length_draws.iter().map(Vec::len).max().unwrap_or(0) < 2 {
             return Ok(());
         }
         let step = kernel.tuning().step_size.unwrap_or(self.da.final_step());
-        if let Some(l) = length_from_ess(&self.length_draws, step, factor) {
+        if let Some(l) = length_from_ess_members(&self.length_draws, step, factor) {
             kernel.set_trajectory_length(l)?;
         }
         self.length_draws = vec![];
@@ -445,12 +487,32 @@ impl Adapter {
         info: &StepInfo,
         kernel: &mut dyn Kernel,
     ) -> anyhow::Result<()> {
+        self.after_steps(iteration, &[(0, q, info)], kernel)
+    }
+
+    /// [`Adapter::after_step`] for several steps taken at one iteration
+    /// (C2 shared adaptation: one per population member, `(member, q,
+    /// info)` in member order). Dual averaging makes one update with the
+    /// mean error, the metric estimate takes every position, and the
+    /// trajectory length's ESS is taken per member. With one step this is
+    /// exactly `after_step`: the mean of one value is that value.
+    pub fn after_steps(
+        &mut self,
+        iteration: u64,
+        steps: &[(usize, &[f64], &StepInfo)],
+        kernel: &mut dyn Kernel,
+    ) -> anyhow::Result<()> {
         let warmup = self.schedule.warmup;
         // E6's length stage: after the windows, collect q; at the end of
         // warmup, set L.
         if self.config.trajectory_length.is_some() && iteration >= warmup && iteration < self.warmup
         {
-            self.length_draws.push(q.to_vec());
+            for (m, q, _) in steps {
+                if self.length_draws.len() <= *m {
+                    self.length_draws.resize(m + 1, vec![]);
+                }
+                self.length_draws[*m].push(q.to_vec());
+            }
             if iteration + 1 == self.warmup {
                 return self.set_length(kernel);
             }
@@ -463,17 +525,22 @@ impl Adapter {
             step_size: None,
             inv_metric: None,
         };
-        if self.config.step_size {
+        if self.config.step_size && !steps.is_empty() {
             t.step_size = Some(match &self.config.objective {
                 Objective::Accept { gain, .. } => {
-                    let a = info.accept_prob.ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "the step reported no acceptance probability, which \
-                             @adapt(step_size) needs on every warmup step: a step ending in \
-                             move() reports one with stat(\"accept\", a)"
-                        )
-                    })?;
-                    self.da.update_scaled(a, *gain)
+                    let accepts = steps
+                        .iter()
+                        .map(|(_, _, info)| {
+                            info.accept_prob.ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "the step reported no acceptance probability, which \
+                                     @adapt(step_size) needs on every warmup step: a step ending \
+                                     in move() reports one with stat(\"accept\", a)"
+                                )
+                            })
+                        })
+                        .collect::<anyhow::Result<Vec<f64>>>()?;
+                    self.da.update_scaled(mean_exact(&accepts), *gain)
                 }
                 Objective::Stat {
                     name,
@@ -481,27 +548,35 @@ impl Adapter {
                     increases,
                     gain,
                 } => {
-                    let v = info
-                        .stats
+                    let errors = steps
                         .iter()
-                        .find(|(n, _)| n == name)
-                        .map(|(_, v)| *v)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "the step did not report stat(\"{name}\", ...), which \
-                                 @adapt(step_size, stat = \"{name}\") needs on every warmup step"
-                            )
-                        })?;
-                    let e = stat_error(v, *target, *increases)
-                        .map_err(|m| anyhow::anyhow!("stat(\"{name}\") {m}"))?;
-                    self.da.update_error(gain * e)
+                        .map(|(_, _, info)| {
+                            let v = info
+                                .stats
+                                .iter()
+                                .find(|(n, _)| n == name)
+                                .map(|(_, v)| *v)
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "the step did not report stat(\"{name}\", ...), which \
+                                         @adapt(step_size, stat = \"{name}\") needs on every \
+                                         warmup step"
+                                    )
+                                })?;
+                            stat_error(v, *target, *increases)
+                                .map_err(|m| anyhow::anyhow!("stat(\"{name}\") {m}"))
+                        })
+                        .collect::<anyhow::Result<Vec<f64>>>()?;
+                    self.da.update_error(gain * mean_exact(&errors))
                 }
             });
         }
         if self.config.metric && self.schedule.in_slow_window(iteration) {
-            match &mut self.cov {
-                Some(cov) => cov.add(q),
-                None => self.var.add(q),
+            for (_, q, _) in steps {
+                match &mut self.cov {
+                    Some(cov) => cov.add(q),
+                    None => self.var.add(q),
+                }
             }
             if self.schedule.ends_window(iteration) {
                 t.inv_metric = Some(match &mut self.cov {
@@ -533,6 +608,85 @@ impl Adapter {
     }
 }
 
+/// A tuning change [`SharedAdapter`] made, to apply to every member.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TuningOp {
+    Tuning(Tuning),
+    Length(f64),
+}
+
+/// Stands in for the kernel when the [`Adapter`] runs for a whole
+/// population: it keeps the current tuning and records every change.
+struct TuningProbe {
+    current: Tuning,
+    ops: Vec<TuningOp>,
+}
+
+impl Kernel for TuningProbe {
+    fn name(&self) -> &'static str {
+        "shared adaptation"
+    }
+    fn source(&self) -> std::borrow::Cow<'static, str> {
+        "".into()
+    }
+    fn step(
+        &mut self,
+        _: &mut crate::state::ChainState,
+        _: &mut crate::state::Evaluator,
+        _: &mut crate::kernel::ChainRng,
+    ) -> anyhow::Result<StepInfo> {
+        anyhow::bail!("the shared adaptation probe does not step")
+    }
+    fn tuning(&self) -> Tuning {
+        self.current.clone()
+    }
+    fn set_tuning(&mut self, t: &Tuning) -> anyhow::Result<()> {
+        if t.step_size.is_none() && t.inv_metric.is_none() {
+            return Ok(());
+        }
+        if let Some(s) = t.step_size {
+            self.current.step_size = Some(s);
+        }
+        if let Some(m) = &t.inv_metric {
+            self.current.inv_metric = Some(m.clone());
+        }
+        self.ops.push(TuningOp::Tuning(t.clone()));
+        Ok(())
+    }
+    fn set_trajectory_length(&mut self, l: f64) -> anyhow::Result<()> {
+        self.ops.push(TuningOp::Length(l));
+        Ok(())
+    }
+}
+
+/// C2 `adapt = shared` (design §5): one [`Adapter`] for an `adapt()` node
+/// across a population, fed every member's steps in member order at the
+/// end of each warmup iteration. Its decisions are [`TuningOp`]s that every
+/// member applies, so all members carry bit-identical tuning.
+pub struct SharedAdapter {
+    adapter: Adapter,
+    probe: TuningProbe,
+}
+
+impl SharedAdapter {
+    /// One population iteration: `steps` are `(member, q, info)`.
+    pub fn update(
+        &mut self,
+        iteration: u64,
+        steps: &[(usize, &[f64], &StepInfo)],
+    ) -> anyhow::Result<Vec<TuningOp>> {
+        self.adapter
+            .after_steps(iteration, steps, &mut self.probe)?;
+        Ok(std::mem::take(&mut self.probe.ops))
+    }
+
+    /// End of warmup ([`Adapter::finish`]).
+    pub fn finish(&mut self) -> anyhow::Result<Vec<TuningOp>> {
+        self.adapter.finish(&mut self.probe)?;
+        Ok(std::mem::take(&mut self.probe.ops))
+    }
+}
+
 /// `adapt(k)` (Phase 3.3): warmup adaptation of one kernel, as a kernel.
 ///
 /// Stan's windowed adaptation (dual averaging toward `target_accept`, the
@@ -548,6 +702,12 @@ pub struct Adapt {
     adapter: Option<Adapter>,
     count: u64,
     warm: bool,
+    /// C2 `population { adapt = shared; }`: record each warmup step for
+    /// the population's [`SharedAdapter`] instead of adapting here.
+    shared: bool,
+    records: Vec<(Vec<f64>, StepInfo)>,
+    /// The block's dimension, known from `init`.
+    dim: usize,
 }
 
 impl Adapt {
@@ -617,7 +777,47 @@ impl Adapt {
             adapter: None,
             count: 0,
             warm: true,
+            shared: false,
+            records: vec![],
+            dim: 0,
         })
+    }
+
+    /// C2: adapt with the population (call before `init`). The steps are
+    /// recorded for [`Adapt::take_records`]; tuning arrives through
+    /// [`SharedAdapter`] instead.
+    pub fn set_shared(&mut self) {
+        self.shared = true;
+    }
+
+    /// The warmup steps since the last call, each `(q, info)` in order.
+    pub fn take_records(&mut self) -> Vec<(Vec<f64>, StepInfo)> {
+        std::mem::take(&mut self.records)
+    }
+
+    /// The population's adapter for this node, from this member's copy of
+    /// the kernel (every member's is identical): its schedule spans
+    /// `warmup` population iterations.
+    pub fn shared_adapter(&self, warmup: u64) -> SharedAdapter {
+        let initial = self.inner.tuning().step_size.unwrap_or(1.0);
+        SharedAdapter {
+            adapter: Adapter::new(self.config.clone(), warmup, self.dim, initial),
+            probe: TuningProbe {
+                current: self.inner.tuning(),
+                ops: vec![],
+            },
+        }
+    }
+
+    /// Apply what the population's adapter decided to this member's kernel.
+    pub fn apply(&mut self, ops: &[TuningOp]) -> anyhow::Result<()> {
+        for op in ops {
+            match op {
+                TuningOp::Tuning(t) => self.inner.set_tuning(t)?,
+                TuningOp::Length(l) => self.inner.set_trajectory_length(*l)?,
+            }
+        }
+        Ok(())
     }
 
     /// The objective's target (the acceptance rate for `target_accept`).
@@ -631,6 +831,10 @@ impl Adapt {
 }
 
 impl Kernel for Adapt {
+    fn visit(&mut self, f: &mut dyn FnMut(crate::kernel::Node<'_>)) {
+        f(crate::kernel::Node::Adapt(self));
+        self.inner.visit(f)
+    }
     fn name(&self) -> &'static str {
         self.inner.name()
     }
@@ -647,6 +851,10 @@ impl Kernel for Adapt {
         rng: &mut crate::kernel::ChainRng,
     ) -> anyhow::Result<()> {
         self.inner.init(state, ev, rng)?;
+        self.dim = state.q.len();
+        if self.shared {
+            return Ok(());
+        }
         let initial = self.inner.tuning().step_size.unwrap_or(1.0);
         self.adapter = Some(Adapter::new(
             self.config.clone(),
@@ -663,7 +871,9 @@ impl Kernel for Adapt {
         rng: &mut crate::kernel::ChainRng,
     ) -> anyhow::Result<StepInfo> {
         let info = self.inner.step(state, ev, rng)?;
-        if self.warm {
+        if self.warm && self.shared {
+            self.records.push((state.q.clone(), info.clone()));
+        } else if self.warm {
             let name = self.inner.name();
             let a = self.adapter.as_mut().expect("init before step");
             a.after_step(self.count, &state.q, &info, self.inner.as_mut())

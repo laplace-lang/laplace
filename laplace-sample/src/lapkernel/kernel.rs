@@ -7,7 +7,7 @@ use nalgebra::DVector;
 
 use super::check::{AdaptKind, Checked};
 use super::interp::{Interp, Outcome};
-use super::natives::{Ctx, Phase};
+use super::natives::{Ctx, Phase, PopulationContext};
 use super::types::Value;
 use crate::kernel::{mh_accept, ChainRng, Cost, InvMetric, Kernel, StepInfo, Tuning};
 use crate::state::{ChainState, Evaluator};
@@ -26,9 +26,28 @@ pub struct InterpretedKernel {
     state: Vec<Value>,
     /// `is_warmup` and `iteration` (E4).
     phase: Phase,
+    /// C2 (E7): the population context for the next step, set by the
+    /// population runner; `None` outside a population run.
+    population: Option<Arc<PopulationContext>>,
 }
 
 impl InterpretedKernel {
+    /// `kernel name uses population` (C2, E7).
+    pub fn uses_population(&self) -> bool {
+        self.interp.checked.uses_population
+    }
+
+    /// The kernel reads `shared_archive` (C2).
+    pub fn reads_shared_archive(&self) -> bool {
+        self.interp.checked.reads_shared_archive
+    }
+
+    /// The population context the next steps read (C2): set by the
+    /// population runner before every step of a population block.
+    pub fn set_population(&mut self, ctx: Option<Arc<PopulationContext>>) {
+        self.population = ctx;
+    }
+
     /// Check `file` for a block of `dim` coordinates and set the tuning
     /// values to their defaults, then apply `sets` (name, value) on top.
     pub fn new(
@@ -57,6 +76,7 @@ impl InterpretedKernel {
             tuning,
             state: vec![],
             phase: Phase::default(),
+            population: None,
         };
         for (name, value) in sets {
             k.set_named(name, *value)?;
@@ -120,6 +140,9 @@ impl InterpretedKernel {
 }
 
 impl Kernel for InterpretedKernel {
+    fn visit(&mut self, f: &mut dyn FnMut(crate::kernel::Node<'_>)) {
+        f(crate::kernel::Node::Interpreted(self))
+    }
     fn name(&self) -> &'static str {
         self.name
     }
@@ -182,6 +205,7 @@ impl Kernel for InterpretedKernel {
             rng: Some(rng),
             metric: metric.as_ref(),
             phase: self.phase,
+            population: self.population.as_deref(),
         };
         self.state = self
             .interp
@@ -210,6 +234,7 @@ impl Kernel for InterpretedKernel {
                 rng: Some(&mut *rng),
                 metric: metric.as_ref(),
                 phase: self.phase,
+                population: self.population.as_deref(),
             };
             crate::profile::time(
                 || "step (interpreted)".into(),

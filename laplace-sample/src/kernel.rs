@@ -121,9 +121,22 @@ impl InvMetric {
     }
 }
 
+/// A node of a kernel tree that the population runner (C2) needs to
+/// reach: an `adapt()` wrapper (shared adaptation), or an interpreted
+/// kernel (the population context).
+pub enum Node<'a> {
+    Adapt(&'a mut crate::adapt::Adapt),
+    Interpreted(&'a mut crate::lapkernel::kernel::InterpretedKernel),
+}
+
 /// Not `Send`: a kernel is built and used inside its own chain's thread
 /// (nuts-rs chains are `!Send`).
 pub trait Kernel {
+    /// Call `f` on every [`Node`] of this kernel tree, in tree order
+    /// (combinators forward to their children in order). Default: a leaf
+    /// that is neither.
+    fn visit(&mut self, _f: &mut dyn FnMut(Node<'_>)) {}
+
     /// Name used on the command line and in the CSV provenance line.
     fn name(&self) -> &'static str;
 

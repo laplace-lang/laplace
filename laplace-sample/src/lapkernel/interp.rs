@@ -103,6 +103,7 @@ impl Interp {
             rng: None,
             metric: None,
             phase: Default::default(),
+            population: None,
         };
         let mut scopes: Vec<Scope> = vec![Scope::new()];
         let mut out = vec![];
@@ -142,6 +143,7 @@ impl Interp {
             rng: None,
             metric: None,
             phase: Default::default(),
+            population: None,
         };
         let mut scopes = vec![Scope::new()];
         let v = self
@@ -781,6 +783,20 @@ impl Interp {
         match self.natives.get(name) {
             Some(Native::Value(get)) => {
                 get(ctx).map_err(|m| self.err(span, format!("`{name}`: {m}")))
+            }
+            _ if laplace_sampler_syntax::lapkernel::builtins::POPULATION_CONTEXT
+                .contains(&name) =>
+            {
+                match ctx.population.and_then(|p| p.value(name)) {
+                    Some(v) => Ok(v),
+                    None => Err(self.err(
+                        span,
+                        format!(
+                            "`{name}`: this kernel `uses population` and runs only in a \
+                             population (a .lapsampler with `population {{ size = N; }}`)"
+                        ),
+                    )),
+                }
             }
             _ => Err(self.err(span, format!("unknown name `{name}`"))),
         }

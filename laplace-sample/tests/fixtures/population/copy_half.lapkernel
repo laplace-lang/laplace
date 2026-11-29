@@ -1,0 +1,13 @@
+//@laplace
+//@brief Moves to the first member of the other half (extensions C2 split-half test fixture)
+//
+// Not a sampler: a probe of the runner's update order. Half A moves to
+// half B's first member, then half B moves to half A's first member's
+// *new* position. Sequential halves therefore leave every member at the
+// same point after one iteration; a simultaneous (Jacobi) update would
+// leave two points.
+kernel copy_half uses population {
+  step {
+    move(col(others, 1));
+  }
+}
