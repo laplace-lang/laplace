@@ -306,12 +306,14 @@ review measured exactly such a case: SMMALA spends most of its time
 building its metric. The fix there was a general built-in (`select`,
 which lets the SoftAbs map be one vector expression, 32% faster), not a
 `softabs_metric`.
-- **Today** such a helper is a function in the kernel's own
-  `functions { }` block (`softabs` in
+- **In one kernel** it is a function in the kernel's own `functions { }`
+  block (`softabs` in
   `laplace-sample/tests/fixtures/smmala_softabs.lapkernel`).
-- **In a kernel package** it belongs to the package, shared by the
-  kernels that need it. Package-level shared functions do not exist yet
-  (open question Q26): each kernel file holds its own copy until they do.
+- **In a kernel package** it belongs to the package, written once and
+  shared by every kernel that needs it (*experimental*, extensions A5).
+  Put a `functions { }` block outside the kernel, typically in a file
+  holding only shared functions, such as `kernels/common.lapkernel`. See
+  Level 3, "Shared functions".
 
 ## Candidates, not yet added
 

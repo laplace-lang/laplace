@@ -263,6 +263,10 @@ them: a `functions {}` block is local to its `.lapkernel` file.
 **Recommendation:** treat it as not present. If it is wanted, it is a
 separate feature, outside this plan.
 **Answer (extensions Phase 0 go):** the recommendation.
+**Update (A4 review):** approved as Phase A5 and implemented there
+(experimental): a `functions { }` block outside the kernel is shared with
+every kernel in the package (the `.lapkernel` files of one directory),
+private to it, one function per name.
 
 ### Q27 — E5: a failed optimization start, and `optimize` with populations
 `starts` equals the number of chains, so a failed L-BFGS run cannot just

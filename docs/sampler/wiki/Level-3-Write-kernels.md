@@ -46,7 +46,7 @@ kernel mala {
 | `tuning { }` | Values the user may set (`--set eps=0.1`, `k(eps = 0.1)` in a `.lapsampler`), with defaults. A tag `@adapt(step_size, target_accept = x)` on a positive real, or `@adapt(metric)` on a positive `vector[dim]` (or, *experimental*, a `matrix[dim, dim]` for a dense metric: see below), lets warmup adapt it. A step-size tag needs its objective: `target_accept = x`, or (*experimental*) a statistic the step reports, `stat = "name", target = x, increases = true\|false` (see "Adaptation targets" below). |
 | `state { }` | Optional variables kept across iterations. *Experimental:* a field tagged `@warmup` may only be written during warmup (see "Warmup-only state" below). |
 | `init { }` | Optional statements run once, before the first step. |
-| `functions { }` | Optional helper functions, in Stan syntax. |
+| `functions { }` | Optional helper functions, in Stan syntax. *Experimental:* a `functions { }` block outside the kernel is shared with every kernel in the package (see "Shared functions" below). |
 | `step { }` | One transition. It must end in exactly one of `propose(q_new, c)` or `move(q_new)`. It may report statistics with `stat("name", v)`. |
 
 - **Types:** `int`, `real`, `vector[n]`, `matrix[r, c]`, `tuple(...)`, with
@@ -201,6 +201,56 @@ tag, and whether the step ends in `propose()` or `move()`.
   added to projects with `laplace add`. `laplace release` runs every
   kernel through the must-pass tier first (`--skip-sampler-tests` to opt
   out).
+
+### Shared functions (experimental)
+
+*New in the sampler extensions, Phase A5; the rules may change.*
+
+A helper that several kernels of one package need is written once.
+Examples are a U-turn test, the SoftAbs map and an energy function. A
+`functions { }` block **outside** the kernel is shared with every kernel in
+the package, and a file may hold nothing else:
+
+```stan
+// kernels/common.lapkernel: no kernel, only shared functions
+functions {
+  // l * coth(alpha * l), with its limit 1/alpha at l = 0.
+  vector softabs(vector l, real alpha) {
+    return select(l, l ./ tanh(alpha * l), 1 / alpha);
+  }
+}
+```
+
+```stan
+// kernels/smmala.lapkernel and kernels/rmhmc.lapkernel both call it
+kernel smmala {
+  ...
+  step {
+    vector[dim] s = softabs(l, alpha);
+    ...
+  }
+}
+```
+
+- **The package** is the `.lapkernel` files in one directory: an
+  installed package's `kernels/`, or the directory a local kernel file is
+  in.
+- **Private to the package.** A kernel in another package cannot call it,
+  and there is no export.
+- **One function per name.** Two package files defining the same name is
+  an error. So is a kernel defining its own function with a shared
+  function's name: rename one; there is no shadowing.
+- **Shared functions call built-ins and each other only**, never one
+  kernel's own functions. They are checked once for the whole package, and
+  their errors, at check time and at run time, name their own file.
+- **A file of shared functions is not a kernel.** `laplace sampler list`
+  does not show it, `pkg::common` is an error, and `laplace sampler check`
+  says what it shares. `laplace sampler test` (and so the release gate)
+  passes it with nothing to test: the kernels that use it test it.
+- **Provenance.** The CSV's kernel hash covers every package file a kernel
+  takes shared functions from. A kernel with none hashes exactly as before.
+- A package file that does not parse shares nothing. If a kernel then
+  fails to check, the message names that file.
 
 ## When to write Rust instead
 

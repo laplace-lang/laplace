@@ -51,6 +51,14 @@ reporting `stat("accept", a)`; without it, a step-size tag on such a kernel
 is a check error. See
 [Level 3, "Adaptation targets"](../docs/sampler/wiki/Level-3-Write-kernels.md#adaptation-targets-experimental).
 
+**Shared functions (experimental, sampler extensions A5).** A
+`functions { }` block outside the kernel is shared with every kernel in
+the same package, which is the `.lapkernel` files of one directory, so a
+helper is written once. A file may hold only shared functions
+(`kernels/common.lapkernel`). Shared functions are private to the package,
+and a name collision is an error. See
+[Level 3, "Shared functions"](../docs/sampler/wiki/Level-3-Write-kernels.md#shared-functions-experimental).
+
 **Warmup-only state (experimental, sampler extensions A4).** A `state`
 field tagged `@warmup` may only be written during warmup: a write after it
 stops the run with an error naming the kernel, the field and the iteration.
