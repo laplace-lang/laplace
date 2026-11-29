@@ -130,6 +130,11 @@ from there to a mode, and then warms up and samples from that mode.
   different modes may stay there, which R-hat would report as poor mixing.
   The chains are an ensemble of local explorations, not independent draws
   of one chain's distribution.
+- **The summaries say so too** (B1). `laplace-sample sample` ends with a
+  note to that effect, `laplace sampler test` prints it under its table
+  (whose R-hat and "did not converge" verdicts it qualifies), and
+  cmdlaplacer's `laplace_sample()` reads `# laplace_ensemble` and adds a
+  message to the fit.
 - `laplace sampler test` and `--sbc` run the same optimization before each
   chain.
 

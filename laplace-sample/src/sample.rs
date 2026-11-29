@@ -192,6 +192,9 @@ pub fn sample(args: &SampleArgs) -> anyhow::Result<Vec<PathBuf>> {
             }
         }
     }
+    if optimize.is_some() {
+        eprintln!("{}", crate::optimize::ENSEMBLE_NOTE);
+    }
     Ok(paths)
 }
 

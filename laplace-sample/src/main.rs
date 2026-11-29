@@ -397,6 +397,11 @@ fn sampler_test(
     match suite::run_suite(&req, |t| eprintln!("running {t} ...")) {
         Ok(rows) => {
             print!("{}", suite::render(spec, &rows));
+            // B1: the R-hat column, and the did-not-converge verdicts that
+            // come from it, mean less for an optimization-started ensemble.
+            if prepared.sampler.optimize().is_some() {
+                println!("\n{}", laplace_sample::optimize::ENSEMBLE_NOTE);
+            }
             if suite::passed(&rows) {
                 ExitCode::SUCCESS
             } else {

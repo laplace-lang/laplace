@@ -46,6 +46,9 @@ fn chains_start_at_modes_recorded_in_the_header() {
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
+    // B1.5: the run's summary says what the ensemble is.
+    assert!(String::from_utf8_lossy(&run.stderr)
+        .contains("cross-chain R-hat is not meaningful for them"));
     let csvs: Vec<PathBuf> = (1..=6)
         .map(|c| a.join(format!("mixture_2-{c}.csv")))
         .collect();

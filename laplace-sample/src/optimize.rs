@@ -244,6 +244,14 @@ pub fn install_metric(kernel: &mut dyn Kernel, m: nalgebra::DMatrix<f64>) -> any
     Ok(())
 }
 
+/// What the summaries say about an optimization-started run (B1): one
+/// line, the same in `laplace-sample sample`, `sampler test` and
+/// cmdlaplacer.
+pub const ENSEMBLE_NOTE: &str = "note: the chains started at modes found by L-BFGS (init { \
+optimize }): they are an ensemble of local explorations, and cross-chain R-hat is not \
+meaningful for them (a high R-hat can mean the chains sit in different modes, not that they \
+have not converged)";
+
 /// The CSV header lines for one chain's optimum (`# laplace_...`), every
 /// value written in full precision so equal runs give equal bytes.
 pub fn header_lines(settings: &OptimizeSettings, o: &Optimum) -> Vec<String> {
