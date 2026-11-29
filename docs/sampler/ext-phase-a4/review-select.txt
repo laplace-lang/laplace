@@ -1,0 +1,16 @@
+# A4 review item 1: SoftAbs SMMALA with the vectorized softabs (select)
+
+## eight_schools_nc, 1 chain, 1000 warmup + 10000 draws, finite-difference Hessian
+## (smmala_softabs.rs::profile_smmala_on_eight_schools, run alone, release, 3 runs each)
+loop over eigenvalues (A2 fixture):   1.003 s, 1.008 s, 1.003 s
+select(l, l ./ tanh(alpha * l), 1/alpha): 0.681 s, 0.683 s, 0.702 s   (-32%)
+
+## Must-pass suite (smmala_softabs.test.toml, seed 20261123): pass
+std_normal_10     must pass    pass                2.05  1.0062     981          0       4000       n/a      2648      n/a      n/a
+corr_gauss_10     must pass    pass                1.81  1.0098     733          0       4000       n/a       906      n/a      n/a
+eight_schools_nc  must pass    pass                2.68  1.0038    1663          0     160000       n/a        71      n/a      n/a
+
+## SBC (1000 warmup, thin 40): pass, smallest p 4.51e-4 (tau), band 2.97e-5
+
+## Byte-identical set: 14 of 16 CSVs identical; the 2 smmala CSVs differ only
+## in the two header lines with the kernel's source sha256. Draws identical.

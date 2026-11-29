@@ -450,4 +450,9 @@ Example: simplified manifold MALA with the SoftAbs metric
   `G = SoftAbs(-H)` computed from `eigendecompose_sym`;
 - Metropolis–Hastings uses the reverse density at `G(q')`.
 
-It passes the reference suite and SBC, slowly (above).
+It passes the reference suite and SBC, slowly (above). Its SoftAbs map is
+one vector expression, `select(l, l ./ tanh(alpha * l), 1 / alpha)`:
+`select` replaces only the 0 / 0 at an eigenvalue of exactly 0. That is 32%
+faster on eight schools than a loop over the eigenvalues. Helpers like it
+are kernel code, not built-ins
+([`kernel-functions.md`](../kernel-functions.md#algorithm-specific-helpers-kernel-code-not-built-ins)).

@@ -17,18 +17,13 @@ kernel smmala_softabs {
     real<lower=0> alpha = 100;
   }
   functions {
-    // l * coth(alpha * l), with its limit 1/alpha at l = 0.
+    // l * coth(alpha * l), with its limit 1/alpha at l = 0. Vectorized
+    // (A4 review): l ./ tanh(alpha * l) is accurate for every l except
+    // exactly 0, where it is 0 / 0, and select() replaces just that.
+    // About a third faster than a loop over the eigenvalues (A3 review,
+    // item 2).
     vector softabs(vector l, real alpha) {
-      vector[rows(l)] s = l;
-      for (i in 1:rows(l)) {
-        real x = alpha * l[i];
-        if (abs(x) < 1e-8) {
-          s[i] = 1 / alpha;
-        } else {
-          s[i] = l[i] / tanh(x);
-        }
-      }
-      return s;
+      return select(l, l ./ tanh(alpha * l), 1 / alpha);
     }
 
     // At a point with gradient g and Hessian h: the proposal mean, a factor
