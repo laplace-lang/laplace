@@ -1,0 +1,21 @@
+// B1 showcase, second attempt: as ex1_mclmc.lapsampler, but a failed
+// L-BFGS start is redrawn. With the defaults, chain 3 did not converge in
+// 2000 iterations (the first attempt, in the report); this is the setting
+// that error message suggests, and nothing else changed.
+//
+// Every setting is a default or comes from somewhere other than this
+// model, fixed before the run:
+// - the kernel is laplace-sample/tests/fixtures/mclmc.lapkernel, unchanged
+//   (BlackJAX's energy target 5e-4, factor 0.4);
+// - warmup 2000, draws 10000 thinned 1:10 by run.sh: the counts its suite
+//   config (mclmc.test.toml) uses on the reference targets;
+// - optimize(starts = 4): the four chains of the NUTS baselines, with
+//   L-BFGS's defaults.
+sampler ex1_mclmc_restart {
+  kernel {
+    rest : adapt(../../../../laplace-sample/tests/fixtures/mclmc.lapkernel)
+  }
+  init {
+    optimize(starts = 4, on_failure = restart);
+  }
+}

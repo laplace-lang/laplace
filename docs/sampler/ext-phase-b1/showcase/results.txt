@@ -1,0 +1,26 @@
+# B1 showcase: Rscript summary.R test_reg.json <runs> (seed 1; one run each, machine otherwise idle)
+nuts_a: 4 chains x 1000 kept; wall 125.6 s, sampling 202.2 s (summed over chains); kept-draw gradients 1724660 (431 per kept draw)
+  ESS bulk: lp__ 1192, sigma 3410, alpha 2256, f_tau 2854, f min 2025 (median 2263); min tail 2010; max R-hat 1.002
+  ESS/s (sampling s): lp__ 5.90, worst 5.90 | ESS/s (wall): lp__ 9.50, worst 9.50
+  posterior means: sigma 0.2742, f_tau 3.619, lp__ 122.3 | held-out mean log predictive density -0.2489
+nuts_b: 4 chains x 1000 kept; wall 120.6 s, sampling 189.3 s (summed over chains); kept-draw gradients 1639756 (410 per kept draw)
+  ESS bulk: lp__ 1516, sigma 3055, alpha 1927, f_tau 3094, f min 1881 (median 1960); min tail 1413; max R-hat 1.005
+  ESS/s (sampling s): lp__ 8.01, worst 8.01 | ESS/s (wall): lp__ 12.57, worst 12.57
+  posterior means: sigma 0.2737, f_tau 3.650, lp__ 120.5 | held-out mean log predictive density -0.2492
+mclmc_restart: 4 chains x 1000 kept; wall 2.3 s, sampling 6.2 s (summed over chains); kept-draw gradients 39964 (10 per kept draw)
+  ESS bulk: lp__ 8, sigma 27, alpha 12, f_tau 6, f min 10 (median 12); min tail 18; max R-hat 1.946
+  ESS/s (sampling s): lp__ 1.24, worst 0.90 | ESS/s (wall): lp__ 3.37, worst 2.43
+  posterior means: sigma 0.2819, f_tau 3.970, lp__ 118.1 | held-out mean log predictive density -0.2693
+mclmc_budget: 4 chains x 1000 kept; wall 61.8 s, sampling 244.0 s (summed over chains); kept-draw gradients 1722280 (431 per kept draw)
+  ESS bulk: lp__ 117, sigma 908, alpha 454, f_tau 200, f min 353 (median 454); min tail 433; max R-hat 1.031
+  ESS/s (sampling s): lp__ 0.48, worst 0.48 | ESS/s (wall): lp__ 1.90, worst 1.90
+  posterior means: sigma 0.2744, f_tau 3.710, lp__ 122.9 | held-out mean log predictive density -0.2506
+
+# mclmc (defaults, first attempt) failed:
+error: chain 3: optimize: the start failed: L-BFGS did not converge in 2000 iterations; raise `iterations`; `optimize(on_failure = restart)` tries new random starts
+
+# optimize + MCLMC (restart), per chain:
+# laplace_optimum_lp = 141.3123745120188 # laplace_optimum_iterations = 1175 (converged; 1278 gradient evaluations, 0 failed start(s)) # Step size = 0.0593053159568607 # laplace_trajectory_length = 1.343411042540075 (seq[0]/on(rest)/adapt/mclmc) 
+# laplace_optimum_lp = 142.21881134094244 # laplace_optimum_iterations = 1845 (converged; 1994 gradient evaluations, 0 failed start(s)) # Step size = 0.05580326936840818 # laplace_trajectory_length = 1.2889749157108898 (seq[0]/on(rest)/adapt/mclmc) 
+# laplace_optimum_lp = 142.2188113403124 # laplace_optimum_iterations = 1452 (converged; 3754 gradient evaluations, 1 failed start(s)) # Step size = 0.09491505022212482 # laplace_trajectory_length = 2.0859471486186245 (seq[0]/on(rest)/adapt/mclmc) 
+# laplace_optimum_lp = 141.26065612099575 # laplace_optimum_iterations = 1569 (converged; 1705 gradient evaluations, 0 failed start(s)) # Step size = 0.09031150661860451 # laplace_trajectory_length = 2.063589679720747 (seq[0]/on(rest)/adapt/mclmc) 
