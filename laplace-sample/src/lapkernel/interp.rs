@@ -210,11 +210,20 @@ impl Interp {
     ) -> Result<Outcome, LapError> {
         let k = &self.checked.kernel;
         let step = k.step.as_ref().expect("checked: has step");
-        let mut scopes = self.base_scopes(tuning, state);
+        // The state moves into the step's scope and back, never copied: a
+        // growable archive (E4) can be large.
+        let mut scopes = self.base_scopes(tuning, &[]);
+        for (d, slot) in k.state.iter().zip(state.iter_mut()) {
+            scopes[1].insert(d.name.clone(), std::mem::replace(slot, Value::Void));
+        }
         self.stats.borrow_mut().clear();
-        let flow = self.block(step, &mut scopes, ctx)?;
-        self.save_state(&scopes, state);
-        match flow {
+        let flow = self.block(step, &mut scopes, ctx);
+        for (d, slot) in k.state.iter().zip(state.iter_mut()) {
+            if let Some(v) = scopes[1].remove(&d.name) {
+                *slot = v;
+            }
+        }
+        match flow? {
             Flow::End(o) => Ok(o),
             _ => Err(self.err(step.span, "step finished without propose() or move()")),
         }
@@ -868,6 +877,15 @@ impl Interp {
                 _ => Err(self.err(e.span, format!(".{n} is out of range"))),
             },
             ExprKind::Index(b, idx) => {
+                // A variable is indexed where it is, not copied first.
+                if let ExprKind::Var(n) = &b.kind {
+                    let idx = self.indices(idx, scopes, ctx)?;
+                    if let Some(v) = scopes.iter().rev().find_map(|s| s.get(n)) {
+                        return self.index(v, &idx, e.span);
+                    }
+                    let base = self.eval(b, scopes, ctx)?;
+                    return self.index(&base, &idx, e.span);
+                }
                 let base = self.eval(b, scopes, ctx)?;
                 let idx = self.indices(idx, scopes, ctx)?;
                 self.index(&base, &idx, e.span)
@@ -914,6 +932,23 @@ impl Interp {
                 }
             }
             ExprKind::Call { name, args, .. } => {
+                // size() of an array variable, without copying the array.
+                if let (
+                    "size",
+                    [Expr {
+                        kind: ExprKind::Var(n),
+                        ..
+                    }],
+                ) = (name.as_str(), &args[..])
+                {
+                    if !self.funs.contains_key("size") {
+                        if let Some(Value::Array { items, .. }) =
+                            scopes.iter().rev().find_map(|s| s.get(n))
+                        {
+                            return Ok(Value::Int(items.len() as i64));
+                        }
+                    }
+                }
                 let vals = self.args(args, scopes, ctx)?;
                 if let Some(&i) = self.funs.get(name.as_str()) {
                     let f = &self.checked.kernel.functions[i];
