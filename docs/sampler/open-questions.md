@@ -117,11 +117,13 @@ code is written. In short:
 - No common word is reserved, so the archive context is `shared_archive`.
 - 4, 7 and the new seed and pool details are decided on the
   recommendation (design §11 B).
-- Still open, with options in design §11 C:
-  - C1, the ESS estimator and R-hat;
-  - C2, JSON `--init`;
-  - C3, a member index;
-  - C4, the archive's setting names.
+- **§11 C, second review: all accepted.**
+  - C1: nested R-hat, and the population-mean ESS with the mean-ACF ESS
+    beside it.
+  - C2: the jitter, as the setting `population { init_jitter = 0.1; }`.
+  - C3: no member index. A future tempering feature should give each
+    member a runtime-assigned value, not an index.
+  - C4: `initial`, `thin`, `max`.
 
 ### Q37 — Reshuffle the halves every iteration? (C1 review; not in v1)
 E8 fixes the halves: A = 1..⌈N/2⌉ for the whole run. emcee instead
@@ -157,6 +159,21 @@ stream, consumed in a fixed order by one thread.
 **Benefit:** unproven for DE-MC and the stretch move on the reference
 targets. C3's benchmarks could measure it once fixed halves work.
 **Recommendation:** not in v1. Revisit after C3 with a measurement.
+
+### Q38 — Two kernel files the checker cannot run on (C1 review; follow-ups)
+Found by the C1 collision scan (design §2.4). Recorded, not fixed here.
+- **A laplace_tools editor fixture points at a missing kernel file.**
+  `laplace_tools/vscode-laplace/fixtures/sampler/laplace-sample/hybrid_simplex.lapsampler`
+  refers to `../../kernels/mala.lapkernel`, which does not exist. This is
+  a bug for the editor-support work.
+- **Four `import langevin` samplers cannot be checked in CI.**
+  `docs/sampler/phase-4/langevin-survival/{barker,hybrid,nuts_barker}.lapsampler`
+  (this repository) and
+  `laplace_tools/vscode-laplace/fixtures/sampler/coverage/coverage.lapsampler`
+  have no `laplace.lock` beside them, so `import langevin` does not
+  resolve. Each needs a lock, or a path dependency on `laplace-langevin`,
+  before the checker can run on it in CI. The `laplace-testbed` copies of
+  the three survival samplers have one and pass.
 
 ## Answered
 

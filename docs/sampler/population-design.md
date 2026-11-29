@@ -1,7 +1,7 @@
 # Population mode: design (Phase C1)
 
-*Status: design, revised after the C1 review (Q36 answers). **No feature
-code exists.** Nothing here is implemented before the go for C2.*
+*Status: design, approved at the C1 review (Q36, and the §11 C answers).
+Phase C2 implements it. Where C2 departs from it, the C2 report says so.*
 
 ## Contents
 
@@ -127,6 +127,7 @@ sampler ensemble {
   population {
     size = 32;
     adapt = shared;           // shared (default) | per_member
+    init_jitter = 0.1;        // default 0.1; only used with a JSON --init (§9)
     shared_archive { initial = 330; thin = 10; max = 4000; }   // optional, §6
   }
 }
@@ -149,6 +150,7 @@ warmup, draws, init and the `hessian` statement.
 | a population kernel reads `shared_archive` but the sampler has no `shared_archive { }` | warning: it has 0 columns | checker |
 | `initial`, `thin`, `max` | whole numbers ≥ 1, each optional (defaults in §6.2) | checker |
 | `max < initial` | error at `max` when both are written; when a default is involved it needs the block's dimension, so `sample` and `check --model` report it | checker / runtime |
+| `init_jitter` | a number ≥ 0 (default 0.1); 0 with a JSON `--init` is allowed, with a warning that the members start identical | checker / runtime |
 | `init { optimize(...) }` together with `population { }` | error (Q27's answer: undefined this round) | checker |
 | `--chains K` | K populations of `size` members each | runtime |
 | `--parallel-chains T` | the worker thread count, for populations too (§3.2) | runtime |
@@ -769,7 +771,7 @@ at the end of a warmup iteration.
 | Dense metric (E1) | pooled Welford covariance; `others` gives the kernel the ensemble directly too |
 | Hessian functions (E2) | available in population kernels; no interaction |
 | Trajectory length (E6) | pooled (§5) |
-| `--init` | one JSON per member is not supported. A JSON init with a population is decision C2 in §11: identical starts give the ensemble zero spread, and a stretch move from N identical members never moves |
+| `--init` | one JSON per member is not supported. **A JSON init** gives every member the JSON point plus uniform(−j, j) per unconstrained coordinate, with j = `population { init_jitter }` (default 0.1), drawn from the member's own stream, recorded as `# laplace_init_jitter = 0.1`. Without it, identical starts give the ensemble zero spread, and a stretch move from N identical members never moves (§11 C2). **A radius or the default random init** already gives distinct starts, so `init_jitter` is not applied |
 | `laplace sampler test` | C3: the population size comes from the test config (`[population] size = …`) |
 | SBC | C3: each replicate is one population, and the rank statistic uses the population's thinned draws pooled over members, with thinning by τ̄ |
 
@@ -925,7 +927,26 @@ byte-identical.
    files. Worker count and barrier waits now go to stderr only (§3.2,
    §3.3, §7.1), which the determinism requirement forces.
 
-### C. For you: these affect correctness, determinism or user-facing syntax
+### C. Decided at the second C1 review (§11 C answers)
+
+1. **C1, diagnostics.** Nested R-hat across populations. The ESS comes
+   from the population-mean series, with the mean-autocorrelation ESS
+   reported beside it as `ess_members` (§7.2).
+2. **C2, JSON `--init`.** Each member starts at the JSON point plus
+   uniform(−j, j) per unconstrained coordinate, from its own stream. The
+   offset is a setting, `population { init_jitter = 0.1; }` (default
+   0.1), recorded in the header (§2.2, §9).
+3. **C3, no member index.** The context has no `member` or
+   `member_index`. **For a future tempering feature:** the runtime should
+   assign each member a per-member *value*, for example its temperature,
+   exposed read-only in the context. Kernels should not get an index from
+   which to compute their own role. That keeps the role a property of the
+   run, recorded in the header, rather than of kernel code.
+4. **C4, archive setting names.** `shared_archive { initial; thin; max; }`.
+
+The options considered are kept below for the record.
+
+### D. The options as presented (second C1 review)
 
 **C1. The population ESS estimator, and R-hat** (§7.2). *Correctness of
 the reported diagnostics.*

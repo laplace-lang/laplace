@@ -137,12 +137,11 @@ It is listed so laplace_tools can plan; C2 will confirm or revise it.
 | `population` | keyword after `uses`; and a `.lapsampler` section name, like `init` | both |
 | `others`, `others_lp`, `n_others` | read-only context names, like `q`, `lp`, `dim` | `.lapkernel`, only in a `uses population` kernel |
 | `shared_archive`, `n_shared_archive` | read-only context names | as above |
-| `size`, `adapt` | setting names inside `population { }` | `.lapsampler` |
+| `size`, `adapt`, `init_jitter` | setting names inside `population { }` | `.lapsampler` |
 | `shared`, `per_member` | setting values for `adapt` | `.lapsampler` |
 | `shared_archive` (with `initial`, `thin`, `max`) | nested settings block inside `population { }` | `.lapsampler` |
 
-No `member` context name: it is dropped pending design §11 C3. If kept,
-it would be `member_index`.
+There is no `member` context name (design §11 C3).
 
 Grammar notes:
 - `shared_archive` is both a context name (in kernels) and a sub-block
@@ -205,7 +204,22 @@ Grammar notes:
   stretch move nothing to move along. The first draft only warned, and
   §11 C2 now offers options.
 
-### For you (design §11 C)
+### Second review: §11 C decided (all four recommendations accepted)
+
+- C1: nested R-hat, and the population-mean ESS with the mean-ACF ESS
+  beside it.
+- C2: the jitter, configurable as `population { init_jitter = 0.1; }`.
+- C3: no member index. The design notes that a future tempering feature
+  should provide a runtime-assigned per-member value, not an index.
+- C4: `initial`, `thin`, `max`.
+
+**Recorded follow-ups (Q38):**
+- the laplace_tools fixture with a missing kernel path is a bug for the
+  editor-support work;
+- the four `import langevin` samplers need a `laplace.lock` or a path
+  dependency before CI can check them.
+
+### As presented for the second review (design §11 C)
 
 | | Question | Affects | Recommendation |
 | --- | --- | --- | --- |
@@ -214,5 +228,4 @@ Grammar notes:
 | C3 | a member index in the context | syntax | drop it (later as `member_index` if needed) |
 | C4 | archive setting names | syntax | `shared_archive { initial; thin; max; }` |
 
-**STOP C1 (revised). Waiting for your go on C2 after you read the revised
-§11.** No implementation before then.
+**C1 is approved, and Phase C2 starts from here.**
