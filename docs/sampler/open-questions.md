@@ -73,6 +73,25 @@ estimate.**
 - Acceptance test: on `corr_gauss_10`, at least as good as `hessian` kept
   at every warmup, and better than it on a non-Gaussian target.
 
+### Q35 — Does the optimize + MCLMC trade-off shift with model size? (B1 review; report only)
+The B1 showcase was axon example 1, with 35 unconstrained parameters.
+- MCLMC did not beat NUTS on ESS per second there.
+- optimize + MCLMC, at its pre-declared counts, used about 50× less wall
+  time than NUTS, for a lower held-out log predictive density: −0.269
+  against −0.249 per point.
+- At NUTS's gradient budget its held-out density nearly matched NUTS
+  (−0.2506), but its ESS/s was 5× lower (B1 report §6).
+
+**Follow-up, report only:** repeat the same protocol on a larger axon
+model, for example example 4 (deep residual classifier, 105 parameters).
+- Same runs: NUTS, and optimize + MCLMC at fixed counts and at NUTS's
+  gradient budget.
+- Same measures: held-out log predictive density, wall time, and ESS/s on
+  identifiable quantities.
+- The question is whether MCLMC's advantage per gradient grows with the
+  dimension, as its literature suggests, enough to change the verdict.
+- Nothing is tuned on the model. The counts are fixed before the run.
+
 ## Answered
 
 ### Q33 — A checker warning for an unguarded `@warmup` write (extensions A4)

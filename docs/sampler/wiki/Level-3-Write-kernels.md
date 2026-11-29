@@ -423,6 +423,11 @@ posterior itself.
   those fall to 4.35 and 4.05.
 - Use it where approximate draws are acceptable, and check against an
   exact sampler (NUTS) on the quantities you report.
+- **Measured on axon example 1** (35 parameters, B1 report §6):
+  - MCLMC did not beat NUTS on ESS per second.
+  - `init { optimize }` + MCLMC used about 50× less wall time, for a lower
+    held-out log predictive density.
+  - Whether that changes with size is open (Q35).
 
 **How its tuning compares with BlackJAX's.** `tests/mclmc_tuning.rs`, 5
 seeds, the median ratio ours / BlackJAX:

@@ -318,11 +318,16 @@ Files: `ext-phase-b1/showcase/` (models, sampler files, `run.sh`,
    the ESS/s, with the same held-out density. That fits strong data
    (N = 200 fitted values), where the centred form usually wins.
 
-**Bottom line.** On this model, optimize + MCLMC with tuning from the
-reference implementation does not beat NUTS on ESS per second. Its
-held-out prediction is as good once it gets the same number of gradients.
-It does not show that MCLMC is a bad method, only that on this posterior
-it is not a win.
+**Bottom line, as measured.**
+- **MCLMC does not beat NUTS on ESS/s at 35 parameters.**
+- **optimize + MCLMC trades about 50× less wall time for a lower held-out
+  LPD:** 2.3 s against 125.6 s, and −0.269 against −0.249 per point.
+- Given NUTS's gradient budget, its held-out LPD nearly matches NUTS
+  (−0.2506), but its ESS/s is still 5× lower.
+- This does not show that MCLMC is a bad method. Only that on this
+  posterior, at this size, it is not a win.
+- Whether the trade-off shifts with size is the report-only follow-up Q35:
+  repeat on axon example 4, with 105 parameters.
 
 ## 7. Decisions for review
 
@@ -389,7 +394,33 @@ Grammar notes:
 - A `.lapsampler` may have one top-level `hessian = word;` statement among
   its sections.
 
-**STOP B1. Waiting for your review.** After that comes Phase C1: write
-`docs/sampler/population-design.md` (including the shared `@warmup`
-archive, Q34), with no feature code, and add example 7 to the C3
-benchmarks, report only.
+## 11. Review follow-ups
+
+One commit per item, each verified as in §9 (1113 passed at the last),
+with the 16 CSVs byte-identical.
+
+| Item | Commit | What changed |
+| --- | --- | --- |
+| 3. optimize restarts | `7afd35c` | `on_failure = restart` is the default, and `error` opts out. At most 3 restarts per chain (`MAX_OPTIMIZE_RESTARTS`). `# laplace_optimum_restarts = 0`, or the count and why each start failed |
+| 2. `metric = hessian` kept | `121d328` | `metric = hessian` keeps `-H^-1` and adapts only the step size. `metric = hessian_adapt` is the B1.3 behaviour. Warnings (stderr and `# laplace_init_metric_warning`) when `-H` is not positive definite, in which case that chain keeps the default metric, or when its condition number exceeds 1e8. Docs: suits near-Gaussian posteriors, and hierarchical models can have degenerate modes. Q28: blend the Hessian metric with the warmup estimate |
+| 1. MCLMC | `1f84216` | Re-ran `mclmc_tuning`. L is 0.91 of BlackJAX's stage 3 on the true variances, on both targets, and 0.90 and 0.31 of its full pipeline. Both are in wiki Level 3. MCLMC is labelled approximate (unadjusted) in the wiki, the hover text and the fixture |
+| 4. Showcase finding | (this) | §6 bottom line as measured. Q35, report only: repeat on axon example 4 (105 parameters) |
+| 5. cmdlaplacer | `0f11b31` (cmdlaplacer) | The ensemble note, committed after you approved its diff |
+
+**`metric = hessian` kept, measured** (the table in §3 plus the new
+default; median ESS/s over 3 seeds; `hessian-metric-warmup.txt`):
+
+| Warmup | am_dense | `hessian_adapt` | **`hessian` (kept, step size adapted)** | bare kernel (nothing adapted) |
+| --- | --- | --- | --- | --- |
+| 200 | 88 | 108 | **6000** | 7209 |
+| 1000 | 112 | 143 | **6954** | 6677 |
+| 2000 | 143 | 205 | **7644** | 6641 |
+| 10000 | 3798 | 2615 | **6641** | 7100 |
+
+The new default needs no warmup length to be chosen. It is as good as the
+unadapted kernel, whose eps happened to be right already, and it adapts
+the step size for kernels whose default eps is not.
+
+Decision 3 in §7 is settled by item 2.
+
+**STOP B1 follow-ups done. Next: Phase C1.**
