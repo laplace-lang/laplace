@@ -22,7 +22,7 @@ use crate::lapkernel::ast::Span;
 use crate::lapkernel::check::AdaptKind;
 use crate::lapkernel::file::LapKernelFile;
 use crate::lapkernel::LapError;
-use crate::libraries::{display_path, resolve_import, KernelPackage, Project};
+use crate::libraries::{resolve_import, KernelPackage, Project};
 use parse::{Arg, ArgValue, KExpr, LineTarget, SamplerAst};
 
 /// A loaded, model-free-checked `.lapsampler` file.
@@ -441,10 +441,8 @@ fn check_kexpr(
             };
             match lib.kernel_file(name) {
                 Err(e) => c.err(*span, e),
-                Ok(file) => {
-                    let loaded = std::fs::read_to_string(&file)
-                        .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", file.display()))
-                        .and_then(|src| LapKernelFile::from_source(&display_path(package, name), src));
+                Ok(_) => {
+                    let loaded = lib.load_kernel(name);
                     load_kernel(c, &format!("{package}::{name}"), loaded, args, *span, kernels);
                 }
             }

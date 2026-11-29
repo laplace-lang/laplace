@@ -37,6 +37,12 @@ pub struct KernelFile {
     pub step: Option<Block>,
     /// Sections in source order, for duplicate/ordering errors.
     pub sections: Vec<(Section, Span)>,
+    /// `false` for a file of shared functions only (A5): no kernel, and
+    /// `name`, `span` and the sections are empty.
+    pub has_kernel: bool,
+    /// This file's top-level `functions { }` (A5), shared with every
+    /// kernel in its package. Each has `origin` set to this file.
+    pub shared: Vec<FunDef>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +114,9 @@ pub struct FunDef {
     pub params: Vec<(TypeExpr, String)>,
     pub body: Block,
     pub span: Span,
+    /// A5: the file a package-level shared function is defined in (its
+    /// `span` is in that file); `None` for a kernel's own function.
+    pub origin: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

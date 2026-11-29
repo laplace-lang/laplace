@@ -81,7 +81,8 @@ pub fn check_lapkernel(path: &str, source: &str, dim: Option<usize>) -> Vec<Diag
         // A syntax error stops parsing: there is exactly one.
         Err(e) => return vec![e.into()],
     };
-    let (result, warnings) = check::check_with_warnings(path, &parsed, dim, &Registry::standard());
+    let (result, warnings) =
+        check::check_with_warnings(path, &parsed, &[], dim, &Registry::standard());
     let mut out: Vec<Diagnostic> = result
         .err()
         .unwrap_or_default()

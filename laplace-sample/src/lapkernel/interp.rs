@@ -58,6 +58,9 @@ pub struct Interp {
     /// How deep in user-function calls the interpreter is: a function sees
     /// only its parameters, so only at depth 0 is `scopes[1]` the state.
     fn_depth: std::cell::Cell<usize>,
+    /// The file of each user function being run, innermost last: `Some`
+    /// for a shared function from another file (A5).
+    fn_files: std::cell::RefCell<Vec<Option<String>>>,
 }
 
 impl Interp {
@@ -76,11 +79,16 @@ impl Interp {
             funs,
             stats: Default::default(),
             fn_depth: Default::default(),
+            fn_files: Default::default(),
         }
     }
 
     fn err(&self, span: Span, msg: impl Into<String>) -> LapError {
-        LapError::new(&self.checked.file, span, msg)
+        // Inside a package-level shared function (A5), spans are in its file.
+        match self.fn_files.borrow().last() {
+            Some(Some(f)) => LapError::new(f, span, msg),
+            _ => LapError::new(&self.checked.file, span, msg),
+        }
     }
 
     /// Tuning defaults, in declaration order: initializers evaluated with no
@@ -990,7 +998,9 @@ impl Interp {
             .collect();
         let mut scopes = vec![scope];
         self.fn_depth.set(self.fn_depth.get() + 1);
+        self.fn_files.borrow_mut().push(f.origin.clone());
         let flow = self.block(&f.body, &mut scopes, ctx);
+        self.fn_files.borrow_mut().pop();
         self.fn_depth.set(self.fn_depth.get() - 1);
         match flow? {
             Flow::Return(v) => Ok(match (&f.ret, v) {

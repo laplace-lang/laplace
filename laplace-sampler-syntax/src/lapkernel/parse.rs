@@ -23,6 +23,7 @@ fn rule_name(r: &Rule) -> String {
     match r {
         Rule::EOI => "end of file".into(),
         Rule::kw_kernel => "`kernel`".into(),
+        Rule::kw_functions => "`functions {`".into(),
         Rule::ident => "a name".into(),
         Rule::expr | Rule::operand | Rule::arith_expr => "an expression".into(),
         Rule::stmt => "a statement".into(),
@@ -32,7 +33,7 @@ fn rule_name(r: &Rule) -> String {
         Rule::tuning_block => "`tuning {`".into(),
         Rule::state_block => "`state {`".into(),
         Rule::init_block => "`init {`".into(),
-        Rule::functions_block => "`functions {`".into(),
+        Rule::functions_block | Rule::shared_functions => "`functions {`".into(),
         Rule::step_block => "`step {`".into(),
         Rule::block => "`{`".into(),
         Rule::adapt_tag => "`@adapt(...)`".into(),
@@ -78,6 +79,11 @@ fn dedupe(msg: &str) -> String {
             }
         }
     }
+    // At the top of a file (A5: shared functions, a kernel, or nothing
+    // more), "end of file" is never what was meant.
+    if items.contains(&"`kernel`") {
+        items.retain(|i| *i != "end of file");
+    }
     match items.len() {
         0 => msg.to_string(),
         1 => format!("expected {}", items[0]),
@@ -100,8 +106,32 @@ pub fn parse(file: &str, src: &str) -> Result<KernelFile, LapError> {
         LapError::new(file, Span { line, col }, format!("syntax error: {msg}"))
     })?;
     let file_pair = pairs.next().expect("file rule");
-    let kernel = file_pair.into_inner().next().expect("kernel rule");
-    let mut k = build_kernel(kernel);
+    let mut kernel = None;
+    let mut shared = vec![];
+    for p in file_pair.into_inner() {
+        match p.as_rule() {
+            Rule::kernel => kernel = Some(build_kernel(p)),
+            Rule::shared_functions => shared.extend(p.into_inner().skip(1).map(|f| FunDef {
+                origin: Some(file.to_string()),
+                ..build_fundef(f)
+            })),
+            _ => {}
+        }
+    }
+    let mut k = kernel.unwrap_or_else(|| KernelFile {
+        docs: Docs::default(),
+        name: String::new(),
+        span: Span { line: 1, col: 1 },
+        tuning: vec![],
+        state: vec![],
+        init: None,
+        functions: vec![],
+        step: None,
+        sections: vec![],
+        has_kernel: false,
+        shared: vec![],
+    });
+    k.shared = shared;
     k.docs = doc_comments(src);
     Ok(k)
 }
@@ -148,6 +178,8 @@ fn build_kernel(p: Pair<Rule>) -> KernelFile {
         functions: vec![],
         step: None,
         sections: vec![],
+        has_kernel: true,
+        shared: vec![],
     };
     for s in it {
         let sec_span = span(&s);
@@ -322,6 +354,7 @@ fn build_fundef(p: Pair<Rule>) -> FunDef {
         params,
         body: body.expect("body"),
         span: sp,
+        origin: None,
     }
 }
 

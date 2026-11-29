@@ -36,6 +36,13 @@ impl InterpretedKernel {
         dim: usize,
         sets: &[(String, f64)],
     ) -> anyhow::Result<Self> {
+        if !file.has_kernel() {
+            anyhow::bail!(
+                "{} defines no kernel, only shared functions for the other kernels in its \
+                 package; name one of those kernels instead",
+                file.path
+            );
+        }
         let checked = Arc::new(file.check(Some(dim))?);
         let interp = Interp::new(checked);
         let tuning = interp
@@ -117,7 +124,9 @@ impl Kernel for InterpretedKernel {
     }
 
     fn source(&self) -> Cow<'static, str> {
-        Cow::Owned(self.file.source.clone())
+        // With shared functions from other package files (A5), those too:
+        // they are part of what runs. Exactly the file otherwise.
+        Cow::Owned(self.file.full_source())
     }
 
     fn version(&self) -> String {

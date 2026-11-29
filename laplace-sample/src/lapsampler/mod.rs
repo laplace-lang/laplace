@@ -220,7 +220,7 @@ impl Build for SamplerFile {
                 }
                 KExpr::Path { path, .. } => {
                     local = true;
-                    sources += &self.kernel_file(path).source;
+                    sources += &self.kernel_file(path).full_source();
                 }
                 KExpr::Library { package, .. } => {
                     let lib = self
@@ -229,7 +229,7 @@ impl Build for SamplerFile {
                         .find(|l| &l.name == package)
                         .expect("resolved at check time");
                     libs.push(format!("{}@{}", lib.name, lib.version));
-                    sources += &self.kernel_file(&kernel_key(k).unwrap()).source;
+                    sources += &self.kernel_file(&kernel_key(k).unwrap()).full_source();
                 }
                 KExpr::Seq(ks, _) => walk.extend(ks.iter()),
                 KExpr::Mix(ks, _) => walk.extend(ks.iter().map(|(_, k)| k)),

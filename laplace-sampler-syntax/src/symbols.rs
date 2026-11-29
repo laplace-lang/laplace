@@ -15,7 +15,7 @@ use crate::builtin_kernels::BuiltIn;
 use crate::lapkernel::builtins::{Kind, Registry};
 use crate::lapkernel::doc::{kernel_doc, render, KernelDoc};
 use crate::lapkernel::file::LapKernelFile;
-use crate::libraries::{display_path, installed, resolve_import, KernelPackage, Project};
+use crate::libraries::{installed, resolve_import, KernelPackage, Project};
 
 // ---- .lapkernel built-ins ------------------------------------------------------
 
@@ -377,6 +377,8 @@ pub fn kernel_index(project: &Project, from: &Path) -> (Vec<KernelEntry>, Vec<St
     for file in files {
         let name = relative_name(from, &file);
         kernels.push(match LapKernelFile::load(&file) {
+            // A5: shared functions only, not a kernel a sampler can name.
+            Ok(f) if !f.has_kernel() => continue,
             Ok(f) => file_entry(&f, name.clone(), KernelOrigin::Local, file, "local file"),
             Err(e) => failed(name, KernelOrigin::Local, file, e),
         });
@@ -540,9 +542,7 @@ fn relative_name(from: &Path, file: &Path) -> String {
 
 /// A kernel of an imported package, loaded and checked.
 pub fn load_package_kernel(p: &KernelPackage, name: &str) -> anyhow::Result<LapKernelFile> {
-    let file = p.kernel_file(name).map_err(anyhow::Error::msg)?;
-    let src = std::fs::read_to_string(&file)?;
-    LapKernelFile::from_source(&display_path(&p.name, name), src)
+    p.load_kernel(name)
 }
 
 fn package_origin(p: &KernelPackage, name: &str) -> String {

@@ -48,8 +48,45 @@ pub struct KernelPackage {
 }
 
 impl KernelPackage {
+    /// Its kernels: the stems of `kernels/*.lapkernel`, without the files
+    /// that hold only shared functions (A5).
     pub fn kernels(&self) -> Vec<String> {
-        kernel_names(&self.dir).unwrap_or_default()
+        kernel_names(&self.dir)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| !self.is_functions_only(n))
+            .collect()
+    }
+
+    /// `kernels/<name>.lapkernel` parses and has no kernel (A5). A file
+    /// that does not parse counts as a kernel, so its error is reported.
+    fn is_functions_only(&self, name: &str) -> bool {
+        let file = self
+            .dir
+            .join(KERNELS_DIR)
+            .join(format!("{name}.{LAPKERNEL_EXTENSION}"));
+        std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|src| {
+                crate::lapkernel::parse::parse(&display_path(&self.name, name), &src).ok()
+            })
+            .is_some_and(|k| !k.has_kernel)
+    }
+
+    /// Load and check `name`, with the package's shared functions (A5).
+    /// Messages name files `<package>/kernels/<file>`.
+    pub fn load_kernel(&self, name: &str) -> anyhow::Result<crate::lapkernel::file::LapKernelFile> {
+        let file = self.kernel_file(name).map_err(anyhow::Error::msg)?;
+        let src = std::fs::read_to_string(&file)
+            .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", file.display()))?;
+        let package = self.name.clone();
+        crate::lapkernel::file::LapKernelFile::from_source_in(
+            &display_path(&self.name, name),
+            src,
+            &self.dir.join(KERNELS_DIR),
+            &format!("{name}.{LAPKERNEL_EXTENSION}"),
+            &move |f: &str| format!("{package}/{KERNELS_DIR}/{f}"),
+        )
     }
 
     /// The file of `name`, or the reason there is none.
@@ -59,6 +96,15 @@ impl KernelPackage {
             .join(KERNELS_DIR)
             .join(format!("{name}.{LAPKERNEL_EXTENSION}"));
         if file.is_file() {
+            if self.is_functions_only(name) {
+                return Err(format!(
+                    "`{}::{name}` is not a kernel: {} holds only shared functions for the \
+                     package's kernels ({})",
+                    self.name,
+                    display_path(&self.name, name),
+                    self.kernels().join(", ")
+                ));
+            }
             return Ok(file);
         }
         Err(format!(

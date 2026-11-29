@@ -345,6 +345,28 @@ fn sampler_test(
     hessian: HessianMode,
 ) -> ExitCode {
     use laplace_sample::suite;
+    // A5: a file of shared functions has nothing to test on its own; its
+    // kernels are tested (and test it). The release gate runs this on
+    // every kernels/*.lapkernel, so it is a success, not an error.
+    if spec.ends_with(".lapkernel") {
+        if let Ok(f) =
+            laplace_sample::lapkernel::kernel::LapKernelFile::load(std::path::Path::new(spec))
+        {
+            if !f.has_kernel() {
+                println!(
+                    "{spec}: shared functions only ({}), no kernel to test; the package's kernels \
+                     use and test them",
+                    f.parsed
+                        .shared
+                        .iter()
+                        .map(|f| f.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                return ExitCode::SUCCESS;
+            }
+        }
+    }
     let project = laplace_sample::libraries::Project::current();
     let prepared = match suite::prepare(spec, sets, config, &project) {
         Ok(p) => p,

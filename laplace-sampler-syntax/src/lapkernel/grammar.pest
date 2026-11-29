@@ -16,7 +16,11 @@
 WHITESPACE = _{ " " | "\t" | "\r" | "\n" }
 COMMENT    = _{ ("//" ~ (!"\n" ~ ANY)*) | ("/*" ~ (!"*/" ~ ANY)* ~ "*/") }
 
-file   = { SOI ~ kernel ~ EOI }
+// A5: package-level shared functions. `functions { }` blocks outside the
+// kernel are shared with every kernel in the package (the file's
+// directory); a file may hold only such blocks.
+file   = { SOI ~ shared_functions* ~ (kernel ~ shared_functions*)? ~ EOI }
+shared_functions = { kw_functions ~ "{" ~ fundef* ~ "}" }
 kernel = { kw_kernel ~ ident ~ "{" ~ section* ~ "}" }
 
 section         = _{ tuning_block | state_block | init_block | functions_block | step_block }

@@ -142,6 +142,8 @@ struct Var {
 struct FunSig {
     ret: Ty,
     params: Vec<Ty>,
+    /// A package-level shared function (A5).
+    shared: bool,
 }
 
 struct Checker<'r> {
@@ -169,6 +171,8 @@ struct Checker<'r> {
     /// `@warmup` state fields (E4).
     warmup_fields: Vec<String>,
     warnings: Vec<LapError>,
+    /// Checking a shared function's body (A5).
+    in_shared: bool,
     /// Enclosing `if`/`while` statements whose condition mentions
     /// `is_warmup` (Q33).
     warmup_guards: usize,
@@ -182,8 +186,22 @@ pub fn check(
     dim: Option<usize>,
     reg: &Registry,
 ) -> Result<Checked, Vec<LapError>> {
+    check_in_package(file, k, &[], dim, reg)
+}
+
+/// [`check`] with the shared functions of the other files in the kernel's
+/// package (A5), each with its `origin`. The result's `kernel.functions`
+/// is every shared function (the package's, then this file's) followed by
+/// the kernel's own: what the interpreter runs.
+pub fn check_in_package(
+    file: &str,
+    k: &KernelFile,
+    package: &[FunDef],
+    dim: Option<usize>,
+    reg: &Registry,
+) -> Result<Checked, Vec<LapError>> {
     let mut c = Checker::new(file, reg, dim);
-    let mut checked = c.kernel(k);
+    let mut checked = c.kernel(&merged(k, package));
     c.warnings.sort_by_key(|e| (e.span.line, e.span.col));
     if c.errors.is_empty() {
         checked.warnings = c.warnings;
@@ -199,11 +217,12 @@ pub fn check(
 pub fn check_with_warnings(
     file: &str,
     k: &KernelFile,
+    package: &[FunDef],
     dim: Option<usize>,
     reg: &Registry,
 ) -> (Result<Checked, Vec<LapError>>, Vec<LapError>) {
     let mut c = Checker::new(file, reg, dim);
-    let mut checked = c.kernel(k);
+    let mut checked = c.kernel(&merged(k, package));
     c.warnings.sort_by_key(|e| (e.span.line, e.span.col));
     let warnings = c.warnings.clone();
     if c.errors.is_empty() {
@@ -213,6 +232,19 @@ pub fn check_with_warnings(
         c.errors.sort_by_key(|e| (e.span.line, e.span.col));
         (Err(c.errors), warnings)
     }
+}
+
+/// The kernel with every function it can call (A5): the package's shared
+/// functions, this file's, then its own.
+fn merged(k: &KernelFile, package: &[FunDef]) -> KernelFile {
+    let mut m = k.clone();
+    m.functions = package
+        .iter()
+        .chain(&k.shared)
+        .chain(&k.functions)
+        .cloned()
+        .collect();
+    m
 }
 
 /// Does `e` mention the name `n` anywhere (Q33: a name search, not an
@@ -250,6 +282,7 @@ impl<'r> Checker<'r> {
             has_move: false,
             warmup_fields: vec![],
             warnings: vec![],
+            in_shared: false,
             warmup_guards: 0,
         }
     }
@@ -292,7 +325,16 @@ impl<'r> Checker<'r> {
             }
             seen.push(*s);
         }
-        if k.step.is_none() {
+        if !k.has_kernel {
+            // A5: a file of shared functions only.
+            if k.shared.is_empty() {
+                self.err(
+                    k.span,
+                    "this file defines no kernel (`kernel <name> { ... }`) and no shared \
+                     functions (`functions { ... }`)",
+                );
+            }
+        } else if k.step.is_none() {
             self.err(
                 k.span,
                 format!("kernel `{}` has no `step {{ }}` block", k.name),
@@ -300,21 +342,48 @@ impl<'r> Checker<'r> {
         }
 
         // Function signatures first, so any block can call any function.
+        // A shared function's errors are reported in its own file.
+        let mut defined: HashMap<String, &FunDef> = HashMap::new();
+        let own_file = self.file.clone();
         for f in &k.functions {
+            self.file = f.origin.clone().unwrap_or_else(|| own_file.clone());
             if self.reg.reserved(&f.name) {
                 self.err(
                     f.span,
                     format!("function `{}` has the name of a built-in", f.name),
                 );
-            } else if self.funs.contains_key(&f.name) {
-                self.err(f.span, format!("function `{}` is defined twice", f.name));
+            } else if let Some(first) = defined.get(&f.name) {
+                let msg = match (&first.origin, &f.origin) {
+                    (None, None) => format!("function `{}` is defined twice", f.name),
+                    (Some(o), Some(_)) => format!(
+                        "shared function `{}` is defined twice in this package: here and at \
+                         {o}:{}; a package has one function of each name",
+                        f.name, first.span
+                    ),
+                    (Some(o), None) => format!(
+                        "function `{}` is already a shared function of this package ({o}:{}); \
+                         a kernel cannot define its own: rename one of them",
+                        f.name, first.span
+                    ),
+                    (None, Some(_)) => unreachable!("shared functions come first"),
+                };
+                self.err(f.span, msg);
+            }
+            // A shared function that a later definition collides with stays
+            // the one callers see, so its callers report nothing more.
+            let keep_shared = defined.get(&f.name).is_some_and(|d| d.origin.is_some());
+            defined.entry(f.name.clone()).or_insert(f);
+            if keep_shared {
+                continue;
             }
             let sig = FunSig {
                 ret: self.unsized_ty(&f.ret),
                 params: f.params.iter().map(|(t, _)| self.unsized_ty(t)).collect(),
+                shared: f.origin.is_some(),
             };
             self.funs.insert(f.name.clone(), sig);
         }
+        self.file = own_file.clone();
 
         // Tuning.
         let mut tuning = vec![];
@@ -393,6 +462,8 @@ impl<'r> Checker<'r> {
 
         // Function bodies: parameters, other functions and built-ins only.
         for f in &k.functions {
+            self.file = f.origin.clone().unwrap_or_else(|| own_file.clone());
+            self.in_shared = f.origin.is_some();
             self.ctx = Ctx::Function;
             let saved = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
             let sig = self.funs[&f.name].clone();
@@ -413,6 +484,8 @@ impl<'r> Checker<'r> {
             self.fun_ret = None;
             self.scopes = saved;
         }
+        self.file = own_file;
+        self.in_shared = false;
 
         if let Some(b) = &k.init {
             self.ctx = Ctx::Init;
@@ -1312,6 +1385,18 @@ impl<'r> Checker<'r> {
         }
         let tys: Vec<Ty> = tys.into_iter().collect::<Option<_>>()?;
         if let Some(f) = self.funs.get(name).cloned() {
+            // A5: a shared function is checked once for the whole package,
+            // so it cannot depend on one kernel's own functions.
+            if self.in_shared && !f.shared {
+                self.err(
+                    span,
+                    format!(
+                        "a shared function can only call built-ins and other shared functions; \
+                         `{name}` is this kernel's own function"
+                    ),
+                );
+                return None;
+            }
             if f.params.len() != tys.len() || f.params.iter().zip(&tys).any(|(p, t)| !p.accepts(t))
             {
                 let want: Vec<String> = f.params.iter().map(|t| t.to_string()).collect();
