@@ -92,6 +92,24 @@ model, for example example 4 (deep residual classifier, 105 parameters).
   dimension, as its literature suggests, enough to change the verdict.
 - Nothing is tuned on the model. The counts are fixed before the run.
 
+### Q36 — Population-mode design decisions (extensions C1)
+`population-design.md` §11 lists nine decisions for review before any
+code is written. In short:
+1. the runtime owns the shared `@warmup` archive (a read-only `archive`
+   context, frozen after warmup), not a `@shared` kernel field;
+2. fixed halves, as E8 says (a random split is later);
+3. static round-robin pinning, one `Model` per thread, all K populations
+   in one lockstep;
+4. Stan's warmup schedule unchanged under `adapt = shared`;
+5. nested R-hat across populations, and ESS from the mean
+   autocorrelation;
+6. cmdlaplacer: K × N chains plus `laplace_population_summary()`;
+7. the archive's default `max`, `1000 · ceil(d / 10)`, FIFO;
+8. `--init` gives every member the same start, with a warning;
+9. `member` in the context.
+
+**Recommendation:** as written in §11.
+
 ## Answered
 
 ### Q33 — A checker warning for an unguarded `@warmup` write (extensions A4)
