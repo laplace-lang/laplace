@@ -564,7 +564,8 @@ fn optimize_settings_default_and_parse() {
         Some(OptimizeSettings {
             starts: None,
             iterations: DEFAULT_OPTIMIZE_ITERATIONS,
-            restart: false
+            restart: false,
+            metric_hessian: false,
         })
     );
     let f = load(&with_init(
@@ -578,6 +579,14 @@ fn optimize_settings_default_and_parse() {
         "optimize(method = lbfgs, starts = 8, iterations = 500, on_failure = restart)"
     );
     assert_eq!(load(PLAN).unwrap().optimize(), None);
+    // B1: metric = hessian.
+    let f = load(&with_init("optimize(starts = 2); metric = hessian;")).unwrap();
+    let o = f.optimize().unwrap();
+    assert!(o.metric_hessian && f.uses_hessian());
+    assert_eq!(
+        o.text(),
+        "optimize(method = lbfgs, starts = 2, iterations = 2000, on_failure = error); metric = hessian"
+    );
 }
 
 #[test]
@@ -595,7 +604,8 @@ fn optimize_errors() {
         ("optimize(starts = 2, starts = 3);", "3:31: `starts` is given twice"),
         ("optimize(); optimize();", "3:22: `optimize(...)` is given twice in `init { }`"),
         ("", "3:3: `init { }` is empty: write `optimize(...);` or remove it"),
-        ("optimize(); colour = blue;", "3:22: unknown init setting `colour`"),
+        ("optimize(); colour = blue;", "3:22: unknown init setting `colour`; expected metric"),
+        ("optimize(); metric = hessian; metric = hessian;", "3:40: `metric` is given twice in `init { }`"),
     ] {
         assert_eq!(one_error(&with_init(init)), msg, "{init}");
     }
@@ -615,6 +625,7 @@ fn chains_and_starts() {
         starts,
         iterations: 10,
         restart: false,
+        metric_hessian: false,
     };
     assert_eq!(resolve_chains(None, None).unwrap(), 4);
     assert_eq!(resolve_chains(Some(2), None).unwrap(), 2);

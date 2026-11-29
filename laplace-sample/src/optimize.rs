@@ -18,7 +18,7 @@ use argmin::core::{CostFunction, Executor, Gradient, State, TerminationReason};
 use argmin::solver::linesearch::MoreThuenteLineSearch;
 use argmin::solver::quasinewton::LBFGS;
 
-use crate::kernel::ChainRng;
+use crate::kernel::{ChainRng, Kernel};
 use crate::runner::{initial_state, Init};
 use crate::state::Evaluator;
 use crate::target::Target;
@@ -196,11 +196,52 @@ pub fn start(
     init: Init,
     settings: Option<&OptimizeSettings>,
     rng: &mut ChainRng,
+    kernel: &mut dyn Kernel,
 ) -> anyhow::Result<Init> {
     Ok(match settings {
-        Some(s) => Init::Point(optimize(target, &init, s, rng)?.q),
+        Some(s) => {
+            let o = optimize(target, &init, s, rng)?;
+            if s.metric_hessian {
+                install_metric(kernel, hessian_metric(target, &o.q)?)?;
+            }
+            Init::Point(o.q)
+        }
         None => init,
     })
+}
+
+/// `metric = hessian` (B1): the inverse metric `-H^-1`, H the Hessian of
+/// `lp__` at `q` (by the target's Hessian: the model's `--hessian` mode).
+/// An error when `-H` is not positive definite there, which at a true
+/// optimum only a flat or saddle direction makes it.
+pub fn hessian_metric(target: &dyn Target, q: &[f64]) -> anyhow::Result<nalgebra::DMatrix<f64>> {
+    let n = target.dim();
+    let (mut g, mut h) = (vec![0.0; n], vec![0.0; n * n]);
+    target.log_density_hessian(q, &mut g, &mut h)?;
+    let neg = nalgebra::DMatrix::from_row_slice(n, n, &h).map(|x| -x);
+    let chol = nalgebra::Cholesky::new(neg).ok_or_else(|| {
+        anyhow::anyhow!(
+            "init {{ metric = hessian; }}: -H is not positive definite at the optimum (a flat \
+             or saddle direction), so it gives no metric; remove `metric = hessian` or \
+             reparameterize"
+        )
+    })?;
+    let m = chol.inverse();
+    // Symmetric to the last bit, as a metric must be.
+    Ok((&m + m.transpose()) * 0.5)
+}
+
+/// Set the dense inverse metric of every kernel in the tree that has one
+/// over the whole model; an error when none does.
+pub fn install_metric(kernel: &mut dyn Kernel, m: nalgebra::DMatrix<f64>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        kernel.set_dense_metrics(&m)? > 0,
+        "init {{ metric = hessian; }} sets a dense metric, and `{}` has none over the whole \
+         model: it needs a kernel on the whole model (`rest : ...`) with a `matrix[dim, dim]` \
+         @adapt(metric)",
+        kernel.name()
+    );
+    Ok(())
 }
 
 /// The CSV header lines for one chain's optimum (`# laplace_...`), every
@@ -222,6 +263,39 @@ pub fn header_lines(settings: &OptimizeSettings, o: &Optimum) -> Vec<String> {
 }
 
 #[cfg(test)]
+mod hessian_metric_tests {
+    use super::*;
+    use crate::target::analytic::Gaussian;
+
+    /// B1.3's check, analytically: on a correlated Gaussian the metric
+    /// from the Hessian is the covariance, P^-1.
+    #[test]
+    fn hessian_metric_is_the_covariance() {
+        let p = vec![
+            vec![2.0, 0.6, 0.0],
+            vec![0.6, 1.0, 0.3],
+            vec![0.0, 0.3, 0.5],
+        ];
+        let t = Gaussian {
+            precision: p.clone(),
+        };
+        let m = hessian_metric(&t, &[0.0; 3]).unwrap();
+        let sigma = nalgebra::DMatrix::from_fn(3, 3, |i, j| p[i][j])
+            .try_inverse()
+            .unwrap();
+        assert!((&m - &sigma).abs().max() < 1e-12, "{m} vs {sigma}");
+        // Not negative definite: no metric.
+        let bad = Gaussian {
+            precision: vec![vec![-1.0, 0.0], vec![0.0, 1.0]],
+        };
+        assert!(hessian_metric(&bad, &[0.0; 2])
+            .unwrap_err()
+            .to_string()
+            .contains("not positive definite"));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::runner::chain_rng;
@@ -232,6 +306,7 @@ mod tests {
             starts: None,
             iterations: DEFAULT_OPTIMIZE_ITERATIONS,
             restart,
+            metric_hessian: false,
         }
     }
 

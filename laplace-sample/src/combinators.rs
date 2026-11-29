@@ -188,6 +188,9 @@ impl Kernel for On {
             .map(|(p, t)| (format!("on({})/{p}", self.block.label), t))
             .collect()
     }
+    fn set_dense_metrics(&mut self, m: &nalgebra::DMatrix<f64>) -> anyhow::Result<usize> {
+        self.inner.set_dense_metrics(m)
+    }
     fn lengths(&self) -> Vec<(String, f64)> {
         self.inner
             .lengths()
@@ -255,6 +258,13 @@ impl Kernel for Seq {
                     .map(move |(p, t)| (format!("seq[{i}]/{p}"), t))
             })
             .collect()
+    }
+    fn set_dense_metrics(&mut self, m: &nalgebra::DMatrix<f64>) -> anyhow::Result<usize> {
+        let mut n = 0;
+        for k in self.items.iter_mut() {
+            n += k.set_dense_metrics(m)?;
+        }
+        Ok(n)
     }
     fn lengths(&self) -> Vec<(String, f64)> {
         self.items
@@ -367,6 +377,13 @@ impl Kernel for Mix {
             })
             .collect()
     }
+    fn set_dense_metrics(&mut self, m: &nalgebra::DMatrix<f64>) -> anyhow::Result<usize> {
+        let mut n = 0;
+        for k in self.items.iter_mut() {
+            n += k.set_dense_metrics(m)?;
+        }
+        Ok(n)
+    }
     fn lengths(&self) -> Vec<(String, f64)> {
         self.items
             .iter()
@@ -430,6 +447,9 @@ impl Kernel for Repeat {
             .into_iter()
             .map(|(p, t)| (format!("repeat({})/{p}", self.n), t))
             .collect()
+    }
+    fn set_dense_metrics(&mut self, m: &nalgebra::DMatrix<f64>) -> anyhow::Result<usize> {
+        self.inner.set_dense_metrics(m)
     }
     fn lengths(&self) -> Vec<(String, f64)> {
         self.inner

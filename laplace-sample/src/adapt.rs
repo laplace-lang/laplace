@@ -698,6 +698,9 @@ impl Kernel for Adapt {
     fn set_trajectory_length(&mut self, l: f64) -> anyhow::Result<()> {
         self.inner.set_trajectory_length(l)
     }
+    fn set_dense_metrics(&mut self, m: &nalgebra::DMatrix<f64>) -> anyhow::Result<usize> {
+        self.inner.set_dense_metrics(m)
+    }
     fn lengths(&self) -> Vec<(String, f64)> {
         self.inner
             .lengths()

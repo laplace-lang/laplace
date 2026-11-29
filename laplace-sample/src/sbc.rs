@@ -139,6 +139,7 @@ fn replicate(
         Init::Radius(2.0),
         sampler.optimize().as_ref(),
         &mut rng,
+        built.kernel.as_mut(),
     )?;
     run_chain(
         target.as_ref(),

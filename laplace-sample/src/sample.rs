@@ -264,16 +264,23 @@ fn run_one_chain(
     // start's random numbers come first in the chain's stream, exactly as a
     // random init's; the optimizer draws none.
     let mut rng = chain_rng(seed, chain_id);
-    let (init, init_lines) = match optimize {
+    let (init, init_lines, optimum) = match optimize {
         Some(o) => {
             let opt = crate::optimize::optimize(target.as_ref(), &init, o, &mut rng)?;
             let lines = crate::optimize::header_lines(o, &opt);
-            (Init::Point(opt.q), lines)
+            (Init::Point(opt.q.clone()), lines, Some(opt.q))
         }
-        None => (init, vec![]),
+        None => (init, vec![], None),
     };
     let built = spec.build_chain(dyn_target, &params, run.warmup, run.draws)?;
     let mut kernel = built.kernel;
+    // B1: `metric = hessian`, the dense metric -H^-1 at the optimum.
+    if let (Some(o), Some(q)) = (optimize, &optimum) {
+        if o.metric_hessian {
+            let m = crate::optimize::hessian_metric(target.as_ref(), q)?;
+            crate::optimize::install_metric(kernel.as_mut(), m)?;
+        }
+    }
     // Columns (Phase 3.6): a kernel on the whole model, or a single block
     // covering it, writes the standard columns; several blocks add
     // per-block columns and leave the standard ones NaN where one value

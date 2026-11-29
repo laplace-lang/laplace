@@ -460,6 +460,32 @@ mod tests {
         let opt = &crate::symbols::init_items()[0];
         assert_eq!(opt.name, "optimize");
         assert!(opt.doc.contains("Jacobian") && opt.doc.contains("R-hat"));
+        // B1: every init setting, with every word, checks; another word is
+        // diagnosed at the value.
+        assert!(opt.doc.contains("metric = hessian"));
+        for (name, words) in crate::symbols::init_settings() {
+            for w in *words {
+                let s = src(&format!("optimize(); {name} = {w};"));
+                assert_eq!(check_lapsampler("s.lapsampler", &s, dir, &project), vec![]);
+            }
+        }
+        let ds = check_lapsampler(
+            "s.lapsampler",
+            &src("optimize(); metric = diag;"),
+            dir,
+            &project,
+        );
+        assert_eq!(
+            ds.iter()
+                .map(|d| (d.line, d.column, d.message.as_str()))
+                .collect::<Vec<_>>(),
+            [(
+                4,
+                26,
+                "`metric = diag`: the only value is hessian (the dense metric -H^-1 at each \
+                 chain's optimum)"
+            )]
+        );
         assert!(crate::symbols::sampler_sections().contains(&"init"));
     }
 

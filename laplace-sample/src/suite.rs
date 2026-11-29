@@ -444,6 +444,7 @@ pub fn run(m: &Compiled, sampler: &Sampler, n: Counts, seed: u64) -> anyhow::Res
                         Init::Radius(2.0),
                         sampler.optimize().as_ref(),
                         &mut rng,
+                        built.kernel.as_mut(),
                     )?;
                     run_chain(
                         target.as_ref(),

@@ -41,6 +41,9 @@ pub struct OptimizeSettings {
     /// `on_failure = restart`: a failed start is redrawn from the chain's own
     /// stream, up to [`MAX_OPTIMIZE_RESTARTS`] times. Otherwise an error.
     pub restart: bool,
+    /// `metric = hessian;` (B1): each chain's dense metric starts at
+    /// -H^-1, the Hessian at its optimum.
+    pub metric_hessian: bool,
 }
 
 impl OptimizeSettings {
@@ -50,8 +53,13 @@ impl OptimizeSettings {
             Some(n) => format!("starts = {n}, "),
             None => String::new(),
         };
+        let metric = if self.metric_hessian {
+            "; metric = hessian"
+        } else {
+            ""
+        };
         format!(
-            "optimize(method = lbfgs, {starts}iterations = {}, on_failure = {})",
+            "optimize(method = lbfgs, {starts}iterations = {}, on_failure = {}){metric}",
             self.iterations,
             if self.restart { "restart" } else { "error" }
         )
@@ -64,6 +72,7 @@ fn check_init(c: &mut Ctx, init: &InitBlock) -> Option<OptimizeSettings> {
         starts: None,
         iterations: DEFAULT_OPTIMIZE_ITERATIONS,
         restart: false,
+        metric_hessian: false,
     };
     if init.optimize.is_empty() && init.settings.is_empty() {
         c.err(
@@ -75,8 +84,30 @@ fn check_init(c: &mut Ctx, init: &InitBlock) -> Option<OptimizeSettings> {
     for extra in init.optimize.iter().skip(1) {
         c.err(extra.span, "`optimize(...)` is given twice in `init { }`");
     }
+    let mut seen_settings: Vec<&str> = vec![];
     for s in &init.settings {
-        c.err(s.span, format!("unknown init setting `{}`", s.name));
+        if seen_settings.contains(&s.name.as_str()) {
+            c.err(
+                s.span,
+                format!("`{}` is given twice in `init {{ }}`", s.name),
+            );
+            continue;
+        }
+        seen_settings.push(&s.name);
+        match (s.name.as_str(), s.value.as_str()) {
+            ("metric", "hessian") => settings.metric_hessian = true,
+            ("metric", v) => c.err(
+                s.value_span,
+                format!(
+                    "`metric = {v}`: the only value is hessian (the dense metric -H^-1 at each \
+                     chain's optimum)"
+                ),
+            ),
+            (other, _) => c.err(
+                s.span,
+                format!("unknown init setting `{other}`; expected metric"),
+            ),
+        }
     }
     let Some(opt) = init.optimize.first() else {
         c.err(init.span, "`init { }` needs `optimize(...);`");
@@ -144,9 +175,11 @@ pub struct SamplerFile {
 }
 
 impl SamplerFile {
-    /// Some kernel in the file calls the Hessian (E2).
+    /// Some kernel in the file calls the Hessian (E2), or `init { }` sets
+    /// the metric from it (B1).
     pub fn uses_hessian(&self) -> bool {
         self.kernels.iter().any(|(_, k)| k.uses_hessian())
+            || self.optimize().is_some_and(|o| o.metric_hessian)
     }
 }
 

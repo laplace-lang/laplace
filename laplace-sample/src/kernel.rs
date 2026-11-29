@@ -204,6 +204,22 @@ pub trait Kernel {
         anyhow::bail!("{} has no trajectory length to set", self.name())
     }
 
+    /// B1 `metric = hessian`: set `m` as the inverse metric of every
+    /// component whose metric is dense and `m`-sized (a kernel on the whole
+    /// model); the number set.
+    fn set_dense_metrics(&mut self, m: &nalgebra::DMatrix<f64>) -> anyhow::Result<usize> {
+        match self.tuning().inv_metric {
+            Some(InvMetric::Dense(old)) if old.nrows() == m.nrows() => {
+                self.set_tuning(&Tuning {
+                    step_size: None,
+                    inv_metric: Some(InvMetric::Dense(m.clone())),
+                })?;
+                Ok(1)
+            }
+            _ => Ok(0),
+        }
+    }
+
     /// Every component's trajectory length, with its path in the kernel tree
     /// (as [`Kernel::tunings`]); empty when none has one.
     fn lengths(&self) -> Vec<(String, f64)> {

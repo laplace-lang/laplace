@@ -133,6 +133,30 @@ from there to a mode, and then warms up and samples from that mode.
 - `laplace sampler test` and `--sbc` run the same optimization before each
   chain.
 
+### Metric from the Hessian (experimental, B1)
+
+```stan
+init {
+  optimize(starts = 4);
+  metric = hessian;
+}
+```
+
+- **What it sets:** each chain's dense metric starts as `-H^-1`, where H is
+  the Hessian of `lp__` at that chain's optimum. On a Gaussian that is
+  exactly the covariance.
+- **How H is computed:** by the model's `--hessian` mode, finite
+  differences unless you pass `--hessian autodiff`.
+- **What it needs:** a kernel on the whole model with a `matrix[dim, dim]`
+  `@adapt(metric)`, such as `rest : adapt(./am_dense.lapkernel)`. Every
+  such kernel in the tree gets the metric. With none, it is an error.
+- **Warmup afterwards:** an adapted kernel continues warmup from this
+  metric, and Stan's windows replace it at each window end. A bare kernel,
+  which is not adapted, keeps it for the whole run.
+- **When it fails:** if `-H` is not positive definite at the optimum (a
+  flat or saddle direction), that is an error.
+- **In the CSV:** `# laplace_init` ends `; metric = hessian`.
+
 ## The CSV
 
 With several blocks:

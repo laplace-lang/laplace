@@ -350,7 +350,13 @@ chain's own stream, up to 10 times.
 - The CSV header records each chain's optimum (`laplace_optimum_*`) and \
 labels the run an optimization-started ensemble: chains that start at \
 different modes may stay there, so cross-chain R-hat is not meaningful.
-- Deterministic: the same seed gives the same optima.",
+- Deterministic: the same seed gives the same optima.
+- **`metric = hessian;`** (experimental, B1), a separate statement in \
+`init { }`: each chain's dense metric starts as `-H^-1`, the inverse of \
+the negated Hessian of `lp__` at its optimum (by the model's `--hessian` \
+mode). It needs a kernel on the whole model with a `matrix[dim, dim]` \
+@adapt(metric); warmup then adapts from there as usual. `-H` not positive \
+definite at the optimum is an error.",
     settings: &[
         ("method", &["lbfgs"]),
         ("starts", &[]),
@@ -363,6 +369,12 @@ different modes may stay there, so cross-chain R-hat is not meaningful.
 /// What an `init { }` block may contain.
 pub fn init_items() -> &'static [InitItem] {
     INIT_ITEMS
+}
+
+/// The `name = word;` settings `init { }` accepts, with their words (B1).
+/// Documented in the `optimize` item.
+pub fn init_settings() -> &'static [(&'static str, &'static [&'static str])] {
+    &[("metric", &["hessian"])]
 }
 
 /// The sections of a `.lapsampler`, in the order they are usually written:
