@@ -54,6 +54,8 @@ These are unchanged. See `docs/sampler/wiki/Level-3-Write-kernels.md`.
 | `std_normal_rng()`, `std_normal_rng(n)`, `normal_rng(mu, sigma)`, `uniform_rng(a, b)` | random numbers |
 | `normal_lpdf(y \| mu, sigma)`, `std_normal_lpdf(y)` | log densities |
 | `propose(q_new, log_correction)`, `move(q_new)` | end the step |
+| `is_warmup`, `iteration` | *experimental (extensions A4)*: 1 during warmup, else 0; this kernel's own step count, 1 on the first step |
+| `append(a, x)` | *experimental (extensions A4)*: adds `x` at the end of the growable array `a` (`array[] T`); `size(a)` is its length |
 | `stat("name", v)` | *experimental (extensions A3)*: reports a statistic of the step for `@adapt(step_size, stat = "name", ...)`; `step { }` only. `"name"` is the only place a string literal may appear |
 
 ## Elementwise, one argument: `real f(real)`, `vector f(vector)`, `matrix f(matrix)`
@@ -154,7 +156,7 @@ a matrix as well, over all its elements.
 | `to_int(x)` | `int`: x truncated toward zero | an error for NaN, ±inf or out of the 64-bit range |
 | `int_step(x)` | `int`: 1 if x > 0, else 0 | |
 | `choose(n, k)` | `int`: binomial coefficient | exact; an error on overflow |
-| `size(x)`, `num_elements(x)` | `int`: number of elements | rows · cols for a matrix |
+| `size(x)`, `num_elements(x)` | `int`: number of elements | rows · cols for a matrix; the length of a growable array (`array[] T`, *experimental*, A4) |
 | `to_vector(m)` | the elements of m, column-major | as Stan; also a vector or a real |
 | `to_matrix(v, r, c)` | v filled column-major into r × c | `to_matrix(v)` is one column; a matrix is reshaped the same way |
 

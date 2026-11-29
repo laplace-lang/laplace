@@ -51,6 +51,16 @@ reporting `stat("accept", a)`; without it, a step-size tag on such a kernel
 is a check error. See
 [Level 3, "Adaptation targets"](../docs/sampler/wiki/Level-3-Write-kernels.md#adaptation-targets-experimental).
 
+**Warmup-only state (experimental, sampler extensions A4).** A `state`
+field tagged `@warmup` may only be written during warmup: a write after it
+stops the run with an error naming the kernel, the field and the iteration.
+The growable array `array[] T`, with `append(a, x)` and `size(a)`, holds
+what such a kernel learns (an archive of past points), and `is_warmup` and
+`iteration` say where the chain is. The reference kernel is single-chain
+DE-MC-Z (`tests/fixtures/demcz.lapkernel`). `is_warmup` and `iteration` are
+now reserved names. See
+[Level 3, "Warmup-only state"](../docs/sampler/wiki/Level-3-Write-kernels.md#warmup-only-state-experimental).
+
 **Hessian (experimental, sampler extensions A2).** A `.lapkernel` can call
 `log_density_hessian(x)` and `hessian_vector(x, v)`. They are for *small,
 strongly curved* models, not a general improvement over MALA:

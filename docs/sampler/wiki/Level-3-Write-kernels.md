@@ -44,13 +44,14 @@ kernel mala {
 | Section | Holds |
 | --- | --- |
 | `tuning { }` | Values the user may set (`--set eps=0.1`, `k(eps = 0.1)` in a `.lapsampler`), with defaults. A tag `@adapt(step_size, target_accept = x)` on a positive real, or `@adapt(metric)` on a positive `vector[dim]` (or, *experimental*, a `matrix[dim, dim]` for a dense metric: see below), lets warmup adapt it. A step-size tag needs its objective: `target_accept = x`, or (*experimental*) a statistic the step reports, `stat = "name", target = x, increases = true\|false` (see "Adaptation targets" below). |
-| `state { }` | Optional variables kept across iterations. |
+| `state { }` | Optional variables kept across iterations. *Experimental:* a field tagged `@warmup` may only be written during warmup (see "Warmup-only state" below). |
 | `init { }` | Optional statements run once, before the first step. |
 | `functions { }` | Optional helper functions, in Stan syntax. |
 | `step { }` | One transition. It must end in exactly one of `propose(q_new, c)` or `move(q_new)`. It may report statistics with `stat("name", v)`. |
 
 - **Types:** `int`, `real`, `vector[n]`, `matrix[r, c]`, `tuple(...)`, with
-  optional `<lower=..., upper=...>` bounds.
+  optional `<lower=..., upper=...>` bounds. *Experimental:* the growable
+  array `array[] T` (see "Warmup-only state" below).
 - **Statements:** declarations, assignments (`=`, `+=`, ...), `if`/`else`,
   `for (i in 1:n)`, `while`, `break`, `continue`, `return`, and tuple
   destructuring `(real a, vector[dim] b) = f(...);`. As in Stan, `break`
@@ -60,10 +61,11 @@ kernel mala {
   until".
 - **Operators:** `+ - * / % ^`, the elementwise `.*` and `./`,
   comparisons, `&&`, `||` and `!`. Indexing is 1-based, as in Stan:
-  `v[i]` and `m[i, j]`, one element at a time. There are no arrays and no
-  slices. Keep K vectors as the columns of a `matrix[dim, K]` and move
+  `v[i]` and `m[i, j]`, one element at a time. There are no slices. Keep a
+  fixed number K of vectors as the columns of a `matrix[dim, K]` and move
   them with `col(m, j)` and `m = set_col(m, j, v)` (also `row`, `set_row`,
-  `rows`, `cols`, `rep_matrix`).
+  `rows`, `cols`, `rep_matrix`). A collection that grows is an
+  `array[] vector[dim]` (*experimental*).
 
 ### Ending a step
 
@@ -84,6 +86,8 @@ kernel mala {
 | --- | --- |
 | `q`, `lp`, `grad`, `dim` | current position (unconstrained), its log density, its gradient, the number of coordinates the kernel updates |
 | `metric` | the kernel's `@adapt(metric)` value, else all ones; a `matrix[dim, dim]` (identity by default) when the tag is dense |
+| `is_warmup`, `iteration` | *experimental*: 1 during warmup, else 0; this kernel's own step count (1 on the first step, 0 in `init { }`) |
+| `append(a, x)`, `size(a)` | *experimental*: grow a growable array by one element; its length |
 | `log_density(x)` | log density at `x` |
 | `log_density_grad(x)` | `(log density, gradient)` at `x` |
 | `log_density_hessian(x)` | *experimental*: `(log density, gradient, Hessian)` at `x`; see "Hessian" below |
@@ -323,6 +327,68 @@ Example: generalized HMC with persistent momentum, ending in `move()`
 stat("accept", a);
 if (uniform_rng(0, 1) < a) { p = p1; move(q1); } else { p = -pt; move(q); }
 ```
+
+## Warmup-only state (experimental)
+
+*New in the sampler extensions, Phase A4; the names may change.*
+
+Some kernels learn from the chain's own history: an archive of past
+points, an estimated scale. If that keeps changing after warmup, every
+saved draw comes from a different kernel and nothing guarantees the draws
+target the posterior. `@warmup` makes "learn only during warmup" a check
+the runtime enforces.
+
+```stan
+state {
+  array[] vector[dim] archive @warmup;   // growable, empty to start
+}
+step {
+  if (is_warmup) {
+    append(archive, q);
+  }
+  int n = size(archive);
+  vector[dim] d = archive[discrete_range_rng(1, n)] - archive[discrete_range_rng(1, n)];
+  ...
+}
+```
+
+- **`@warmup`** goes on a `state` field. Writing it after warmup (with `=`,
+  `+=`, `append` or destructuring) stops the run:
+
+  ```
+  kernel `demcz`: `archive` is a @warmup field, written at iteration 1001 after
+  warmup ended. A @warmup field is frozen once warmup ends, ...
+  ```
+
+  Reading it is always fine. `init { }` runs before warmup, so it may write
+  it. The check happens at run time, because whether a write runs depends
+  on the kernel's own conditions: guard it with `if (is_warmup)`.
+- **`array[] T`** is a growable array of any type `T` (`real`,
+  `vector[dim]`, another array...).
+  - It starts empty. `append(a, x)` adds at the end, `size(a)` is the
+    length, `a[i]` an element (1-based, checked), `a[i, j]` an element of
+    one, and `a[i] = x` replaces one.
+  - `x` must fit the element type exactly, sizes included. An `int`
+    appended to an `array[] real` becomes a real.
+  - Arrays work in `state`, as locals, and as function parameters and
+    results. They cannot be tuning values or have bounds.
+  - A state array moves through each step without being copied, and
+    `a[i]` and `size(a)` read it in place, so an archive of thousands of
+    points costs nothing extra per step.
+- **`is_warmup`** is 1 until warmup ends, the same moment for every kernel
+  in a `.lapsampler`. **`iteration`** counts this kernel's own steps (1 on
+  the first one, warmup included). Under `seq(...)` that is the chain's
+  iteration; under `repeat(k, n)` it grows by n per chain iteration; under
+  `mix(...)` it counts only the steps this kernel was chosen for.
+- **The reference kernel** is single-chain DE-MC-Z (ter Braak & Vrugt
+  2008, without the snooker update),
+  `laplace-sample/tests/fixtures/demcz.lapkernel`. It differences two
+  archive points, archives every warmup point, and freezes after warmup,
+  when its proposal becomes one fixed symmetric mixture, so `propose(...,
+  0)` is exact. It passes the must-pass suite and SBC.
+  - It mixes about as slowly as a random walk: each chain samples with its
+    own archive. Give it RWM-sized budgets
+    (`tests/fixtures/demcz.test.toml`).
 
 ## Hessian (experimental)
 

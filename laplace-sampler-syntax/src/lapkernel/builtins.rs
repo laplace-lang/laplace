@@ -854,9 +854,9 @@ const ITERATION_DOC: &str = "\
 `step { }`, counting the one running now: 1 on the first step, warmup \
 included.
 
-- Under `cycle(...)` or `seq(...)` that is the chain's iteration. Under \
-`mixture(...)`, which runs one kernel per iteration, it counts only this \
-kernel's own steps.
+- Under `seq(...)` that is the chain's iteration. Under `repeat(k, n)` it \
+grows by n per chain iteration, and under `mix(...)`, which runs one kernel \
+per iteration, it counts only the steps this kernel was chosen for.
 - 0 in `init { }`.";
 
 const APPEND_DOC: &str = "\
