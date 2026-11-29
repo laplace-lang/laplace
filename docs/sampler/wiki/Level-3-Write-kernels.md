@@ -410,13 +410,33 @@ real<lower=0> L = sqrt(dim) @adapt(trajectory_length, from = "ess");
   `# laplace_trajectory_length = 2.71 (adapt/mclmc)`, one line per kernel
   in the tree that has one. A CSV without one has no such line.
 
-Reference: `laplace-sample/tests/fixtures/mclmc.lapkernel`, unadjusted
-MCLMC written to match BlackJAX's kernel step for step.
-- `tests/mclmc_tuning.rs` compares its tuned settings with BlackJAX's on
-  the same targets.
-- **Like any unadjusted sampler, it is biased.** The bias shrinks with the
-  energy target but does not vanish. On `eight_schools_nc` and `banana_2`
-  the suite finds it with |z| above 4.
+Reference: `laplace-sample/tests/fixtures/mclmc.lapkernel`, MCLMC written
+to match BlackJAX's kernel step for step.
+
+**MCLMC is approximate.** It is unadjusted: there is no accept/reject
+step, so its draws come from a distribution near the posterior, not the
+posterior itself.
+- The bias shrinks with the energy target (the step size), but it does not
+  vanish.
+- At 10,000 draws the suite finds it on `eight_schools_nc` (E[tau], z
+  −4.8) and on `banana_2`, with |z| above 4. With a 10× smaller target
+  those fall to 4.35 and 4.05.
+- Use it where approximate draws are acceptable, and check against an
+  exact sampler (NUTS) on the quantities you report.
+
+**How its tuning compares with BlackJAX's.** `tests/mclmc_tuning.rs`, 5
+seeds, the median ratio ours / BlackJAX:
+
+| Target (d = 10) | L, BlackJAX's stage 3 on the true variances | L, BlackJAX's full pipeline | Step size |
+| --- | --- | --- | --- |
+| standard normal | **0.91** | 0.90 | 1.19 |
+| scales 0.1 to 10 | **0.91** | 0.31 | 1.29 |
+
+- The test checks the true-variance column, within 0.67–1.5.
+- The difference on the scaled target comes from BlackJAX's metric
+  estimate, not from the L rule. Its stage 2 is short and estimates 1–12%
+  of the widest coordinates' variances, and a worse metric gives a longer
+  L. Run on the true variances, BlackJAX's own stage 3 agrees with ours.
 
 ## Warmup-only state (experimental)
 

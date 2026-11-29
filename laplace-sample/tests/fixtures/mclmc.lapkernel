@@ -1,6 +1,8 @@
 // MCLMC (extensions E6): unadjusted microcanonical Langevin dynamics with a
-// diagonal preconditioner, written to match BlackJAX's blackjax.mclmc with
-// the isokinetic leapfrog (velocity Verlet) integrator, step for step:
+// diagonal preconditioner. APPROXIMATE: no accept/reject, so the draws are
+// biased (less so at smaller step sizes); see wiki Level 3. Written to
+// match BlackJAX's blackjax.mclmc with the isokinetic leapfrog (velocity
+// Verlet) integrator, step for step:
 // esh() is BlackJAX's esh_dynamics_momentum_update_one_step, and the
 // partial refresh is its partially_refresh_momentum.
 //

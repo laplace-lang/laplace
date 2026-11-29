@@ -652,6 +652,7 @@ mod tests {
             .find(|t| t.name == "trajectory_length")
             .expect("listed");
         assert!(tag.doc.contains("Experimental") && tag.doc.contains("l_factor"));
+        assert!(tag.doc.contains("approximate (unadjusted)"));
         assert!(tag.doc.contains("laplace_trajectory_length"));
         let bad = src.replace("from = \"ess\")", "from = \"ess\", factor = 0)");
         let ds = check_lapkernel("mclmc.lapkernel", &bad, None);

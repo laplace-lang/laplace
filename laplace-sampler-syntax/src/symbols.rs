@@ -218,7 +218,9 @@ benefit. With HMC, jitter the number of leapfrog steps.
             doc: "\
 *Experimental (sampler extensions E6).* Sets a `real` trajectory length \
 (MCLMC's momentum-decoherence length L) from the warmup draws' \
-autocorrelation, by BlackJAX's rule (`mclmc_find_L_and_step_size`, stage 3).
+autocorrelation, by BlackJAX's rule (`mclmc_find_L_and_step_size`, stage 3). \
+**MCLMC is approximate (unadjusted):** with no accept/reject step its \
+draws are biased, less so at smaller step sizes.
 
 ```lapkernel
 @adapt(trajectory_length, from = \"ess\")
