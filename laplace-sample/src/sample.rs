@@ -284,10 +284,15 @@ fn run_one_chain(
     let built = spec.build_chain(dyn_target, &params, run.warmup, run.draws)?;
     let mut kernel = built.kernel;
     // B1: `metric = hessian`, the dense metric -H^-1 at the optimum.
+    let mut init_lines = init_lines;
     if let (Some(o), Some(q)) = (optimize, &optimum) {
-        if o.metric_hessian {
-            let m = crate::optimize::hessian_metric(target.as_ref(), q)?;
-            crate::optimize::install_metric(kernel.as_mut(), m)?;
+        if let Some(kind) = o.metric {
+            let (lines, warnings) =
+                crate::optimize::apply_init_metric(target.as_ref(), q, kind, kernel.as_mut())?;
+            for w in warnings {
+                eprintln!("warning: chain {chain_id}: {w}");
+            }
+            init_lines.extend(lines);
         }
     }
     // Columns (Phase 3.6): a kernel on the whole model, or a single block

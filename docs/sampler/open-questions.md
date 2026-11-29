@@ -59,6 +59,20 @@ a few thousand).
 shrinkage ≥ diagonal on every seed). Option 3 would make laplace's dense
 metric differ from CmdStan's, which the docs currently say it equals.
 
+**Added in the B1 review: blend the Hessian metric with the warmup
+estimate.**
+- Today `init { metric = hessian }` keeps `-H^-1` for the whole run, and
+  `hessian_adapt` replaces it at the first window end. Neither uses both.
+- A blend would shrink each window's estimate toward `-H^-1` instead of
+  toward the identity or the diagonal:
+  `S = w * cov + (1 - w) * (-H^-1)`, with `w` rising in the window's ESS.
+- Then the exact curvature dominates early, and the posterior's own
+  covariance takes over where it differs from the mode's (non-Gaussian
+  posteriors).
+- It shares the open sub-questions above: which ESS, and the constant.
+- Acceptance test: on `corr_gauss_10`, at least as good as `hessian` kept
+  at every warmup, and better than it on a non-Gaussian target.
+
 ## Answered
 
 ### Q33 — A checker warning for an unguarded `@warmup` write (extensions A4)

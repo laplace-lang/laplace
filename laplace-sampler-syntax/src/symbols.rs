@@ -218,7 +218,7 @@ benefit. With HMC, jitter the number of leapfrog steps.
             doc: "\
 *Experimental (sampler extensions E6).* Sets a `real` trajectory length \
 (MCLMC's momentum-decoherence length L) from the warmup draws' \
-autocorrelation, by BlackJAX's rule (`mclmc_find_L_and_step_size`, stage 3):
+autocorrelation, by BlackJAX's rule (`mclmc_find_L_and_step_size`, stage 3).
 
 ```lapkernel
 @adapt(trajectory_length, from = \"ess\")
@@ -354,11 +354,17 @@ labels the run an optimization-started ensemble: chains that start at \
 different modes may stay there, so cross-chain R-hat is not meaningful.
 - Deterministic: the same seed gives the same optima.
 - **`metric = hessian;`** (experimental, B1), a separate statement in \
-`init { }`: each chain's dense metric starts as `-H^-1`, the inverse of \
-the negated Hessian of `lp__` at its optimum (by the model's `--hessian` \
-mode). It needs a kernel on the whole model with a `matrix[dim, dim]` \
-@adapt(metric); warmup then adapts from there as usual. `-H` not positive \
-definite at the optimum is an error.",
+`init { }`: each chain's dense metric is `-H^-1`, the inverse of the \
+negated Hessian of `lp__` at its optimum (by the model's `--hessian` \
+mode), **kept for the whole run**: warmup adapts only the step size. \
+`metric = hessian_adapt;` starts there and lets warmup adapt the metric as \
+usual. Either needs a kernel on the whole model with a `matrix[dim, dim]` \
+@adapt(metric).
+  - Suits **near-Gaussian** posteriors, where the curvature at the mode \
+describes the whole posterior. Hierarchical models can have degenerate \
+modes (a scale at 0), where it does not.
+  - A warning when `-H` is not positive definite at an optimum (that chain \
+keeps the kernel's default metric) or its condition number exceeds 1e8.",
     settings: &[
         ("method", &["lbfgs"]),
         ("starts", &[]),
@@ -376,7 +382,7 @@ pub fn init_items() -> &'static [InitItem] {
 /// The `name = word;` settings `init { }` accepts, with their words (B1).
 /// Documented in the `optimize` item.
 pub fn init_settings() -> &'static [(&'static str, &'static [&'static str])] {
-    &[("metric", &["hessian"])]
+    &[("metric", &["hessian", "hessian_adapt"])]
 }
 
 /// The sections of a `.lapsampler`, in the order they are usually written:

@@ -148,20 +148,40 @@ init {
 }
 ```
 
-- **What it sets:** each chain's dense metric starts as `-H^-1`, where H is
-  the Hessian of `lp__` at that chain's optimum. On a Gaussian that is
-  exactly the covariance.
+- **What it sets:** each chain's dense metric is `-H^-1`, where H is the
+  Hessian of `lp__` at that chain's optimum. On a Gaussian that is exactly
+  the covariance.
 - **How H is computed:** by the model's `--hessian` mode, finite
   differences unless you pass `--hessian autodiff`.
 - **What it needs:** a kernel on the whole model with a `matrix[dim, dim]`
   `@adapt(metric)`, such as `rest : adapt(./am_dense.lapkernel)`. Every
   such kernel in the tree gets the metric. With none, it is an error.
-- **Warmup afterwards:** an adapted kernel continues warmup from this
-  metric, and Stan's windows replace it at each window end. A bare kernel,
-  which is not adapted, keeps it for the whole run.
-- **When it fails:** if `-H` is not positive definite at the optimum (a
-  flat or saddle direction), that is an error.
-- **In the CSV:** `# laplace_init` ends `; metric = hessian`.
+- **Warmup afterwards:**
+  - `metric = hessian` **keeps the metric for the whole run**. An adapted
+    kernel adapts only its step size, by dual averaging over the whole
+    warmup.
+  - `metric = hessian_adapt` starts from it, and Stan's windows replace it
+    at each window end, as without `init { }`.
+  - A bare kernel, which is not adapted, keeps the metric and its step
+    size.
+  - Why keep it: on the correlated Gaussian the windows' early estimates
+    are worse than the exact metric, and replacing it lost most of its
+    benefit (B1 report §3).
+- **When it suits:** **near-Gaussian posteriors**, where the curvature at
+  the mode describes the whole posterior.
+  - Hierarchical models can have **degenerate modes**, for example a group
+    scale at 0, where the curvature is unbounded in one direction and flat
+    in another. There it does not describe the posterior.
+  - Funnels, multimodal and heavy-tailed posteriors are poorly described
+    by one Gaussian. Use `hessian_adapt` or an adapted metric there.
+- **Warnings** (on stderr, and as `# laplace_init_metric_warning` lines):
+  - `-H` is not positive definite at the optimum (a flat or saddle
+    direction). That chain keeps the kernel's default metric.
+  - The condition number of `-H` exceeds 1e8. The metric is used, but it
+    is nearly singular.
+- **In the CSV:** `# laplace_init` ends `; metric = hessian` (or
+  `hessian_adapt`), and `# laplace_init_metric` records what each chain
+  got and the condition number.
 
 ## The CSV
 

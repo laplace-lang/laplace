@@ -188,8 +188,12 @@ impl Kernel for On {
             .map(|(p, t)| (format!("on({})/{p}", self.block.label), t))
             .collect()
     }
-    fn set_dense_metrics(&mut self, m: &nalgebra::DMatrix<f64>) -> anyhow::Result<usize> {
-        self.inner.set_dense_metrics(m)
+    fn set_dense_metrics(
+        &mut self,
+        m: &nalgebra::DMatrix<f64>,
+        adapt: bool,
+    ) -> anyhow::Result<usize> {
+        self.inner.set_dense_metrics(m, adapt)
     }
     fn lengths(&self) -> Vec<(String, f64)> {
         self.inner
@@ -259,10 +263,14 @@ impl Kernel for Seq {
             })
             .collect()
     }
-    fn set_dense_metrics(&mut self, m: &nalgebra::DMatrix<f64>) -> anyhow::Result<usize> {
+    fn set_dense_metrics(
+        &mut self,
+        m: &nalgebra::DMatrix<f64>,
+        adapt: bool,
+    ) -> anyhow::Result<usize> {
         let mut n = 0;
         for k in self.items.iter_mut() {
-            n += k.set_dense_metrics(m)?;
+            n += k.set_dense_metrics(m, adapt)?;
         }
         Ok(n)
     }
@@ -377,10 +385,14 @@ impl Kernel for Mix {
             })
             .collect()
     }
-    fn set_dense_metrics(&mut self, m: &nalgebra::DMatrix<f64>) -> anyhow::Result<usize> {
+    fn set_dense_metrics(
+        &mut self,
+        m: &nalgebra::DMatrix<f64>,
+        adapt: bool,
+    ) -> anyhow::Result<usize> {
         let mut n = 0;
         for k in self.items.iter_mut() {
-            n += k.set_dense_metrics(m)?;
+            n += k.set_dense_metrics(m, adapt)?;
         }
         Ok(n)
     }
@@ -448,8 +460,12 @@ impl Kernel for Repeat {
             .map(|(p, t)| (format!("repeat({})/{p}", self.n), t))
             .collect()
     }
-    fn set_dense_metrics(&mut self, m: &nalgebra::DMatrix<f64>) -> anyhow::Result<usize> {
-        self.inner.set_dense_metrics(m)
+    fn set_dense_metrics(
+        &mut self,
+        m: &nalgebra::DMatrix<f64>,
+        adapt: bool,
+    ) -> anyhow::Result<usize> {
+        self.inner.set_dense_metrics(m, adapt)
     }
     fn lengths(&self) -> Vec<(String, f64)> {
         self.inner

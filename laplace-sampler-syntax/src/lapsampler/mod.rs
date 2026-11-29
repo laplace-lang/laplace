@@ -42,9 +42,30 @@ pub struct OptimizeSettings {
     /// start is redrawn from the chain's own stream, up to
     /// [`MAX_OPTIMIZE_RESTARTS`] times. `on_failure = error`: an error.
     pub restart: bool,
-    /// `metric = hessian;` (B1): each chain's dense metric starts at
-    /// -H^-1, the Hessian at its optimum.
-    pub metric_hessian: bool,
+    /// `metric = hessian | hessian_adapt;` (B1): each chain's dense metric
+    /// is -H^-1, the Hessian at its optimum; `None` without one.
+    pub metric: Option<InitMetric>,
+}
+
+/// `init { metric = ...; }` (B1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitMetric {
+    /// `metric = hessian`: -H^-1, kept for the whole run; warmup adapts
+    /// only the step size (the default since the B1 review).
+    Hessian,
+    /// `metric = hessian_adapt`: -H^-1 to start, then Stan's windows adapt
+    /// the metric as usual.
+    HessianAdapt,
+}
+
+impl InitMetric {
+    /// As written in the file.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Hessian => "hessian",
+            Self::HessianAdapt => "hessian_adapt",
+        }
+    }
 }
 
 impl OptimizeSettings {
@@ -54,10 +75,9 @@ impl OptimizeSettings {
             Some(n) => format!("starts = {n}, "),
             None => String::new(),
         };
-        let metric = if self.metric_hessian {
-            "; metric = hessian"
-        } else {
-            ""
+        let metric = match self.metric {
+            Some(m) => format!("; metric = {}", m.word()),
+            None => String::new(),
         };
         format!(
             "optimize(method = lbfgs, {starts}iterations = {}, on_failure = {}){metric}",
@@ -77,7 +97,7 @@ fn check_init(c: &mut Ctx, init: &InitBlock) -> Option<OptimizeSettings> {
         starts: None,
         iterations: DEFAULT_OPTIMIZE_ITERATIONS,
         restart: true,
-        metric_hessian: false,
+        metric: None,
     };
     if init.optimize.is_empty() && init.settings.is_empty() {
         c.err(
@@ -100,12 +120,13 @@ fn check_init(c: &mut Ctx, init: &InitBlock) -> Option<OptimizeSettings> {
         }
         seen_settings.push(&s.name);
         match (s.name.as_str(), s.value.as_str()) {
-            ("metric", "hessian") => settings.metric_hessian = true,
+            ("metric", "hessian") => settings.metric = Some(InitMetric::Hessian),
+            ("metric", "hessian_adapt") => settings.metric = Some(InitMetric::HessianAdapt),
             ("metric", v) => c.err(
                 s.value_span,
                 format!(
-                    "`metric = {v}`: the only value is hessian (the dense metric -H^-1 at each \
-                     chain's optimum)"
+                    "`metric = {v}`: expected hessian (the dense metric -H^-1 at each chain's \
+                     optimum, kept) or hessian_adapt (-H^-1, then adapted in warmup)"
                 ),
             ),
             (other, _) => c.err(
@@ -184,7 +205,7 @@ impl SamplerFile {
     /// the metric from it (B1).
     pub fn uses_hessian(&self) -> bool {
         self.kernels.iter().any(|(_, k)| k.uses_hessian())
-            || self.optimize().is_some_and(|o| o.metric_hessian)
+            || self.optimize().is_some_and(|o| o.metric.is_some())
     }
 }
 

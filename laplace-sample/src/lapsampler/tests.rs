@@ -565,7 +565,7 @@ fn optimize_settings_default_and_parse() {
             starts: None,
             iterations: DEFAULT_OPTIMIZE_ITERATIONS,
             restart: true,
-            metric_hessian: false,
+            metric: None,
         })
     );
     let f = load(&with_init(
@@ -582,11 +582,17 @@ fn optimize_settings_default_and_parse() {
     // B1: metric = hessian.
     let f = load(&with_init("optimize(starts = 2); metric = hessian;")).unwrap();
     let o = f.optimize().unwrap();
-    assert!(o.metric_hessian && f.uses_hessian());
+    assert!(o.metric == Some(crate::optimize::InitMetric::Hessian) && f.uses_hessian());
     assert_eq!(
         o.text(),
         "optimize(method = lbfgs, starts = 2, iterations = 2000, on_failure = restart); metric = hessian"
     );
+    let o = load(&with_init("optimize(); metric = hessian_adapt;"))
+        .unwrap()
+        .optimize()
+        .unwrap();
+    assert_eq!(o.metric, Some(crate::optimize::InitMetric::HessianAdapt));
+    assert!(o.text().ends_with("; metric = hessian_adapt"));
 }
 
 #[test]
@@ -625,7 +631,7 @@ fn chains_and_starts() {
         starts,
         iterations: 10,
         restart: false,
-        metric_hessian: false,
+        metric: None,
     };
     assert_eq!(resolve_chains(None, None).unwrap(), 4);
     assert_eq!(resolve_chains(Some(2), None).unwrap(), 2);

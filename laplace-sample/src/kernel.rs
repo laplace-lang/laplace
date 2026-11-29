@@ -206,8 +206,15 @@ pub trait Kernel {
 
     /// B1 `metric = hessian`: set `m` as the inverse metric of every
     /// component whose metric is dense and `m`-sized (a kernel on the whole
-    /// model); the number set.
-    fn set_dense_metrics(&mut self, m: &nalgebra::DMatrix<f64>) -> anyhow::Result<usize> {
+    /// model); the number set. `adapt = false`: an [`crate::adapt::Adapt`]
+    /// around such a component stops adapting its metric (the step size
+    /// still adapts).
+    fn set_dense_metrics(
+        &mut self,
+        m: &nalgebra::DMatrix<f64>,
+        adapt: bool,
+    ) -> anyhow::Result<usize> {
+        let _ = adapt;
         match self.tuning().inv_metric {
             Some(InvMetric::Dense(old)) if old.nrows() == m.nrows() => {
                 self.set_tuning(&Tuning {

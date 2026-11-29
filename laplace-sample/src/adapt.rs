@@ -698,8 +698,23 @@ impl Kernel for Adapt {
     fn set_trajectory_length(&mut self, l: f64) -> anyhow::Result<()> {
         self.inner.set_trajectory_length(l)
     }
-    fn set_dense_metrics(&mut self, m: &nalgebra::DMatrix<f64>) -> anyhow::Result<usize> {
-        self.inner.set_dense_metrics(m)
+    fn set_dense_metrics(
+        &mut self,
+        m: &nalgebra::DMatrix<f64>,
+        adapt: bool,
+    ) -> anyhow::Result<usize> {
+        let n = self.inner.set_dense_metrics(m, adapt)?;
+        if n > 0 && !adapt {
+            // Kept: the windows no longer replace it; dual averaging runs
+            // over the whole warmup, as with no metric to adapt.
+            self.config.metric = false;
+            self.config.dense_metric = false;
+            anyhow::ensure!(
+                self.adapter.is_none(),
+                "metric = hessian is set before warmup starts"
+            );
+        }
+        Ok(n)
     }
     fn lengths(&self) -> Vec<(String, f64)> {
         self.inner

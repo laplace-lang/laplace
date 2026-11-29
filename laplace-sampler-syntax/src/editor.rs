@@ -482,8 +482,8 @@ mod tests {
             [(
                 4,
                 26,
-                "`metric = diag`: the only value is hessian (the dense metric -H^-1 at each \
-                 chain's optimum)"
+                "`metric = diag`: expected hessian (the dense metric -H^-1 at each chain's \
+                 optimum, kept) or hessian_adapt (-H^-1, then adapted in warmup)"
             )]
         );
         assert!(crate::symbols::sampler_sections().contains(&"init"));

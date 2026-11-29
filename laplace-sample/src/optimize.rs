@@ -24,8 +24,12 @@ use crate::state::Evaluator;
 use crate::target::Target;
 
 pub use laplace_sampler_syntax::lapsampler::{
-    OptimizeSettings, DEFAULT_OPTIMIZE_ITERATIONS, MAX_OPTIMIZE_RESTARTS,
+    InitMetric, OptimizeSettings, DEFAULT_OPTIMIZE_ITERATIONS, MAX_OPTIMIZE_RESTARTS,
 };
+
+/// `metric = hessian`: a condition number of `-H` above this is warned
+/// about (the metric is then nearly singular).
+pub const MAX_METRIC_CONDITION: f64 = 1e8;
 
 /// L-BFGS history length (Stan's `history_size` default).
 pub const HISTORY: usize = 5;
@@ -204,8 +208,11 @@ pub fn start(
     Ok(match settings {
         Some(s) => {
             let o = optimize(target, &init, s, rng)?;
-            if s.metric_hessian {
-                install_metric(kernel, hessian_metric(target, &o.q)?)?;
+            if let Some(kind) = s.metric {
+                let (_, warnings) = apply_init_metric(target, &o.q, kind, kernel)?;
+                for w in warnings {
+                    eprintln!("warning: {w}");
+                }
             }
             Init::Point(o.q)
         }
@@ -213,32 +220,116 @@ pub fn start(
     })
 }
 
+/// `-H` at an optimum, for `metric = hessian` (B1).
+pub struct HessianMetric {
+    /// `-H^-1`; `None` when `-H` is not positive definite.
+    pub metric: Option<nalgebra::DMatrix<f64>>,
+    /// Largest over smallest eigenvalue of `-H` (infinite or negative when
+    /// it is not positive definite).
+    pub condition: f64,
+    /// What a user should hear: not positive definite, or ill-conditioned.
+    pub warnings: Vec<String>,
+}
+
 /// `metric = hessian` (B1): the inverse metric `-H^-1`, H the Hessian of
-/// `lp__` at `q` (by the target's Hessian: the model's `--hessian` mode).
-/// An error when `-H` is not positive definite there, which at a true
-/// optimum only a flat or saddle direction makes it.
-pub fn hessian_metric(target: &dyn Target, q: &[f64]) -> anyhow::Result<nalgebra::DMatrix<f64>> {
+/// `lp__` at `q` (by the target's Hessian: the model's `--hessian` mode),
+/// from the eigendecomposition of `-H`. No metric, and a warning, when `-H`
+/// is not positive definite there (a flat or saddle direction: a degenerate
+/// mode); a warning when its condition number exceeds
+/// [`MAX_METRIC_CONDITION`].
+pub fn hessian_metric(target: &dyn Target, q: &[f64]) -> anyhow::Result<HessianMetric> {
     let n = target.dim();
     let (mut g, mut h) = (vec![0.0; n], vec![0.0; n * n]);
     target.log_density_hessian(q, &mut g, &mut h)?;
     let neg = nalgebra::DMatrix::from_row_slice(n, n, &h).map(|x| -x);
-    let chol = nalgebra::Cholesky::new(neg).ok_or_else(|| {
-        anyhow::anyhow!(
-            "init {{ metric = hessian; }}: -H is not positive definite at the optimum (a flat \
-             or saddle direction), so it gives no metric; remove `metric = hessian` or \
-             reparameterize"
-        )
-    })?;
-    let m = chol.inverse();
-    // Symmetric to the last bit, as a metric must be.
-    Ok((&m + m.transpose()) * 0.5)
+    let neg = (&neg + neg.transpose()) * 0.5;
+    let eig = nalgebra::SymmetricEigen::new(neg);
+    let (lo, hi) = eig
+        .eigenvalues
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &l| {
+            (lo.min(l), hi.max(l))
+        });
+    let condition = hi / lo;
+    if lo.is_nan() || lo <= 0.0 || !condition.is_finite() {
+        return Ok(HessianMetric {
+            metric: None,
+            condition,
+            warnings: vec![format!(
+                "init {{ metric = hessian }}: the Hessian at the optimum is not negative definite \
+                 (smallest eigenvalue of -H: {lo:.3e}): a flat or saddle direction, as at a \
+                 degenerate mode of a hierarchical model; this chain keeps the kernel's default \
+                 metric"
+            )],
+        });
+    }
+    let mut warnings = vec![];
+    if condition > MAX_METRIC_CONDITION {
+        warnings.push(format!(
+            "init {{ metric = hessian }}: the condition number of -H at the optimum is \
+             {condition:.2e} (over {MAX_METRIC_CONDITION:e}): the metric is nearly singular, and \
+             the posterior is likely far from Gaussian there (a degenerate mode?)"
+        ));
+    }
+    let inv = nalgebra::DVector::from_iterator(n, eig.eigenvalues.iter().map(|l| 1.0 / l));
+    let m =
+        &eig.eigenvectors * nalgebra::DMatrix::from_diagonal(&inv) * eig.eigenvectors.transpose();
+    Ok(HessianMetric {
+        // Symmetric to the last bit, as a metric must be.
+        metric: Some((&m + m.transpose()) * 0.5),
+        condition,
+        warnings,
+    })
+}
+
+/// `init { metric = ... }` for one chain at its optimum `q`: install the
+/// Hessian metric (kept, or adapted for `hessian_adapt`). Returns the CSV
+/// header lines (without `# `) and the warnings to print.
+pub fn apply_init_metric(
+    target: &dyn Target,
+    q: &[f64],
+    kind: InitMetric,
+    kernel: &mut dyn Kernel,
+) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let h = hessian_metric(target, q)?;
+    let how = match kind {
+        InitMetric::Hessian => "kept: warmup adapts the step size only",
+        InitMetric::HessianAdapt => "then adapted in warmup",
+    };
+    let mut lines = vec![match &h.metric {
+        Some(m) => {
+            install_metric(kernel, m.clone(), kind == InitMetric::HessianAdapt)?;
+            format!(
+                "laplace_init_metric = {} (-H^-1 at the optimum, {how}; condition number {:.3e})",
+                kind.word(),
+                h.condition
+            )
+        }
+        None => format!(
+            "laplace_init_metric = none ({} asked; -H not positive definite at the optimum: the \
+             kernel's default metric)",
+            kind.word()
+        ),
+    }];
+    lines.extend(
+        h.warnings
+            .iter()
+            .map(|w| format!("laplace_init_metric_warning = {w}")),
+    );
+    Ok((lines, h.warnings))
 }
 
 /// Set the dense inverse metric of every kernel in the tree that has one
 /// over the whole model; an error when none does.
-pub fn install_metric(kernel: &mut dyn Kernel, m: nalgebra::DMatrix<f64>) -> anyhow::Result<()> {
+/// `adapt`: let warmup go on adapting it (`hessian_adapt`); otherwise the
+/// metric is kept and only the step size adapts.
+pub fn install_metric(
+    kernel: &mut dyn Kernel,
+    m: nalgebra::DMatrix<f64>,
+    adapt: bool,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
-        kernel.set_dense_metrics(&m)? > 0,
+        kernel.set_dense_metrics(&m, adapt)? > 0,
         "init {{ metric = hessian; }} sets a dense metric, and `{}` has none over the whole \
          model: it needs a kernel on the whole model (`rest : ...`) with a `matrix[dim, dim]` \
          @adapt(metric)",
@@ -299,7 +390,7 @@ mod hessian_metric_tests {
         let t = Gaussian {
             precision: p.clone(),
         };
-        let m = hessian_metric(&t, &[0.0; 3]).unwrap();
+        let m = hessian_metric(&t, &[0.0; 3]).unwrap().metric.unwrap();
         let sigma = nalgebra::DMatrix::from_fn(3, 3, |i, j| p[i][j])
             .try_inverse()
             .unwrap();
@@ -308,10 +399,7 @@ mod hessian_metric_tests {
         let bad = Gaussian {
             precision: vec![vec![-1.0, 0.0], vec![0.0, 1.0]],
         };
-        assert!(hessian_metric(&bad, &[0.0; 2])
-            .unwrap_err()
-            .to_string()
-            .contains("not positive definite"));
+        assert!(hessian_metric(&bad, &[0.0; 2]).unwrap().metric.is_none());
     }
 }
 
@@ -326,7 +414,7 @@ mod tests {
             starts: None,
             iterations: DEFAULT_OPTIMIZE_ITERATIONS,
             restart,
-            metric_hessian: false,
+            metric: None,
         }
     }
 
