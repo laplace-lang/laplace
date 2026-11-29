@@ -9,6 +9,7 @@
 //     }
 //     warmup { iterations = 1000; }
 //     draws  { iterations = 1000; thin = 1; }
+//     init   { optimize(starts = 4); }        // extensions E5 (experimental)
 //   }
 //
 // A kernel line is `<block> : <kernel expression>`; `kernel { }` is sugar
@@ -24,7 +25,7 @@ COMMENT    = _{ ("//" ~ (!"\n" ~ ANY)*) | ("/*" ~ (!"*/" ~ ANY)* ~ "*/") }
 file    = { SOI ~ sampler ~ EOI }
 sampler = { kw_sampler ~ ident ~ "{" ~ section* ~ "}" }
 
-section       = _{ library_block | kernel_block | warmup_block | draws_block }
+section       = _{ library_block | kernel_block | warmup_block | draws_block | init_block }
 library_block =  { kw_library ~ "{" ~ import* ~ "}" }
 import        =  { kw_import ~ ident ~ ("@" ~ version)? ~ ";"? }
 version       = @{ (ASCII_ALPHANUMERIC | "." | "-" | "+")+ }
@@ -32,6 +33,13 @@ kernel_block  =  { kw_kernel ~ "{" ~ kernel_line* ~ "}" }
 warmup_block  =  { kw_warmup ~ "{" ~ setting* ~ "}" }
 draws_block   =  { kw_draws ~ "{" ~ setting* ~ "}" }
 setting       =  { ident ~ "=" ~ number ~ ";" }
+
+// Extensions E5: how each chain starts. `optimize(...)` runs L-BFGS from a
+// random point to a mode; `name = word;` statements set what follows from it.
+init_block    =  { kw_init ~ "{" ~ (optimize_stmt | init_setting)* ~ "}" }
+optimize_stmt =  { kw_optimize ~ "(" ~ (word_arg ~ ("," ~ word_arg)*)? ~ ")" ~ ";" }
+word_arg      =  { ident ~ "=" ~ (number | ident) }
+init_setting  =  { ident ~ "=" ~ ident ~ ";" }
 
 kernel_line = { line_target ~ ":" ~ kexpr ~ ";"? }
 line_target = { kw_rest | block_ref ~ (kw_as ~ ident)? }
@@ -64,6 +72,8 @@ kw_import  = @{ "import" ~ !ident_char }
 kw_kernel  = @{ "kernel" ~ !ident_char }
 kw_warmup  = @{ "warmup" ~ !ident_char }
 kw_draws   = @{ "draws" ~ !ident_char }
+kw_init     = @{ "init" ~ !ident_char }
+kw_optimize = @{ "optimize" ~ !ident_char }
 kw_rest    = @{ "rest" ~ !ident_char }
 kw_as      = @{ "as" ~ !ident_char }
 kw_block   = @{ "block" ~ !ident_char }

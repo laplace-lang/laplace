@@ -438,13 +438,20 @@ pub fn run(m: &Compiled, sampler: &Sampler, n: Counts, seed: u64) -> anyhow::Res
                     let mut cost = Cost::default();
                     let mut i = 0u64;
                     let started = std::cell::Cell::new(None);
+                    let mut rng = chain_rng(seed, chain);
+                    let init = crate::optimize::start(
+                        target.as_ref(),
+                        Init::Radius(2.0),
+                        sampler.optimize().as_ref(),
+                        &mut rng,
+                    )?;
                     run_chain(
                         target.as_ref(),
                         built.kernel.as_mut(),
-                        &Init::Radius(2.0),
+                        &init,
                         n.warmup,
                         n.draws,
-                        &mut chain_rng(seed, chain),
+                        &mut rng,
                         |_| {
                             started.set(Some(std::time::Instant::now()));
                             Ok(())

@@ -420,6 +420,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// E5: `init { optimize(...) }` in the editor: its errors, and the
+    /// hover data the symbol API gives for it.
+    #[test]
+    fn init_optimize_in_the_editor() {
+        let dir = Path::new(".");
+        let project = Project::current();
+        let src = |init: &str| {
+            format!("sampler s {{\n  kernel {{ rest : rwm() }}\n  init {{\n    {init}\n  }}\n}}\n")
+        };
+        for item in crate::symbols::init_items() {
+            assert_eq!(
+                check_lapsampler("s.lapsampler", &src(item.example), dir, &project),
+                vec![]
+            );
+        }
+        let ds = check_lapsampler(
+            "s.lapsampler",
+            &src("optimize(starts = 0, on_failure = retry);"),
+            dir,
+            &project,
+        );
+        assert_eq!(
+            ds.iter()
+                .map(|d| (d.line, d.column, d.message.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (4, 14, "`starts` must be a whole number >= 1, got 0"),
+                (4, 26, "`on_failure = retry`: expected error or restart"),
+            ]
+        );
+        let ds = check_lapsampler("s.lapsampler", &src("optimize(starts = )"), dir, &project);
+        assert_eq!(ds.len(), 1);
+        assert!(
+            ds[0].message.starts_with("syntax error"),
+            "{}",
+            ds[0].message
+        );
+        let opt = &crate::symbols::init_items()[0];
+        assert_eq!(opt.name, "optimize");
+        assert!(opt.doc.contains("Jacobian") && opt.doc.contains("R-hat"));
+        assert!(crate::symbols::sampler_sections().contains(&"init"));
+    }
+
     #[test]
     fn warmup_state_in_the_editor() {
         let dir = concat!(

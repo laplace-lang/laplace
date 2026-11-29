@@ -286,6 +286,66 @@ pub fn combinators() -> &'static [Combinator] {
     COMBINATORS
 }
 
+// ---- .lapsampler init { } (extensions E5, experimental) -------------------------
+
+/// A statement of a `.lapsampler`'s `init { }` block, for hover and
+/// completion.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InitItem {
+    pub name: &'static str,
+    /// As written: `optimize(method = lbfgs, starts = N, ...)`.
+    pub signature: &'static str,
+    /// Markdown.
+    pub doc: &'static str,
+    /// Its named arguments, with their allowed words where they take one.
+    pub settings: &'static [(&'static str, &'static [&'static str])],
+    /// A use that checks (tests parse it).
+    pub example: &'static str,
+}
+
+const INIT_ITEMS: &[InitItem] = &[InitItem {
+    name: "optimize",
+    signature: "optimize(method = lbfgs, starts = N, iterations = 2000, on_failure = error)",
+    doc: "\
+*Experimental (sampler extensions E5).* Each chain starts at a **mode**: \
+L-BFGS from the chain's random start (the usual `--init` radius), then \
+warmup and sampling from there.
+
+- The objective is `lp__` on the unconstrained scale **with the Jacobian**, \
+the density the chain samples. This differs from `$optimize()`'s default, \
+which drops the Jacobian.
+- **`starts = N`** sets the number of chains, one optimum each. `--chains` \
+with another value is an error. Without `starts`, `--chains` decides.
+- **`iterations`** (default 2000): at most this many L-BFGS iterations; not \
+converging by then fails the start.
+- **`on_failure = error | restart`**: a failed start (not converged, a \
+non-finite density on the way, a line search that stalls away from a mode) \
+stops the run, naming the reason, or with `restart` is redrawn from the \
+chain's own stream, up to 10 times.
+- The CSV header records each chain's optimum (`laplace_optimum_*`) and \
+labels the run an optimization-started ensemble: chains that start at \
+different modes may stay there, so cross-chain R-hat is not meaningful.
+- Deterministic: the same seed gives the same optima.",
+    settings: &[
+        ("method", &["lbfgs"]),
+        ("starts", &[]),
+        ("iterations", &[]),
+        ("on_failure", &["error", "restart"]),
+    ],
+    example: "optimize(starts = 4, iterations = 1000, on_failure = restart);",
+}];
+
+/// What an `init { }` block may contain.
+pub fn init_items() -> &'static [InitItem] {
+    INIT_ITEMS
+}
+
+/// The sections of a `.lapsampler`, in the order they are usually written:
+/// `library`, `kernel`, `warmup`, `draws`, `init`.
+pub fn sampler_sections() -> &'static [&'static str] {
+    &["library", "kernel", "warmup", "draws", "init"]
+}
+
 // ---- kernels -------------------------------------------------------------------
 
 /// Where a kernel comes from.

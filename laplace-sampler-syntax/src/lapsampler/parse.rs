@@ -20,6 +20,8 @@ pub struct SamplerAst {
     pub kernel_block: Option<Span>,
     pub warmup: Vec<Setting>,
     pub draws: Vec<Setting>,
+    /// `init { }` (E5), the first one if several (a duplicate is reported).
+    pub init: Option<InitBlock>,
     /// Sections in source order (for duplicate errors).
     pub sections: Vec<(&'static str, Span)>,
 }
@@ -38,6 +40,55 @@ pub struct Setting {
     pub name: String,
     pub value: f64,
     pub span: Span,
+}
+
+/// `init { optimize(...); name = word; }` (extensions E5).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InitBlock {
+    pub span: Span,
+    /// Every `optimize(...)` (more than one is reported by the checker).
+    pub optimize: Vec<Optimize>,
+    pub settings: Vec<WordSetting>,
+}
+
+/// `optimize(method = lbfgs, starts = 4, iterations = 2000)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Optimize {
+    pub span: Span,
+    pub args: Vec<WordArg>,
+}
+
+/// An argument whose value is a number or a word (`lbfgs`, `restart`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WordArg {
+    pub name: String,
+    pub value: WordValue,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WordValue {
+    Number(f64),
+    Word(String),
+}
+
+impl std::fmt::Display for WordValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            WordValue::Number(v) => write!(f, "{v}"),
+            WordValue::Word(w) => f.write_str(w),
+        }
+    }
+}
+
+/// `metric = hessian;`: a setting whose value is a word.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WordSetting {
+    pub name: String,
+    pub value: String,
+    pub span: Span,
+    /// The value's position.
+    pub value_span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +185,10 @@ fn rule_name(r: &Rule) -> String {
         Rule::warmup_block => "`warmup {`".into(),
         Rule::draws_block => "`draws {`".into(),
         Rule::import => "`import <package>`".into(),
+        Rule::init_block => "`init {`".into(),
+        Rule::optimize_stmt => "`optimize(...)`".into(),
+        Rule::init_setting => "`name = value;`".into(),
+        Rule::word_arg => "`name = value`".into(),
         other => format!("{other:?}"),
     }
 }
@@ -183,6 +238,7 @@ pub fn parse(file: &str, src: &str) -> Result<SamplerAst, LapError> {
         kernel_block: None,
         warmup: vec![],
         draws: vec![],
+        init: None,
         sections: vec![],
     };
     for s in it {
@@ -245,6 +301,58 @@ pub fn parse(file: &str, src: &str) -> Result<SamplerAst, LapError> {
                     ast.warmup.extend(settings)
                 } else {
                     ast.draws.extend(settings)
+                }
+            }
+            Rule::init_block => {
+                ast.sections.push(("init", ssp));
+                let mut block = InitBlock {
+                    span: ssp,
+                    optimize: vec![],
+                    settings: vec![],
+                };
+                for p in s.into_inner() {
+                    let psp = span(&p);
+                    match p.as_rule() {
+                        Rule::optimize_stmt => block.optimize.push(Optimize {
+                            span: psp,
+                            args: p
+                                .into_inner()
+                                .filter(|a| a.as_rule() == Rule::word_arg)
+                                .map(|a| {
+                                    let asp = span(&a);
+                                    let mut i = a.into_inner();
+                                    let name = i.next().unwrap().as_str().to_string();
+                                    let v = i.next().unwrap();
+                                    let value = match v.as_rule() {
+                                        Rule::number => WordValue::Number(
+                                            v.as_str().parse().unwrap_or(f64::NAN),
+                                        ),
+                                        _ => WordValue::Word(v.as_str().to_string()),
+                                    };
+                                    WordArg {
+                                        name,
+                                        value,
+                                        span: asp,
+                                    }
+                                })
+                                .collect(),
+                        }),
+                        Rule::init_setting => {
+                            let mut i = p.into_inner();
+                            let name = i.next().unwrap().as_str().to_string();
+                            let v = i.next().unwrap();
+                            block.settings.push(WordSetting {
+                                name,
+                                value: v.as_str().to_string(),
+                                span: psp,
+                                value_span: span(&v),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                if ast.init.is_none() {
+                    ast.init = Some(block);
                 }
             }
             r => unreachable!("section {r:?}"),

@@ -548,3 +548,86 @@ fn no_combinator_re_tunes_after_warmup() {
         "sampler s {\n  kernel {\n    block(a) : repeat(2, seq(nuts(), adapt(mala())))\n    rest : adapt(./kernels/rwm.lapkernel, target_accept = 0.3)\n  }\n}\n",
     );
 }
+
+// ---- init { optimize(...) } (extensions E5) -----------------------------------
+
+fn with_init(init: &str) -> String {
+    format!("sampler s {{\n  kernel {{ rest : rwm() }}\n  init {{ {init} }}\n}}\n")
+}
+
+#[test]
+fn optimize_settings_default_and_parse() {
+    use crate::optimize::{OptimizeSettings, DEFAULT_OPTIMIZE_ITERATIONS};
+    let f = load(&with_init("optimize();")).unwrap();
+    assert_eq!(
+        f.optimize(),
+        Some(OptimizeSettings {
+            starts: None,
+            iterations: DEFAULT_OPTIMIZE_ITERATIONS,
+            restart: false
+        })
+    );
+    let f = load(&with_init(
+        "optimize(method = lbfgs, starts = 8, iterations = 500, on_failure = restart);",
+    ))
+    .unwrap();
+    let o = f.optimize().unwrap();
+    assert_eq!((o.starts, o.iterations, o.restart), (Some(8), 500, true));
+    assert_eq!(
+        o.text(),
+        "optimize(method = lbfgs, starts = 8, iterations = 500, on_failure = restart)"
+    );
+    assert_eq!(load(PLAN).unwrap().optimize(), None);
+}
+
+#[test]
+fn optimize_errors() {
+    for (init, msg) in [
+        ("optimize(method = bfgs);", "3:19: `method = bfgs`: the only method is lbfgs"),
+        ("optimize(starts = 0);", "3:19: `starts` must be a whole number >= 1, got 0"),
+        ("optimize(starts = 2.5);", "3:19: `starts` must be a whole number >= 1, got 2.5"),
+        ("optimize(iterations = many);", "3:19: `iterations` must be a whole number >= 1, got many"),
+        ("optimize(on_failure = retry);", "3:19: `on_failure = retry`: expected error or restart"),
+        (
+            "optimize(tolerance = 1);",
+            "3:19: unknown optimize setting `tolerance`; expected method, starts, iterations or on_failure",
+        ),
+        ("optimize(starts = 2, starts = 3);", "3:31: `starts` is given twice"),
+        ("optimize(); optimize();", "3:22: `optimize(...)` is given twice in `init { }`"),
+        ("", "3:3: `init { }` is empty: write `optimize(...);` or remove it"),
+        ("optimize(); colour = blue;", "3:22: unknown init setting `colour`"),
+    ] {
+        assert_eq!(one_error(&with_init(init)), msg, "{init}");
+    }
+    let e = one_error(&with_init("optimize(starts = )"));
+    assert!(e.starts_with("3:28: syntax error"), "{e}");
+    let e = one_error(
+        "sampler s {\n  kernel { rest : rwm() }\n  init { optimize(); }\n  init { optimize(); }\n}\n",
+    );
+    assert_eq!(e, "4:3: duplicate `init` block");
+}
+
+#[test]
+fn chains_and_starts() {
+    use crate::optimize::OptimizeSettings;
+    use crate::sample::resolve_chains;
+    let o = |starts| OptimizeSettings {
+        starts,
+        iterations: 10,
+        restart: false,
+    };
+    assert_eq!(resolve_chains(None, None).unwrap(), 4);
+    assert_eq!(resolve_chains(Some(2), None).unwrap(), 2);
+    assert_eq!(resolve_chains(None, Some(&o(Some(6)))).unwrap(), 6);
+    assert_eq!(resolve_chains(Some(6), Some(&o(Some(6)))).unwrap(), 6);
+    assert_eq!(resolve_chains(Some(3), Some(&o(None))).unwrap(), 3);
+    assert_eq!(resolve_chains(None, Some(&o(None))).unwrap(), 4);
+    let e = resolve_chains(Some(4), Some(&o(Some(6))))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("--chains 4 disagrees with the sampler's `optimize(starts = 6)`"),
+        "{e}"
+    );
+    assert!(resolve_chains(Some(0), None).is_err());
+}

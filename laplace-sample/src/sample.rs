@@ -23,7 +23,8 @@ pub struct SampleArgs {
     pub model: PathBuf,
     pub data: Option<PathBuf>,
     pub sampler: String,
-    pub chains: u64,
+    /// `None`: `init { optimize(starts = N) }`'s N, else 4.
+    pub chains: Option<u64>,
     pub parallel_chains: Option<u64>,
     /// `None`: the .lapsampler's value, else 1000.
     pub warmup: Option<u64>,
@@ -104,12 +105,37 @@ pub fn resolve_run(args: &SampleArgs, spec: &Sampler) -> anyhow::Result<Run> {
     Ok(run)
 }
 
+pub const DEFAULT_CHAINS: u64 = 4;
+
+/// The number of chains: `--chains`, else `optimize(starts = N)`, else 4.
+/// With both, they must agree (E5: one chain per start).
+pub fn resolve_chains(
+    cli: Option<u64>,
+    optimize: Option<&crate::optimize::OptimizeSettings>,
+) -> anyhow::Result<u64> {
+    let starts = optimize.and_then(|o| o.starts);
+    let n = match (cli, starts) {
+        (Some(c), Some(s)) if c != s => anyhow::bail!(
+            "--chains {c} disagrees with the sampler's `optimize(starts = {s})`: each chain \
+             starts at its own optimum, so the two must match; drop --chains or change starts"
+        ),
+        (c, s) => c.or(s).unwrap_or(DEFAULT_CHAINS),
+    };
+    anyhow::ensure!(n >= 1, "--chains must be at least 1");
+    Ok(n)
+}
+
 /// Run the sampler; returns the CSV paths, in chain order.
 pub fn sample(args: &SampleArgs) -> anyhow::Result<Vec<PathBuf>> {
-    anyhow::ensure!(args.chains >= 1, "--chains must be at least 1");
     let spec = Sampler::from_arg(&args.sampler, &args.set)?;
+    let optimize = spec.optimize();
+    let chains = resolve_chains(args.chains, optimize.as_ref())?;
+    let args = &SampleArgs {
+        chains: Some(chains),
+        ..args.clone()
+    };
     let run = resolve_run(args, &spec)?;
-    let init = parse_init(&args.init, args.chains)?;
+    let init = parse_init(&args.init, chains)?;
     let seed = args.seed.unwrap_or_else(|| rand::random::<u32>() as u64);
     if let Some(d) = &args.data {
         anyhow::ensure!(d.is_file(), "--data {} does not exist", d.display());
@@ -124,23 +150,21 @@ pub fn sample(args: &SampleArgs) -> anyhow::Result<Vec<PathBuf>> {
     let lib = Arc::new(bridgestan::open_library(&prepared.library)?);
     std::fs::create_dir_all(&args.output_dir)?;
 
-    let parallel = args
-        .parallel_chains
-        .unwrap_or(args.chains)
-        .clamp(1, args.chains) as usize;
+    let parallel = args.parallel_chains.unwrap_or(chains).clamp(1, chains) as usize;
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<anyhow::Result<PathBuf>>>> =
-        Mutex::new((0..args.chains).map(|_| None).collect());
+        Mutex::new((0..chains).map(|_| None).collect());
     std::thread::scope(|s| {
         for _ in 0..parallel {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
-                if i as u64 >= args.chains {
+                if i as u64 >= chains {
                     break;
                 }
                 let r = run_one_chain(
                     args,
                     &spec,
+                    optimize.as_ref(),
                     run,
                     &init,
                     seed,
@@ -206,6 +230,7 @@ pub fn model_params(model: &Model<Arc<StanLibrary>>) -> anyhow::Result<Vec<crate
 fn run_one_chain(
     args: &SampleArgs,
     spec: &Sampler,
+    optimize: Option<&crate::optimize::OptimizeSettings>,
     run: Run,
     init: &InitSpec,
     seed: u64,
@@ -235,6 +260,18 @@ fn run_one_chain(
     let mut gq_rng = bridgestan::Rng::new(lib.clone(), gq_seed(seed, chain_id))?;
     let target = Arc::new(BridgeStanTarget { model });
     let dyn_target: Arc<dyn Target> = target.clone();
+    // E5: the start, then L-BFGS to a mode; the chain starts there. The
+    // start's random numbers come first in the chain's stream, exactly as a
+    // random init's; the optimizer draws none.
+    let mut rng = chain_rng(seed, chain_id);
+    let (init, init_lines) = match optimize {
+        Some(o) => {
+            let opt = crate::optimize::optimize(target.as_ref(), &init, o, &mut rng)?;
+            let lines = crate::optimize::header_lines(o, &opt);
+            (Init::Point(opt.q), lines)
+        }
+        None => (init, vec![]),
+    };
     let built = spec.build_chain(dyn_target, &params, run.warmup, run.draws)?;
     let mut kernel = built.kernel;
     // Columns (Phase 3.6): a kernel on the whole model, or a single block
@@ -261,6 +298,7 @@ fn run_one_chain(
         kernels: built.lines,
         dense_metric: spec.dense_metric(),
         hessian: hess.then_some(args.hessian),
+        init: init_lines,
     };
     let path = args.output_dir.join(format!("{stem}-{chain_id}.csv"));
     let file = std::io::BufWriter::new(std::fs::File::create(&path)?);
@@ -281,7 +319,6 @@ fn run_one_chain(
         &param_names,
     )?);
     let mut out = vec![0.0; param_names.len()];
-    let mut rng = chain_rng(seed, chain_id);
     let adapted = spec.adapts();
     // Wall-clock timing goes to stderr only: the CSV must stay
     // byte-identical across runs.

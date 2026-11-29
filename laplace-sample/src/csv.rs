@@ -52,6 +52,9 @@ pub struct Header {
     /// `# laplace_hessian = ...` (E2), written only for a sampler that can
     /// evaluate a Hessian.
     pub hessian: Option<crate::model::HessianMode>,
+    /// `laplace_init` and the chain's optimum (E5), without `# `; empty
+    /// without `init { optimize(...) }`.
+    pub init: Vec<String>,
 }
 
 /// One block's kernel in the provenance header.
@@ -120,6 +123,7 @@ impl Header {
         if let Some(h) = self.hessian {
             out.push(format!("# laplace_hessian = {}", h.header_value()));
         }
+        out.extend(self.init.iter().map(|l| format!("# {l}")));
         out
     }
 }
@@ -388,6 +392,7 @@ mod tests {
             }],
             dense_metric: false,
             hessian: None,
+            init: vec![],
         }
     }
 

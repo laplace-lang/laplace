@@ -138,6 +138,14 @@ let (kernels, problems) = kernel_index(&project, sampler_dir);
     `target_accept`).
   - `in_kernel_lines` is false for `on`: a kernel line already means
     `on(block, kernel)`, so don't offer it in completion.
+- **`sampler_sections()`** and **`init_items()`** (*experimental*,
+  extensions E5): the `.lapsampler` sections (`library`, `kernel`,
+  `warmup`, `draws`, `init`) and what `init { }` may contain.
+  - Each `init_items()` entry has `name` (`optimize`), `signature`, `doc`
+    (Markdown, for hover), `settings` (each argument with the words it
+    accepts, e.g. `on_failure`: `error`, `restart`) and an `example` that
+    checks.
+  - `check_lapsampler` reports `init { }` errors at the argument.
 - **`kernel_index(project, from)`:** every kernel a `.lapsampler` in
   directory `from` can name.
   - The kinds:

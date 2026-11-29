@@ -68,6 +68,30 @@ fn the_combinators_are_the_grammars() {
     assert_eq!(ours, grammar);
 }
 
+/// Every `init { }` statement keyword in the grammar (`kw_optimize`) has
+/// an `init_items()` entry, and the other way round.
+#[test]
+fn the_init_items_are_the_grammars() {
+    let g = include_str!("../lapsampler/grammar.pest");
+    let mut grammar: Vec<String> = g
+        .lines()
+        .filter_map(|l| {
+            let (rule, body) = l.split_once('=')?;
+            let name = rule.trim().strip_suffix("_stmt")?;
+            body.trim()
+                .starts_with(&format!("{{ kw_{name} "))
+                .then(|| name.to_string())
+        })
+        .collect();
+    let mut ours: Vec<String> = crate::symbols::init_items()
+        .iter()
+        .map(|i| i.name.to_string())
+        .collect();
+    grammar.sort();
+    ours.sort();
+    assert_eq!(ours, grammar);
+}
+
 fn sampler(kernel: &str) -> String {
     format!("sampler s {{\n  kernel {{\n    rest : {kernel}\n  }}\n}}\n")
 }

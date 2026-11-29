@@ -13,6 +13,10 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+# L-BFGS for `init { optimize(...) }` (extensions E5; chosen in Phase 0.3):
+# on plain Vec<f64>, no rand feature (the optimizer never draws).
+argmin = { version = "0.11", default-features = false }
+argmin-math = { version = "0.5", default-features = false, features = ["primitives", "vec"] }
 # The compiler's library: laplace.lock, manifests and installed-package
 # lookup, so kernel packages (Phase 4) resolve exactly as the package manager
 # installed them. One-way: the compiler never links the sampler (D1).

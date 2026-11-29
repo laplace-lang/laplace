@@ -51,6 +51,14 @@ reporting `stat("accept", a)`; without it, a step-size tag on such a kernel
 is a check error. See
 [Level 3, "Adaptation targets"](../docs/sampler/wiki/Level-3-Write-kernels.md#adaptation-targets-experimental).
 
+**Start at a mode (experimental, sampler extensions B1).** A
+`.lapsampler` may have `init { optimize(starts = 4); }`. Each chain then
+runs L-BFGS on `lp__` (Jacobian included) from its random start, and
+warms up from the mode it finds. `starts` is the number of chains, and the
+CSV header records each optimum. Cross-chain R-hat is not meaningful for
+such an ensemble. See
+[Level 2, "Start at a mode"](../docs/sampler/wiki/Level-2-Compose-kernels.md#start-at-a-mode-init--optimize--experimental).
+
 **Shared functions (experimental, sampler extensions A5).** A
 `functions { }` block outside the kernel is shared with every kernel in
 the same package, which is the `.lapkernel` files of one directory, so a

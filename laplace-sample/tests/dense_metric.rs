@@ -329,7 +329,7 @@ mod bridgestan {
                 .into(),
                 data: None,
                 sampler,
-                chains: 1,
+                chains: Some(1),
                 parallel_chains: None,
                 warmup: Some(200),
                 draws: Some(10),

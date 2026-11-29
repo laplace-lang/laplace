@@ -39,8 +39,10 @@ enum Command {
         /// a .lapsampler file composing kernels over parameter blocks
         #[arg(long, default_value = "nuts")]
         sampler: String,
-        #[arg(long, default_value_t = 4)]
-        chains: u64,
+        /// Number of chains (default 4, or the .lapsampler's `optimize(starts = N)`;
+        /// given with starts, the two must agree)
+        #[arg(long)]
+        chains: Option<u64>,
         /// Chains run at the same time (default: all of them)
         #[arg(long)]
         parallel_chains: Option<u64>,

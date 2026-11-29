@@ -391,6 +391,14 @@ impl Sampler {
         }
     }
 
+    /// A `.lapsampler`'s `init { optimize(...) }` (E5).
+    pub fn optimize(&self) -> Option<crate::optimize::OptimizeSettings> {
+        match self {
+            Sampler::Composite(f) => f.optimize(),
+            _ => None,
+        }
+    }
+
     /// The file's `warmup`/`draws`/`thin` (defaults the CLI overrides).
     pub fn file_run(&self) -> (Option<u64>, Option<u64>, Option<u64>) {
         match self {

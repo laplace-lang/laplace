@@ -529,7 +529,7 @@ model {
             .into(),
             data: None,
             sampler: sampler.into(),
-            chains: 1,
+            chains: Some(1),
             parallel_chains: None,
             warmup: Some(20),
             draws: Some(30),

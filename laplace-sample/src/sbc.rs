@@ -133,13 +133,20 @@ fn replicate(
     let mut out = vec![0.0; 2 + J];
     let mut below = vec![0usize; 2 + J];
     let mut i = 0u64;
+    let mut rng = chain_rng(s.seed, 1 + r as u64);
+    let init = crate::optimize::start(
+        target.as_ref(),
+        Init::Radius(2.0),
+        sampler.optimize().as_ref(),
+        &mut rng,
+    )?;
     run_chain(
         target.as_ref(),
         built.kernel.as_mut(),
-        &Init::Radius(2.0),
+        &init,
         s.warmup,
         draws,
-        &mut chain_rng(s.seed, 1 + r as u64),
+        &mut rng,
         |_| Ok(()),
         |st, _, _| {
             if (i + 1).is_multiple_of(s.thin) {

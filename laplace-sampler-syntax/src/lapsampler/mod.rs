@@ -23,7 +23,112 @@ use crate::lapkernel::check::AdaptKind;
 use crate::lapkernel::file::LapKernelFile;
 use crate::lapkernel::LapError;
 use crate::libraries::{resolve_import, KernelPackage, Project};
-use parse::{Arg, ArgValue, KExpr, LineTarget, SamplerAst};
+use parse::{Arg, ArgValue, InitBlock, KExpr, LineTarget, SamplerAst, WordValue};
+
+/// `optimize(iterations = ...)` when not given: Stan's `optimize` default.
+pub const DEFAULT_OPTIMIZE_ITERATIONS: u64 = 2000;
+/// `on_failure = restart`: new random starts tried after the first, at most.
+pub const MAX_OPTIMIZE_RESTARTS: u64 = 10;
+
+/// `init { optimize(...) }` (extensions E5), checked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OptimizeSettings {
+    /// The number of chains, one optimum each; `None`: `--chains` decides.
+    pub starts: Option<u64>,
+    /// L-BFGS iterations at most; reaching it without converging fails the
+    /// start.
+    pub iterations: u64,
+    /// `on_failure = restart`: a failed start is redrawn from the chain's own
+    /// stream, up to [`MAX_OPTIMIZE_RESTARTS`] times. Otherwise an error.
+    pub restart: bool,
+}
+
+impl OptimizeSettings {
+    /// Canonical text, for the CSV header: every setting, defaults filled in.
+    pub fn text(&self) -> String {
+        let starts = match self.starts {
+            Some(n) => format!("starts = {n}, "),
+            None => String::new(),
+        };
+        format!(
+            "optimize(method = lbfgs, {starts}iterations = {}, on_failure = {})",
+            self.iterations,
+            if self.restart { "restart" } else { "error" }
+        )
+    }
+}
+
+/// The `init { }` block's checks; the settings when they pass.
+fn check_init(c: &mut Ctx, init: &InitBlock) -> Option<OptimizeSettings> {
+    let mut settings = OptimizeSettings {
+        starts: None,
+        iterations: DEFAULT_OPTIMIZE_ITERATIONS,
+        restart: false,
+    };
+    if init.optimize.is_empty() && init.settings.is_empty() {
+        c.err(
+            init.span,
+            "`init { }` is empty: write `optimize(...);` or remove it",
+        );
+        return None;
+    }
+    for extra in init.optimize.iter().skip(1) {
+        c.err(extra.span, "`optimize(...)` is given twice in `init { }`");
+    }
+    for s in &init.settings {
+        c.err(s.span, format!("unknown init setting `{}`", s.name));
+    }
+    let Some(opt) = init.optimize.first() else {
+        c.err(init.span, "`init { }` needs `optimize(...);`");
+        return None;
+    };
+    let whole = |v: &WordValue| match v {
+        WordValue::Number(x) if *x >= 1.0 && x.fract() == 0.0 && *x <= u32::MAX as f64 => {
+            Some(*x as u64)
+        }
+        _ => None,
+    };
+    let mut seen: Vec<&str> = vec![];
+    for a in &opt.args {
+        if seen.contains(&a.name.as_str()) {
+            c.err(a.span, format!("`{}` is given twice", a.name));
+            continue;
+        }
+        seen.push(&a.name);
+        match (a.name.as_str(), &a.value) {
+            ("method", WordValue::Word(w)) if w == "lbfgs" => {}
+            ("method", v) => c.err(a.span, format!("`method = {v}`: the only method is lbfgs")),
+            ("starts", v) => match whole(v) {
+                Some(n) => settings.starts = Some(n),
+                None => c.err(
+                    a.span,
+                    format!("`starts` must be a whole number >= 1, got {v}"),
+                ),
+            },
+            ("iterations", v) => match whole(v) {
+                Some(n) => settings.iterations = n,
+                None => c.err(
+                    a.span,
+                    format!("`iterations` must be a whole number >= 1, got {v}"),
+                ),
+            },
+            ("on_failure", WordValue::Word(w)) if w == "error" => {}
+            ("on_failure", WordValue::Word(w)) if w == "restart" => settings.restart = true,
+            ("on_failure", v) => c.err(
+                a.span,
+                format!("`on_failure = {v}`: expected error or restart"),
+            ),
+            (other, _) => c.err(
+                a.span,
+                format!(
+                    "unknown optimize setting `{other}`; expected method, starts, iterations or \
+                     on_failure"
+                ),
+            ),
+        }
+    }
+    Some(settings)
+}
 
 /// A loaded, model-free-checked `.lapsampler` file.
 #[derive(Debug)]
@@ -211,6 +316,11 @@ impl SamplerFile {
             }
         }
 
+        // init { } (E5).
+        if let Some(init) = &ast.init {
+            check_init(&mut c, init);
+        }
+
         // Imports: kernel packages from laplace.lock, never a version here.
         let mut libraries: Vec<KernelPackage> = vec![];
         let mut imported: Vec<String> = vec![];
@@ -287,6 +397,16 @@ impl SamplerFile {
                 .sort_by_key(|e| (e.file.clone(), e.span.line, e.span.col));
             Err(c.errors)
         }
+    }
+
+    /// `init { optimize(...) }`, if the file has one (E5).
+    pub fn optimize(&self) -> Option<OptimizeSettings> {
+        let init = self.ast.init.as_ref()?;
+        let mut c = Ctx {
+            file: &self.path,
+            errors: vec![],
+        };
+        check_init(&mut c, init)
     }
 
     pub fn warmup(&self) -> Option<u64> {

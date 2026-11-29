@@ -85,6 +85,54 @@ chain needs many more iterations. **Put correlated parameters in the same
 block.** Measure with `laplace sampler test hybrid.lapsampler` (the ratio
 to plain NUTS is in the table) before switching a model to a hybrid.
 
+## Start at a mode: `init { optimize }` (experimental)
+
+*New in the sampler extensions, Phase B1 (E5); the rules may change.*
+
+```text
+sampler from_modes {
+  kernel { rest : adapt(rwm()) }
+  init {
+    optimize(starts = 4, iterations = 2000, on_failure = restart);
+  }
+}
+```
+
+Each chain draws its usual random start (`--init`'s radius), runs L-BFGS
+from there to a mode, and then warms up and samples from that mode.
+
+- **The objective** is `lp__` on the unconstrained scale, *with* the
+  Jacobian: the density the chain samples. This differs from
+  `$optimize()`'s default, which drops the Jacobian, so for a bounded
+  parameter the two find different points.
+- **`starts = N`** is the number of chains, one optimum each. `--chains`
+  with a different number is an error; without `starts`, `--chains`
+  decides (default 4).
+- **`iterations`** (default 2000, Stan's): a start that has not converged
+  by then fails.
+- **`on_failure`**:
+  - `error` (default) stops the run, naming the reason;
+  - `restart` draws a new random start from the chain's own stream, up to
+    10 times.
+- **Settings are Stan's defaults** and not configurable yet: history 5,
+  gradient tolerance 1e-8, objective tolerance 1e-12. A line search that
+  can make no more progress counts as converged only where the gradient is
+  small (every entry below 1e-3).
+- **Same seed, same optima, same CSVs.** The optimizer draws no random
+  numbers.
+- **The CSV header** records it:
+  - `# laplace_init = optimize(...)`, the settings in full;
+  - `# laplace_ensemble = optimize (...)`;
+  - `# laplace_optimum_lp`, `# laplace_optimum_iterations` (with how it
+    stopped, the gradient evaluations and any failed starts) and
+    `# laplace_optimum_unconstrained`.
+- **Cross-chain R-hat is not meaningful here.** Chains that start at
+  different modes may stay there, which R-hat would report as poor mixing.
+  The chains are an ensemble of local explorations, not independent draws
+  of one chain's distribution.
+- `laplace sampler test` and `--sbc` run the same optimization before each
+  chain.
+
 ## The CSV
 
 With several blocks:
