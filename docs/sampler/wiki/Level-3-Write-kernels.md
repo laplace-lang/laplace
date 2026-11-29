@@ -363,6 +363,11 @@ step {
   Reading it is always fine. `init { }` runs before warmup, so it may write
   it. The check happens at run time, because whether a write runs depends
   on the kernel's own conditions: guard it with `if (is_warmup)`.
+  `laplace sampler check` and the editor also **warn** about a write in
+  `step { }` that is not inside an `if` or `while` whose condition mentions
+  `is_warmup`. It is a warning, not an error: a guard inside a helper
+  function, or a condition that stops being true during warmup for another
+  reason, is not recognised.
 - **`array[] T`** is a growable array of any type `T` (`real`,
   `vector[dim]`, another array...).
   - It starts empty. `append(a, x)` adds at the end, `size(a)` is the

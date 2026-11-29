@@ -87,7 +87,7 @@ pub fn check_kernel(path: &Path) -> anyhow::Result<String> {
             })
         })
         .collect();
-    Ok(format!(
+    let mut out = format!(
         "ok: {} (kernel `{}`; {} tuning value(s){})",
         path.display(),
         f.name(),
@@ -97,7 +97,12 @@ pub fn check_kernel(path: &Path) -> anyhow::Result<String> {
         } else {
             format!("; adapted: {}", tags.join(", "))
         }
-    ))
+    );
+    // Q33: the kernel checks; a warning does not change that.
+    for w in &c.warnings {
+        out.push_str(&format!("\nwarning: {w}"));
+    }
+    Ok(out)
 }
 
 /// What `laplace new kernel` scaffolds.

@@ -73,6 +73,8 @@ pub struct Checked {
     pub stats: Vec<String>,
     /// The `@warmup` state fields (E4), in declaration order.
     pub warmup_fields: Vec<String>,
+    /// Warnings (Q33): the kernel checks, but something looks wrong.
+    pub warnings: Vec<LapError>,
     /// The kernel reads the built-in `grad` (the gradient at `q`). When it
     /// does not, the chain never pays for a gradient on its behalf.
     pub uses_grad: bool,
@@ -166,6 +168,10 @@ struct Checker<'r> {
     has_move: bool,
     /// `@warmup` state fields (E4).
     warmup_fields: Vec<String>,
+    warnings: Vec<LapError>,
+    /// Enclosing `if`/`while` statements whose condition mentions
+    /// `is_warmup` (Q33).
+    warmup_guards: usize,
 }
 
 /// Check a parsed kernel. `dim` is the size of the block it will update,
@@ -176,26 +182,11 @@ pub fn check(
     dim: Option<usize>,
     reg: &Registry,
 ) -> Result<Checked, Vec<LapError>> {
-    let mut c = Checker {
-        file: file.to_string(),
-        reg,
-        dim,
-        errors: vec![],
-        funs: HashMap::new(),
-        scopes: vec![HashMap::new()],
-        ctx: Ctx::TuningDefault,
-        fun_ret: None,
-        uses_grad: false,
-        uses_hessian: false,
-        metric_dense: false,
-        loop_depth: 0,
-        stats: vec![],
-        has_propose: false,
-        has_move: false,
-        warmup_fields: vec![],
-    };
-    let checked = c.kernel(k);
+    let mut c = Checker::new(file, reg, dim);
+    let mut checked = c.kernel(k);
+    c.warnings.sort_by_key(|e| (e.span.line, e.span.col));
     if c.errors.is_empty() {
+        checked.warnings = c.warnings;
         Ok(checked)
     } else {
         c.errors.sort_by_key(|e| (e.span.line, e.span.col));
@@ -203,11 +194,92 @@ pub fn check(
     }
 }
 
+/// [`check`], plus the warnings whether or not the kernel checks: an
+/// editor shows both.
+pub fn check_with_warnings(
+    file: &str,
+    k: &KernelFile,
+    dim: Option<usize>,
+    reg: &Registry,
+) -> (Result<Checked, Vec<LapError>>, Vec<LapError>) {
+    let mut c = Checker::new(file, reg, dim);
+    let mut checked = c.kernel(k);
+    c.warnings.sort_by_key(|e| (e.span.line, e.span.col));
+    let warnings = c.warnings.clone();
+    if c.errors.is_empty() {
+        checked.warnings = c.warnings;
+        (Ok(checked), warnings)
+    } else {
+        c.errors.sort_by_key(|e| (e.span.line, e.span.col));
+        (Err(c.errors), warnings)
+    }
+}
+
+/// Does `e` mention the name `n` anywhere (Q33: a name search, not an
+/// interpretation of the condition)?
+fn mentions(e: &Expr, n: &str) -> bool {
+    match &e.kind {
+        ExprKind::Var(v) => v == n,
+        ExprKind::Int(_) | ExprKind::Real(_) | ExprKind::Str(_) => false,
+        ExprKind::Call { args, .. } | ExprKind::Tuple(args) => args.iter().any(|a| mentions(a, n)),
+        ExprKind::Binary(_, a, b) => mentions(a, n) || mentions(b, n),
+        ExprKind::Unary(_, a) | ExprKind::TupleIndex(a, _) => mentions(a, n),
+        ExprKind::Index(a, idx) => mentions(a, n) || idx.iter().any(|i| mentions(i, n)),
+    }
+}
+
 const TERMINALS: &str = "propose()/move()";
 
 impl<'r> Checker<'r> {
+    fn new(file: &str, reg: &'r Registry, dim: Option<usize>) -> Self {
+        Checker {
+            file: file.to_string(),
+            reg,
+            dim,
+            errors: vec![],
+            funs: HashMap::new(),
+            scopes: vec![HashMap::new()],
+            ctx: Ctx::TuningDefault,
+            fun_ret: None,
+            uses_grad: false,
+            uses_hessian: false,
+            metric_dense: false,
+            loop_depth: 0,
+            stats: vec![],
+            has_propose: false,
+            has_move: false,
+            warmup_fields: vec![],
+            warnings: vec![],
+            warmup_guards: 0,
+        }
+    }
+
     fn err(&mut self, span: Span, msg: impl Into<String>) {
         self.errors.push(LapError::new(&self.file, span, msg));
+    }
+
+    /// Q33: a write in step to a `@warmup` state field, not inside an `if`
+    /// or `while` whose condition mentions `is_warmup`. A warning: the
+    /// guard may be elsewhere (a helper function's condition, a counter
+    /// that stops growing in warmup), and the run-time check (E4) is the
+    /// rule.
+    fn warmup_write(&mut self, name: &str, span: Span) {
+        if self.ctx != Ctx::Step
+            || self.warmup_guards > 0
+            || !self.warmup_fields.iter().any(|f| f == name)
+            || self.lookup(name).is_none_or(|v| v.what != "state variable")
+        {
+            return;
+        }
+        self.warnings.push(LapError::new(
+            &self.file,
+            span,
+            format!(
+                "`{name}` is a @warmup field written outside `if (is_warmup)`: if this runs \
+                 after warmup, the run stops with an error. Guard the write (or ignore this \
+                 if a condition elsewhere ensures it)"
+            ),
+        ));
     }
 
     // ---- kernel ------------------------------------------------------------
@@ -381,6 +453,7 @@ impl<'r> Checker<'r> {
             step_objective: objective.map(|(o, _)| o),
             stats,
             warmup_fields: self.warmup_fields.clone(),
+            warnings: vec![],
             uses_grad: self.uses_grad,
             uses_hessian: self.uses_hessian,
         }
@@ -867,6 +940,7 @@ impl<'r> Checker<'r> {
             Stmt::Assign {
                 target, op, value, ..
             } => {
+                self.warmup_write(&target.name, target.span);
                 let tt = self.lvalue(target);
                 let vt = self.expr(value);
                 if let (Some(tt), Some(vt)) = (tt, vt) {
@@ -924,6 +998,7 @@ impl<'r> Checker<'r> {
                             self.declare(name, ty, true, "local variable", *sp);
                         }
                         DestructTarget::Existing(name, sp) => {
+                            self.warmup_write(name, *sp);
                             let lv = LValue {
                                 name: name.clone(),
                                 index: vec![],
@@ -940,10 +1015,13 @@ impl<'r> Checker<'r> {
                 cond, then, els, ..
             } => {
                 self.condition(cond);
+                let guard = mentions(cond, "is_warmup") as usize;
+                self.warmup_guards += guard;
                 self.stmt_in_scope(then);
                 if let Some(e) = els {
                     self.stmt_in_scope(e);
                 }
+                self.warmup_guards -= guard;
             }
             Stmt::For {
                 var,
@@ -968,9 +1046,12 @@ impl<'r> Checker<'r> {
             }
             Stmt::While { cond, body, .. } => {
                 self.condition(cond);
+                let guard = mentions(cond, "is_warmup") as usize;
+                self.warmup_guards += guard;
                 self.loop_depth += 1;
                 self.stmt_in_scope(body);
                 self.loop_depth -= 1;
+                self.warmup_guards -= guard;
             }
             Stmt::Break(span) | Stmt::Continue(span) => {
                 if self.loop_depth == 0 {
@@ -1318,6 +1399,8 @@ impl<'r> Checker<'r> {
                 );
             }
         }
+        let n = n.clone();
+        self.warmup_write(&n, span);
     }
 
     /// `stat("name", v)` (E3): only in step, with a literal, well-formed
@@ -2055,6 +2138,44 @@ mod tests {
         // Not in a tuning default (no chain there).
         let src = "kernel k {\n  tuning {\n    real eps = iteration;\n  }\n  step { propose(q, 0); }\n}\n";
         assert!(e(src).contains("iteration"), "{}", e(src));
+    }
+
+    /// Q33: a write to a `@warmup` field outside `if (is_warmup)` is a
+    /// warning; the kernel still checks.
+    #[test]
+    fn unguarded_warmup_writes_warn() {
+        let warnings = |step: &str| {
+            let src = format!(
+                "kernel k {{\n  state {{\n    array[] vector[dim] a @warmup;\n    real s @warmup;\n    real t;\n  }}\n  step {{\n{step}\n    propose(q, 0);\n  }}\n}}\n"
+            );
+            let c = run(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+            c.warnings
+                .iter()
+                .map(|w| format!("{}:{} {}", w.span.line, w.span.col, w.message))
+                .collect::<Vec<_>>()
+        };
+        // Guarded, in any branch of an if or while mentioning is_warmup.
+        for ok in [
+            "    if (is_warmup) {\n      append(a, q);\n      s = 1;\n    }",
+            "    if (is_warmup == 1 && iteration % 10 == 0) s += 1;",
+            "    if (!is_warmup) { t = 1; } else { (s, t) = (1.0, 2.0); }",
+            "    while (is_warmup && size(a) < 5) append(a, q);",
+            "    t = 2;",
+        ] {
+            assert_eq!(warnings(ok), Vec::<String>::new(), "{ok}");
+        }
+        let w = warnings("    append(a, q);\n    s = 1;\n    if (t > 0) {\n      s += t;\n      (s, t) = (1.0, 2.0);\n    }");
+        assert_eq!(w.len(), 4, "{w:#?}");
+        assert!(
+            w[0].starts_with("8:5 `a` is a @warmup field written outside `if (is_warmup)`"),
+            "{w:#?}"
+        );
+        assert!(w[1].starts_with("9:5 `s`"));
+        assert!(w[2].starts_with("11:7 `s`"));
+        assert!(w[3].starts_with("12:8 `s`"));
+        // init may write it; there is no warning outside step.
+        let src = "kernel k {\n  state {\n    real s @warmup;\n  }\n  init {\n    s = 1;\n  }\n  step {\n    propose(q, s);\n  }\n}\n";
+        assert!(run(src, None).unwrap().warnings.is_empty());
     }
 
     #[test]

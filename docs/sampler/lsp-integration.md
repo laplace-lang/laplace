@@ -51,7 +51,7 @@ and `~/.laplace/packages`.
 | --- | --- |
 | `file` | The file the problem is in. Usually the path you passed. A `.lapsampler` diagnostic about a library kernel names it `<package>/kernels/<name>.lapkernel`, never a machine-specific cache path. |
 | `line`, `column` | 1-based; columns count characters (Unicode scalar values: not bytes, not UTF-16 code units, so an editor speaking LSP converts). Where the problem **starts**: a point, not a range. Highlight the token or line there. `0, 0` means the whole file (it could not be read). |
-| `severity` | `Error` or `Warning`. Every diagnostic today is an `Error`: the file would be refused by `laplace sample`. `Warning` is in the API so adding warnings later is not a breaking change. |
+| `severity` | `Error` or `Warning`. An `Error` means `laplace sample` would refuse the file. A `Warning` means it runs but something looks wrong. The one warning today (*experimental*, A4 review, Q33) is a write to a `@warmup` state field outside an `if`/`while` whose condition mentions `is_warmup`. `check_lapkernel` returns warnings beside errors, sorted together by position. In a `.lapsampler`, a local kernel's warnings are not reported (only its errors). |
 | `message` | One line, apart from one case below. |
 
 **The multi-line case:** a `.lapsampler` that refers to a kernel file that

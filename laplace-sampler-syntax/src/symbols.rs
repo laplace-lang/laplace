@@ -109,8 +109,11 @@ changing after warmup (an archive, an estimated scale) would make every draw \
 come from a different one; `@warmup` turns that convention into a check.
 - **Only `state { }`.** Tuning values are never written by the kernel, and a \
 local lives for one step. `init { }` runs before warmup, so it may write it.
-- The check is at run time: whether a write happens after warmup depends on \
-the kernel's own conditions.";
+- The rule is checked at run time: whether a write happens after warmup \
+depends on the kernel's own conditions. The checker also **warns** about a \
+write in `step { }` that is not inside an `if` or `while` whose condition \
+mentions `is_warmup`. It is only a warning: a guard in a helper function, \
+or a condition that is false after warmup for another reason, is not seen.";
 
 /// Hover text for the `array[] T` type (E4).
 pub const ARRAY_DOC: &str = "\

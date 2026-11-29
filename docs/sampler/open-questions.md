@@ -5,21 +5,6 @@ and a recommendation. Answered questions move to the bottom with the answer.
 
 ## Open
 
-### Q33 — A checker warning for an unguarded `@warmup` write (extensions A4)
-The after-warmup write is a run-time error (E4), because whether a write
-runs depends on the kernel's own conditions. The common mistake, though,
-is visible in the text: a write to a `@warmup` field that is not inside an
-`if` whose condition mentions `is_warmup`. A `Severity::Warning` for that
-would catch it in the editor, before a run fails at iteration 1001.
-- It can't be an error: `if (n < 100) append(a, q);` may be correct when
-  the author knows `n` stops growing in warmup.
-- It needs no expression interpretation: "the condition mentions
-  `is_warmup`" is a name search.
-
-**Recommendation:** add it as a warning, the first the checker emits
-(`Severity::Warning` already exists for this). Not done in A4 because it
-is a new diagnostic class and the plan did not ask for it.
-
 ### Q11 — Post-v1 built-ins for the kernel context (Phase 2.3)
 The built-in kernel context is one registry
 (`laplace-sample/src/lapkernel/builtins.rs`). Each entry is a name, a type
@@ -75,6 +60,26 @@ shrinkage ≥ diagonal on every seed). Option 3 would make laplace's dense
 metric differ from CmdStan's, which the docs currently say it equals.
 
 ## Answered
+
+### Q33 — A checker warning for an unguarded `@warmup` write (extensions A4)
+The after-warmup write is a run-time error (E4), because whether a write
+runs depends on the kernel's own conditions. The common mistake, though,
+is visible in the text: a write to a `@warmup` field that is not inside an
+`if` whose condition mentions `is_warmup`. A `Severity::Warning` for that
+would catch it in the editor, before a run fails at iteration 1001.
+- It can't be an error: `if (n < 100) append(a, q);` may be correct when
+  the author knows `n` stops growing in warmup.
+- It needs no expression interpretation: "the condition mentions
+  `is_warmup`" is a name search.
+
+**Recommendation:** add it as a warning, the first the checker emits
+(`Severity::Warning` already exists for this). Not done in A4 because it
+is a new diagnostic class and the plan did not ask for it.
+**Answer (A4 review):** add it as a warning, not an error (helper
+functions may be missed). **Done:** `Checked::warnings`,
+`check::check_with_warnings`, `Severity::Warning` in `check_lapkernel`,
+`warning:` lines from `laplace sampler check <kernel>`. `if` and `while`
+conditions mentioning `is_warmup` guard both their branches.
 
 ### Q34 — Chains with different frozen archives (extensions A4)
 Single-chain DE-MC-Z freezes each chain's archive at the end of its own

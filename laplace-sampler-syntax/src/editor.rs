@@ -30,10 +30,10 @@ pub use crate::symbols::{
     KernelEntry, KernelOrigin, KernelSetting, ADAPT_DOC, ARRAY_DOC, WARMUP_DOC,
 };
 
-/// How bad a diagnostic is. Every diagnostic the checkers produce today is
-/// an [`Severity::Error`] (the file would be refused by `laplace sample`);
-/// `Warning` is part of the API so that adding warnings later does not
-/// change it.
+/// How bad a diagnostic is. An [`Severity::Error`] means `laplace sample`
+/// would refuse the file. A [`Severity::Warning`] means it runs but
+/// something looks wrong; the one warning today (experimental, Q33) is a
+/// write to a `@warmup` state field outside `if (is_warmup)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     Error,
@@ -81,10 +81,19 @@ pub fn check_lapkernel(path: &str, source: &str, dim: Option<usize>) -> Vec<Diag
         // A syntax error stops parsing: there is exactly one.
         Err(e) => return vec![e.into()],
     };
-    match check::check(path, &parsed, dim, &Registry::standard()) {
-        Ok(_) => vec![],
-        Err(es) => es.into_iter().map(Diagnostic::from).collect(),
-    }
+    let (result, warnings) = check::check_with_warnings(path, &parsed, dim, &Registry::standard());
+    let mut out: Vec<Diagnostic> = result
+        .err()
+        .unwrap_or_default()
+        .into_iter()
+        .map(Diagnostic::from)
+        .collect();
+    out.extend(warnings.into_iter().map(|w| Diagnostic {
+        severity: Severity::Warning,
+        ..Diagnostic::from(w)
+    }));
+    out.sort_by_key(|d| (d.line, d.column));
+    out
 }
 
 /// Parse and check one `.lapsampler`: syntax, structure, run settings,
@@ -231,9 +240,17 @@ mod tests {
         // Appending the wrong element type: at the call.
         let k = "kernel k {\n  state {\n    array[] vector[dim] a @warmup;\n  }\n  step {\n    append(a, 1.0);\n    propose(q, 0);\n  }\n}\n";
         let ds = check_lapkernel("k.lapkernel", k, None);
-        assert_eq!(ds.len(), 1, "{ds:#?}");
-        assert_eq!((ds[0].line, ds[0].column), (6, 5));
+        assert_eq!(ds.len(), 2, "{ds:#?}");
+        assert_eq!(
+            (ds[0].line, ds[0].column, ds[0].severity),
+            (6, 5, Severity::Error)
+        );
         assert!(ds[0].message.contains("a holds vector, x is real"));
+        // And it is unguarded (Q33), at the same place.
+        assert_eq!(
+            (ds[1].line, ds[1].column, ds[1].severity),
+            (6, 5, Severity::Warning)
+        );
         // A syntax slip in the new type: an error, not a crash.
         let ds = check_lapkernel("k.lapkernel", &k.replace("array[]", "array[2]"), None);
         assert!(
@@ -241,6 +258,16 @@ mod tests {
                 .any(|d| d.message.starts_with("syntax error") && d.line == 3),
             "{ds:#?}"
         );
+        // Q33: an unguarded write is a warning, beside any errors.
+        let k = "kernel k {\n  state {\n    real s @warmup;\n  }\n  step {\n    s = 1;\n    propose(q, nope);\n  }\n}\n";
+        let ds = check_lapkernel("k.lapkernel", k, None);
+        assert_eq!(ds.len(), 2, "{ds:#?}");
+        assert_eq!(
+            (ds[0].line, ds[0].column, ds[0].severity),
+            (6, 5, Severity::Warning)
+        );
+        assert!(ds[0].message.contains("outside `if (is_warmup)`"));
+        assert_eq!((ds[1].line, ds[1].severity), (7, Severity::Error));
         // Listed and documented.
         let b = builtins();
         for (name, kind) in [
