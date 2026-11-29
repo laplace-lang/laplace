@@ -89,6 +89,47 @@ come from a fixed kernel.
 one `metric` (on a `vector[dim]`, or a `matrix[dim, dim]` for a dense metric) \
 per kernel.";
 
+/// Hover text for `@warmup` on a `state` field (E4).
+pub const WARMUP_DOC: &str = "\
+*Experimental (sampler extensions A4).* Marks a `state` field that may only \
+be **written during warmup**:
+
+```lapkernel
+state {
+  array[] vector[dim] archive @warmup;
+}
+```
+
+- **After warmup it is frozen.** Any write once warmup has ended (`=`, \
+`+=`, `append`, destructuring) stops the run with an error naming the \
+kernel, the field and the iteration. Guard writes with `if (is_warmup)`. \
+Reading it is always fine.
+- **Why.** Saved draws must come from one fixed kernel. A field that keeps \
+changing after warmup (an archive, an estimated scale) would make every draw \
+come from a different one; `@warmup` turns that convention into a check.
+- **Only `state { }`.** Tuning values are never written by the kernel, and a \
+local lives for one step. `init { }` runs before warmup, so it may write it.
+- The check is at run time: whether a write happens after warmup depends on \
+the kernel's own conditions.";
+
+/// Hover text for the `array[] T` type (E4).
+pub const ARRAY_DOC: &str = "\
+*Experimental (sampler extensions A4).* A **growable array**, one index:
+
+```lapkernel
+array[] real xs;               // empty
+append(xs, 1.5);               // size(xs) is 1, xs[1] is 1.5
+array[] vector[dim] archive;   // a[i] is a vector, a[i, j] a real
+```
+
+- Starts empty; `append(a, x)` adds at the end, `size(a)` is the length, \
+`a[i]` an element (1-based, checked), `a[i] = x` replaces one.
+- The element type includes its sizes: `x` must fit it exactly.
+- Allowed in `state { }`, as a local, and as a function parameter or \
+result. Not a tuning value, and no bounds (`array[] real<lower=0>` is an \
+error).
+- `array` is not reserved: it only means this type before `[]`.";
+
 /// One tag that `@adapt(...)` accepts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AdaptTag {

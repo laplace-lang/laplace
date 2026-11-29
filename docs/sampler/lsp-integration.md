@@ -113,6 +113,14 @@ let (kernels, problems) = kernel_index(&project, sampler_dir);
   - `signatures` has one entry per overload, with types:
     `real log_density(vector[dim] x)`. A test checks each signature against
     the type rule.
+  - *Experimental (extensions A4):* the context values `is_warmup` and
+    `iteration`, the function `append`, and `size` on a growable array
+    (`int size(array[] T a)`, where `T` stands for any element type).
+- **Hover text that is not a built-in** (Markdown constants):
+  - `ADAPT_DOC` and `adapt_tags()`, for `@adapt(...)`;
+  - *experimental (A4):* `WARMUP_DOC` for `@warmup` on a state field, and
+    `ARRAY_DOC` for the `array[] T` type. `array` is not a keyword: hover
+    it only where `[]` follows.
 - **`combinators()`:** `seq`, `mix`, `repeat`, `adapt` and `on`.
   - `settings` lists the named arguments after the kernel (`adapt` takes
     `target_accept`).

@@ -27,7 +27,7 @@ use crate::lapsampler::SamplerFile;
 pub use crate::libraries::Project;
 pub use crate::symbols::{
     adapt_tags, builtins, combinators, kernel_index, AdaptTag, Builtin, BuiltinKind, Combinator,
-    KernelEntry, KernelOrigin, KernelSetting, ADAPT_DOC,
+    KernelEntry, KernelOrigin, KernelSetting, ADAPT_DOC, ARRAY_DOC, WARMUP_DOC,
 };
 
 /// How bad a diagnostic is. Every diagnostic the checkers produce today is
@@ -214,6 +214,50 @@ mod tests {
     /// Extensions A3: `stat()`, string literals and the generalized
     /// `@adapt(step_size, ...)` reach the editor: listed, documented, and
     /// diagnosed at the right place.
+    #[test]
+    fn warmup_state_in_the_editor() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../laplace-sample/tests/fixtures"
+        );
+        let src = std::fs::read_to_string(format!("{dir}/demcz.lapkernel")).unwrap();
+        assert_eq!(check_lapkernel("demcz.lapkernel", &src, None), vec![]);
+        // @warmup on a local: at the tag.
+        let k = "kernel k {\n  step {\n    real x = 1 @warmup;\n    propose(q, x);\n  }\n}\n";
+        let ds = check_lapkernel("k.lapkernel", k, None);
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!((ds[0].line, ds[0].column), (3, 16));
+        assert!(ds[0].message.contains("only allowed on state fields"));
+        // Appending the wrong element type: at the call.
+        let k = "kernel k {\n  state {\n    array[] vector[dim] a @warmup;\n  }\n  step {\n    append(a, 1.0);\n    propose(q, 0);\n  }\n}\n";
+        let ds = check_lapkernel("k.lapkernel", k, None);
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!((ds[0].line, ds[0].column), (6, 5));
+        assert!(ds[0].message.contains("a holds vector, x is real"));
+        // A syntax slip in the new type: an error, not a crash.
+        let ds = check_lapkernel("k.lapkernel", &k.replace("array[]", "array[2]"), None);
+        assert!(
+            ds.iter()
+                .any(|d| d.message.starts_with("syntax error") && d.line == 3),
+            "{ds:#?}"
+        );
+        // Listed and documented.
+        let b = builtins();
+        for (name, kind) in [
+            ("is_warmup", BuiltinKind::Value),
+            ("iteration", BuiltinKind::Value),
+            ("append", BuiltinKind::Function),
+        ] {
+            let e = b.iter().find(|b| b.name == name).expect(name);
+            assert_eq!(e.kind, kind, "{name}");
+            assert!(e.doc.contains("Experimental") && e.needs_chain, "{name}");
+        }
+        let size = b.iter().find(|b| b.name == "size").unwrap();
+        assert!(size.signatures.contains(&"int size(array[] T a)"));
+        assert!(WARMUP_DOC.contains("frozen") && WARMUP_DOC.contains("is_warmup"));
+        assert!(ARRAY_DOC.contains("append(a, x)"));
+    }
+
     #[test]
     fn adapt_objectives_and_stat_in_the_editor() {
         let dir = concat!(
