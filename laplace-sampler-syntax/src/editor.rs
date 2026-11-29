@@ -213,7 +213,9 @@ fn doc_above(text: &str, line: usize) -> Option<String> {
 /// from disk, relative to `dir`, and checked), library kernels (`import`
 /// resolved in `project`'s laplace.lock, as `laplace sample` does), the
 /// `adapt()` contracts. Block coverage needs a model and is not checked.
-/// Sorted by file and position; empty means the file checks.
+/// Sorted by file and position. The file checks when no diagnostic is a
+/// [`Severity::Error`]: a file that checks may still carry warnings
+/// (`population { }` mismatches that run, C2).
 pub fn check_lapsampler(
     path: &str,
     source: &str,
