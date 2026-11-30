@@ -7,6 +7,47 @@ project uses [Semantic Versioning](https://semver.org/).
 This file tracks *compiler* releases (the `laplace` binary). A Stan library's
 own versions are its business, tagged with `laplace release`.
 
+## [Unreleased] - 0.3.0, announced in advance
+
+Not released yet. What 0.3.0 will contain is described in the pre-release
+guide, `docs/laplace-for-stan-users-0.3-prerelease.tex`. Report problems
+before the release, while they can still change.
+
+### Read this first
+
+- **`.laplace`, `.laplacelib` and `laplace build` are unchanged.** A 0.2
+  project builds to the same bytes.
+- **Custom samplers are experimental.** File formats, commands and CSV
+  columns may change in 0.3.x.
+
+### Added
+
+- Custom samplers, run by the optional `laplace-sample` binary that
+  `laplace sample`, `laplace sampler ...` and `laplace new kernel` dispatch
+  to. It samples through BridgeStan 2.9.0 (downloaded and cached) and writes
+  CmdStan-style CSV files with cost columns (`n_grad__`, `n_logp__`) and
+  provenance comments. Same version as the compiler; a mismatch is a warning.
+  - Built-in samplers: `nuts`, `mala`, `hmc`, `rwm`.
+  - `.lapsampler` files: kernels over parameter blocks, with `adapt`, `seq`,
+    `repeat` and `mix`.
+  - `.lapkernel` files: a small Stan-like language for one transition, with
+    `@adapt(step_size, ...)` / `@adapt(metric)`, `propose()` / `move()`,
+    and a library of numerically safe Stan math functions
+    (`docs/sampler/kernel-functions.md`).
+  - `laplace sampler check`, `test` (reference suite, `--sbc N`), `doc` and
+    `list`; `laplace new kernel`.
+- Kernel packages: `kind = "kernels"` in `laplace.toml`, which requires
+  `laplace = ">=0.3"`. `laplace release` runs each kernel through the
+  must-pass tests first (`--skip-sampler-tests` to opt out). `laplace doc
+  pkg::kernel` documents a kernel.
+- `laplace-sampler-syntax`: the sampler parsers and checks as a library
+  without BridgeStan, for editors.
+
+### Changed
+
+- `laplace build` of a model that imports a kernel package is an error that
+  says where kernel packages are used.
+
 ## [0.2.0] - 2026-11-20
 
 ### Read this first
@@ -104,5 +145,6 @@ published as a release; 0.2.0 is the first.
   and statement macros (`@macro`/`@expand`).
 - `laplace build --validate` (type-check with `stanc`) and `laplace init`.
 
+[Unreleased]: https://github.com/mlatinov/laplace/compare/v0.2.0...main
 [0.2.0]: https://github.com/mlatinov/laplace/releases/tag/v0.2.0
 [0.1.0]: https://github.com/mlatinov/laplace/tree/d603268

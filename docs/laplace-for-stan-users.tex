@@ -1,0 +1,874 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{amsmath}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{kw}{HTML}{1F4E9A}
+\definecolor{lp}{HTML}{A3341B}
+\definecolor{cm}{HTML}{5F6B6D}
+\definecolor{bg}{HTML}{F6F7F9}
+\definecolor{frame}{HTML}{D5D9DE}
+\definecolor{note}{HTML}{EAF1FB}
+
+% Stan with laplace's additions highlighted in a second colour.
+\lstdefinelanguage{laplace}{
+  morekeywords=[1]{functions,data,transformed,parameters,model,generated,quantities,
+    for,in,while,if,else,return,target,print,reject,
+    int,real,vector,row_vector,matrix,array,void,simplex,cov_matrix,
+    cholesky_factor_corr,cholesky_factor_cov,corr_matrix,ordered,positive_ordered,
+    lower,upper,offset,multiplier,tuple,complex},
+  morekeywords=[2]{library,import,pub,func,each,stmt,ident,expr,
+    @template,@macro,@use,@expand,@wait},
+  sensitive=true,
+  morecomment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  alsoletter={@},
+}
+
+\lstdefinestyle{code}{
+  language=laplace,
+  basicstyle=\ttfamily\small,
+  keywordstyle=[1]{\color{kw}\bfseries},
+  keywordstyle=[2]{\color{lp}\bfseries},
+  commentstyle=\color{cm}\itshape,
+  backgroundcolor=\color{bg},
+  frame=single,
+  rulecolor=\color{frame},
+  framesep=4pt,
+  xleftmargin=6pt,
+  xrightmargin=6pt,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  breaklines=true,
+  aboveskip=8pt,
+  belowskip=8pt,
+  upquote=true,
+}
+\lstdefinestyle{shell}{
+  style=code,
+  language={},
+  keywordstyle=[1]{},
+  keywordstyle=[2]{},
+  commentstyle={},
+}
+\lstset{style=code}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\lp}{\textsf{laplace}}
+
+\newcommand{\stannote}[1]{\par\smallskip\noindent
+  \colorbox{note}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+    \textbf{Coming from Stan.} #1}}\par\smallskip}
+
+\title{\textbf{The Laplace Language}\\[4pt]
+  \large A guide for Stan users\\[2pt]
+  \normalsize compiler version 0.2}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-2em}
+
+\begin{abstract}
+\noindent
+Laplace is a source-to-source compiler for Stan. You write \code{.laplace}
+files, which are Stan programs with a few additions, and \code{laplace build}
+turns them into ordinary, readable \code{.stan} files that you hand to
+\code{stanc}, CmdStan, \code{cmdstanr} or \code{cmdstanpy} exactly as before.
+The additions are the things Stan lacks: a package manager, namespaced imports,
+public and private library functions, functions passed as arguments, templates
+that span several blocks, and statement macros. This guide assumes you already
+write Stan. It explains each addition, shows the Stan it compiles to, and
+says why it works the way it does. Every example was compiled with
+\code{laplace 0.2.0}, and its output checked with \code{stanc}.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section{The mental model}
+%=====================================================================
+
+If you remember one thing, make it this: \textbf{Laplace never replaces Stan;
+it writes Stan for you.}
+
+\begin{center}
+\code{model.laplace} $\xrightarrow{\ \texttt{laplace build}\ }$
+\code{build/model.stan} $\xrightarrow{\ \texttt{stanc / CmdStan}\ }$
+executable
+\end{center}
+
+\begin{itemize}[leftmargin=*]
+\item \textbf{Your Stan is kept as you wrote it.} The contents of \code{data},
+  \code{parameters}, \code{model} and the other blocks pass through byte for
+  byte. Laplace only rewrites what it owns: \code{pkg::name(} call sites,
+  \code{@use} and \code{@expand} lines, and functions that take functions.
+\item \textbf{Laplace does not type-check Stan.} \code{stanc} still does that.
+  Type errors in your model are reported by \code{stanc} on the generated
+  file, as they are today. (\code{laplace build --validate} runs \code{stanc}
+  for you.)
+\item \textbf{The output is meant to be read and committed.} It is
+  deterministic: the same source and the same lockfile always give
+  byte-identical \code{.stan}. Every function that came from a library
+  carries a comment saying which package, version, file and line it came from.
+\item \textbf{Laplace is not a runtime dependency.} Once
+  \code{build/model.stan} exists, anyone can run it without Laplace
+  installed.
+\end{itemize}
+
+%---------------------------------------------------------------------
+\subsection{Three kinds of source file}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+File & What it is & What it may contain \\
+\midrule
+\code{.laplace} & A model (a project's entry point) &
+  Every Stan block, plus a \code{library \{ \}} block, \code{pkg::} calls,
+  \code{@use} and \code{@expand} \\
+\code{.laplacelib} & A library source file &
+  Function definitions (optionally inside \code{functions \{ \}}), a
+  \code{library \{ \}} block, \code{pub}, \code{@template}, \code{@macro}.
+  \emph{No} \code{data}, \code{parameters}, \code{model} or other model blocks. \\
+\code{.stan} (in a package) & A plain Stan functions file &
+  Ordinary Stan functions. Passed through verbatim; cannot import anything. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+%=====================================================================
+\section{Installing and a first build}
+%=====================================================================
+
+\begin{lstlisting}[style=shell]
+# prebuilt binary (Linux, macOS, Windows), into ~/.local/bin
+curl -fsSL https://github.com/mlatinov/laplace/releases/latest/download/install.sh | sh
+# or Arch Linux:  yay -S laplace-bin
+# or from source: cargo install --locked --git https://github.com/mlatinov/laplace
+
+laplace --version          # laplace 0.2.0 (...)
+laplace self-update        # later, to upgrade
+\end{lstlisting}
+
+Laplace itself does not need Stan installed. Only \code{laplace build
+--validate} calls \code{stanc}, found on \code{PATH} or through the
+\code{LAPLACE\_STANC} environment variable.
+
+\subsection{A project}
+
+A project is a directory with a \code{laplace.toml}. The smallest one is a
+name and a version:
+
+\begin{lstlisting}[style=shell]
+# laplace.toml
+name = "my-analysis"
+version = "0.1.0"
+\end{lstlisting}
+
+A model that uses no libraries is just a Stan program in a \code{.laplace}
+file. It builds to itself:
+
+\begin{lstlisting}[style=shell]
+$ laplace build model.laplace          # writes build/model.stan
+$ laplace build model.laplace -o out/  # writes out/model.stan
+\end{lstlisting}
+
+Then use the output as you always have, for example from R:
+
+\begin{lstlisting}[style=shell]
+mod <- cmdstanr::cmdstan_model("build/model.stan")
+fit <- mod$sample(data = stan_data)
+\end{lstlisting}
+
+The R package \code{cmdlaplacer} wraps both steps
+(\code{laplace\_model("model.laplace")} returns a \code{cmdstanr} model).
+
+%=====================================================================
+\section{Using libraries in a model}
+%=====================================================================
+
+\subsection{Importing and calling}
+
+Libraries are imported in a \code{library \{ \}} block, which sits at the
+top level of the file next to the Stan blocks. Their functions are called
+with a namespace prefix, \code{pkg::name(...)}.
+
+\begin{lstlisting}
+library {
+  import gps
+  import stats@1.2.0      // optionally pinned
+}
+
+data {
+  int<lower=1> N;
+  vector[N] x;
+  vector[N] y;
+}
+
+parameters {
+  real<lower=0> alpha;
+  real<lower=0> rho;
+  real<lower=0> sigma;
+}
+
+model {
+  matrix[N, N] K = gps::rbf_cov(x, alpha, rho)
+                   + diag_matrix(rep_vector(square(sigma), N));
+  alpha ~ normal(0, 1);
+  rho ~ normal(0, 1);
+  sigma ~ normal(0, 1);
+  y ~ multi_normal(rep_vector(0, N), K);
+}
+\end{lstlisting}
+
+In the output, the \code{library} block is gone, the library function is
+copied into a \code{functions} block under a \emph{mangled} name, and the call
+site is rewritten to match:
+
+\begin{lstlisting}
+functions {
+// gps v1.0.0 (pub) -- gps/gps.laplacelib:7
+// @laplace
+// @brief Squared exponential (RBF) covariance matrix.
+// @param x Vector of input locations.
+// ...
+matrix gps__rbf_cov(vector x, real alpha, real rho) {
+  return gp_exp_quad_cov(to_array_1d(x), alpha, rho);
+}
+}
+
+data { ... unchanged ... }
+parameters { ... unchanged ... }
+
+model {
+  matrix[N, N] K = gps__rbf_cov(x, alpha, rho)
+                   + diag_matrix(rep_vector(square(sigma), N));
+  ...
+}
+\end{lstlisting}
+
+\stannote{Stan has a single global namespace for functions. Laplace's namespaces are
+\emph{name mangling}: \code{pkg::name} becomes \code{pkg\_\_name}. That is
+why identifiers containing a double underscore are reserved: Laplace rejects
+\code{my\_\_var} in \code{.laplace} and \code{.laplacelib} files, so a
+generated name can never clash with one you wrote.}
+
+\subsection{Library distributions: \texttt{\textasciitilde} and \texttt{target +=}}
+
+A library can provide \code{\_lpdf}, \code{\_lpmf} and \code{\_rng}
+functions. You use them exactly as you use your own user-defined
+distributions in Stan:
+
+\begin{lstlisting}
+model {
+  y ~ stats::skew_normal_alt(mu, sigma, alpha);                 // sampling statement
+  target += stats::skew_normal_alt_lpdf(y | mu, sigma, alpha);  // explicit log density
+}
+\end{lstlisting}
+
+Laplace rewrites only the \code{stats::skew\_normal\_alt(} prefix, so Stan
+resolves \code{y \textasciitilde{} stats\_\_skew\_normal\_alt(...)} to
+\code{stats\_\_skew\_normal\_alt\_lpdf} as usual. All of Stan's rules still
+apply: an \code{\_lpdf}/\code{\_lpmf} call needs the \code{|} after the first
+argument, and \code{\_rng} functions are only allowed in \code{transformed data}
+and \code{generated quantities}.
+
+\subsection{Getting libraries: \texttt{laplace.toml} and \texttt{laplace.lock}}
+
+Dependencies live in two files, the same split Cargo and npm use:
+
+\begin{itemize}[leftmargin=*]
+\item \code{laplace.toml}: hand-edited, \emph{what you accept}
+  (\code{stats = "\^{}1.0"}, or a git tag, or a local path).
+\item \code{laplace.lock}: machine-written, \emph{what you got}: exact
+  versions and checksums for the whole dependency graph. Commit it.
+\end{itemize}
+
+\begin{lstlisting}[style=shell]
+laplace add stats                     # from the local registry (~/.laplace/registry)
+laplace add survival --git https://github.com/mlatinov/laplace-survival \
+            --tag 0.2.0 --subdir laplace
+laplace add mylib --path ../mylib     # a library you are developing alongside
+laplace update stats                  # newest version allowed by the range
+laplace install                       # restore exactly what the lock says
+\end{lstlisting}
+
+\code{laplace install} reads only the lock, so two machines with the same
+\code{laplace.lock} build identical models. A path dependency is re-read on
+every build, so edits to the library show up immediately. Because it exists
+only on your machine, \code{laplace install --locked} (the form to use in CI)
+refuses it.
+
+\subsection{Imports are private}
+
+If library \code{customer} imports \code{survival}, that does \emph{not} let
+your model call \code{survival::...}. Import it yourself if you need it;
+Laplace makes sure both of you get the same version. A build contains exactly
+\emph{one} version of every package. If two requirements cannot be met by one
+version, the build stops and lists who asked for what.
+
+%=====================================================================
+\section{Writing a library}
+%=====================================================================
+
+\subsection{Layout and manifest}
+
+A library is a directory with a \code{laplace.toml} and one or more
+\code{.laplacelib} files:
+
+\begin{lstlisting}[style=shell]
+stats/
+  laplace.toml
+  stats.laplacelib
+\end{lstlisting}
+
+\begin{lstlisting}[style=shell]
+# laplace.toml
+name = "stats"
+version = "1.0.0"
+laplace = ">=0.2"        # the compiler versions this library needs
+
+[dependencies]           # optional: libraries this library imports
+linalg = "^1.0"
+\end{lstlisting}
+
+The \code{laplace} key says which compiler a library needs. A compiler outside
+that range refuses the package with a clear message (``requires laplace
+>=0.2, but this is laplace 0.1.9'') rather than a parse error. Any library
+that uses \code{pub}, templates, macros or function arguments should say
+\code{laplace = ">=0.2"}.
+
+\subsection{Public and private: \texttt{pub}}
+
+In a \code{.laplacelib} file every item is \textbf{private unless marked
+\code{pub}}. Private functions are still compiled into the model (public
+functions call them) but nobody outside the package can name them.
+
+\begin{lstlisting}
+real sum_values(vector x) {     // private helper: no `pub`
+  return sum(x);
+}
+
+// @laplace
+// @brief Arithmetic mean of a vector.
+// @param x The vector.
+// @return The mean of `x`.
+// @math \bar{x} = \frac{1}{N}\sum_i x_i
+// @example real m = stats::mean_(y);
+pub real mean_(vector x) {
+  return sum_values(x) / num_elements(x);
+}
+\end{lstlisting}
+
+A library that uses another library imports it in its own
+\code{library \{ \}} block and lists it under \code{[dependencies]}, exactly
+as a model does.
+
+Calling the private helper from a model is a Laplace error, with its
+location:
+
+\begin{lstlisting}[style=shell]
+error: `stats::sum_values` is private to package `stats`
+  --> model.laplace:5:29
+  help: only items marked `pub` can be used outside their package. ...
+\end{lstlisting}
+
+Rules worth knowing:
+\begin{itemize}[leftmargin=*]
+\item Visibility belongs to a \emph{name}. If a function has several
+  overloads, mark all of them \code{pub} or none.
+\item A \code{.laplacelib} library has no \code{exports} list. Listing a
+  \code{.laplacelib} function in \code{exports} is an error that tells you to
+  write \code{pub} instead.
+\item Plain \code{.stan} files in a package have no \code{pub} keyword; for
+  those, the manifest's \code{exports = ["f", "g"]} decides what is public.
+\item Every function is mangled with its package name, private ones included,
+  so two libraries can each have a private \code{helper} without clashing.
+\end{itemize}
+
+\subsection{Documentation comments}
+
+A \code{// @laplace} line starts a documentation block for the definition
+below it. The tags are plain Stan comments, so \code{stanc} ignores them:
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+Tag & Content \\
+\midrule
+\code{@brief} & One-line summary (continuation lines are joined) \\
+\code{@param name text} & One per parameter \\
+\code{@return} & What comes back \\
+\code{@example} & Stan code; line breaks are kept \\
+\code{@math} & A LaTeX formula; line breaks are kept \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Users read them with \code{laplace doc}:
+
+\begin{lstlisting}[style=shell]
+$ laplace doc stats::mean_
+stats::mean_(x: vector) -> real
+
+Arithmetic mean of a vector.
+
+Math:
+  \bar{x} = \frac{1}{N}\sum_i x_i
+
+Parameters:
+  x  The vector.
+
+Returns:
+  The mean of `x`.
+
+Example:
+  real m = stats::mean_(y);
+
+$ laplace doc stats::mean_ --html -o mean.html   # formula rendered with KaTeX
+\end{lstlisting}
+
+\subsection{Scaffolding and releasing}
+
+\begin{lstlisting}[style=shell]
+laplace init                   # write a starter laplace.toml from the sources
+laplace init --update          # bring an existing one up to date
+laplace release patch --dry-run
+laplace release patch          # bump version, commit, tag, push
+\end{lstlisting}
+
+\code{laplace release} checks before it changes anything: a clean working
+tree, a branch that is not behind its remote, a tag that does not exist yet,
+a package that loads, and (for a \code{.laplacelib} package) at least one
+\code{pub} item. Users then install that tag with
+\code{laplace add <pkg> --git <url> --tag <tag>}.
+
+%=====================================================================
+\section{Functions as arguments}
+%=====================================================================
+
+Stan cannot pass a function to a function, apart from a few built-ins such
+as the ODE solvers. Laplace can. You write the expected shape directly in the
+parameter list:
+
+\begin{lstlisting}
+functions {
+  real add_one(real x) {
+    return x + 1;
+  }
+
+  real apply_twice(real x, func(real) -> real f) {
+    real a = f(x);
+    return f(a);
+  }
+}
+
+transformed data {
+  real r = apply_twice(5, add_one);
+}
+\end{lstlisting}
+
+The syntax is \code{func(<argument types>) -> <return type> <name>}. The
+argument at the call site is a bare function \emph{name}: one of yours, or a
+public library function written \code{pkg::name}.
+
+\subsection{What it compiles to}
+
+Laplace generates one specialized copy per distinct function you pass
+(\emph{monomorphization}, as C++ templates and Rust generics do). The
+generic version is never emitted, because it has no Stan form:
+
+\begin{lstlisting}
+functions {
+  real add_one(real x) {
+    return x + 1;
+  }
+
+// monomorphized: apply_twice with f = add_one -- model.laplace:5
+real apply_twice__add_one(real x) {
+  real a = add_one(x);
+  return add_one(a);
+}
+}
+
+transformed data {
+  real r = apply_twice__add_one(5);
+}
+\end{lstlisting}
+
+Passing the same function twice produces one copy. Copies go at the end of
+the \code{functions} block, after everything they call.
+
+\subsection{Sized return types and \texttt{@wait}}
+
+Inside a higher-order function you often need a local variable for
+\code{f}'s result, and Stan wants local vectors and matrices declared with a
+size, which the author cannot know in advance. Two pieces solve this:
+
+\begin{enumerate}[leftmargin=*]
+\item A function may declare a \emph{sized return type} in Laplace source,
+  for example \code{vector[2] to\_pair(real x)}. The size is stripped in the
+  output (\code{vector to\_pair(real x)}), so this is always valid Stan.
+\item \code{@wait(f)} stands for ``the return type of whatever is bound to
+  \code{f}'', with \code{.size}, \code{.rows} and \code{.cols}:
+\end{enumerate}
+
+\begin{lstlisting}
+pub matrix expand_rows(vector x, func(real) -> vector f) {
+  matrix[num_elements(x), @wait(f).size] out;
+  for (i in 1:num_elements(x)) {
+    @wait(f) row = f(x[i]);
+    out[i] = row';
+  }
+  return out;
+}
+\end{lstlisting}
+
+Binding \code{to\_pair} turns \code{@wait(f).size} into \code{2} and
+\code{@wait(f)} into \code{vector[2]}. A size may also depend on the bound
+function's own \code{int} arguments (\code{vector[K] basis(real t, int K)});
+then \code{@wait(f)} is only allowed in the direct-call form
+\code{@wait(f) r = f(t, K);}, where the actual arguments can be substituted.
+
+\subsection{Current limits}
+
+Each of these is a Laplace error with a \code{help:} line, not a surprise
+from \code{stanc}:
+\begin{itemize}[leftmargin=*]
+\item a function argument may only be \emph{called}: not stored, returned
+  or passed on;
+\item no \code{func} inside a \code{func}, no higher-order function calling
+  another, no recursive higher-order functions;
+\item Stan built-ins cannot be passed directly. Wrap them:
+  \code{real exp\_(real x) \{ return exp(x); \}};
+\item an array cannot be the return type of a function parameter.
+\end{itemize}
+
+%=====================================================================
+\section{Templates: boilerplate across blocks}
+%=====================================================================
+
+Some Stan patterns are not a function. They are a few declarations and
+statements spread over several blocks. The non-centred parameterization is
+the classic case. A template packages that up.
+
+\subsection{Defining a template (in a \texttt{.laplacelib})}
+
+\begin{lstlisting}
+// @laplace
+// @brief Non-centred parameterization for a vector of coefficients.
+pub @template ncp($name: ident, $N: expr) {
+  parameters {
+    vector[$N] ${name}_raw;
+    real<lower=0> ${name}_sigma;
+  }
+  transformed parameters {
+    vector[$N] $name = ${name}_sigma * ${name}_raw;
+  }
+  model {
+    ${name}_raw ~ std_normal();
+    ${name}_sigma ~ exponential(1);
+  }
+}
+\end{lstlisting}
+
+A template has typed placeholders:
+
+\begin{itemize}[leftmargin=*]
+\item \code{\$x: ident} takes a \textbf{name}. \code{\$\{x\}} is the
+  explicit form, needed when you build a longer name (\code{\$\{name\}\_raw}).
+\item \code{\$e: expr} takes an \textbf{expression} (a size, a mean, a
+  distribution) and carries it through. Laplace adds parentheses when the
+  surrounding operators could change its meaning.
+\end{itemize}
+
+\subsection{Using it (in a \texttt{.laplace})}
+
+\code{@use} goes at the top level of the model, beside the blocks:
+
+\begin{lstlisting}
+library {
+  import stats
+}
+
+@use stats::ncp(theta, K);
+
+data {
+  int<lower=1> K;
+  vector[K] y;
+}
+model {
+  y ~ normal(theta, 1);
+}
+\end{lstlisting}
+
+Each piece is inserted at the start of its block, and missing blocks are
+created in Stan's block order:
+
+\begin{lstlisting}
+parameters {
+  // begin @use stats::ncp(theta, K) -- model.laplace:5
+  vector[K] theta_raw;
+  real<lower=0> theta_sigma;
+  // end @use stats::ncp
+}
+
+transformed parameters {
+  // begin @use stats::ncp(theta, K) -- model.laplace:5
+  vector[K] theta = theta_sigma * theta_raw;
+  // end @use stats::ncp
+}
+
+model {
+  // begin @use stats::ncp(theta, K) -- model.laplace:5
+  theta_raw ~ std_normal();
+  theta_sigma ~ exponential(1);
+  // end @use stats::ncp
+
+  y ~ normal(theta, 1);
+}
+\end{lstlisting}
+
+\subsection{Hygiene}
+
+Every variable a template declares must be named from an \code{ident}
+placeholder. That is what lets you write \code{@use stats::ncp(theta, K);} and
+\code{@use stats::ncp(beta, P);} in the same model. It also means a template
+cannot silently use one of \emph{your} variables: if it needs one, it must
+take it as a placeholder. If an expansion would still declare a name that
+already exists, the build stops:
+
+\begin{lstlisting}[style=shell]
+error: `theta_raw` is declared twice: once by model.laplace:6, and again by
+       `@use stats::ncp(theta, K)` at model.laplace:4:1
+  help: give one of them a different name -- that is what the `ident` placeholder is for
+\end{lstlisting}
+
+Function calls inside a template resolve in the \emph{library's} scope, so a
+template may call its package's private helpers.
+
+%=====================================================================
+\section{Statement macros: one line, repeated}
+%=====================================================================
+
+A macro expands \emph{in place, inside one block}, and can repeat itself over
+a list.
+
+\begin{lstlisting}
+// @laplace
+// @brief Give several parameters the same prior.
+pub @macro priors(each $p: ident, $dist: expr) : stmt in model {
+  $p ~ $dist;
+}
+\end{lstlisting}
+
+The header reads: \code{each \$p} is the list parameter (at most one),
+\code{: stmt} means it expands to statements, and \code{in model} lists the
+blocks where it may be used (several are allowed, e.g.\ \code{in transformed
+parameters, generated quantities}). In a model:
+
+\begin{lstlisting}
+model {
+  @expand stats::priors([alpha, sigma], normal(0, 1));
+  y ~ normal(alpha + theta, sigma);
+}
+\end{lstlisting}
+
+compiles to
+
+\begin{lstlisting}
+model {
+  // begin @expand stats::priors -- model.laplace:29
+  alpha ~ normal(0, 1);
+  sigma ~ normal(0, 1);
+  // end @expand stats::priors
+  y ~ normal(alpha + theta, sigma);
+}
+\end{lstlisting}
+
+The block list is checked both ways. Using the macro in a block it does not
+list is an error at your call site:
+
+\begin{lstlisting}[style=shell]
+error: macro `stats::priors` cannot be expanded in `generated quantities`
+  --> model.laplace:7:3
+  help: it declares `in model`
+\end{lstlisting}
+
+A macro that claims a block its own body could not legally appear in (a
+\code{\textasciitilde} statement \code{in generated quantities}, or an
+\code{\_rng} call \code{in model}) is an error for the \emph{library author}
+when the library is loaded. Macros follow the same hygiene rules as
+templates, and an empty list is an error rather than a silent no-op.
+
+%=====================================================================
+\section{Building}
+%=====================================================================
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+Command & Effect \\
+\midrule
+\code{laplace build m.laplace} & Write \code{build/m.stan} \\
+\code{-o path} & Write elsewhere (a directory or a path ending in \code{/} means \code{<dir>/m.stan}) \\
+\code{--validate} & Run \code{stanc} on the result \\
+\code{--check} & Do not write; fail if the committed output is out of date (for CI) \\
+\code{--split-functions} & One \code{<pkg>.stanfunctions} file per imported package, pulled in with \code{\#include} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+With \code{--split-functions}, compile with the output directory on the
+include path: \code{stanc --include-paths=build}, or
+\code{cmdstan\_model(..., include\_paths = "build")} in \code{cmdstanr}.
+
+\subsection{Reading the output}
+
+Every item that came from a library starts with a provenance comment:
+
+\begin{lstlisting}
+// stats v1.0.0 (pub) -- stats/stats.laplacelib:7
+real stats__mean_(vector x) { ... }
+
+// stats v1.0.0 (private) -- stats/stats.laplacelib:11
+real stats__sum_values(vector x) { ... }
+\end{lstlisting}
+
+If \code{stanc} reports an error in the generated file, that comment tells you
+which library source and line to look at. \code{laplace build --validate}
+does this for you, printing a line such as
+\code{note: lines 2-12 of the compiled output came from package `gps'} above
+\code{stanc}'s message.
+
+%=====================================================================
+\section{Translating Stan habits}
+%=====================================================================
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+In Stan you would\ldots & In Laplace you\ldots \\
+\midrule
+copy a helper function between projects &
+  put it in a library and \code{import} it \\
+\code{\#include} a shared \code{functions} file &
+  \code{import} a package; versions are pinned in \code{laplace.lock} \\
+prefix your helpers (\code{mylib\_f}) to avoid clashes &
+  write \code{f}; it becomes \code{mylib\_\_f} automatically \\
+keep internal helpers ``private by convention'' &
+  leave off \code{pub}; outside use is a compile error \\
+write a near-identical function per likelihood or kernel &
+  write one function with a \code{func(...) -> ...} parameter \\
+repeat the non-centred parameterization for each group &
+  \code{@use pkg::ncp(name, size);} once per group \\
+write \code{a \textasciitilde{} normal(0, 1); b \textasciitilde{} normal(0, 1); \ldots} &
+  \code{@expand pkg::priors([a, b, \ldots], normal(0, 1));} \\
+read a library's source to learn its API &
+  \code{laplace doc pkg::name} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+What stays exactly as in Stan: block structure and order, all types and
+constraints, all statements and expressions, the built-in function library,
+\code{\textasciitilde} and \code{target +=}, and the meaning of
+\code{\_lpdf}/\code{\_lpmf}/\code{\_rng} suffixes.
+
+%=====================================================================
+\section{Common errors}
+%=====================================================================
+
+These are real messages from \code{laplace 0.2.0}.
+
+\begin{lstlisting}[style=shell]
+error: `nosuch` is imported but not recorded in laplace.lock -- run `laplace add nosuch` first
+\end{lstlisting}
+You imported a package you have not added. Run \code{laplace add}.
+
+\begin{lstlisting}[style=shell]
+error: `stats::nope(` is called, but `stats` defines no `nope`
+\end{lstlisting}
+A typo, or a function from a newer version than the one in your lock.
+
+\begin{lstlisting}[style=shell]
+error: `my__n` contains `__`, which laplace reserves for generated names
+  --> model.laplace:1:12
+\end{lstlisting}
+Use a single underscore.
+
+\begin{lstlisting}[style=shell]
+error: `exp` is a Stan built-in, and built-ins cannot be bound in this version
+  help: wrap it in a function of your own and bind that, e.g. `real exp_(real x) { return exp(x); }`
+\end{lstlisting}
+
+\begin{lstlisting}[style=shell]
+error: requires laplace >=0.2, but this is laplace 0.1.9
+\end{lstlisting}
+The library needs a newer compiler: \code{laplace self-update}.
+
+\textbf{``private to package'' although the library source says \code{pub}.}
+Your lock pins an older tag, from before the function was made public. Move
+to a newer tag (\code{laplace add pkg --git <url> --tag <new>}) or
+\code{laplace update pkg}.
+
+%=====================================================================
+\appendix
+\section{Command reference}
+%=====================================================================
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\code{laplace build <file>} & Compile a \code{.laplace} file (\code{-o}, \code{--validate}, \code{--check}, \code{--split-functions}) \\
+\code{laplace add <pkg>[@ver]} & Add a dependency (\code{--git URL --tag T|--rev R [--subdir D]}, or \code{--path DIR}) \\
+\code{laplace update <pkg>} & Move one dependency to the newest version its range allows \\
+\code{laplace install} & Install exactly what \code{laplace.lock} pins (\code{--locked} for CI) \\
+\code{laplace doc <pkg>::<name>} & Show documentation (\code{--html -o FILE}) \\
+\code{laplace init} & Write a starter \code{laplace.toml} for a library (\code{--update}, \code{--prune}) \\
+\code{laplace release <ver|patch|minor|major>} & Tag a library release (\code{--dry-run}, \code{--path}) \\
+\code{laplace self-update} & Update the compiler (\code{--check}, \code{--version X}) \\
+\code{laplace version -v} & Version, commit, build date, cache and registry directories \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Syntax summary}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.42\linewidth} >{\raggedright\arraybackslash}X@{}}
+\toprule
+Syntax & Meaning \\
+\midrule
+\code{library \{ import pkg \}} & Bring \code{pkg} into scope (\code{import pkg@1.2.0} pins) \\
+\code{pkg::name(...)} & Call a public library function \\
+\code{y \textasciitilde{} pkg::dist(...)} & Sampling statement with a library distribution \\
+\code{pub} & Public item in a \code{.laplacelib} \\
+\code{func(T1, T2) -> R f} & Function parameter \\
+\code{vector[2] f(...)} & Sized return type (stripped in output) \\
+\code{@wait(f)}, \code{.size}, \code{.rows}, \code{.cols} & Bound function's return type and its sizes \\
+\code{pub @template t(\$a: ident, \$b: expr) \{ <blocks> \}} & Template \\
+\code{@use pkg::t(x, N);} & Expand a template (top level) \\
+\code{pub @macro m(each \$p: ident, \$d: expr) : stmt in model \{ ... \}} & Statement macro \\
+\code{@expand pkg::m([a, b], normal(0, 1));} & Expand a macro (inside an allowed block) \\
+\code{// @laplace}, \code{@brief}, \code{@param}, \code{@return}, \code{@example}, \code{@math} & Documentation \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\end{document}

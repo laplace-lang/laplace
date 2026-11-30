@@ -1,0 +1,1617 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{amsmath}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{kw}{HTML}{1F4E9A}
+\definecolor{lp}{HTML}{A3341B}
+\definecolor{cm}{HTML}{5F6B6D}
+\definecolor{bg}{HTML}{F6F7F9}
+\definecolor{frame}{HTML}{D5D9DE}
+\definecolor{note}{HTML}{EAF1FB}
+
+% Stan with laplace's additions highlighted in a second colour.
+\lstdefinelanguage{laplace}{
+  morekeywords=[1]{functions,data,transformed,parameters,model,generated,quantities,
+    for,in,while,if,else,return,target,print,reject,
+    int,real,vector,row_vector,matrix,array,void,simplex,cov_matrix,
+    cholesky_factor_corr,cholesky_factor_cov,corr_matrix,ordered,positive_ordered,
+    lower,upper,offset,multiplier,tuple,complex},
+  morekeywords=[2]{library,import,pub,func,each,stmt,ident,expr,
+    @template,@macro,@use,@expand,@wait,
+    kernel,sampler,tuning,state,init,step,propose,move,@adapt,
+    block,rest,as,warmup,draws},
+  sensitive=true,
+  morecomment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  alsoletter={@},
+}
+
+\lstdefinestyle{code}{
+  language=laplace,
+  basicstyle=\ttfamily\small,
+  keywordstyle=[1]{\color{kw}\bfseries},
+  keywordstyle=[2]{\color{lp}\bfseries},
+  commentstyle=\color{cm}\itshape,
+  backgroundcolor=\color{bg},
+  frame=single,
+  rulecolor=\color{frame},
+  framesep=4pt,
+  xleftmargin=6pt,
+  xrightmargin=6pt,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  breaklines=true,
+  aboveskip=8pt,
+  belowskip=8pt,
+  upquote=true,
+}
+\lstdefinestyle{shell}{
+  style=code,
+  language={},
+  keywordstyle=[1]{},
+  keywordstyle=[2]{},
+  commentstyle={},
+}
+\lstset{style=code}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\lp}{\textsf{laplace}}
+
+\newcommand{\stannote}[1]{\par\smallskip\noindent
+  \colorbox{note}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+    \textbf{Coming from Stan.} #1}}\par\smallskip}
+
+\definecolor{pre}{HTML}{FFF4E0}
+\newcommand{\prenote}[1]{\par\smallskip\noindent
+  \colorbox{pre}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+    \textbf{Experimental in 0.3.} #1}}\par\smallskip}
+
+\title{\textbf{The Laplace Language}\\[4pt]
+  \large A guide for Stan users\\[2pt]
+  \normalsize compiler version 0.3 \textemdash{} \textbf{pre-release}}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-2em}
+
+\begin{abstract}
+\noindent
+Laplace is a source-to-source compiler for Stan. You write \code{.laplace}
+files, which are Stan programs with a few additions, and \code{laplace build}
+turns them into ordinary, readable \code{.stan} files that you hand to
+\code{stanc}, CmdStan, \code{cmdstanr} or \code{cmdstanpy} exactly as before.
+The additions are the things Stan lacks: a package manager, namespaced imports,
+public and private library functions, functions passed as arguments, templates
+that span several blocks, and statement macros. Version 0.3 adds an optional
+second way to \emph{run} a model: \code{laplace sample}, with samplers you can
+pick, compose over blocks of parameters, or write yourself. This guide assumes
+you already write Stan. It explains each addition, shows the Stan it compiles
+to, and says why it works the way it does. Every example was compiled or run
+with the 0.3 pre-release (\code{laplace} \code{main} at \code{3051d20}), and
+compiled Stan output checked with \code{stanc}.
+\end{abstract}
+
+\medskip\noindent
+\colorbox{pre}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+\textbf{Pre-release guide, 26 November 2026.} This is the guide for laplace
+0.3.0 \emph{before} it is released. It announces what 0.3 will contain so you
+can try it, plan for it and report problems while it can still change.
+Everything from 0.2 (sections~\ref{sec:model}--\ref{sec:building}) is stable
+and unchanged in meaning. The custom samplers
+(sections~\ref{sec:samplers}--\ref{sec:kernelpkgs}) are \textbf{experimental}:
+file formats, commands and CSV columns may still change before or after 0.3.0.
+Changes after this date will be listed in the final 0.3 guide. Until then, the
+released compiler is 0.2.0 and \code{laplace self-update} installs that.}}
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section*{What is new in 0.3}
+\addcontentsline{toc}{section}{What is new in 0.3}
+%=====================================================================
+
+\begin{itemize}[leftmargin=*]
+\item \textbf{Custom samplers} (experimental). The optional
+  \code{laplace-sample} binary runs a model through BridgeStan with a sampler
+  other than CmdStan's NUTS, and writes CmdStan-style CSV files that
+  \code{cmdstanr} reads. There are three levels:
+  \begin{itemize}
+  \item pick a built-in sampler: \code{laplace sample model.laplace --sampler mala}
+    (section~\ref{sec:level1});
+  \item compose kernels over blocks of parameters in a \code{.lapsampler} file
+    (section~\ref{sec:level2});
+  \item write your own transition in a \code{.lapkernel} file, a small
+    Stan-like language (section~\ref{sec:level3}).
+  \end{itemize}
+\item \textbf{Kernel packages}: \code{kind = "kernels"} in
+  \code{laplace.toml}. They are added, locked and released like function
+  libraries, and \code{laplace release} first runs every kernel through a
+  reference test suite (section~\ref{sec:kernelpkgs}).
+\item \textbf{Testing samplers}: \code{laplace sampler test} (a reference
+  suite with efficiency against NUTS) and \code{--sbc N}
+  (simulation-based calibration), section~\ref{sec:testing}.
+\item \textbf{Two new file types} for editors: \code{.lapkernel} and
+  \code{.lapsampler}. The VS Code/Positron extension in
+  \code{laplace\_tools} highlights them, checks them as you type and
+  documents every built-in on hover.
+\item \textbf{Nothing in \code{.laplace}, \code{.laplacelib} or
+  \code{laplace build}'s output changes.} A 0.2 project builds to the same
+  bytes with 0.3.
+\end{itemize}
+
+\subsection*{What changed in this guide since 0.2}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+Where & Change \\
+\midrule
+Mental model & Sampling is now optional and separate; two more source file types \\
+Installing & \code{laplace-sample}, and what it needs: a C++ compiler, \code{make}, BridgeStan (downloaded for you). ``Laplace does not need Stan'' is now true of \code{build} only \\
+Getting libraries & \code{laplace add} also installs kernel packages \\
+Layout and manifest & The \code{kind} key \\
+Releasing & The release gate for kernel packages \\
+New sections & \ref{sec:samplers}--\ref{sec:kernelpkgs}: samplers, the kernel language, testing, kernel packages \\
+Habits, errors, appendices & New rows for sampling; new commands; sampling environment variables \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\newpage
+
+%=====================================================================
+\section{The mental model}\label{sec:model}
+%=====================================================================
+
+If you remember one thing, make it this: \textbf{Laplace never replaces Stan;
+it writes Stan for you.}
+
+\begin{center}
+\code{model.laplace} $\xrightarrow{\ \texttt{laplace build}\ }$
+\code{build/model.stan} $\xrightarrow{\ \texttt{stanc / CmdStan}\ }$
+executable
+\end{center}
+
+\begin{itemize}[leftmargin=*]
+\item \textbf{Your Stan is kept as you wrote it.} The contents of \code{data},
+  \code{parameters}, \code{model} and the other blocks pass through byte for
+  byte. Laplace only rewrites what it owns: \code{pkg::name(} call sites,
+  \code{@use} and \code{@expand} lines, and functions that take functions.
+\item \textbf{Laplace does not type-check Stan.} \code{stanc} still does that.
+  Type errors in your model are reported by \code{stanc} on the generated
+  file, as they are today. (\code{laplace build --validate} runs \code{stanc}
+  for you.)
+\item \textbf{The output is meant to be read and committed.} It is
+  deterministic: the same source and the same lockfile always give
+  byte-identical \code{.stan}. Every function that came from a library
+  carries a comment saying which package, version, file and line it came from.
+\item \textbf{Laplace is not a runtime dependency.} Once
+  \code{build/model.stan} exists, anyone can run it without Laplace
+  installed.
+\item \textbf{Sampling with Laplace is optional and separate} (new in 0.3).
+  \code{laplace sample} is a second way to run a model, beside CmdStan, not a
+  replacement for it:
+  \begin{center}
+  \code{model.laplace} $\xrightarrow{\ \texttt{laplace sample}\ }$
+  \code{build/model.stan} $\xrightarrow{\ \text{BridgeStan}\ }$
+  CmdStan-style CSV files
+  \end{center}
+  It is done by a separate binary, \code{laplace-sample}. \code{laplace
+  build} and the package commands never need it, and its absence changes
+  nothing about them.
+\end{itemize}
+
+%---------------------------------------------------------------------
+\subsection{Three kinds of source file}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X X@{}}
+\toprule
+File & What it is & What it may contain \\
+\midrule
+\code{.laplace} & A model (a project's entry point) &
+  Every Stan block, plus a \code{library \{ \}} block, \code{pkg::} calls,
+  \code{@use} and \code{@expand} \\
+\code{.laplacelib} & A library source file &
+  Function definitions (optionally inside \code{functions \{ \}}), a
+  \code{library \{ \}} block, \code{pub}, \code{@template}, \code{@macro}.
+  \emph{No} \code{data}, \code{parameters}, \code{model} or other model blocks. \\
+\code{.stan} (in a package) & A plain Stan functions file &
+  Ordinary Stan functions. Passed through verbatim; cannot import anything. \\
+\code{.lapsampler} (0.3) & Which sampler kernel updates which parameters &
+  A \code{kernel \{ \}} block of \code{block(...) : kernel} lines, an optional
+  \code{library \{ \}} block of kernel packages, run lengths \\
+\code{.lapkernel} (0.3) & One MCMC transition &
+  \code{tuning}, \code{state}, \code{init}, \code{functions} and \code{step}
+  blocks in a small Stan-like language. Never compiled to Stan: it is
+  interpreted while sampling. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+%=====================================================================
+\section{Installing and a first build}
+%=====================================================================
+
+\begin{lstlisting}[style=shell]
+# prebuilt binary (Linux, macOS, Windows), into ~/.local/bin
+curl -fsSL https://github.com/mlatinov/laplace/releases/latest/download/install.sh | sh
+# or Arch Linux:  yay -S laplace-bin
+# or from source: cargo install --locked --git https://github.com/mlatinov/laplace
+
+laplace --version          # laplace 0.3.0 (...)
+laplace self-update        # later, to upgrade
+\end{lstlisting}
+
+\code{laplace build} and the package commands do not need Stan installed.
+Only \code{laplace build --validate} calls \code{stanc}, found on \code{PATH}
+or through the \code{LAPLACE\_STANC} environment variable. \emph{Sampling} is
+different: it compiles the model, see below.
+
+\subsection{The optional sampler: \texttt{laplace-sample} (0.3)}
+
+\code{laplace sample}, \code{laplace sampler ...} and \code{laplace new
+kernel} are run by a second binary, \code{laplace-sample}, which
+\code{laplace} finds on \code{PATH} and hands the command to unchanged. Prebuilt
+\code{laplace-sample} binaries are not published yet; build it from source:
+
+\begin{lstlisting}[style=shell]
+cargo install --locked --git https://github.com/mlatinov/laplace laplace-sample
+# or, from a laplace checkout:
+cargo install --locked --path laplace-sample --root ~/.local --force
+laplace-sample --version   # laplace-sample 0.3.0
+\end{lstlisting}
+
+\begin{itemize}[leftmargin=*]
+\item \textbf{Same version as the compiler.} \code{laplace} and
+  \code{laplace-sample} are released together with one version number.
+  \code{laplace} warns, naming both versions and the install command, when
+  it hands a command to a \code{laplace-sample} of another version.
+\item \textbf{Building it} needs a Rust toolchain and \code{libclang} (for
+  the BridgeStan bindings).
+\item \textbf{Running it} needs a C++ compiler and \code{make}: each model is
+  compiled into a shared library with \textbf{BridgeStan 2.9.0}, which gives
+  the sampler the model's log density and gradient. You do not install
+  BridgeStan or \code{stanc} yourself. The BridgeStan source is downloaded
+  once into \code{\textasciitilde/.laplace/bridgestan/} and checked against a
+  pinned SHA-256, and its Makefile downloads the matching \code{stanc}. A
+  compiled model is cached in \code{\textasciitilde/.laplace/cache/bridgestan/},
+  so an unchanged model is never recompiled.
+\item \textbf{Which C++ compiler.} \code{LAPLACE\_CXX}, else \code{CXX}, else
+  the \code{CXX} in the \code{make/local} of the CmdStan \code{cmdstanr} uses
+  (so both build with the same compiler), else the system default. Every run
+  prints its choice (\code{Compiler: ...}). Appendix~\ref{sec:env} lists all
+  the environment variables.
+\end{itemize}
+
+\subsection{A project}
+
+A project is a directory with a \code{laplace.toml}. The smallest one is a
+name and a version:
+
+\begin{lstlisting}[style=shell]
+# laplace.toml
+name = "my-analysis"
+version = "0.1.0"
+\end{lstlisting}
+
+A model that uses no libraries is just a Stan program in a \code{.laplace}
+file. It builds to itself:
+
+\begin{lstlisting}[style=shell]
+$ laplace build model.laplace          # writes build/model.stan
+$ laplace build model.laplace -o out/  # writes out/model.stan
+\end{lstlisting}
+
+Then use the output as you always have, for example from R:
+
+\begin{lstlisting}[style=shell]
+mod <- cmdstanr::cmdstan_model("build/model.stan")
+fit <- mod$sample(data = stan_data)
+\end{lstlisting}
+
+The R package \code{cmdlaplacer} wraps both steps
+(\code{laplace\_model("model.laplace")} returns a \code{cmdstanr} model).
+From 0.3, \code{cmdlaplacer::laplace\_sample()} runs a model with a built-in
+\code{laplace-sample} sampler and returns an ordinary \code{cmdstanr} fit
+(section~\ref{sec:level1}).
+
+%=====================================================================
+\section{Using libraries in a model}
+%=====================================================================
+
+\subsection{Importing and calling}
+
+Libraries are imported in a \code{library \{ \}} block, which sits at the
+top level of the file next to the Stan blocks. Their functions are called
+with a namespace prefix, \code{pkg::name(...)}.
+
+\begin{lstlisting}
+library {
+  import gps
+  import stats@1.2.0      // optionally pinned
+}
+
+data {
+  int<lower=1> N;
+  vector[N] x;
+  vector[N] y;
+}
+
+parameters {
+  real<lower=0> alpha;
+  real<lower=0> rho;
+  real<lower=0> sigma;
+}
+
+model {
+  matrix[N, N] K = gps::rbf_cov(x, alpha, rho)
+                   + diag_matrix(rep_vector(square(sigma), N));
+  alpha ~ normal(0, 1);
+  rho ~ normal(0, 1);
+  sigma ~ normal(0, 1);
+  y ~ multi_normal(rep_vector(0, N), K);
+}
+\end{lstlisting}
+
+In the output, the \code{library} block is gone, the library function is
+copied into a \code{functions} block under a \emph{mangled} name, and the call
+site is rewritten to match:
+
+\begin{lstlisting}
+functions {
+// gps v1.0.0 (pub) -- gps/gps.laplacelib:7
+// @laplace
+// @brief Squared exponential (RBF) covariance matrix.
+// @param x Vector of input locations.
+// ...
+matrix gps__rbf_cov(vector x, real alpha, real rho) {
+  return gp_exp_quad_cov(to_array_1d(x), alpha, rho);
+}
+}
+
+data { ... unchanged ... }
+parameters { ... unchanged ... }
+
+model {
+  matrix[N, N] K = gps__rbf_cov(x, alpha, rho)
+                   + diag_matrix(rep_vector(square(sigma), N));
+  ...
+}
+\end{lstlisting}
+
+\stannote{Stan has a single global namespace for functions. Laplace's namespaces are
+\emph{name mangling}: \code{pkg::name} becomes \code{pkg\_\_name}. That is
+why identifiers containing a double underscore are reserved: Laplace rejects
+\code{my\_\_var} in \code{.laplace} and \code{.laplacelib} files, so a
+generated name can never clash with one you wrote.}
+
+\subsection{Library distributions: \texttt{\textasciitilde} and \texttt{target +=}}
+
+A library can provide \code{\_lpdf}, \code{\_lpmf} and \code{\_rng}
+functions. You use them exactly as you use your own user-defined
+distributions in Stan:
+
+\begin{lstlisting}
+model {
+  y ~ stats::skew_normal_alt(mu, sigma, alpha);                 // sampling statement
+  target += stats::skew_normal_alt_lpdf(y | mu, sigma, alpha);  // explicit log density
+}
+\end{lstlisting}
+
+Laplace rewrites only the \code{stats::skew\_normal\_alt(} prefix, so Stan
+resolves \code{y \textasciitilde{} stats\_\_skew\_normal\_alt(...)} to
+\code{stats\_\_skew\_normal\_alt\_lpdf} as usual. All of Stan's rules still
+apply: an \code{\_lpdf}/\code{\_lpmf} call needs the \code{|} after the first
+argument, and \code{\_rng} functions are only allowed in \code{transformed data}
+and \code{generated quantities}.
+
+\subsection{Getting libraries: \texttt{laplace.toml} and \texttt{laplace.lock}}
+
+Dependencies live in two files, the same split Cargo and npm use:
+
+\begin{itemize}[leftmargin=*]
+\item \code{laplace.toml}: hand-edited, \emph{what you accept}
+  (\code{stats = "\^{}1.0"}, or a git tag, or a local path).
+\item \code{laplace.lock}: machine-written, \emph{what you got}: exact
+  versions and checksums for the whole dependency graph. Commit it.
+\end{itemize}
+
+\begin{lstlisting}[style=shell]
+laplace add stats                     # from the local registry (~/.laplace/registry)
+laplace add survival --git https://github.com/mlatinov/laplace-survival \
+            --tag 0.2.0 --subdir laplace
+laplace add mylib --path ../mylib     # a library you are developing alongside
+laplace update stats                  # newest version allowed by the range
+laplace install                       # restore exactly what the lock says
+\end{lstlisting}
+
+The same commands install \emph{kernel packages} (section~\ref{sec:kernelpkgs}),
+which hold sampler kernels instead of functions.
+
+\code{laplace install} reads only the lock, so two machines with the same
+\code{laplace.lock} build identical models. A path dependency is re-read on
+every build, so edits to the library show up immediately. Because it exists
+only on your machine, \code{laplace install --locked} (the form to use in CI)
+refuses it.
+
+\subsection{Imports are private}
+
+If library \code{customer} imports \code{survival}, that does \emph{not} let
+your model call \code{survival::...}. Import it yourself if you need it;
+Laplace makes sure both of you get the same version. A build contains exactly
+\emph{one} version of every package. If two requirements cannot be met by one
+version, the build stops and lists who asked for what.
+
+%=====================================================================
+\section{Writing a library}
+%=====================================================================
+
+\subsection{Layout and manifest}
+
+A library is a directory with a \code{laplace.toml} and one or more
+\code{.laplacelib} files:
+
+\begin{lstlisting}[style=shell]
+stats/
+  laplace.toml
+  stats.laplacelib
+\end{lstlisting}
+
+\begin{lstlisting}[style=shell]
+# laplace.toml
+name = "stats"
+version = "1.0.0"
+laplace = ">=0.2"        # the compiler versions this library needs
+
+[dependencies]           # optional: libraries this library imports
+linalg = "^1.0"
+\end{lstlisting}
+
+The \code{laplace} key says which compiler a library needs. A compiler outside
+that range refuses the package with a clear message (``requires laplace
+>=0.2, but this is laplace 0.1.9'') rather than a parse error. Any library
+that uses \code{pub}, templates, macros or function arguments should say
+\code{laplace = ">=0.2"}.
+
+A manifest may also say what the package \emph{is}. Without a \code{kind}
+key, or with \code{kind = "functions"}, it is a function library, exactly as
+in 0.2. \code{kind = "kernels"} (new in 0.3) makes it a kernel package, which
+must say \code{laplace = ">=0.3"}; see section~\ref{sec:kernelpkgs}.
+
+\subsection{Public and private: \texttt{pub}}
+
+In a \code{.laplacelib} file every item is \textbf{private unless marked
+\code{pub}}. Private functions are still compiled into the model (public
+functions call them) but nobody outside the package can name them.
+
+\begin{lstlisting}
+real sum_values(vector x) {     // private helper: no `pub`
+  return sum(x);
+}
+
+// @laplace
+// @brief Arithmetic mean of a vector.
+// @param x The vector.
+// @return The mean of `x`.
+// @math \bar{x} = \frac{1}{N}\sum_i x_i
+// @example real m = stats::mean_(y);
+pub real mean_(vector x) {
+  return sum_values(x) / num_elements(x);
+}
+\end{lstlisting}
+
+A library that uses another library imports it in its own
+\code{library \{ \}} block and lists it under \code{[dependencies]}, exactly
+as a model does.
+
+Calling the private helper from a model is a Laplace error, with its
+location:
+
+\begin{lstlisting}[style=shell]
+error: `stats::sum_values` is private to package `stats`
+  --> model.laplace:5:29
+  help: only items marked `pub` can be used outside their package. ...
+\end{lstlisting}
+
+Rules worth knowing:
+\begin{itemize}[leftmargin=*]
+\item Visibility belongs to a \emph{name}. If a function has several
+  overloads, mark all of them \code{pub} or none.
+\item A \code{.laplacelib} library has no \code{exports} list. Listing a
+  \code{.laplacelib} function in \code{exports} is an error that tells you to
+  write \code{pub} instead.
+\item Plain \code{.stan} files in a package have no \code{pub} keyword; for
+  those, the manifest's \code{exports = ["f", "g"]} decides what is public.
+\item Every function is mangled with its package name, private ones included,
+  so two libraries can each have a private \code{helper} without clashing.
+\end{itemize}
+
+\subsection{Documentation comments}
+
+A \code{// @laplace} line starts a documentation block for the definition
+below it. The tags are plain Stan comments, so \code{stanc} ignores them:
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+Tag & Content \\
+\midrule
+\code{@brief} & One-line summary (continuation lines are joined) \\
+\code{@param name text} & One per parameter \\
+\code{@return} & What comes back \\
+\code{@example} & Stan code; line breaks are kept \\
+\code{@math} & A LaTeX formula; line breaks are kept \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Users read them with \code{laplace doc}:
+
+\begin{lstlisting}[style=shell]
+$ laplace doc stats::mean_
+stats::mean_(x: vector) -> real
+
+Arithmetic mean of a vector.
+
+Math:
+  \bar{x} = \frac{1}{N}\sum_i x_i
+
+Parameters:
+  x  The vector.
+
+Returns:
+  The mean of `x`.
+
+Example:
+  real m = stats::mean_(y);
+
+$ laplace doc stats::mean_ --html -o mean.html   # formula rendered with KaTeX
+\end{lstlisting}
+
+\subsection{Scaffolding and releasing}
+
+\begin{lstlisting}[style=shell]
+laplace init                   # write a starter laplace.toml from the sources
+laplace init --update          # bring an existing one up to date
+laplace release patch --dry-run
+laplace release patch          # bump version, commit, tag, push
+\end{lstlisting}
+
+\code{laplace release} checks before it changes anything: a clean working
+tree, a branch that is not behind its remote, a tag that does not exist yet,
+a package that loads, and (for a \code{.laplacelib} package) at least one
+\code{pub} item. For a kernel package (0.3) it also runs every kernel
+through the reference suite's must-pass tier, and releases nothing if one
+fails (section~\ref{sec:testing}). Users then install that tag with
+\code{laplace add <pkg> --git <url> --tag <tag>}.
+
+%=====================================================================
+\section{Functions as arguments}
+%=====================================================================
+
+Stan cannot pass a function to a function, apart from a few built-ins such
+as the ODE solvers. Laplace can. You write the expected shape directly in the
+parameter list:
+
+\begin{lstlisting}
+functions {
+  real add_one(real x) {
+    return x + 1;
+  }
+
+  real apply_twice(real x, func(real) -> real f) {
+    real a = f(x);
+    return f(a);
+  }
+}
+
+transformed data {
+  real r = apply_twice(5, add_one);
+}
+\end{lstlisting}
+
+The syntax is \code{func(<argument types>) -> <return type> <name>}. The
+argument at the call site is a bare function \emph{name}: one of yours, or a
+public library function written \code{pkg::name}.
+
+\subsection{What it compiles to}
+
+Laplace generates one specialized copy per distinct function you pass
+(\emph{monomorphization}, as C++ templates and Rust generics do). The
+generic version is never emitted, because it has no Stan form:
+
+\begin{lstlisting}
+functions {
+  real add_one(real x) {
+    return x + 1;
+  }
+
+// monomorphized: apply_twice with f = add_one -- model.laplace:5
+real apply_twice__add_one(real x) {
+  real a = add_one(x);
+  return add_one(a);
+}
+}
+
+transformed data {
+  real r = apply_twice__add_one(5);
+}
+\end{lstlisting}
+
+Passing the same function twice produces one copy. Copies go at the end of
+the \code{functions} block, after everything they call.
+
+\subsection{Sized return types and \texttt{@wait}}
+
+Inside a higher-order function you often need a local variable for
+\code{f}'s result, and Stan wants local vectors and matrices declared with a
+size, which the author cannot know in advance. Two pieces solve this:
+
+\begin{enumerate}[leftmargin=*]
+\item A function may declare a \emph{sized return type} in Laplace source,
+  for example \code{vector[2] to\_pair(real x)}. The size is stripped in the
+  output (\code{vector to\_pair(real x)}), so this is always valid Stan.
+\item \code{@wait(f)} stands for ``the return type of whatever is bound to
+  \code{f}'', with \code{.size}, \code{.rows} and \code{.cols}:
+\end{enumerate}
+
+\begin{lstlisting}
+pub matrix expand_rows(vector x, func(real) -> vector f) {
+  matrix[num_elements(x), @wait(f).size] out;
+  for (i in 1:num_elements(x)) {
+    @wait(f) row = f(x[i]);
+    out[i] = row';
+  }
+  return out;
+}
+\end{lstlisting}
+
+Binding \code{to\_pair} turns \code{@wait(f).size} into \code{2} and
+\code{@wait(f)} into \code{vector[2]}. A size may also depend on the bound
+function's own \code{int} arguments (\code{vector[K] basis(real t, int K)});
+then \code{@wait(f)} is only allowed in the direct-call form
+\code{@wait(f) r = f(t, K);}, where the actual arguments can be substituted.
+
+\subsection{Current limits}
+
+Each of these is a Laplace error with a \code{help:} line, not a surprise
+from \code{stanc}:
+\begin{itemize}[leftmargin=*]
+\item a function argument may only be \emph{called}: not stored, returned
+  or passed on;
+\item no \code{func} inside a \code{func}, no higher-order function calling
+  another, no recursive higher-order functions;
+\item Stan built-ins cannot be passed directly. Wrap them:
+  \code{real exp\_(real x) \{ return exp(x); \}};
+\item an array cannot be the return type of a function parameter.
+\end{itemize}
+
+%=====================================================================
+\section{Templates: boilerplate across blocks}
+%=====================================================================
+
+Some Stan patterns are not a function. They are a few declarations and
+statements spread over several blocks. The non-centred parameterization is
+the classic case. A template packages that up.
+
+\subsection{Defining a template (in a \texttt{.laplacelib})}
+
+\begin{lstlisting}
+// @laplace
+// @brief Non-centred parameterization for a vector of coefficients.
+pub @template ncp($name: ident, $N: expr) {
+  parameters {
+    vector[$N] ${name}_raw;
+    real<lower=0> ${name}_sigma;
+  }
+  transformed parameters {
+    vector[$N] $name = ${name}_sigma * ${name}_raw;
+  }
+  model {
+    ${name}_raw ~ std_normal();
+    ${name}_sigma ~ exponential(1);
+  }
+}
+\end{lstlisting}
+
+A template has typed placeholders:
+
+\begin{itemize}[leftmargin=*]
+\item \code{\$x: ident} takes a \textbf{name}. \code{\$\{x\}} is the
+  explicit form, needed when you build a longer name (\code{\$\{name\}\_raw}).
+\item \code{\$e: expr} takes an \textbf{expression} (a size, a mean, a
+  distribution) and carries it through. Laplace adds parentheses when the
+  surrounding operators could change its meaning.
+\end{itemize}
+
+\subsection{Using it (in a \texttt{.laplace})}
+
+\code{@use} goes at the top level of the model, beside the blocks:
+
+\begin{lstlisting}
+library {
+  import stats
+}
+
+@use stats::ncp(theta, K);
+
+data {
+  int<lower=1> K;
+  vector[K] y;
+}
+model {
+  y ~ normal(theta, 1);
+}
+\end{lstlisting}
+
+Each piece is inserted at the start of its block, and missing blocks are
+created in Stan's block order:
+
+\begin{lstlisting}
+parameters {
+  // begin @use stats::ncp(theta, K) -- model.laplace:5
+  vector[K] theta_raw;
+  real<lower=0> theta_sigma;
+  // end @use stats::ncp
+}
+
+transformed parameters {
+  // begin @use stats::ncp(theta, K) -- model.laplace:5
+  vector[K] theta = theta_sigma * theta_raw;
+  // end @use stats::ncp
+}
+
+model {
+  // begin @use stats::ncp(theta, K) -- model.laplace:5
+  theta_raw ~ std_normal();
+  theta_sigma ~ exponential(1);
+  // end @use stats::ncp
+
+  y ~ normal(theta, 1);
+}
+\end{lstlisting}
+
+\subsection{Hygiene}
+
+Every variable a template declares must be named from an \code{ident}
+placeholder. That is what lets you write \code{@use stats::ncp(theta, K);} and
+\code{@use stats::ncp(beta, P);} in the same model. It also means a template
+cannot silently use one of \emph{your} variables: if it needs one, it must
+take it as a placeholder. If an expansion would still declare a name that
+already exists, the build stops:
+
+\begin{lstlisting}[style=shell]
+error: `theta_raw` is declared twice: once by model.laplace:6, and again by
+       `@use stats::ncp(theta, K)` at model.laplace:4:1
+  help: give one of them a different name -- that is what the `ident` placeholder is for
+\end{lstlisting}
+
+Function calls inside a template resolve in the \emph{library's} scope, so a
+template may call its package's private helpers.
+
+%=====================================================================
+\section{Statement macros: one line, repeated}
+%=====================================================================
+
+A macro expands \emph{in place, inside one block}, and can repeat itself over
+a list.
+
+\begin{lstlisting}
+// @laplace
+// @brief Give several parameters the same prior.
+pub @macro priors(each $p: ident, $dist: expr) : stmt in model {
+  $p ~ $dist;
+}
+\end{lstlisting}
+
+The header reads: \code{each \$p} is the list parameter (at most one),
+\code{: stmt} means it expands to statements, and \code{in model} lists the
+blocks where it may be used (several are allowed, e.g.\ \code{in transformed
+parameters, generated quantities}). In a model:
+
+\begin{lstlisting}
+model {
+  @expand stats::priors([alpha, sigma], normal(0, 1));
+  y ~ normal(alpha + theta, sigma);
+}
+\end{lstlisting}
+
+compiles to
+
+\begin{lstlisting}
+model {
+  // begin @expand stats::priors -- model.laplace:29
+  alpha ~ normal(0, 1);
+  sigma ~ normal(0, 1);
+  // end @expand stats::priors
+  y ~ normal(alpha + theta, sigma);
+}
+\end{lstlisting}
+
+The block list is checked both ways. Using the macro in a block it does not
+list is an error at your call site:
+
+\begin{lstlisting}[style=shell]
+error: macro `stats::priors` cannot be expanded in `generated quantities`
+  --> model.laplace:7:3
+  help: it declares `in model`
+\end{lstlisting}
+
+A macro that claims a block its own body could not legally appear in (a
+\code{\textasciitilde} statement \code{in generated quantities}, or an
+\code{\_rng} call \code{in model}) is an error for the \emph{library author}
+when the library is loaded. Macros follow the same hygiene rules as
+templates, and an empty list is an error rather than a silent no-op.
+
+%=====================================================================
+\section{Building}\label{sec:building}
+%=====================================================================
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+Command & Effect \\
+\midrule
+\code{laplace build m.laplace} & Write \code{build/m.stan} \\
+\code{-o path} & Write elsewhere (a directory or a path ending in \code{/} means \code{<dir>/m.stan}) \\
+\code{--validate} & Run \code{stanc} on the result \\
+\code{--check} & Do not write; fail if the committed output is out of date (for CI) \\
+\code{--split-functions} & One \code{<pkg>.stanfunctions} file per imported package, pulled in with \code{\#include} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+With \code{--split-functions}, compile with the output directory on the
+include path: \code{stanc --include-paths=build}, or
+\code{cmdstan\_model(..., include\_paths = "build")} in \code{cmdstanr}.
+
+\subsection{Reading the output}
+
+Every item that came from a library starts with a provenance comment:
+
+\begin{lstlisting}
+// stats v1.0.0 (pub) -- stats/stats.laplacelib:7
+real stats__mean_(vector x) { ... }
+
+// stats v1.0.0 (private) -- stats/stats.laplacelib:11
+real stats__sum_values(vector x) { ... }
+\end{lstlisting}
+
+If \code{stanc} reports an error in the generated file, that comment tells you
+which library source and line to look at. \code{laplace build --validate}
+does this for you, printing a line such as
+\code{note: lines 2-12 of the compiled output came from package `gps'} above
+\code{stanc}'s message.
+
+%=====================================================================
+\section{Custom samplers}\label{sec:samplers}
+%=====================================================================
+
+\prenote{Everything from here to section~\ref{sec:kernelpkgs} is new in 0.3
+and experimental: file formats, commands and CSV columns may still change.
+CmdStan's NUTS stays the default way to run a model, and nothing here changes
+\code{laplace build} or its output.}
+
+\code{laplace sample} runs a model through BridgeStan with a sampler of your
+choice and writes one CmdStan-style CSV file per chain. There are three
+levels, and each one only adds to the one before:
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+Level & You write & Example \\
+\midrule
+1. Pick a sampler & nothing & \code{--sampler mala} \\
+2. Compose kernels & a \code{.lapsampler} & \code{block(beta) : nuts()}, \code{rest : adapt(mala())} \\
+3. Write a kernel & a \code{.lapkernel} & one \code{step \{ \}} ending in \code{propose()} or \code{move()} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{When to use it, and when not}
+
+\textbf{Use plain NUTS unless you have measured a reason not to.} Other
+kernels and compositions are tools for geometry NUTS handles poorly: a block
+that needs a different kind of move, multimodality, a block whose gradient is
+much cheaper than the rest. They are \emph{not} a way to make a well-behaved
+model faster. On every well-behaved model measured during development, plain
+NUTS won, per gradient and per second:
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}X r r@{}}
+\toprule
+Model and hybrid & ESS/grad vs NUTS & ESS/s vs NUTS \\
+\midrule
+Eight schools, NUTS + MALA & 0.31 & 0.29 \\
+Correlated Gaussian split in two blocks, NUTS + MALA & 0.60 & 0.54 \\
+Simplex model, MALA + NUTS & 0.24 & 0.14 \\
+Survival model, MALA + Barker & 0.24 & 0.22 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The reason is geometry: a block update moves one block with the others held
+fixed, so strongly correlated parameters in different blocks mix slowly.
+\textbf{Check before you trust a sampler} with \code{laplace sampler test}
+(section~\ref{sec:testing}).
+
+\stannote{Draws from \code{laplace sample} are on the same scale and in the
+same format as CmdStan's: \code{cmdstanr::as\_cmdstan\_fit()} reads the CSV
+files, and \code{\$summary()}, \code{\$draws()} and the \code{posterior}
+package work as usual. What differs is only which transition produced them.}
+
+%=====================================================================
+\section{Level 1: pick a sampler}\label{sec:level1}
+%=====================================================================
+
+\begin{lstlisting}[style=shell]
+laplace sample model.laplace --data data.json --sampler mala --seed 1
+\end{lstlisting}
+
+\code{laplace sample} builds a \code{.laplace} file with \code{laplace build}
+(a \code{.stan} file is used as is), compiles it with BridgeStan (cached), runs
+four chains in parallel and writes \code{<model>-<chain>.csv}. From R:
+
+\begin{lstlisting}[style=shell]
+fit <- cmdlaplacer::laplace_sample("model.laplace", data = data, sampler = "mala")
+fit$summary()   # an ordinary cmdstanr fit
+\end{lstlisting}
+
+(\code{laplace\_sample()} takes the built-in samplers. For a \code{.lapkernel}
+or \code{.lapsampler}, run \code{laplace sample} and read its CSV files with
+\code{cmdstanr::as\_cmdstan\_fit()}.)
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.27\linewidth} X >{\raggedright\arraybackslash}p{0.27\linewidth}@{}}
+\toprule
+\code{--sampler} & What it is & \code{--set} settings \\
+\midrule
+\code{nuts} (default) & No-U-Turn sampler (nuts-rs), with its own warmup adaptation & \code{step\_size}, \code{target\_accept}, \code{max\_depth} \\
+\code{mala} & Metropolis-adjusted Langevin; adapts step size (to 0.574) and metric & \code{step\_size}, \code{target\_accept}, \code{adapt} \\
+\code{hmc} & Static HMC, path length jittered; adapts to 0.8 & the same, plus \code{steps}, \code{jitter} \\
+\code{rwm} & Random-walk Metropolis; adapts to 0.234 & \code{step\_size}, \code{target\_accept}, \code{adapt} \\
+\code{path/k.lapkernel} & your own kernel (Level 3) & its tuning values, \code{adapt}, \code{target\_accept} \\
+\code{langevin::mala} & a kernel from an installed kernel package & as the kernel says \\
+\code{file.lapsampler} & a composed sampler (Level 2) & none: they live in the file \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{lstlisting}[style=shell]
+laplace sample model.laplace --sampler hmc --set steps=20 --set target_accept=0.9
+laplace sample model.laplace --sampler mala --set step_size=0.05 --set adapt=false
+\end{lstlisting}
+
+Run settings: \code{--chains} (4), \code{--parallel-chains}, \code{--warmup}
+(1000), \code{--draws} (1000), \code{--thin} (1), \code{--seed}, \code{--init}
+(a radius, or JSON files) and \code{--output-dir}. Adaptation stops when
+warmup ends: no saved draw is ever taken with a tuning that is still moving.
+
+\subsection{What the CSV files say}
+
+\begin{itemize}[leftmargin=*]
+\item \textbf{The usual columns}, \code{lp\_\_}, \code{accept\_stat\_\_},
+  \code{stepsize\_\_}, \code{treedepth\_\_}, \code{n\_leapfrog\_\_},
+  \code{divergent\_\_}, \code{energy\_\_}. A column that does not apply to
+  the sampler that ran is \code{NaN}, never 0: \code{treedepth\_\_} is
+  \code{NaN} for MALA.
+\item \textbf{Cost columns}: \code{n\_grad\_\_} (gradient evaluations) and
+  \code{n\_logp\_\_} (density-only evaluations, for example by \code{rwm}).
+  Compare samplers by ESS per gradient and per second, not per draw.
+\item \textbf{Provenance comments}: exactly what produced the run, with the
+  hash of every kernel's source. From a real run of the
+  \code{.lapsampler} in the next section:
+\end{itemize}
+
+\begin{lstlisting}[style=shell]
+# laplace_sample_version = 0.3.0
+# laplace_sampler = hybrid.lapsampler (sha256: 4b089c0e...)
+# laplace_kernel_theta_tilde = nuts() 0.3.0 sha256:ece13b8a...
+# laplace_kernel_hyper = adapt(langevin::mala, target_accept = 0.6) langevin@0.1.0 sha256:4ef82f0b...
+\end{lstlisting}
+
+%=====================================================================
+\section{Level 2: compose kernels (\texttt{.lapsampler})}\label{sec:level2}
+%=====================================================================
+
+A \code{.lapsampler} file says which kernel updates which parameters. This
+one samples the non-centred eight-schools model with NUTS on the school
+effects and a packaged MALA on the two hyperparameters:
+
+\begin{lstlisting}
+sampler hybrid {
+  library { import langevin }          // optional: kernel packages
+  kernel {
+    block(theta_tilde)      : nuts()
+    block(mu, tau) as hyper : adapt(langevin::mala, target_accept = 0.6)
+  }
+  warmup { iterations = 1000; }        // optional; --warmup overrides
+  draws  { iterations = 1000; thin = 1; }
+}
+\end{lstlisting}
+
+\begin{lstlisting}[style=shell]
+laplace sampler check hybrid.lapsampler --model schools.laplace --data data.json
+laplace sample schools.laplace --data data.json --sampler hybrid.lapsampler
+\end{lstlisting}
+
+Each iteration updates the blocks in order; each block's kernel moves only
+its own parameters, with the others held at their current values (a Gibbs
+sweep).
+
+\subsection{Blocks}
+
+\begin{itemize}[leftmargin=*]
+\item \textbf{Whole parameters only}: \code{block(beta)}, not
+  \code{block(beta[1:3])}. A parameter may be in one block only.
+\item \textbf{Coverage is checked}: every parameter must be in some block.
+  End with \code{rest : <kernel>} to take whatever is left.
+\item \textbf{Labels}: \code{as <label>}, or the parameter names joined with
+  \code{\_}. They name the per-block CSV columns
+  (\code{accept\_stat\_hyper\_\_}, \code{stepsize\_hyper\_\_}, \ldots) and the
+  provenance lines.
+\item \textbf{Constrained parameters are fine.} A block is updated on its
+  unconstrained coordinates, so a \code{simplex[4]} has 3.
+\item \textbf{Put correlated parameters in the same block.} Across blocks,
+  strong correlation makes every sweep move only a little.
+\end{itemize}
+
+\subsection{Kernels and combinators}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.4\linewidth} X@{}}
+\toprule
+Expression & Meaning \\
+\midrule
+\code{nuts(...)}, \code{mala(...)}, \code{hmc(...)}, \code{rwm(...)} & A built-in, with settings: nuts \code{step\_size}, \code{target\_accept}, \code{max\_depth}; mala and rwm \code{step\_size}; hmc \code{step\_size}, \code{steps}, \code{jitter} \\
+\code{./kernels/k.lapkernel(eps = 0.1)} & A local kernel with tuning values; the path is relative to the \code{.lapsampler} \\
+\code{langevin::mala(eps = 0.1)} & A kernel from an imported kernel package \\
+\code{adapt(k, target\_accept = 0.6)} & Adapt \code{k}'s step size and metric during warmup, then freeze them \\
+\code{seq(k1, k2, ...)} & Run each in turn \\
+\code{repeat(n, k)} & Run \code{k} \code{n} times \\
+\code{mix(1: k1, 3: k2)} & Pick one at random, by weight, each iteration \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\textbf{Adaptation is explicit at Level 2.} \code{rwm()} runs with the step
+size it is given, and \code{adapt(rwm())} adapts it. \code{nuts()} adapts
+itself and cannot sit under \code{adapt()} or \code{mix()}.
+
+\textbf{Imports}: \code{import langevin} brings an installed kernel package
+into scope. Versions come only from \code{laplace.toml} and
+\code{laplace.lock}, never from the \code{.lapsampler}.
+
+With several blocks, every block gets its own columns, the standard columns
+are \code{NaN} where one value cannot describe several kernels,
+\code{divergent\_\_} is any block's divergence, and \code{n\_grad\_\_} and
+\code{n\_logp\_\_} are totals. One block covering the whole model writes the
+standard, unsuffixed columns.
+
+%=====================================================================
+\section{Level 3: the kernel language (\texttt{.lapkernel})}\label{sec:level3}
+%=====================================================================
+
+A \code{.lapkernel} file is one MCMC transition, written in a small Stan-like
+language. \code{laplace-sample} interprets it, and BridgeStan supplies the
+model's log density and gradient. Every kernel you run is readable source,
+and its hash is recorded in the CSV of every run that used it.
+
+\subsection{A complete kernel}
+
+The Barker proposal: each coordinate takes a symmetric random step, whose
+\emph{sign} is chosen with a probability informed by the gradient. It uses
+two functions from the kernel function library, \code{inv\_logit} and
+\code{log1p\_exp}:
+
+\begin{lstlisting}
+//@laplace
+//@brief Barker proposal with a diagonal metric
+//@param eps Step size (adapted toward 0.4 acceptance)
+//@param m Diagonal inverse metric (adapted in warmup)
+kernel barker {
+  tuning {
+    real<lower=0> eps = 0.5 @adapt(step_size, target_accept = 0.4);
+    vector<lower=0>[dim] m = rep_vector(1, dim) @adapt(metric);
+  }
+  step {
+    vector[dim] w = eps * sqrt(m) .* std_normal_rng(dim);
+    vector[dim] q_new = q;
+    for (i in 1:dim) {
+      if (uniform_rng(0, 1) < inv_logit(w[i] * grad[i])) {
+        q_new[i] = q[i] + w[i];
+      } else {
+        q_new[i] = q[i] - w[i];
+      }
+    }
+    (real lp_new, vector[dim] g_new) = log_density_grad(q_new);
+    vector[dim] d = q_new - q;
+    real c = sum(log1p_exp(-d .* grad) - log1p_exp(d .* g_new));
+    propose(q_new, c);
+  }
+}
+\end{lstlisting}
+
+\begin{lstlisting}[style=shell]
+laplace sampler check kernels/barker.lapkernel
+laplace sample model.laplace --sampler kernels/barker.lapkernel
+laplace sampler test kernels/barker.lapkernel
+\end{lstlisting}
+
+\subsection{The blocks of a kernel}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+Block & Holds \\
+\midrule
+\code{tuning \{ \}} & Values the user may set (\code{--set eps=0.1}, or \code{k(eps = 0.1)} in a \code{.lapsampler}), with defaults. Read-only to the step. Defaults may use only literals, \code{dim}, earlier tuning values and functions that need no running chain. \\
+\code{state \{ \}} & Optional variables kept from one iteration to the next \\
+\code{init \{ \}} & Optional statements run once, before the first step \\
+\code{functions \{ \}} & Optional helper functions, in Stan syntax \\
+\code{step \{ \}} & One transition. Every path through it ends in exactly one \code{propose(q\_new, c)} or \code{move(q\_new)}, never inside a loop \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{itemize}[leftmargin=*]
+\item \textbf{Types}: \code{int}, \code{real}, \code{vector[n]},
+  \code{matrix[r, c]} and \code{tuple(...)}, with optional
+  \code{<lower=..., upper=...>} bounds; \code{int} promotes to \code{real}.
+\item \textbf{Statements}: declarations, assignments (\code{=}, \code{+=},
+  \ldots), \code{if}/\code{else}, \code{for (i in 1:n)}, \code{while},
+  \code{return}, and tuple destructuring \code{(real a, vector[dim] b) = f(...);}.
+\item \textbf{Operators}: \code{+ - * / \% \textasciicircum}, the elementwise \code{.*} and
+  \code{./}, comparisons, \code{\&\&}, \code{||} and \code{!}. Indexing is
+  1-based.
+\item \textbf{Comments}: \code{//} and \code{/* */}; \code{//@} lines before
+  \code{kernel} are its documentation (section~\ref{sec:testing}).
+\end{itemize}
+
+\stannote{A kernel is \emph{not} Stan, and does not get Stan's whole
+function library: it runs in an interpreter, not in compiled C++. It has its
+own built-ins (below), with Stan's names and meanings. A name Stan has but
+the kernel library lacks is an \code{unknown function} error from
+\code{laplace sampler check}, not a surprise at run time.}
+
+\subsection{What a kernel can read}
+
+These names are provided by the chain. Editors colour them apart from your
+own variables and explain each on hover.
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+Name & Meaning \\
+\midrule
+\code{q} & The current position, \code{vector[dim]}, on the \emph{unconstrained} scale, as Stan's transforms map it. Under a block, only that block's coordinates. \\
+\code{lp} & The log density at \code{q}: Stan's convention, up to a constant, Jacobian included. Only differences such as \code{lp\_new - lp} mean anything. Under a block, the whole model's density with the other blocks fixed. \\
+\code{grad} & The gradient of \code{lp} at \code{q}. \textbf{It costs a gradient evaluation}, made only if the kernel mentions \code{grad}: a kernel that never reads it runs density-only. \\
+\code{dim} & The number of coordinates the kernel updates (the model's, or the block's). Allowed in tuning defaults. \\
+\code{metric} & The diagonal inverse metric (a per-coordinate variance): the kernel's \code{@adapt(metric)} value, else all ones. Scale proposals by \code{sqrt(metric)}. \\
+\code{log\_density(x)} & The log density at \code{x}, density only; \code{-inf} outside the support \\
+\code{log\_density\_grad(x)} & \code{(log density, gradient)} at \code{x} \\
+\code{leapfrog(q, p, eps, steps, m)} & \code{steps} leapfrog steps with diagonal inverse metric \code{m}; returns \code{(q, p, lp, grad)}. Draw the momentum as \code{std\_normal\_rng(dim) ./ sqrt(m)}. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Evaluations are cached by position, so evaluating the point you then
+propose costs nothing extra.
+
+\subsection{Ending a step: \texttt{propose} and \texttt{move}}
+
+\textbf{\code{propose(q\_new, c)}} is a Metropolis--Hastings proposal. The
+chain moves to \code{q\_new} with probability $\min(1, e^{\alpha})$ where
+\[
+  \alpha = \mathrm{lp}(q_{\mathrm{new}}) - \mathrm{lp}(q) + c,
+  \qquad
+  c = \log g(q \mid q_{\mathrm{new}}) - \log g(q_{\mathrm{new}} \mid q),
+\]
+the log proposal ratio: 0 for a symmetric proposal, the reverse minus the
+forward proposal log density otherwise. A proposal outside the support
+($\mathrm{lp} = -\infty$), or a NaN $\alpha$, is rejected, and so is
+\code{propose(q\_new, negative\_infinity())}. On rejection the chain stays at
+\code{q}. \textbf{A wrong \code{c} biases the chain without any error};
+\code{laplace sampler test --sbc} is the check that catches it.
+
+\textbf{\code{move(q\_new)}} moves to \code{q\_new} unconditionally. The step
+itself must leave the target invariant: an exact conditional (Gibbs) draw,
+or a step that does its own accept/reject. A \code{move()} to a point outside
+the support stops the run: it is an error, not a rejection. A step that ends
+in \code{move()} reports no acceptance statistic, so a kernel that adapts its
+step size should end in \code{propose()}.
+
+\subsection{Adaptation: \texttt{@adapt}}
+
+A tag on a tuning value lets warmup adapt it. Adaptation follows Stan's
+windowed warmup and is done from outside the kernel, which only reads the
+values:
+
+\begin{itemize}[leftmargin=*]
+\item \code{@adapt(step\_size, target\_accept = x)} on a \code{real}: dual
+  averaging (Stan's constants) toward a mean acceptance of \code{x}.
+  \code{target\_accept} is required, because the right target depends on the
+  kernel: about 0.234 for random-walk Metropolis, 0.574 for MALA, 0.4 for
+  Barker. \code{--set target\_accept=...} or \code{adapt(k, target\_accept =
+  ...)} overrides it.
+\item \code{@adapt(metric)} on a \code{vector[dim]}: the per-coordinate
+  variance of the chain, estimated in Stan's slow windows (75-iteration
+  initial buffer, windows of 25, 50, 100, \ldots, a 50-iteration final
+  buffer) and regularised toward $10^{-3}$ as Stan does.
+\item At most one of each per kernel, only in \code{tuning}. Both freeze when
+  warmup ends. \code{laplace sample --sampler k.lapkernel} adapts by default
+  (\code{--set adapt=false} turns it off); in a \code{.lapsampler}, only
+  under \code{adapt(k)}.
+\end{itemize}
+
+\subsection{The kernel function library}
+
+All are pure, need no running chain (so tuning defaults may use them), and
+work elementwise on vectors where Stan's do; a \code{real} broadcasts
+against a \code{vector} in two-argument functions. Where Stan has a
+numerically safe form of a common expression, only the safe form is
+offered: write \code{log1p\_exp(x)}, not \code{log(1 + exp(x))}. Outside its
+domain a function returns NaN, as IEEE arithmetic does.
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+Group & Functions \\
+\midrule
+Elementwise & \code{exp}, \code{log}, \code{sqrt}, \code{square}, \code{abs}, \code{inv}, \code{inv\_sqrt}, \code{inv\_square}, \code{tanh} \\
+Safe composites & \code{expm1}, \code{log1p}, \code{log1m}, \code{log1p\_exp}, \code{log1m\_exp}, \code{inv\_logit}, \code{logit}, \code{log\_inv\_logit}, \code{log1m\_inv\_logit} \\
+Two arguments & \code{fmin}, \code{fmax} (ignore a NaN), \code{log\_diff\_exp} \\
+Reductions & \code{sum}, \code{dot\_product}, \code{dot\_self}, \code{norm2}, \code{squared\_distance}, \code{mean}, \code{max}, \code{min}, \code{log\_sum\_exp} \\
+Vectors & \code{rep\_vector}, \code{softmax}, \code{log\_softmax} \\
+Checks, constants & \code{is\_inf}, \code{is\_nan}, \code{pi()}, \code{e()}, \code{negative\_infinity()}, \code{positive\_infinity()} \\
+Random numbers & \code{std\_normal\_rng()}, \code{std\_normal\_rng(n)}, \code{normal\_rng(mu, sigma)}, \code{uniform\_rng(a, b)}, from the chain's own stream \\
+Densities & \code{normal\_lpdf(y | mu, sigma)}, \code{std\_normal\_lpdf(y)}, with constants \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The formulas and edge cases are in \code{docs/sampler/kernel-functions.md}.
+A library function's name is not reserved: a kernel may define its own
+function or variable with that name, which then wins inside that kernel, so
+adding to the library never breaks a published kernel. Names provided by the
+chain, \code{propose}/\code{move} and the random-number functions stay
+reserved.
+
+\subsection{When to write Rust instead}
+
+The interpreter costs a few microseconds per step, more with loops over
+coordinates. On a model whose gradient takes about 100\,$\mu$s that is
+invisible (3.5\% on the GP library model). On a density that costs about
+1\,$\mu$s it dominates: the interpreted MALA makes bit-identical draws
+to the built-in Rust MALA at about 1/6 of its ESS per second. For a hot
+kernel on a cheap model, implement the \code{Kernel} trait in
+\code{laplace-sample}, keep the \code{.lapkernel} as its readable
+specification, and check that the two give the same draws.
+
+%=====================================================================
+\section{Testing and documenting kernels}\label{sec:testing}
+%=====================================================================
+
+\begin{lstlisting}[style=shell]
+laplace sampler check kernels/k.lapkernel       # parse and type-check
+laplace sampler test kernels/k.lapkernel        # the reference suite
+laplace sampler test kernels/k.lapkernel --sbc 200
+laplace sampler test hybrid.lapsampler          # a composed sampler
+\end{lstlisting}
+
+\textbf{The reference suite.} Three targets must pass: a 10-dimensional
+standard normal, a correlated Gaussian with condition number 100, and
+non-centred eight schools against a long CmdStan reference. Neal's funnel, a
+banana and a bimodal mixture are reported but gate nothing. A target passes
+when every checked moment is within 4 Monte Carlo standard errors, and only
+counts when the chains are healthy ($\hat{R} < 1.01$, bulk ESS $> 400$);
+unhealthy chains are ``did not converge'', which asks for more draws (in the
+kernel's \code{tests/<kernel>.test.toml}), never a looser threshold. The table
+shows ESS per gradient and per second and their ratio to plain NUTS on the
+same target. The command exits non-zero when a must-pass target fails.
+
+\textbf{Simulation-based calibration.} \code{--sbc N} draws \code{N} datasets
+from a built-in hierarchical normal model and checks that the ranks of the
+true values among the draws are uniform. It is the test for a wrong
+\code{propose()} correction: a MALA with its correction dropped fails it on
+every quantity.
+
+\textbf{Documentation.} \code{//@} lines before \code{kernel} document it:
+\code{//@laplace} starts the block, \code{//@brief} gives a one-line summary
+and \code{//@param <tuning value> <text>} describes a tuning value. They are
+shown by \code{laplace doc}, \code{laplace sampler list} and editors:
+
+\begin{lstlisting}[style=shell]
+$ laplace doc langevin::mala
+langevin::mala  (langevin 0.1.0, kernels/mala.lapkernel)
+
+  Metropolis-adjusted Langevin algorithm with a diagonal metric
+
+Tuning values (set as `name = value` after the kernel, e.g. in a .lapsampler):
+  real<lower=0> eps = 1   @adapt(step_size, target_accept = 0.574)
+      Step size (adapted toward 0.574 acceptance)
+  vector<lower=0>[dim] m = rep_vector(1, dim)   @adapt(metric)
+      Diagonal inverse metric (adapted in warmup)
+
+Step: ends in propose(): a Metropolis-Hastings proposal; laplace-sample
+accepts or rejects it (one uniform).
+\end{lstlisting}
+
+%=====================================================================
+\section{Kernel packages}\label{sec:kernelpkgs}
+%=====================================================================
+
+A package can hold kernels instead of functions:
+
+\begin{lstlisting}[style=shell]
+$ laplace new kernel pmala
+  created pmala/README.md
+  created pmala/kernels/pmala.lapkernel
+  created pmala/laplace.toml
+  created pmala/tests/pmala.test.toml
+
+# pmala/laplace.toml
+name = "pmala"
+version = "0.1.0"
+kind = "kernels"
+laplace = ">=0.3"
+\end{lstlisting}
+
+Inside a kernel package, \code{laplace new kernel gibbs --kind direct} adds a
+kernel ending in \code{move()} (the default, \code{--kind proposal}, ends in
+\code{propose()}). Each \code{kernels/<name>.lapkernel} is used as
+\code{<package>::<name>}.
+
+\begin{itemize}[leftmargin=*]
+\item \textbf{Installing}: \code{laplace add}, \code{install},
+  \code{update} and \code{--path} work as for function libraries; the lock
+  records \code{kind = "kernels"} and a checksum. Projects use the kernels from
+  a \code{.lapsampler}'s \code{library \{ \}} block, or as
+  \code{--sampler pkg::kernel}.
+\item \textbf{Only kernels}: no \code{.stan} or \code{.laplacelib} sources, no
+  \code{exports}, no \code{[dependencies]}. A model cannot import a kernel
+  package, and a function library cannot depend on one.
+\item \textbf{\code{laplace = ">=0.3"} is required.} Compilers up to 0.2 do
+  not know \code{kind}, and would quietly install a kernel package as an
+  empty function library and rewrite your lock without its \code{kind}. With
+  the requirement they stop with ``requires laplace >=0.3'' instead.
+\item \textbf{Releasing}: \code{laplace release} runs every kernel through
+  the must-pass tier of the reference suite first, and releases nothing if
+  one fails. \code{--skip-sampler-tests} releases without the gate, and says
+  so.
+\item \textbf{Listing}: \code{laplace sampler list} shows the built-in
+  kernels and those of the project's kernel packages, with their settings.
+\end{itemize}
+
+%=====================================================================
+\section{Translating Stan habits}
+%=====================================================================
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X@{}}
+\toprule
+In Stan you would\ldots & In Laplace you\ldots \\
+\midrule
+copy a helper function between projects &
+  put it in a library and \code{import} it \\
+\code{\#include} a shared \code{functions} file &
+  \code{import} a package; versions are pinned in \code{laplace.lock} \\
+prefix your helpers (\code{mylib\_f}) to avoid clashes &
+  write \code{f}; it becomes \code{mylib\_\_f} automatically \\
+keep internal helpers ``private by convention'' &
+  leave off \code{pub}; outside use is a compile error \\
+write a near-identical function per likelihood or kernel &
+  write one function with a \code{func(...) -> ...} parameter \\
+repeat the non-centred parameterization for each group &
+  \code{@use pkg::ncp(name, size);} once per group \\
+write \code{a \textasciitilde{} normal(0, 1); b \textasciitilde{} normal(0, 1); \ldots} &
+  \code{@expand pkg::priors([a, b, \ldots], normal(0, 1));} \\
+read a library's source to learn its API &
+  \code{laplace doc pkg::name} \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{New in 0.3 (experimental)}} \\
+\midrule
+need another sampler than NUTS for an experiment &
+  \code{laplace sample m.laplace --sampler mala}; read the CSV files with \code{as\_cmdstan\_fit()} \\
+want different samplers for different parameters &
+  a \code{.lapsampler}: \code{block(beta) : nuts()}, \code{rest : adapt(mala())} \\
+write a sampler in R or C++ around BridgeStan &
+  write one \code{step \{ \}} in a \code{.lapkernel} ending in \code{propose()} \\
+check a sampler by eye on one model &
+  \code{laplace sampler test} (a reference suite) and \code{--sbc N} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+What stays exactly as in Stan: block structure and order, all types and
+constraints, all statements and expressions, the built-in function library,
+\code{\textasciitilde} and \code{target +=}, and the meaning of
+\code{\_lpdf}/\code{\_lpmf}/\code{\_rng} suffixes.
+
+%=====================================================================
+\section{Common errors}
+%=====================================================================
+
+These are real messages from \code{laplace 0.2.0}, unchanged in 0.3.
+
+\begin{lstlisting}[style=shell]
+error: `nosuch` is imported but not recorded in laplace.lock -- run `laplace add nosuch` first
+\end{lstlisting}
+You imported a package you have not added. Run \code{laplace add}.
+
+\begin{lstlisting}[style=shell]
+error: `stats::nope(` is called, but `stats` defines no `nope`
+\end{lstlisting}
+A typo, or a function from a newer version than the one in your lock.
+
+\begin{lstlisting}[style=shell]
+error: `my__n` contains `__`, which laplace reserves for generated names
+  --> model.laplace:1:12
+\end{lstlisting}
+Use a single underscore.
+
+\begin{lstlisting}[style=shell]
+error: `exp` is a Stan built-in, and built-ins cannot be bound in this version
+  help: wrap it in a function of your own and bind that, e.g. `real exp_(real x) { return exp(x); }`
+\end{lstlisting}
+
+\begin{lstlisting}[style=shell]
+error: requires laplace >=0.2, but this is laplace 0.1.9
+\end{lstlisting}
+The library needs a newer compiler: \code{laplace self-update}.
+
+\textbf{``private to package'' although the library source says \code{pub}.}
+Your lock pins an older tag, from before the function was made public. Move
+to a newer tag (\code{laplace add pkg --git <url> --tag <new>}) or
+\code{laplace update pkg}.
+
+\subsection{Sampling errors (0.3)}
+
+These are real messages from the 0.3 pre-release.
+
+\begin{lstlisting}[style=shell]
+error: `laplace sample` needs the `laplace-sample` binary, which is not on PATH.
+Sampling is optional and installed separately. From a laplace checkout:
+    cargo install --path laplace-sample --root ~/.local --force
+`laplace build` and the package commands do not need it.
+\end{lstlisting}
+Install \code{laplace-sample} (section~\ref{sec:model} explains why it is
+separate).
+
+\begin{lstlisting}[style=shell]
+error: `langevin` is a kernel package: its kernels are used from a .lapsampler's
+library { } block (`laplace sample model.laplace --sampler <file>.lapsampler`), not from a model
+  help: remove `import langevin` from this file's library { } block
+\end{lstlisting}
+
+\begin{lstlisting}[style=shell]
+k.lapkernel:3:14: unknown function `foo`
+\end{lstlisting}
+The kernel language has its own function library, not Stan's
+(section~\ref{sec:level3}). Write the function in the kernel's
+\code{functions \{ \}} block, or ask for it to be added.
+
+\begin{lstlisting}[style=shell]
+k.lapkernel:3:27: @adapt(step_size) needs the kernel's default acceptance target,
+e.g. @adapt(step_size, target_accept = 0.574); adapt(k, target_accept = ...) in a
+.lapsampler can override it
+\end{lstlisting}
+
+\begin{lstlisting}[style=shell]
+k.lapkernel:2:8: some path through step { } ends without propose()/move()
+\end{lstlisting}
+An \code{if} without an \code{else} is the usual cause: end both branches, or
+put the terminal after the \code{if}.
+
+\begin{lstlisting}[style=shell]
+s.lapsampler:2:3: parameter(s) `theta_tilde` are in no block (D2); add them to a
+block or end with `rest : <kernel>`
+\end{lstlisting}
+
+%=====================================================================
+\appendix
+\section{Command reference}
+%=====================================================================
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+\code{laplace build <file>} & Compile a \code{.laplace} file (\code{-o}, \code{--validate}, \code{--check}, \code{--split-functions}) \\
+\code{laplace add <pkg>[@ver]} & Add a dependency (\code{--git URL --tag T|--rev R [--subdir D]}, or \code{--path DIR}) \\
+\code{laplace update <pkg>} & Move one dependency to the newest version its range allows \\
+\code{laplace install} & Install exactly what \code{laplace.lock} pins (\code{--locked} for CI) \\
+\code{laplace doc <pkg>::<name>} & Show documentation (\code{--html -o FILE}) \\
+\code{laplace init} & Write a starter \code{laplace.toml} for a library (\code{--update}, \code{--prune}) \\
+\code{laplace release <ver|patch|minor|major>} & Tag a library release (\code{--dry-run}, \code{--path}, \code{--skip-sampler-tests} for a kernel package) \\
+\code{laplace self-update} & Update the compiler (\code{--check}, \code{--version X}) \\
+\code{laplace version -v} & Version, commit, build date, cache and registry directories \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{Run by \code{laplace-sample} (0.3, experimental)}} \\
+\midrule
+\code{laplace sample <model>} & Sample a \code{.laplace} or \code{.stan} model (\code{--data}, \code{--sampler}, \code{--set k=v}, \code{--chains}, \code{--warmup}, \code{--draws}, \code{--thin}, \code{--seed}, \code{--init}, \code{--output-dir}) \\
+\code{laplace sampler check <file>} & Check a \code{.lapkernel} or \code{.lapsampler} (\code{--model}, \code{--data} for block coverage) \\
+\code{laplace sampler test <sampler>} & Reference suite (\code{--tier}, \code{--set}, \code{--no-compare}, \code{--sbc N}) \\
+\code{laplace sampler doc <spec>} & A kernel's documentation (\code{laplace doc pkg::kernel} forwards here) \\
+\code{laplace sampler list} & Built-in kernels and the project's packaged kernels \\
+\code{laplace new kernel <name>} & A new kernel package, or a kernel in one (\code{--kind proposal|direct}, \code{--package}) \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Syntax summary}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.42\linewidth} >{\raggedright\arraybackslash}X@{}}
+\toprule
+Syntax & Meaning \\
+\midrule
+\code{library \{ import pkg \}} & Bring \code{pkg} into scope (\code{import pkg@1.2.0} pins) \\
+\code{pkg::name(...)} & Call a public library function \\
+\code{y \textasciitilde{} pkg::dist(...)} & Sampling statement with a library distribution \\
+\code{pub} & Public item in a \code{.laplacelib} \\
+\code{func(T1, T2) -> R f} & Function parameter \\
+\code{vector[2] f(...)} & Sized return type (stripped in output) \\
+\code{@wait(f)}, \code{.size}, \code{.rows}, \code{.cols} & Bound function's return type and its sizes \\
+\code{pub @template t(\$a: ident, \$b: expr) \{ <blocks> \}} & Template \\
+\code{@use pkg::t(x, N);} & Expand a template (top level) \\
+\code{pub @macro m(each \$p: ident, \$d: expr) : stmt in model \{ ... \}} & Statement macro \\
+\code{@expand pkg::m([a, b], normal(0, 1));} & Expand a macro (inside an allowed block) \\
+\code{// @laplace}, \code{@brief}, \code{@param}, \code{@return}, \code{@example}, \code{@math} & Documentation \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{\code{.lapsampler} (0.3)}} \\
+\midrule
+\code{sampler s \{ kernel \{ ... \} \}} & A composed sampler \\
+\code{block(a, b) as l : k} & Kernel \code{k} updates \code{a} and \code{b}; label \code{l} \\
+\code{rest : k} & Every parameter not in a block \\
+\code{adapt(k, target\_accept = x)}, \code{seq}, \code{repeat}, \code{mix} & Combinators \\
+\code{warmup \{ iterations = n; \}}, \code{draws \{ ... thin = t; \}} & Run lengths \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{\code{.lapkernel} (0.3)}} \\
+\midrule
+\code{kernel k \{ tuning state init functions step \}} & A kernel and its blocks \\
+\code{real eps = 1 @adapt(step\_size, target\_accept = x);} & An adapted step size \\
+\code{vector[dim] m = rep\_vector(1, dim) @adapt(metric);} & An adapted inverse metric \\
+\code{propose(q\_new, c);}, \code{move(q\_new);} & End a step \\
+\code{q}, \code{lp}, \code{grad}, \code{dim}, \code{metric} & Provided by the chain \\
+\code{//@laplace}, \code{//@brief}, \code{//@param} & Kernel documentation \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Sampling environment variables (0.3)}\label{sec:env}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+Variable & Effect \\
+\midrule
+\code{LAPLACE\_CXX} & C++ compiler for model builds (before \code{CXX}) \\
+\code{CXX} & C++ compiler, if \code{LAPLACE\_CXX} is not set \\
+\code{CMDSTAN} & CmdStan installation whose \code{make/local} \code{CXX} is used \\
+\code{LAPLACE\_BRIDGESTAN} & An existing BridgeStan 2.9.0 source tree, instead of downloading one \\
+\code{LAPLACE\_SAMPLE\_CACHE} & The compiled-model cache directory \\
+\code{LAPLACE\_BIN} & The \code{laplace} binary used to build \code{.laplace} inputs \\
+\code{STANC} & Passed to BridgeStan's Makefile: use this \code{stanc} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\end{document}
