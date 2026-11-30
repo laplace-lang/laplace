@@ -239,6 +239,17 @@ ranked draws rotate over its members.
 kernel through the must-pass tier first. `--skip-sampler-tests` opts out,
 and says so.
 
+**Population kernels** (*experimental*, C4) cannot run alone, so a kernel
+package gives each one a test sampler:
+- `tests/<kernel>.lapsampler` sits beside `tests/<kernel>.test.toml` and
+  runs the kernel in a population, e.g.
+  `kernel { rest : adapt(../kernels/<kernel>.lapkernel) }` and
+  `population { size = 20; }`.
+- `laplace sampler test kernels/<kernel>.lapkernel` runs it, and so does
+  the release gate. Rows are judged by nested R-hat and population ESS.
+- A missing test sampler, or one that does not run that kernel, is an
+  error that says what to write.
+
 ## Speed: interpreted kernels and the Rust `Kernel` trait
 
 A `.lapkernel` runs in a tree-walking interpreter. Measured overhead:

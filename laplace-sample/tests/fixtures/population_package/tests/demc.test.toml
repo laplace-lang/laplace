@@ -1,0 +1,6 @@
+# Extensions C4: the release gate for population kernels (Q39).
+kernel = "demc"
+[defaults]
+chains = 8
+warmup = 2000
+draws = 20000

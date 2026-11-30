@@ -379,6 +379,43 @@ pub fn conventional_config(kernel_file: &Path) -> PathBuf {
         .join(format!("{stem}.test.toml"))
 }
 
+/// Where a population kernel's test sampler is by convention (C4, Q39):
+/// `<package>/tests/<name>.lapsampler` for
+/// `<package>/kernels/<name>.lapkernel`, beside its test file. A
+/// population kernel cannot run alone, and its population size and
+/// adaptation are the author's choices, so the package says how to run it.
+pub fn conventional_population_sampler(kernel_file: &Path) -> PathBuf {
+    let stem = kernel_file
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
+    kernel_file
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("..")
+        .join("tests")
+        .join(format!("{stem}.lapsampler"))
+}
+
+/// The sampler a `uses population` kernel is tested with: its conventional
+/// test sampler, which must exist and must run a population.
+fn population_test_sampler(kernel: &Path) -> anyhow::Result<PathBuf> {
+    let s = conventional_population_sampler(kernel);
+    let stem = kernel.file_stem().unwrap_or_default().to_string_lossy();
+    anyhow::ensure!(
+        s.is_file(),
+        "{} is a population kernel (`uses population`): `laplace sampler test` runs it through \
+         its test sampler {}, which does not exist\n  help: write one, e.g.\n\n    \
+         sampler {stem}_test {{\n      kernel {{ rest : adapt(../kernels/{stem}.lapkernel) }}\n      \
+         population {{ size = 20; }}\n    }}\n\n  and give it draws in tests/{stem}.test.toml: \
+         population runs are judged by nested R-hat, which needs many draws per member \
+         (20000 or more on the reference targets)",
+        kernel.display(),
+        s.display()
+    );
+    Ok(s)
+}
+
 // ---- running ---------------------------------------------------------------------------
 
 /// Sampling-phase cost, summed over chains.
@@ -824,15 +861,49 @@ pub fn prepare(
     };
     let mut all_sets = cfg.sets();
     all_sets.extend(sets.iter().cloned());
-    let arg = file
+    let mut arg = file
         .as_ref()
         .map_or(spec.to_string(), |f| f.display().to_string());
+    let mut config_source = config_source;
+    if arg.ends_with(".lapkernel")
+        && crate::lapkernel::kernel::LapKernelFile::load(Path::new(&arg))?.uses_population()
+    {
+        // C4 (Q39): a population kernel runs through its test sampler,
+        // with the kernel's own test file.
+        let s = population_test_sampler(Path::new(&arg))?;
+        config_source = format!("{config_source}; sampler {}", s.display());
+        arg = s.display().to_string();
+    }
     let sampler = if arg.ends_with(".lapsampler") {
         anyhow::ensure!(
             all_sets.is_empty(),
             "a .lapsampler takes no settings: they are in the file (drop --set and the test file's [set]/adapt)"
         );
-        Sampler::from_arg(&arg, &[])?
+        let s = Sampler::from_arg(&arg, &[])?;
+        if let Some(kernel) = file
+            .as_ref()
+            .filter(|f| f.extension() == Some("lapkernel".as_ref()))
+        {
+            // The test sampler must run *this* kernel, or the gate would
+            // pass a package on another kernel's results.
+            let want = kernel.canonicalize()?;
+            let dir = Path::new(&arg).parent().unwrap_or(Path::new("."));
+            let runs_it = match &s {
+                Sampler::Composite(f) => f
+                    .kernels
+                    .iter()
+                    .any(|(key, _)| dir.join(key).canonicalize().is_ok_and(|p| p == want)),
+                _ => false,
+            };
+            anyhow::ensure!(
+                runs_it,
+                "{arg}, the test sampler of population kernel {}, does not run that kernel\n  \
+                 help: put `{}` on one of its kernel lines",
+                kernel.display(),
+                kernel.file_name().unwrap_or_default().to_string_lossy()
+            );
+        }
+        s
     } else {
         Sampler::from_arg(&arg, &all_sets)?
     };

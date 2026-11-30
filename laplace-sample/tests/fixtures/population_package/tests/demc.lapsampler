@@ -1,0 +1,6 @@
+// How `laplace sampler test` (and the release gate) runs the population
+// kernel demc: populations of 20, K from tests/demc.test.toml.
+sampler demc_test {
+  kernel { rest : adapt(../kernels/demc.lapkernel) }
+  population { size = 20; }
+}

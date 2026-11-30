@@ -1,0 +1,6 @@
+// How `laplace sampler test` (and the release gate) runs the population
+// kernel stretch_uncorrected: populations of 20, K from tests/stretch_uncorrected.test.toml.
+sampler stretch_uncorrected_test {
+  kernel { rest : ../kernels/stretch_uncorrected.lapkernel }
+  population { size = 20; }
+}

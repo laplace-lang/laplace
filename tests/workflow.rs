@@ -1502,6 +1502,83 @@ fn a_kernel_failing_the_must_pass_tier_blocks_the_release() {
     );
 }
 
+/// Extensions C4 (Q39): a package with a passing and a failing population
+/// kernel. The gate runs each through `laplace sampler test <kernel>`,
+/// which runs a population kernel through its `tests/<kernel>.lapsampler`
+/// (tested end to end in laplace-sample's `population_suite`); here the
+/// fake binary fails only the broken one, and only it is named.
+#[test]
+fn a_package_with_a_passing_and_a_failing_population_kernel_is_not_released() {
+    let mut env = setup();
+    let pop = "kernel NAME uses population {\n  step {\n    \
+               propose(col(others, 1), 0);\n  }\n}\n";
+    let sampler = |k: &str| {
+        format!(
+            "sampler {k}_test {{\n  kernel {{ rest : ../kernels/{k}.lapkernel }}\n  \
+             population {{ size = 8; }}\n}}\n"
+        )
+    };
+    let (work, _bare) = git_repo(
+        &env,
+        "ensembles",
+        &[
+            (
+                "laplace.toml",
+                &KERNEL_MANIFEST.replace("langevin", "ensembles"),
+            ),
+            ("kernels/good.lapkernel", &pop.replace("NAME", "good")),
+            ("kernels/broken.lapkernel", &pop.replace("NAME", "broken")),
+            ("tests/good.lapsampler", &sampler("good")),
+            ("tests/broken.lapsampler", &sampler("broken")),
+        ],
+    );
+    let bin = env.dir("bin");
+    let log = env.root.join("sampler-calls.log");
+    let script = bin.join("laplace-sample");
+    write(
+        &script,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo \"laplace-sample {}\"; exit 0; fi\n\
+             echo \"$*\" >> {}\ncase \"$*\" in *broken*) exit 1;; esac\nexit 0\n",
+            env!("CARGO_PKG_VERSION"),
+            log.display()
+        ),
+    );
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    let git_dir = Path::new(&git(&env.root, &["--exec-path"])).to_path_buf();
+    let path = format!("{}:/usr/bin:/bin:{}", bin.display(), git_dir.display());
+    env.extra_env.push(("PATH".into(), path));
+
+    let head = git(&work, &["rev-parse", "HEAD"]);
+    let out = env.run_in(&work, &["release", "patch"]);
+    assert!(!out.status.success());
+    // Both kernels ran through the must-pass tier, by their kernel files.
+    let calls = read(&log);
+    assert!(
+        calls.contains("kernels/broken.lapkernel --tier must-pass"),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("kernels/good.lapkernel --tier must-pass"),
+        "{calls}"
+    );
+    let err = stderr(&out);
+    assert!(err.contains("not released:"), "{err}");
+    assert!(
+        err.contains("broken.lapkernel") && !err.contains("good.lapkernel"),
+        "{err}"
+    );
+    assert!(err.contains("tests/<kernel>.lapsampler"), "{err}");
+    assert_eq!(
+        git(&work, &["rev-parse", "HEAD"]),
+        head,
+        "nothing committed"
+    );
+    assert_eq!(git(&work, &["tag", "--list"]), "", "nothing tagged");
+}
+
 #[test]
 fn releasing_a_kernel_package_without_laplace_sample_explains() {
     let (env, work, log) = kernel_release_env(None);

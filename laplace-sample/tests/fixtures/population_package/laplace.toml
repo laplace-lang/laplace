@@ -1,0 +1,4 @@
+name = "ensembles"
+version = "0.1.0"
+kind = "kernels"
+laplace = ">=0.3"
