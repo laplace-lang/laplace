@@ -4,6 +4,13 @@ Written at the end of C4. **Nothing has been merged, pushed or tagged.**
 Every command below is for you to run when you decide to. The rehearsal
 (§3) ran in a throwaway worktree, which has since been removed.
 
+**Decided at the C4 review:**
+- ship the extensions in 0.3.0, labelled experimental;
+- merge `sampler-ext/phase-c4` only, not the guide branch yet;
+- no tags.
+
+The merge and its outcome are in the C4 report, §10.
+
 ## 1. Where things stand (2026-11-30)
 
 - **`main`:**

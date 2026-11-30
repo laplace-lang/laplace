@@ -329,15 +329,25 @@ close to 1.
 - **It is computed on rank-normalized draws**, as ordinary R-hat is
   (`posterior::rhat_nested(posterior::z_scale(x))`). This differs from
   `posterior::rhat_nested()` called directly, which uses the raw draws.
-- **Its threshold is much tighter than 1.01.**
-  - At stationarity, B still carries the Monte Carlo error of each
-    population's mean, about 1/ESS per population, so "close to 1" means
-    about `sqrt(1 + 1/ESS)`.
-  - The paper (§3.4, §4.2) asks for `nR-hat ≤ sqrt(1 + τ)`, with
-    `τ = 1/(5·ESS)` for the ESS you need. For the suite's ESS of 400 that
-    is **about 1.00025**.
-  - Meeting it takes roughly 10⁴ ESS per population, many more draws than
-    an ordinary chain needs. `laplace sampler test` uses this threshold.
+- **Its threshold is tighter than 1.01, and depends on the run** (C4).
+  - At stationarity B still carries the Monte Carlo error of each
+    population's mean, about 1/ESS_k for population k, so a converged run
+    sits near `sqrt(1 + 1/ESS_k)`, not at 1.
+  - The paper corrects for that noise (§3.4): exactly with one draw per
+    chain (eq. 29, `1/M`), and with an ESS estimate for long chains (its
+    "Alternatively" option). laplace uses the second:
+    `nR-hat ≤ sqrt(1 + mean_k(1/ESS_k) + τ)`, never above 1.01.
+  - ESS_k comes from population k's own mean series, so disagreement
+    *between* populations cannot loosen it.
+  - `τ = 1/(5·ESS)` for the ESS you need (§4.2): it bounds what is left,
+    the nonstationary part, at a fifth of the Monte Carlo variance you
+    accept. For the suite's ESS of 400, τ = 1/2000.
+  - A typical limit is 1.0003–1.0010; each quantity gets its own.
+    `laplace sampler test`, the release gate, stderr and cmdlaplacer's
+    `laplace_population_summary()` (`rhat_nested_limit`) all use it.
+  - C3 used the paper's other long-chain option, `sqrt(1 + τ)` ≈ 1.00025,
+    which the paper calls "likely conservative". A converged run failed it
+    43% of the time at an ESS of 2000 per population.
 - **Use at least 8 populations** (`--chains 8`). The paper recommends K
   between 8 and 256. With few populations B is estimated from few means,
   so nested R-hat is noisy and can look fine by chance.

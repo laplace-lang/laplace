@@ -302,7 +302,57 @@ half-step times under the `profile` feature on the ODE target. If the
 spread across *workers* is much larger than the largest single member, try
 per-population barriers first, since they need no `Send` change.
 
+### Q42 — The archive cap as a fraction of what warmup appends (C4; not implemented)
+**Motivation (Q40's measurements).** On the ODE target the worst
+population ESS depended on how much of warmup the frozen archive kept:
+
+| `max` | share of the 6480 entries kept | seed 3 | seed 4 |
+| --- | --- | --- | --- |
+| 1000 | 15% | 4366 | 1498 |
+| 2000 | 31% | 5466 | 1774 |
+| 3200 | 49% | 817 | 1130 |
+| 6480 | 100% | 547 | 347 |
+
+So what matters is not the number of entries but **how far back into
+warmup** they reach. The default `1000·⌈d/10⌉` is a count that knows
+nothing about warmup. With a short warmup it keeps everything, including
+the start-up transient. With a long one it keeps a thin recent slice.
+
+**The proposal.** The default keeps the most recent X% of what warmup
+appends, `max = max(initial, ⌈X/100 · N·⌊warmup/thin⌋⌉)`, with the
+memory bound C4 sketched (10⁷ numbers per block per population). Q40's
+data put X between about 15 and 30.
+
+**What deciding X needs:**
+- more than one target: the suite's three, the ODE model, and a target
+  where DE-MC-Z's small-N advantage matters;
+- two or more seeds, since seed 4 was weaker than seed 3 throughout;
+- several warmup lengths, because the rule exists for long warmups.
+
+Compare X = 10, 20, 30 and 50 against today's count, by worst population
+ESS and nested R-hat against its C4 limit.
+
+**Related:** whether the archive should stop *growing* before warmup ends
+(append only in the second half), which keeps the transient out no matter
+the cap. It is a different knob with the same aim.
+
+**Not implemented** (C4, as decided). The default stays `1000·⌈d/10⌉`
+until this is measured.
+
 ## Answered
+
+### C4 review decisions (2026-11-30)
+- **Version:** the extensions ship in 0.3.0, labelled experimental. 0.3.0
+  is not tagged yet.
+- **Q40:** keep the default archive `max` (`1000·⌈d/10⌉`); Q42 records the
+  fraction-of-warmup idea.
+- **Nested R-hat threshold:** the correction is approved and done.
+  - The limit is `sqrt(1 + mean_k(1/ESS_k) + τ)`, ESS_k from each
+    population's own series, `τ = 1/(5·400)`, never above 1.01.
+  - It is used in the suite and the release gate, on stderr, and in
+    cmdlaplacer's `rhat_nested_limit`.
+  - The fixtures' draw counts dropped as far as every verdict stayed
+    unchanged at two seeds (C4 report §10).
 
 ### Q33 — A checker warning for an unguarded `@warmup` write (extensions A4)
 The after-warmup write is a run-time error (E4), because whether a write

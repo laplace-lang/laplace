@@ -140,7 +140,7 @@ models NUTS already samples well, nor for high dimensions:
 
 | Model | Sampler | Result |
 | --- | --- | --- |
-| Lotka–Volterra ODE (8 parameters) | DE-MC-Z, K = 4, N = 32, 2000 draws | population ESS 4366, about 2× NUTS's ESS per core-second; nested R-hat 1.0006, above the strict 1.00025 limit |
+| Lotka–Volterra ODE (8 parameters) | DE-MC-Z, K = 4, N = 32, 2000 draws | population ESS 4366, about 2× NUTS's ESS per core-second; nested R-hat below its limit for every quantity (closest: `lp__`, 1.00060 against 1.00066) |
 | axon example 7 (33-parameter network) | DE-MC / DE-MC-Z, K = 4, N = 72, 5000 draws | not converged (nested R-hat 1.011 / 1.014); NUTS: bulk ESS 369 |
 
 Its diagnostics compare populations: nested R-hat and the population ESS
@@ -221,12 +221,18 @@ and a bimodal mixture.
 - **Exit code:** non-zero when a must-pass target does not pass.
 - **Population samplers** (*experimental*, C3): `chains` counts
   populations (default 8), `population = N` in the test file sets the
-  members. A row is judged by **nested R-hat across populations**, on
-  rank-normalized draws, below `sqrt(1 + 1/(5·400))` ≈ 1.00025 (Margossian
-  et al. 2024, §3.4), and by the **population ESS > 400**. The table says
-  so under it. That threshold needs a large ESS per population, so
-  population test files carry large draw counts (20000–60000 per member
-  for the fixtures).
+  members.
+  - A row is judged by **nested R-hat across populations**, on
+    rank-normalized draws, and by the **population ESS > 400**.
+  - Each quantity has its own limit (C4),
+    `sqrt(1 + mean_k(1/ESS_k) + 1/(5·400))`, never above 1.01. ESS_k is
+    population k's own ESS. This is Margossian et al. 2024, §3.4: eq. 29
+    and its "Alternatively" option for long chains. The table prints the
+    range of limits under it.
+  - Population test files still need more draws than ordinary ones: the
+    fixtures use 3000–24000 per member, down from C3's 20000–60000.
+  - The release gate runs a population kernel through its
+    `tests/<kernel>.lapsampler` (below).
 
 **Simulation-based calibration.** `--sbc N` draws N datasets from a
 built-in hierarchical normal model and checks that the ranks of the true

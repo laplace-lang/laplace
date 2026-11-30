@@ -44,8 +44,10 @@ fn must_pass_spec(file: &std::path::Path) -> bool {
     let name = file.file_name().unwrap().to_string_lossy().into_owned();
     let spec = file.display().to_string();
     let p = suite::prepare(&spec, &[], None, &Project::current()).unwrap();
+    // The test file was found (for a population kernel, followed by
+    // "; sampler tests/<kernel>.lapsampler").
     assert!(
-        p.config_source.ends_with(".test.toml"),
+        p.config_source.contains(".test.toml") && !p.config_source.starts_with("defaults"),
         "{}",
         p.config_source
     );
@@ -65,7 +67,14 @@ fn must_pass_spec(file: &std::path::Path) -> bool {
     // Judged as a population run: nested R-hat, with the paper's limit.
     for r in &rows {
         if let Ok(o) = &r.outcome {
-            assert_eq!(o.nested_limit, Some(1.0005f64.sqrt()), "{}", r.target);
+            // C4: each quantity's limit is between the conservative
+            // sqrt(1 + tau) and ordinary R-hat's 1.01.
+            let (lo, hi) = o.nested_limit.expect("a population run");
+            assert!(
+                lo > 1.0005f64.sqrt() && hi <= 1.01,
+                "{}: {lo} {hi}",
+                r.target
+            );
         }
     }
     suite::passed(&rows)

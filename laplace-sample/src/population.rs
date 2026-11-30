@@ -447,6 +447,11 @@ pub(crate) fn sample(
         100.0 * o.wait.1
     );
     eprintln!("{POPULATION_NOTE}");
+    eprintln!(
+        "note: {} (`laplace sampler test` applies it; cmdlaplacer's \
+         laplace_population_summary() reports it per variable)",
+        crate::diagnostics::NESTED_RHAT_GUIDANCE
+    );
     Ok((1..=populations)
         .flat_map(|k| (1..=n).map(move |j| (k, j)))
         .map(|(k, j)| args.output_dir.join(format!("{stem}-{k}-{j}.csv")))

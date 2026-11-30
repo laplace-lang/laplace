@@ -1,7 +1,10 @@
-# Extensions C3: DE-MC on the reference suite. chains = populations (K);
-# nested R-hat needs a large ESS per population (see the C3 report).
+# Extensions C3: DE-MC on the reference suite. chains = populations (K).
+# C4: draws are the fewest that keep every must-pass verdict under the
+# nested R-hat limit sqrt(1 + mean_k(1/ESS_k) + 1/2000) (C4 report): 8000
+# passes at the suite's seed but not at seed 7, 10000 passes at both
+# (C3 used 20000 under the conservative sqrt(1 + 1/2000)).
 kernel = "demc"
 [defaults]
 chains = 8
 warmup = 2000
-draws = 20000
+draws = 10000

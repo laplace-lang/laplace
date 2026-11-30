@@ -694,9 +694,10 @@ pub struct Outcome {
     pub nuts: Option<(f64, Cost)>,
     /// The unhealthy or failing checks, for the report.
     pub notes: Vec<String>,
-    /// A population run: R-hat is nested R-hat with this limit, and ESS
-    /// the population ESS (C3).
-    pub nested_limit: Option<f64>,
+    /// A population run: R-hat is nested R-hat, and ESS the population ESS
+    /// (C3). Each quantity has its own limit (C4); this is the lowest and
+    /// the highest of them.
+    pub nested_limit: Option<(f64, f64)>,
 }
 
 impl Outcome {
@@ -714,7 +715,7 @@ fn outcome(rows: &[Moment], cost: Cost) -> Outcome {
         .iter()
         .filter(|m| !crate::diagnostics::healthy(m) || m.z.abs() >= crate::diagnostics::MAX_ABS_Z)
         .map(|m| {
-            if m.rhat_max == crate::diagnostics::MAX_RHAT {
+            if !m.population {
                 format!(
                     "{}: estimate {:.4}, truth {:.4}, z {:.2}, R-hat {:.4}, bulk ESS {:.0}",
                     m.name, m.estimate, m.truth, m.z, m.rhat, m.ess_bulk
@@ -739,10 +740,11 @@ fn outcome(rows: &[Moment], cost: Cost) -> Outcome {
         cost,
         nuts: None,
         notes,
-        nested_limit: rows
-            .first()
-            .map(|m| m.rhat_max)
-            .filter(|l| *l != crate::diagnostics::MAX_RHAT),
+        nested_limit: rows.iter().any(|m| m.population).then(|| {
+            rows.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), m| {
+                (lo.min(m.rhat_max), hi.max(m.rhat_max))
+            })
+        }),
     }
 }
 
@@ -967,7 +969,7 @@ pub fn render(name: &str, rows: &[Row]) -> String {
                     r.tier.label(),
                     o.verdict.label(),
                     o.max_abs_z,
-                    // Nested R-hat's limit is about 1.00025: show the
+                    // Nested R-hat's limit is about 1.0003-1.001: show the
                     // digit that decides it.
                     if o.nested_limit.is_some() {
                         format!("{:.5}", o.max_rhat)
@@ -993,13 +995,14 @@ pub fn render(name: &str, rows: &[Row]) -> String {
         .iter()
         .find_map(|r| r.outcome.as_ref().ok().and_then(|o| o.nested_limit))
     {
+        let (lo, hi) = limit;
         out += &format!(
             "Population sampler: chains = populations. R-hat is nested R-hat across populations \
-             (rank-normalized; healthy below {limit:.5}, the threshold sqrt(1 + 1/(5 ESS)) of \
-             Margossian et al. 2024, section 3.4, for ESS {:.0}), and ESS is the population ESS \
-             from the population-mean series; members interact, so neither is computed across \
-             members. ESS/s counts the workers' seconds, barrier waits included.\n",
-            crate::diagnostics::MIN_ESS_BULK
+             (rank-normalized), healthy below each quantity's own limit (here {lo:.5}-{hi:.5}): \
+             {}. ESS is the population ESS from the population-mean series; members interact, \
+             so neither is computed across members. ESS/s counts the workers' seconds, barrier \
+             waits included.\n",
+            crate::diagnostics::NESTED_RHAT_GUIDANCE
         );
     }
     // E2: Hessian calls are their own cost, not in `grads` (each is about

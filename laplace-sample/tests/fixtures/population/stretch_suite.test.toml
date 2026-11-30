@@ -1,11 +1,12 @@
 # Extensions C3: the stretch move on the reference suite.
-# chains = populations (K); see demc_suite.test.toml. The stretch move mixes
-# more slowly per iteration than DE-MC here, so it needs more draws for the
-# nested R-hat threshold (20000 draws did not converge: nested R-hat up to
-# 1.0005); thin = 3 bounds memory.
+# chains = populations (K). It mixes more slowly per iteration than DE-MC,
+# so it needs more draws. C4: the fewest that keep every verdict under the
+# C4 nested R-hat limit: 24000 passes at the suite's seed and at seed 7,
+# 18000 does not (C3: 60000 under the conservative limit). thin = 3 bounds
+# memory.
 kernel = "stretch"
 [defaults]
 chains = 8
 warmup = 2000
-draws = 60000
+draws = 24000
 thin = 3
