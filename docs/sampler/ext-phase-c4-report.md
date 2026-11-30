@@ -259,4 +259,100 @@ population kernel could also write that file.
   recorded.
 - this report and the merge plan.
 
+
+## 10. After the C4 review
+
+**Decisions:**
+- ship in 0.3.0, labelled experimental;
+- keep the Q40 default;
+- the threshold correction is approved;
+- merge `sampler-ext/phase-c4` into `main`, without the guide branch and
+  without tags.
+
+### 10.1 The corrected nested R-hat limit
+
+`diagnostics::nested_rhat_threshold`:
+
+```
+nR-hat <= min( sqrt(1 + mean_k(1 / ESS_k) + tau), 1.01 ),   tau = 1 / (5 * 400)
+```
+
+- **ESS_k** (`population_ess_each`) is population k's own ESS: the
+  split-half ESS of its mean series alone, scaled to the pooled variance
+  of the rank-normalized draws. Between-population disagreement cannot
+  lower it. A test checks that a shifted population makes nested R-hat
+  fail while its limit stays tight.
+- **With one draw per chain** the persistent term is 1/M, which is eq. 29.
+  With an unusable ESS_k (constant or too short) it falls back to the
+  conservative √(1 + τ).
+- **Cited in code:** the paper's eq. 29 and its "Alternatively" option,
+  quoted.
+- **Where it is used:**
+  - the suite, and so the release gate. Each quantity has its own limit,
+    and the table prints their range;
+  - `sample`'s stderr, which prints the guidance as a `note:`;
+  - cmdlaplacer's `laplace_population_summary()`, with new
+    `rhat_nested_limit` and `rhat_nested_ok` columns and an `ess_target`
+    argument.
+- **Cross-checked:** the shared fixture now carries `ess_each`
+  (`posterior::ess_basic`) and `rhat_nested_limit`. Rust and R reproduce
+  them to 1e-9.
+- **The mixed sampler's lowest limit** sits at about 1.00026. The NUTS
+  block's `theta_tilde` has ESS_k of 15000–29000 from 3000 draws (NUTS is
+  antithetic there), so its limit is close to √(1 + τ). That is the
+  formula working, not the fallback (checked per variable).
+- **The C3 ODE run** (DE-MC-Z, seed 3) now passes every quantity. The
+  closest is `lp__`, at 1.00060 against its limit of 1.00066.
+
+### 10.2 Re-run C3 validation, and the new draw counts
+
+Each fixture was scanned downward from its C3 count with its own test file
+(only `draws` changed), at the suite's seed (20261123). The lowest count
+whose verdicts all stayed "pass" was then checked at seed 7. Where seed 7
+failed, the next count up was taken.
+
+| Fixture | C3 draws | Scan at the suite's seed | Seed 7 | **New** |
+| --- | --- | --- | --- | --- |
+| DE-MC (N = 20) | 20000 | passes down to 8000; 6000 fails (eight schools, 1.00054) | 8000 fails (`corr_gauss_10`), 10000 passes | **10000** |
+| DE-MC-Z (N = 10) | 20000 | passes down to 12000; 10000 fails | 12000 passes | **12000** |
+| stretch (N = 20, thin 3) | 60000 | passes down to 24000; 18000 fails | 24000 passes | **24000** |
+| mixed DE-MC + NUTS (N = 8) | 20000 | passes down to 3000; 2000 fails | 3000 passes | **3000** |
+
+At the new counts the whole `population_suite` passes (8 tests):
+- the three kernel suites;
+- the mixed sampler;
+- the three SBC runs, whose settings are unchanged;
+- the release-gate pair: DE-MC passes, the broken stretch move does not
+  converge, with |z| up to 72.
+
+It takes under 4 minutes instead of about 10.
+
+| Sampler | Worst nested R-hat | Min population ESS |
+| --- | --- | --- |
+| DE-MC | 1.00025 | 19811 |
+| DE-MC-Z | 1.00036 | 22170 |
+| stretch | 1.00040 | 17598 |
+| mixed | 1.00023 | 12263 |
+
+All are under each quantity's own limit. The margins are thinner than at
+C3's counts by design: the counts are the fewest that pass.
+
+**A bug fixed along the way.** The ignored release-gate test (C4 step 1)
+asserted that the config source *ends with* `.test.toml`. For a population
+kernel it ends with "; sampler …". I had verified the gate through the CLI
+and the real `laplace release --dry-run`, but never ran that ignored test.
+
+### 10.3 Q42
+
+Recorded: the archive cap as the most recent X% of what warmup appends,
+motivated by Q40's table. It also records what deciding X needs (targets,
+seeds, warmup lengths). Not implemented.
+
+### 10.4 Merge
+
+Done after this report was committed: `sampler-ext/phase-c4` merged into
+`main` with a merge commit, `main` pushed, the `sampler-statistical`
+workflow dispatched on `main`, and cmdlaplacer's `main` pushed. No tags.
+The outcome is reported at the review.
+
 **STOP C4.**

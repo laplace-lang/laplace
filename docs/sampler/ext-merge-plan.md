@@ -9,7 +9,7 @@ Every command below is for you to run when you decide to. The rehearsal
 - merge `sampler-ext/phase-c4` only, not the guide branch yet;
 - no tags.
 
-The merge and its outcome are in the C4 report, §10.
+The merge's outcome (push, CI, the statistical workflow) is reported at the review, not in this file, which is part of what was merged.
 
 ## 1. Where things stand (2026-11-30)
 
