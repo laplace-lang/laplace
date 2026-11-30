@@ -226,6 +226,11 @@ proposals.
   - every `thin` warmup iterations (default 10) the members' positions are
     appended, keeping at most `max` entries (default 1000·⌈d/10⌉), oldest
     first;
+  - the default `max` does not grow with warmup, on purpose. Keeping more
+    means keeping earlier warmup states, which made DE-MC-Z mix worse on
+    the ODE benchmark: at 1000, 2000, 3200 and 6480 entries the worst
+    population ESS was 4366, 5466, 817 and 547 (seed 3). A long run prints
+    a `note:` saying how many entries were dropped (C4, Q40);
   - it is **frozen after warmup**, with any seed entries removed once
     enough visited states exist, so every saved draw comes from one fixed
     kernel.

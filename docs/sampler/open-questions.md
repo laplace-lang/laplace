@@ -190,6 +190,13 @@ kernel package that ships a population kernel cannot pass its gate today.
 
 **Recommendation:** the second option, because the population size and
 the adaptation are the author's choices and no default fits every kernel.
+**Done (C4):** `laplace sampler test kernels/<k>.lapkernel` on a
+population kernel runs `tests/<k>.lapsampler` with `tests/<k>.test.toml`,
+and refuses a missing test sampler or one that does not run `<k>`. The
+gate's command is unchanged, so `laplace release` gates population
+kernels through it. Tested with a package holding DE-MC, which passes,
+and the stretch move without its correction, which fails
+(`laplace-sample/tests/fixtures/population_package/`).
 
 ### Q40 — The default shared-archive size is small for long warmups (C3)
 DE-MC-Z on the ODE benchmark warned that the archive keeps only the last
@@ -198,10 +205,102 @@ still targets the posterior, since the cap only forgets old states, but
 it loses part of what makes DE-MC-Z work with small N.
 **Recommendation:** report only. Revisit with a measurement of ESS
 against `max` on one target before changing the default.
+**C4 (the user asked to raise the default): measured, and not raised.**
+The obvious rule, keep everything warmup appends
+(`max(initial, N) + N·⌊warmup/thin⌋`), was implemented and measured. It
+made DE-MC-Z worse.
+
+On the ODE target (K = 4, N = 32, 2000 + 2000), worst nested R-hat and
+population ESS by `max`:
+
+| `max` | seed 3 | seed 4 |
+| --- | --- | --- |
+| 1000 (C2 default) | 1.0006 / 4366 | 1.0017 / 1498 |
+| 2000 | 1.0005 / 5466 | 1.0019 / 1774 |
+| 3200 (second half of warmup) | 1.0022 / 817 | 1.0031 / 1130 |
+| 6480 (everything) | 1.0043 / 547 | 1.0072 / 347 |
+
+On the suite, "everything" made `corr_gauss_10` miss the threshold
+(1.00029). SBC still passed.
+
+**Why:** the archive is frozen after warmup, so a larger `max` keeps
+earlier warmup states, and difference moves drawn from them are too large.
+The premise above, that the cap "loses part of what makes DE-MC-Z work",
+was wrong. Dropping early warmup is the useful part.
+
+**What C4 did:**
+- the default stays `1000·⌈d/10⌉`, with the reason in its doc comment and
+  a unit test;
+- the run's "keeps only the last" **warning** became a neutral **note**;
+- the wiki states the rule and the numbers.
+
+**Open for the user:** whether to raise it anyway. A rule based on the
+last fraction of warmup is the only kind the data leaves room for, and it
+would need more targets than one.
 
 ### Q37 follow-up (C3)
 Q37 asked for a measurement after C3. None was made: C3's budget went to
 the threshold-sized suite runs. It stays open.
+
+### Q41 — Dynamic scheduling of members within a half-step (C4; not implemented)
+**The problem.** C3's ODE benchmark waited at barriers 21–49% of wall time
+(77% for DE-MC). The cause is uneven solver cost, not barrier latency:
+members are assigned to workers round-robin once, so a worker whose
+members happen to sit in stiff regions makes everyone wait.
+
+**The proposal.** Within a half-step, workers take the next un-updated
+member from a shared counter (work-stealing), instead of a fixed list. A
+cheaper variant with the same goal is per-population barriers: K
+populations are independent, so a worker that finishes population k's
+half could start population k′'s, instead of every worker waiting at one
+global barrier.
+
+**Does the determinism proof (design §4.2) still hold? Yes, if four
+conditions are kept.** The proof never uses *which* thread updates a
+member. It uses only what a member reads and where its randomness comes
+from:
+1. **Its own random stream**, keyed by member, not by worker. This is
+   already true (`2^63 | k << 32 | j`).
+2. **It reads only state fixed at the barrier that starts its step:** the
+   other half's positions, the shared tuning and the archive. This is
+   already true. Stealing changes when a member runs inside the half-step,
+   never what it reads, because nothing it reads is written during the
+   half-step.
+3. **Reductions happen in member order, not completion order.**
+   Shared-adaptation statistics and archive appends are done by the
+   coordinator after the barrier, in member order. That must stay so:
+   accumulating floating-point statistics as members finish would make the
+   sums depend on timing. The integer cost counters are order-free.
+4. **Each member's output goes to its own sink, in iteration order.** The
+   CSV writer and the in-memory buffer must travel with the member, not
+   with the worker. A member is updated once per half-step and the barrier
+   orders half-steps, so its rows stay in order whichever thread writes
+   them.
+
+The BridgeStan model a member is evaluated with may change from step to
+step. That is harmless because a log density is a pure function of the
+position: Stan's ODE solvers are deterministic, and nothing carries
+between calls. Under those conditions every member's trajectory is the
+same function of (seed, k, j) for any T and any schedule, so CSVs stay
+byte-identical. The existing T = 1/3/8/32 test would keep proving it,
+with a dynamic schedule as an extra case.
+
+**What it costs.**
+- **Members cannot move between threads today:** interpreted kernels are
+  `!Send` (module doc of `population.rs`). Work-stealing needs the member
+  state (kernel, adapter, RNG, sink) to be `Send`, and to live in a
+  per-member `Mutex` slot that a worker locks for one update. How much
+  work making kernels `Send` is was not checked: the interpreter's
+  `Cell`/`RefCell` fields are `Send`, so the obstacle may be elsewhere.
+  Per-population barriers do not need it.
+- **It cannot beat the slowest member.** A half-step still ends when its
+  most expensive member finishes. Stealing removes the bad luck of several
+  slow members landing on one worker, but not one very slow member.
+
+**Recommendation:** not in this plan. Measure first, by logging per-member
+half-step times under the `profile` feature on the ODE target. If the
+spread across *workers* is much larger than the largest single member, try
+per-population barriers first, since they need no `Send` change.
 
 ## Answered
 

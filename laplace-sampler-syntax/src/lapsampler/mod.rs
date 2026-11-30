@@ -234,6 +234,12 @@ pub struct ArchiveSize {
 impl ArchiveSettings {
     /// Defaults: `initial = 10 d` (DREAM(ZS)'s M0), `thin = 10`,
     /// `max = 1000 ceil(d / 10)`.
+    ///
+    /// `max` deliberately does not grow with warmup (C4, Q40). The archive
+    /// is frozen after warmup, so a larger `max` keeps earlier warmup
+    /// states, and on the C3 ODE benchmark that made DE-MC-Z mix worse:
+    /// the minimum population ESS fell from 4366 at 1000 entries to 547
+    /// when all 6480 were kept (two seeds, same trend).
     pub fn resolve(&self, d: usize) -> ArchiveSize {
         let d = d.max(1) as u64;
         ArchiveSize {

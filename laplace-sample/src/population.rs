@@ -843,9 +843,12 @@ fn population_warnings(plan: &Plan, lines: &[PopLine], blocks: &[Block]) {
         let grown = plan.n() * (plan.run.warmup / s.thin);
         if s.initial.max(plan.n()) + grown > s.max {
             eprintln!(
-                "warning: block `{label}`: the shared archive keeps only the last {} entries \
-                 (initial {} + {grown} appended in warmup)",
-                s.max, s.initial
+                "note: block `{label}`: the shared archive keeps the last {} of {} entries \
+                 (initial {} + {grown} appended in warmup); earlier warmup states are dropped, \
+                 which mixed better than keeping them on the C4 measurements (Q40)",
+                s.max,
+                s.initial.max(plan.n()) + grown,
+                s.initial
             );
         }
         if grown < s.initial {
@@ -1255,6 +1258,28 @@ mod tests {
         // Never smaller than the population.
         let c = Archive::seed(size(2, 10, 100), &starts, &mut rng);
         assert_eq!(c.len(), 3);
+    }
+
+    /// C4 (Q40): the default `max` is C2's rule and does not grow with
+    /// warmup (keeping more measured worse); an explicit `max` is kept.
+    #[test]
+    fn the_default_archive_max_is_c2s_rule() {
+        use laplace_sampler_syntax::lapsampler::ArchiveSettings;
+        let none = ArchiveSettings {
+            initial: None,
+            thin: None,
+            max: None,
+        };
+        let s = none.resolve(8);
+        assert_eq!((s.initial, s.thin, s.max), (80, 10, 1000));
+        assert_eq!(none.resolve(10).max, 1000);
+        assert_eq!(none.resolve(11).max, 2000);
+        assert_eq!(none.resolve(33).max, 4000);
+        let given = ArchiveSettings {
+            max: Some(400),
+            ..none
+        };
+        assert_eq!(given.resolve(8).max, 400);
     }
 
     #[test]
