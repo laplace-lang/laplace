@@ -153,6 +153,29 @@ let (kernels, problems) = kernel_index(&project, sampler_dir);
   `name = word;` statements of a `.lapsampler`. Today there is one,
   `hessian`, with words `finite-diff` and `autodiff` and a hover `doc`. An
   unknown word is reported at the word.
+- **Population mode** (*experimental*, extensions C2):
+  - **`population_builtins()`:** the five context values of a
+    `uses population` kernel (`others`, `others_lp`, `n_others`,
+    `shared_archive`, `n_shared_archive`), as `Builtin`s with signatures
+    and docs. They are kept apart from `builtins()` because they exist
+    only in such a kernel. Elsewhere they are ordinary names, so offer
+    them in completion (and hover them) only inside a
+    `kernel <name> uses population { }`. They are legal in its
+    `functions`, `init` and `step` blocks, but not in tuning defaults.
+  - **`population_settings()`** and **`shared_archive_settings()`:** the
+    settings of `population { }` (`size`, `adapt`, `init_jitter`) and of
+    its `shared_archive { }` sub-block (`initial`, `thin`, `max`). Each
+    has `name`, `words` (e.g. `adapt`: `shared`, `per_member`), `default`
+    (`"required"`, `"10 * d"`, …) and `doc`.
+  - **`POPULATION_DOC`** and **`SHARED_ARCHIVE_DOC`:** hover text for the
+    section and the sub-block.
+  - `sampler_sections()` includes `population`.
+  - `check_lapsampler` may return **warnings** for a population sampler
+    that checks: an archive no kernel reads, or a kernel reading
+    `shared_archive` without one.
+- Every table above is exported from `editor`. `init_items()`,
+  `init_settings()`, `sampler_settings()` and `sampler_sections()` were
+  public only in `symbols` until this was fixed.
 - **`kernel_index(project, from)`:** every kernel a `.lapsampler` in
   directory `from` can name.
   - The kinds:

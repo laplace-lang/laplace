@@ -28,10 +28,11 @@ use crate::lapkernel::{check, parse, LapError};
 use crate::lapsampler::SamplerFile;
 pub use crate::libraries::Project;
 pub use crate::symbols::{
-    adapt_tags, builtins, combinators, kernel_index, population_builtins, population_settings,
-    shared_archive_settings, AdaptTag, Builtin, BuiltinKind, Combinator, KernelEntry, KernelOrigin,
-    KernelSetting, PopulationSetting, ADAPT_DOC, ARRAY_DOC, POPULATION_DOC, SHARED_ARCHIVE_DOC,
-    WARMUP_DOC,
+    adapt_tags, builtins, combinators, init_items, init_settings, kernel_index,
+    population_builtins, population_settings, sampler_sections, sampler_settings,
+    shared_archive_settings, AdaptTag, Builtin, BuiltinKind, Combinator, InitItem, KernelEntry,
+    KernelOrigin, KernelSetting, PopulationSetting, SamplerSetting, ADAPT_DOC, ARRAY_DOC,
+    POPULATION_DOC, SHARED_ARCHIVE_DOC, WARMUP_DOC,
 };
 
 /// How bad a diagnostic is. An [`Severity::Error`] means `laplace sample`
@@ -913,5 +914,21 @@ mod tests {
             "{}",
             ds[1].message
         );
+    }
+
+    /// Every symbol table `lsp-integration.md` documents is reachable from
+    /// `editor`, the module editors depend on (B1's `init` and sampler
+    /// tables were public in `symbols` only).
+    #[test]
+    fn the_documented_symbol_tables_are_in_the_editor_api() {
+        let optimize: &InitItem = &init_items()[0];
+        assert_eq!(optimize.name, "optimize");
+        assert_eq!(init_settings()[0].0, "metric");
+        let hessian: &SamplerSetting = &sampler_settings()[0];
+        assert_eq!(hessian.name, "hessian");
+        assert!(sampler_sections().contains(&"population"));
+        assert_eq!(population_builtins().len(), 5);
+        assert_eq!(population_settings()[0].name, "size");
+        assert_eq!(shared_archive_settings().len(), 3);
     }
 }
