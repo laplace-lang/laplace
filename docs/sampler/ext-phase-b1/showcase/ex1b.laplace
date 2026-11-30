@@ -1,0 +1,39 @@
+// B1 showcase baseline (b): axon README example 1 with the other
+// parameterization of the learned output scale. As written (ex1), the
+// template multiplies tau into the weights, f_v = tau / sqrt(H) * f_v_raw
+// with f_v_raw ~ std_normal(). Here f_v is the parameter, drawn with scale
+// tau / sqrt(H). Everything else as ex1, and the same names, so one script
+// reads both.
+library {
+  import axon
+}
+
+data {
+  int<lower=1> N;
+  int<lower=1> P;
+  int<lower=1> H;
+  matrix[N, P] X;          // standardised inputs
+  vector[N] y;             // standardised outcome
+}
+parameters {
+  matrix[H, P] f_W_raw;
+  vector[H] f_b_raw;
+  vector[H] f_v;
+  real<lower=0> f_tau;
+  real alpha;
+  real<lower=0> sigma;
+}
+transformed parameters {
+  matrix[H, P] f_W = (1 / sqrt(P)) * f_W_raw;
+  vector[H] f_b = f_b_raw;
+  vector[N] f = axon::mlp1_tanh(X, f_W, f_b, f_v, 0);
+}
+model {
+  to_vector(f_W_raw) ~ std_normal();
+  f_b_raw ~ std_normal();
+  f_v ~ normal(0, f_tau / sqrt(H));
+  f_tau ~ normal(0, 1);
+  alpha ~ normal(0, 0.5);
+  sigma ~ exponential(1);
+  y ~ normal(alpha + f, sigma);
+}

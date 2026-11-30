@@ -37,6 +37,14 @@ pub struct KernelFile {
     pub step: Option<Block>,
     /// Sections in source order, for duplicate/ordering errors.
     pub sections: Vec<(Section, Span)>,
+    /// `false` for a file of shared functions only (A5): no kernel, and
+    /// `name`, `span` and the sections are empty.
+    pub has_kernel: bool,
+    /// This file's top-level `functions { }` (A5), shared with every
+    /// kernel in its package. Each has `origin` set to this file.
+    pub shared: Vec<FunDef>,
+    /// `kernel name uses population { ... }` (extensions C2, E7).
+    pub uses_population: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +78,9 @@ pub enum TypeExpr {
     Vector(Option<Box<Expr>>),
     Matrix(Option<(Box<Expr>, Box<Expr>)>),
     Tuple(Vec<TypeExpr>),
+    /// `array[] T` (E4): growable, one index. Bounds on a declaration
+    /// apply to every element.
+    Array(Box<TypeExpr>),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -93,6 +104,8 @@ pub struct Decl {
     pub name: String,
     pub init: Option<Expr>,
     pub adapt: Option<AdaptTag>,
+    /// `@warmup` (E4): where it is written.
+    pub warmup: Option<Span>,
     pub span: Span,
 }
 
@@ -103,6 +116,9 @@ pub struct FunDef {
     pub params: Vec<(TypeExpr, String)>,
     pub body: Block,
     pub span: Span,
+    /// A5: the file a package-level shared function is defined in (its
+    /// `span` is in that file); `None` for a kernel's own function.
+    pub origin: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -247,6 +263,8 @@ pub enum UnOp {
 pub enum ExprKind {
     Int(i64),
     Real(f64),
+    /// `"name"` (E3): only a statistic's name, in `stat()` and `@adapt`.
+    Str(String),
     Var(String),
     /// `f(a, b)`, or `f(a | b, c)` with `conditional = true` (Stan's
     /// density-call syntax; the bar is a separator like a comma).

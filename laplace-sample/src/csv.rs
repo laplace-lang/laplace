@@ -15,7 +15,7 @@
 
 use std::io::Write;
 
-use crate::kernel::{StepInfo, Tuning};
+use crate::kernel::{InvMetric, StepInfo, Tuning};
 use crate::sha256_hex;
 
 pub const SAMPLER_COLUMNS: [&str; 9] = [
@@ -46,6 +46,15 @@ pub struct Header {
     pub settings: String,
     /// One entry per block.
     pub kernels: Vec<KernelLine>,
+    /// A dense `@adapt(metric)` (E1): `# metric = dense_e`, which cmdstanr
+    /// reads to parse the adaptation block's rows; else `diag_e`.
+    pub dense_metric: bool,
+    /// `# laplace_hessian = ...` (E2), written only for a sampler that can
+    /// evaluate a Hessian.
+    pub hessian: Option<crate::model::HessianMode>,
+    /// `laplace_init` and the chain's optimum (E5), without `# `; empty
+    /// without `init { optimize(...) }`.
+    pub init: Vec<String>,
 }
 
 /// One block's kernel in the provenance header.
@@ -84,7 +93,14 @@ impl Header {
             format!("# num_warmup = {}", self.warmup),
             "# save_warmup = false".to_string(),
             format!("# thin = {}", self.thin),
-            "# metric = diag_e".to_string(),
+            format!(
+                "# metric = {}",
+                if self.dense_metric {
+                    "dense_e"
+                } else {
+                    "diag_e"
+                }
+            ),
             format!("# id = {}", self.chain_id),
             format!("# seed = {}", self.seed),
             format!("# laplace_sample_version = {}", crate::VERSION),
@@ -104,23 +120,38 @@ impl Header {
             ));
         }
         out.push(format!("# laplace_settings = {}", self.settings));
+        if let Some(h) = self.hessian {
+            out.push(format!("# laplace_hessian = {}", h.header_value()));
+        }
+        out.extend(self.init.iter().map(|l| format!("# {l}")));
         out
     }
 }
 
 /// CmdStan's post-warmup adaptation block (after the column names). cmdstanr
-/// reads the step size and the diagonal inverse metric from it.
+/// reads the step size and the inverse metric from it: CmdStan writes a
+/// diagonal metric as one line, a dense one (`metric=dense_e`) as one line
+/// per row.
 pub fn adaptation_lines(t: &Tuning) -> Vec<String> {
     let mut out = vec!["# Adaptation terminated".to_string()];
     if let Some(eps) = t.step_size {
         out.push(format!("# Step size = {}", num(eps)));
     }
-    if let Some(m) = &t.inv_metric {
-        out.push("# Diagonal elements of inverse mass matrix:".to_string());
-        out.push(format!(
-            "# {}",
-            m.iter().map(|x| num(*x)).collect::<Vec<_>>().join(", ")
-        ));
+    let row = |xs: &mut dyn Iterator<Item = f64>| {
+        format!("# {}", xs.map(num).collect::<Vec<_>>().join(", "))
+    };
+    match &t.inv_metric {
+        Some(InvMetric::Diag(m)) => {
+            out.push("# Diagonal elements of inverse mass matrix:".to_string());
+            out.push(row(&mut m.iter().copied()));
+        }
+        Some(InvMetric::Dense(m)) => {
+            out.push("# Elements of inverse mass matrix:".to_string());
+            for r in m.row_iter() {
+                out.push(row(&mut r.iter().copied()));
+            }
+        }
+        None => {}
     }
     out
 }
@@ -306,6 +337,43 @@ impl<W: Write> Writer<W> {
 mod tests {
     use super::*;
 
+    /// E1: CmdStan's layouts. Diagonal: one line. Dense (`metric=dense_e`):
+    /// `# Elements of inverse mass matrix:` and one line per row.
+    #[test]
+    fn adaptation_block_for_both_metrics() {
+        let diag = Tuning {
+            step_size: Some(0.5),
+            inv_metric: Some(InvMetric::Diag(vec![1.0, 2.5])),
+        };
+        assert_eq!(
+            adaptation_lines(&diag),
+            [
+                "# Adaptation terminated",
+                "# Step size = 0.5",
+                "# Diagonal elements of inverse mass matrix:",
+                "# 1, 2.5"
+            ]
+        );
+        let dense = Tuning {
+            step_size: Some(0.5),
+            inv_metric: Some(InvMetric::Dense(nalgebra::DMatrix::from_row_slice(
+                2,
+                2,
+                &[1.0, 0.25, 0.25, 2.5],
+            ))),
+        };
+        assert_eq!(
+            adaptation_lines(&dense),
+            [
+                "# Adaptation terminated",
+                "# Step size = 0.5",
+                "# Elements of inverse mass matrix:",
+                "# 1, 0.25",
+                "# 0.25, 2.5"
+            ]
+        );
+    }
+
     fn header() -> Header {
         Header {
             model: "m_model".into(),
@@ -322,7 +390,32 @@ mod tests {
                 version: crate::VERSION.into(),
                 source: "fn step() {}".into(),
             }],
+            dense_metric: false,
+            hessian: None,
+            init: vec![],
         }
+    }
+
+    /// E1 review fix and E2 (A2 review item 3): the metric line follows
+    /// the metric, and the Hessian mode is recorded for Hessian samplers.
+    #[test]
+    fn header_records_a_dense_metric_and_the_hessian_mode() {
+        let plain = header().lines();
+        assert!(!plain.iter().any(|l| l.starts_with("# laplace_hessian")));
+        let h = Header {
+            dense_metric: true,
+            hessian: Some(crate::model::HessianMode::FiniteDiff),
+            ..header()
+        };
+        let l = h.lines();
+        assert!(l.iter().any(|x| x == "# metric = dense_e"));
+        assert!(!l.iter().any(|x| x == "# metric = diag_e"));
+        assert_eq!(l.last().unwrap(), "# laplace_hessian = finite_difference");
+        let h = Header {
+            hessian: Some(crate::model::HessianMode::Autodiff),
+            ..header()
+        };
+        assert_eq!(h.lines().last().unwrap(), "# laplace_hessian = autodiff");
     }
 
     #[test]

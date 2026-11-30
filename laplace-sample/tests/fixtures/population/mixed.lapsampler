@@ -1,0 +1,15 @@
+// Extensions C2: a population block next to an ordinary block, with a
+// shared archive and per-member adaptation (tests/targets/corr_gauss_split).
+sampler mixed {
+  kernel {
+    block(a) : adapt(./demcz.lapkernel)
+    block(b) : adapt(mala())
+  }
+  population {
+    size = 12;
+    adapt = per_member;
+    shared_archive { initial = 50; thin = 5; max = 400; }
+  }
+  warmup { iterations = 200; }
+  draws  { iterations = 200; }
+}

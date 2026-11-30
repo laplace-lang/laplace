@@ -49,6 +49,15 @@ struct Entry {
     grad: Option<Vec<f64>>,
 }
 
+/// One cached Hessian evaluation (Q30), keyed like [`Entry`] by the full
+/// position's bit pattern; row-major `hess`.
+struct HessEntry {
+    key: Vec<u64>,
+    lp: f64,
+    grad: Vec<f64>,
+    hess: Vec<f64>,
+}
+
 /// Evaluates a [`Target`] with a small cache keyed by position, and counts
 /// real evaluations, density-only and gradient separately (cache hits are
 /// free and not counted).
@@ -68,6 +77,10 @@ pub struct Evaluator<'t> {
     capacity: usize,
     n_grad: u64,
     n_logp: u64,
+    /// Hessian and Hessian-vector calls (E2) that were really made.
+    n_hess: u64,
+    /// The last [`Self::HESSIAN_CAPACITY`] Hessians, most recent last (Q30).
+    hess_cache: Vec<HessEntry>,
     hits: u64,
     view: Option<View>,
 }
@@ -91,6 +104,12 @@ impl<'t> Evaluator<'t> {
     /// current point and the last proposal, nothing older.
     pub const DEFAULT_CAPACITY: usize = 4;
 
+    /// Hessians kept (Q30): the current position and the last proposal, so
+    /// a step that evaluates the Hessian at both computes one new Hessian
+    /// whether the proposal is accepted or rejected. Two `dim` x `dim`
+    /// matrices: the memory stays bounded.
+    pub const HESSIAN_CAPACITY: usize = 2;
+
     pub fn new(target: &'t dyn Target) -> Self {
         Self::with_capacity(target, Self::DEFAULT_CAPACITY)
     }
@@ -102,6 +121,8 @@ impl<'t> Evaluator<'t> {
             capacity,
             n_grad: 0,
             n_logp: 0,
+            n_hess: 0,
+            hess_cache: Vec::with_capacity(Self::HESSIAN_CAPACITY),
             hits: 0,
             view: None,
         }
@@ -146,6 +167,26 @@ impl<'t> Evaluator<'t> {
         Ok(full)
     }
 
+    /// Why the density or gradient is not finite at `q`, for an error
+    /// message: the model's own exception if it threw one, else which value
+    /// is not finite. Not counted and not cached (a failure path only).
+    pub fn explain(&self, s: &ChainState) -> String {
+        let model = self
+            .full_position(&s.q)
+            .ok()
+            .and_then(|full| self.target.explain_failure(&full));
+        if let Some(m) = model {
+            return format!("the model threw: {m}");
+        }
+        if !s.lp.is_finite() {
+            return format!("the log density is {}", s.lp);
+        }
+        match s.grad.iter().flatten().position(|g| !g.is_finite()) {
+            Some(j) => format!("the gradient is not finite (coordinate {})", j + 1),
+            None => "the log density and gradient are finite".into(),
+        }
+    }
+
     /// Log density and gradient at `q`.
     pub fn eval(&mut self, q: &[f64]) -> anyhow::Result<(f64, Vec<f64>)> {
         let full = self.full_position(q)?;
@@ -160,6 +201,86 @@ impl<'t> Evaluator<'t> {
     pub fn eval_lp(&mut self, q: &[f64]) -> anyhow::Result<f64> {
         let full = self.full_position(q)?;
         self.eval_full_lp(&full)
+    }
+
+    /// Log density, gradient and Hessian (row-major) at `q`. Under a view,
+    /// the block's: the full Hessian's rows and columns at the block's
+    /// indices. Cached (Q30): the last [`Self::HESSIAN_CAPACITY`] full
+    /// positions, by exact bit pattern, least recently used evicted first.
+    /// A real evaluation is counted in `n_hess__`; a hit is free.
+    pub fn eval_hessian(&mut self, q: &[f64]) -> anyhow::Result<(f64, Vec<f64>, Vec<f64>)> {
+        let full = self.full_position(q)?;
+        let n = full.len();
+        let key: Vec<u64> = full.iter().map(|x| x.to_bits()).collect();
+        let (lp, g, h) = match self.hess_cache.iter().position(|e| e.key == key) {
+            Some(pos) => {
+                let e = self.hess_cache.remove(pos);
+                let out = (e.lp, e.grad.clone(), e.hess.clone());
+                self.hess_cache.push(e);
+                self.hits += 1;
+                out
+            }
+            None => {
+                let (mut g, mut h) = (vec![0.0; n], vec![0.0; n * n]);
+                let lp = self.target.log_density_hessian(&full, &mut g, &mut h)?;
+                self.n_hess += 1;
+                if self.hess_cache.len() == Self::HESSIAN_CAPACITY {
+                    self.hess_cache.remove(0);
+                }
+                self.hess_cache.push(HessEntry {
+                    key,
+                    lp,
+                    grad: g.clone(),
+                    hess: h.clone(),
+                });
+                (lp, g, h)
+            }
+        };
+        Ok(match &self.view {
+            None => (lp, g, h),
+            Some(v) => {
+                let k = v.indices.len();
+                let mut hb = vec![0.0; k * k];
+                for (a, &i) in v.indices.iter().enumerate() {
+                    for (b, &j) in v.indices.iter().enumerate() {
+                        hb[a * k + b] = h[i * n + j];
+                    }
+                }
+                (lp, v.indices.iter().map(|&j| g[j]).collect(), hb)
+            }
+        })
+    }
+
+    /// Log density and `H v` at `q`. Under a view, `v` is the block's and
+    /// so is the product (`v` is zero on the other coordinates, and only
+    /// the block's rows are returned). Counted in `n_hess__`. Not cached:
+    /// the product depends on `v`, and it is cheap (about two gradients).
+    pub fn eval_hessian_vector(&mut self, q: &[f64], v: &[f64]) -> anyhow::Result<(f64, Vec<f64>)> {
+        anyhow::ensure!(
+            v.len() == q.len(),
+            "hessian_vector: v has {} values, x has {}",
+            v.len(),
+            q.len()
+        );
+        let full = self.full_position(q)?;
+        let n = full.len();
+        let vfull = match &self.view {
+            None => v.to_vec(),
+            Some(view) => {
+                let mut w = vec![0.0; n];
+                for (i, &j) in view.indices.iter().enumerate() {
+                    w[j] = v[i];
+                }
+                w
+            }
+        };
+        let mut hv = vec![0.0; n];
+        let lp = self.target.hessian_vector(&full, &vfull, &mut hv)?;
+        self.n_hess += 1;
+        Ok(match &self.view {
+            None => (lp, hv),
+            Some(view) => (lp, view.indices.iter().map(|&j| hv[j]).collect()),
+        })
     }
 
     fn lookup(&mut self, key: &[u64]) -> Option<&mut Entry> {
@@ -229,6 +350,7 @@ impl<'t> Evaluator<'t> {
     /// changes (e.g. another block moved).
     pub fn invalidate(&mut self) {
         self.cache.clear();
+        self.hess_cache.clear();
     }
 
     /// Real gradient evaluations so far (what `n_grad__` reports).
@@ -239,6 +361,11 @@ impl<'t> Evaluator<'t> {
     /// Real density-only evaluations so far (what `n_logp__` reports).
     pub fn n_logp(&self) -> u64 {
         self.n_logp
+    }
+
+    /// Hessian and Hessian-vector evaluations so far (`n_hess__`).
+    pub fn n_hess(&self) -> u64 {
+        self.n_hess
     }
 
     pub fn cache_hits(&self) -> u64 {

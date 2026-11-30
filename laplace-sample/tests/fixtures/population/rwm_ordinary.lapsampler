@@ -1,0 +1,7 @@
+// The ordinary twin of rwm_pop.lapsampler (C2 reduction check): the shipped
+// rwm kernel on the same single block.
+sampler rwm_ordinary {
+  kernel {
+    rest : adapt(../../../kernels/rwm.lapkernel)
+  }
+}

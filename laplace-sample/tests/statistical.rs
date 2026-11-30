@@ -458,11 +458,10 @@ fn twin_trace(
             row.push(info.accept_prob.unwrap());
             row.push(info.n_grad as f64);
             row.push(t.step_size.unwrap());
-            row.extend(
-                t.inv_metric
-                    .clone()
-                    .unwrap_or_else(|| vec![1.0; st.q.len()]),
-            );
+            row.extend(t.inv_metric.as_ref().map_or_else(
+                || vec![1.0; st.q.len()],
+                |m| m.diag("test").unwrap().to_vec(),
+            ));
             rows.push(row);
             Ok(())
         },

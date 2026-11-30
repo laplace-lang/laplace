@@ -27,6 +27,52 @@ use crate::compiler::{self, Compiler};
 /// by `bridgestan::compile_model` itself and enforced when a model loads.
 pub const BUILD_FLAGS: &str = "STAN_THREADS=true";
 
+/// How BridgeStan computes Hessians (E2; Q22 answered: finite differences
+/// by default). Only the autodiff build differs from an ordinary one, and
+/// only it adds to the cache key, so every existing cached model keeps its
+/// key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HessianMode {
+    /// BridgeStan's default: central finite differences of the autodiff
+    /// gradient. No rebuild; works for every model.
+    #[default]
+    FiniteDiff,
+    /// `BRIDGESTAN_AD_HESSIAN=true`: nested autodiff. A separate build
+    /// under its own cache key; fails for models with implicit functions
+    /// (ODE integrators, algebra solvers).
+    Autodiff,
+}
+
+impl HessianMode {
+    /// The `make` flag, and the cache-key field.
+    pub const AUTODIFF_FLAG: &'static str = "BRIDGESTAN_AD_HESSIAN=true";
+
+    /// `--hessian` value.
+    pub fn parse(s: &str) -> anyhow::Result<Self> {
+        match s {
+            "finite-diff" => Ok(Self::FiniteDiff),
+            "autodiff" => Ok(Self::Autodiff),
+            _ => anyhow::bail!("--hessian: expected finite-diff or autodiff, got `{s}`"),
+        }
+    }
+
+    /// The CSV header value (`# laplace_hessian = ...`).
+    pub fn header_value(self) -> &'static str {
+        match self {
+            Self::FiniteDiff => "finite_difference",
+            Self::Autodiff => "autodiff",
+        }
+    }
+
+    /// The toolchain fields this mode adds (none for finite differences).
+    pub fn key_fields(self) -> Vec<String> {
+        match self {
+            Self::FiniteDiff => vec![],
+            Self::Autodiff => vec![Self::AUTODIFF_FLAG.to_string()],
+        }
+    }
+}
+
 /// Bumped when the cache layout or key recipe changes.
 const CACHE_FORMAT: &str = "laplace-sample model cache v2";
 
@@ -259,10 +305,22 @@ pub fn prepare_with(
 
 /// Find or build the BridgeStan library for a `.stan` file.
 pub fn prepare(stan: &Path) -> anyhow::Result<Prepared> {
-    let cache = cache_root()?;
+    prepare_for(stan, HessianMode::FiniteDiff)
+}
+
+/// [`prepare`] with a Hessian mode: `Autodiff` builds (once, then cached)
+/// a separate library with BridgeStan's nested-autodiff Hessian.
+pub fn prepare_for(stan: &Path, hessian: HessianMode) -> anyhow::Result<Prepared> {
+    prepare_in(stan, &cache_root()?, hessian)
+}
+
+/// [`prepare_for`] in an explicit cache directory.
+pub fn prepare_in(stan: &Path, cache: &Path, hessian: HessianMode) -> anyhow::Result<Prepared> {
     let compiler = compiler::select();
     eprintln!("Compiler: {}", compiler.describe());
-    prepare_with(stan, &cache, &toolchain(&compiler), |staged, src_dir| {
+    let mut tools = toolchain(&compiler);
+    tools.extend(hessian.key_fields());
+    let built = prepare_with(stan, cache, &tools, |staged, src_dir| {
         let bs = bridgestan_src::ensure()?;
         eprintln!(
             "Compiling {} with BridgeStan {BRIDGESTAN_VERSION} (cached afterwards)",
@@ -279,6 +337,7 @@ pub fn prepare(stan: &Path) -> anyhow::Result<Prepared> {
         if let Some(cxx) = &compiler.cxx {
             make_args.push(format!("CXX={cxx}"));
         }
+        make_args.extend(hessian.key_fields());
         let make_args: Vec<&str> = make_args.iter().map(String::as_str).collect();
         Ok(bridgestan::compile_model(
             &bs,
@@ -286,7 +345,33 @@ pub fn prepare(stan: &Path) -> anyhow::Result<Prepared> {
             &[include.as_str()],
             &make_args,
         )?)
-    })
+    });
+    match (built, hessian) {
+        (Err(e), HessianMode::Autodiff) => Err(e.context(AUTODIFF_BUILD_FAILED)),
+        (r, _) => r,
+    }
+}
+
+/// The context added to a failed `--hessian autodiff` build (A2 review).
+pub const AUTODIFF_BUILD_FAILED: &str =
+    "the autodiff-Hessian build (--hessian autodiff) failed to \
+     compile: the model uses functions without forward-mode autodiff support (typically ODE \
+     integrators or algebra solvers). Drop --hessian autodiff to use finite differences of the \
+     gradient (the default), which work for every model";
+
+/// Check `--hessian` against the sampler: autodiff for a sampler that never
+/// evaluates a Hessian would rebuild the model for nothing.
+pub fn check_hessian_mode(
+    hessian: HessianMode,
+    uses_hessian: bool,
+    sampler: &str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        hessian == HessianMode::FiniteDiff || uses_hessian,
+        "--hessian autodiff: `{sampler}` never calls log_density_hessian or hessian_vector, \
+         so there is no Hessian to build for"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -359,6 +444,75 @@ mod tests {
         assert_ne!(k(&gcc), k(&clang));
         assert_ne!(k(&gcc), k(&local));
         assert_eq!(k(&gcc), k(&gcc));
+    }
+
+    /// E2 (Q22): finite differences change nothing (every existing cache
+    /// entry keeps its key); `--hessian autodiff` is its own entry, built
+    /// the first time a Hessian sampler asks for it and cached after.
+    #[test]
+    fn autodiff_hessian_is_its_own_cache_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stan = tmp.path().join("m.stan");
+        std::fs::write(&stan, "model {}").unwrap();
+        let cache = tmp.path().join("cache");
+        let tools = vec!["g++".to_string(), String::new(), String::new()];
+        let with = |h: HessianMode| [tools.clone(), h.key_fields()].concat();
+        assert_eq!(with(HessianMode::FiniteDiff), tools, "FD keeps the old key");
+        let calls = Cell::new(0);
+        let fd = prepare_with(
+            &stan,
+            &cache,
+            &with(HessianMode::FiniteDiff),
+            fake_compile(&calls),
+        )
+        .unwrap();
+        let ad = prepare_with(
+            &stan,
+            &cache,
+            &with(HessianMode::Autodiff),
+            fake_compile(&calls),
+        )
+        .unwrap();
+        assert!(!ad.cache_hit, "an FD build is not reused for autodiff");
+        assert_ne!(fd.cache_key, ad.cache_key);
+        let again = prepare_with(
+            &stan,
+            &cache,
+            &with(HessianMode::Autodiff),
+            fake_compile(&calls),
+        )
+        .unwrap();
+        assert!(again.cache_hit);
+        let fd2 = prepare_with(
+            &stan,
+            &cache,
+            &with(HessianMode::FiniteDiff),
+            fake_compile(&calls),
+        )
+        .unwrap();
+        assert!(fd2.cache_hit, "and the FD build survives");
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn hessian_mode_flag_and_check() {
+        assert_eq!(
+            HessianMode::parse("autodiff").unwrap(),
+            HessianMode::Autodiff
+        );
+        assert_eq!(
+            HessianMode::parse("finite-diff").unwrap(),
+            HessianMode::FiniteDiff
+        );
+        assert!(HessianMode::parse("ad").is_err());
+        assert!(check_hessian_mode(HessianMode::FiniteDiff, false, "nuts").is_ok());
+        assert!(check_hessian_mode(HessianMode::Autodiff, true, "k.lapkernel").is_ok());
+        let e = check_hessian_mode(HessianMode::Autodiff, false, "nuts").unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("`nuts` never calls log_density_hessian"),
+            "{e}"
+        );
     }
 
     #[test]

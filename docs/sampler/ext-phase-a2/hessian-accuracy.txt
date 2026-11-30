@@ -1,0 +1,8 @@
+# cargo test -p laplace-sample --release --test hessian -- --ignored --nocapture hessian_matches
+# max |a - b| / max(1, |b|) over 5 random points per target (uniform(-1.5, 1.5), unconstrained)
+std_normal_10     dim 10: Hessian vs FD of gradient 2.0e-11, HVP vs H v 2.6e-9, autodiff vs finite-diff 1.7e-11
+corr_gauss_10     dim 10: Hessian vs FD of gradient 2.4e-11, HVP vs H v 5.8e-9, autodiff vs finite-diff 1.8e-11
+eight_schools_nc  dim 10: Hessian vs FD of gradient 5.8e-11, HVP vs H v 1.9e-8, autodiff vs finite-diff 3.5e-11
+funnel_10         dim 10: Hessian vs FD of gradient 6.3e-11, HVP vs H v 3.1e-8, autodiff vs finite-diff 3.7e-11
+banana_2          dim  2: Hessian vs FD of gradient 1.6e-10, HVP vs H v 1.3e-8, autodiff vs finite-diff 5.5e-11
+mixture_2         dim  2: Hessian vs FD of gradient 2.1e-10, HVP vs H v 8.0e-9, autodiff vs finite-diff 8.2e-11

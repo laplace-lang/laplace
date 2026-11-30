@@ -1,0 +1,35 @@
+library {
+  import axon
+}
+
+@use axon::dense_params(L1, H, P, 1.0, 1.0);
+@use axon::out_params(L1, H, 1.0);
+
+functions {
+  // your own activation: provide the overloads you will bind
+  matrix act_gauss(matrix z) { return exp(-square(z)); }
+  vector act_gauss(vector z) { return exp(-square(z)); }
+
+  // your own generic network: apply act to axon::affine yourself
+  vector my_generic(matrix X, matrix W, vector b, vector v, func(matrix) -> matrix act) {
+    return axon::linear_out(act(axon::affine(X, W, b)), v, 0);
+  }
+}
+data {
+  int<lower=1> N;
+  int<lower=1> P;
+  int<lower=1> H;
+  matrix[N, P] X;
+  vector[N] y;
+}
+parameters {
+  real<lower=0> sigma;
+}
+transformed parameters {
+  vector[N] f1 = axon::mlp1(X, L1_W, L1_b, L1_v, 0, act_gauss);
+  vector[N] f2 = my_generic(X, L1_W, L1_b, L1_v, axon::act_silu);
+}
+model {
+  sigma ~ exponential(1);
+  y ~ normal(f1 + f2, sigma);
+}

@@ -1,0 +1,30 @@
+//@laplace
+//@brief Differential-evolution MCMC over the other half of the population (extensions C2 test fixture)
+//@param scale Multiplier on the jump 2.38 / sqrt(2 dim), adapted toward 0.25 acceptance
+//@param noise Standard deviation of the small Gaussian added to every jump
+//@param p_jump Probability of a jump of size 1 (gamma = 1)
+//
+// ter Braak (2006): q + gamma * (x_r1 - x_r2) + e, with x_r1 and x_r2 two
+// different members of the other half. For any fixed `others` the proposal
+// is a symmetric random walk, so propose(..., 0) is exact, and split-half
+// updates keep the product posterior invariant (E8). C3 validates this
+// kernel; C2 uses it to test the runner.
+kernel demc uses population {
+  tuning {
+    real<lower=0> scale = 1 @adapt(step_size, target_accept = 0.25);
+    real<lower=0> noise = 1e-4;
+    real<lower=0, upper=1> p_jump = 0.1;
+  }
+  step {
+    int r1 = discrete_range_rng(1, n_others);
+    int r2 = discrete_range_rng(1, n_others - 1);
+    if (r2 >= r1) {
+      r2 += 1;
+    }
+    real gamma = scale * 2.38 / sqrt(2 * dim);
+    if (uniform_rng(0, 1) < p_jump) {
+      gamma = 1;
+    }
+    propose(q + gamma * (col(others, r1) - col(others, r2)) + noise * std_normal_rng(dim), 0);
+  }
+}

@@ -21,19 +21,24 @@
 
 use std::path::Path;
 
+use crate::lapkernel::ast::{FunDef, TypeExpr};
 use crate::lapkernel::builtins::Registry;
+use crate::lapkernel::file::package_functions;
 use crate::lapkernel::{check, parse, LapError};
 use crate::lapsampler::SamplerFile;
 pub use crate::libraries::Project;
 pub use crate::symbols::{
-    adapt_tags, builtins, combinators, kernel_index, AdaptTag, Builtin, BuiltinKind, Combinator,
-    KernelEntry, KernelOrigin, KernelSetting, ADAPT_DOC,
+    adapt_tags, builtins, combinators, kernel_index, population_builtins, population_settings,
+    shared_archive_settings, AdaptTag, Builtin, BuiltinKind, Combinator, KernelEntry, KernelOrigin,
+    KernelSetting, PopulationSetting, ADAPT_DOC, ARRAY_DOC, POPULATION_DOC, SHARED_ARCHIVE_DOC,
+    WARMUP_DOC,
 };
 
-/// How bad a diagnostic is. Every diagnostic the checkers produce today is
-/// an [`Severity::Error`] (the file would be refused by `laplace sample`);
-/// `Warning` is part of the API so that adding warnings later does not
-/// change it.
+/// How bad a diagnostic is. An [`Severity::Error`] means `laplace sample`
+/// would refuse the file. A [`Severity::Warning`] means it runs but
+/// something looks wrong: a write to a `@warmup` state field outside
+/// `if (is_warmup)` (experimental, Q33), or a `population { }` mismatch
+/// that still runs (a shared archive no kernel reads; C2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     Error,
@@ -81,10 +86,126 @@ pub fn check_lapkernel(path: &str, source: &str, dim: Option<usize>) -> Vec<Diag
         // A syntax error stops parsing: there is exactly one.
         Err(e) => return vec![e.into()],
     };
-    match check::check(path, &parsed, dim, &Registry::standard()) {
-        Ok(_) => vec![],
-        Err(es) => es.into_iter().map(Diagnostic::from).collect(),
+    // A5: the shared functions of the other files in its package, read
+    // from disk (only this file's text is the editor's).
+    let (package, _, _) = package_of(path);
+    let (result, warnings) =
+        check::check_with_warnings(path, &parsed, &package, dim, &Registry::standard());
+    let mut out: Vec<Diagnostic> = result
+        .err()
+        .unwrap_or_default()
+        .into_iter()
+        .map(Diagnostic::from)
+        .collect();
+    out.extend(warnings.into_iter().map(|w| Diagnostic {
+        severity: Severity::Warning,
+        ..Diagnostic::from(w)
+    }));
+    out.sort_by_key(|d| (d.line, d.column));
+    out
+}
+
+/// The shared functions of the other `.lapkernel` files in `path`'s
+/// directory, its package (A5), named as `path` names its directory.
+fn package_of(path: &str) -> (Vec<FunDef>, Vec<(String, String)>, Vec<String>) {
+    let p = Path::new(path);
+    let parent = p.parent().filter(|d| !d.as_os_str().is_empty());
+    let label = |n: &str| match parent {
+        Some(d) => d.join(n).display().to_string(),
+        None => n.to_string(),
+    };
+    let own = p.file_name().map(|n| n.to_string_lossy().to_string());
+    package_functions(parent.unwrap_or(Path::new(".")), own.as_deref(), &label)
+}
+
+/// A package-level shared function (A5), for hover, completion and
+/// go-to-definition.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedFunction {
+    pub name: String,
+    /// As in a hover: `vector jump(vector x, real s)`.
+    pub signature: String,
+    /// Where it is defined: `file` is named as the `path` passed in names
+    /// its directory; 1-based line and column of the definition.
+    pub file: String,
+    pub line: usize,
+    pub column: usize,
+    /// The `//` comment lines right above the definition, without `//`.
+    pub doc: Option<String>,
+}
+
+/// Every shared function a kernel at `path` (whose text is `source`) can
+/// call: its package's and its own file's, by file, then by line. Empty if
+/// `source` does not parse.
+pub fn shared_functions(path: &str, source: &str) -> Vec<SharedFunction> {
+    let Ok(parsed) = parse::parse(path, source) else {
+        return vec![];
+    };
+    let (package, sources, _) = package_of(path);
+    let text_of = |file: &str| -> Option<&str> {
+        if file == path {
+            return Some(source);
+        }
+        sources
+            .iter()
+            .find(|(l, _)| l == file)
+            .map(|(_, s)| s.as_str())
+    };
+    let mut all: Vec<FunDef> = package.into_iter().chain(parsed.shared).collect();
+    all.sort_by(|a, b| a.origin.cmp(&b.origin).then(a.span.line.cmp(&b.span.line)));
+    all.into_iter()
+        .map(|f| {
+            let file = f.origin.clone().unwrap_or_else(|| path.to_string());
+            let doc = text_of(&file).and_then(|t| doc_above(t, f.span.line));
+            SharedFunction {
+                signature: signature(&f),
+                name: f.name,
+                file,
+                line: f.span.line,
+                column: f.span.col,
+                doc,
+            }
+        })
+        .collect()
+}
+
+fn signature(f: &FunDef) -> String {
+    fn ty(t: &TypeExpr) -> String {
+        match t {
+            TypeExpr::Void => "void".into(),
+            TypeExpr::Int => "int".into(),
+            TypeExpr::Real => "real".into(),
+            TypeExpr::Vector(_) => "vector".into(),
+            TypeExpr::Matrix(_) => "matrix".into(),
+            TypeExpr::Tuple(ts) => format!(
+                "tuple({})",
+                ts.iter().map(ty).collect::<Vec<_>>().join(", ")
+            ),
+            TypeExpr::Array(t) => format!("array[] {}", ty(t)),
+        }
     }
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|(t, n)| format!("{} {n}", ty(t)))
+        .collect();
+    format!("{} {}({})", ty(&f.ret), f.name, params.join(", "))
+}
+
+/// The `//` comment lines directly above 1-based `line` (not `//@` ones).
+fn doc_above(text: &str, line: usize) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut doc = vec![];
+    let mut i = line.checked_sub(1)?;
+    while i > 0 {
+        match lines.get(i - 1)?.trim().strip_prefix("//") {
+            Some(c) if !c.starts_with('@') => doc.push(c.trim().to_string()),
+            _ => break,
+        }
+        i -= 1;
+    }
+    doc.reverse();
+    (!doc.is_empty()).then(|| doc.join("\n"))
 }
 
 /// Parse and check one `.lapsampler`: syntax, structure, run settings,
@@ -92,7 +213,9 @@ pub fn check_lapkernel(path: &str, source: &str, dim: Option<usize>) -> Vec<Diag
 /// from disk, relative to `dir`, and checked), library kernels (`import`
 /// resolved in `project`'s laplace.lock, as `laplace sample` does), the
 /// `adapt()` contracts. Block coverage needs a model and is not checked.
-/// Sorted by file and position; empty means the file checks.
+/// Sorted by file and position. The file checks when no diagnostic is a
+/// [`Severity::Error`]: a file that checks may still carry warnings
+/// (`population { }` mismatches that run, C2).
 pub fn check_lapsampler(
     path: &str,
     source: &str,
@@ -100,7 +223,14 @@ pub fn check_lapsampler(
     project: &Project,
 ) -> Vec<Diagnostic> {
     match SamplerFile::from_source_in(path, source.to_string(), dir, project) {
-        Ok(_) => vec![],
+        Ok(f) => f
+            .warnings
+            .into_iter()
+            .map(|w| Diagnostic {
+                severity: Severity::Warning,
+                ..Diagnostic::from(w)
+            })
+            .collect(),
         Err(es) => es.into_iter().map(Diagnostic::from).collect(),
     }
 }
@@ -150,6 +280,613 @@ mod tests {
             ds.iter().any(|d| d.message.contains("target_accept")),
             "{ds:#?}"
         );
+    }
+
+    /// Extensions A1: the dense metric and `eigendecompose_sym` are covered
+    /// by the editor's diagnostics and built-in list.
+    #[test]
+    fn dense_metric_and_eigendecompose_in_the_editor() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../laplace-sample/tests/fixtures"
+        );
+        for f in ["am_dense", "hmc_dense"] {
+            let src = std::fs::read_to_string(format!("{dir}/{f}.lapkernel")).unwrap();
+            assert_eq!(
+                check_lapkernel(&format!("{f}.lapkernel"), &src, None),
+                vec![],
+                "{f}"
+            );
+        }
+        // a non-square dense metric, and the dense context used as a vector
+        let ds = check_lapkernel(
+            "k.lapkernel",
+            "kernel k {\n  tuning {\n    matrix[dim, 3] S = rep_matrix(0, dim, 3) @adapt(metric);\n  }\n  step {\n    move(q);\n  }\n}\n",
+            Some(4),
+        );
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!((ds[0].line, ds[0].column), (3, 46));
+        assert!(
+            ds[0].message.contains("a matrix[dim, dim] (dense)"),
+            "{}",
+            ds[0].message
+        );
+        let ds = check_lapkernel(
+            "k.lapkernel",
+            "kernel k {\n  tuning {\n    matrix[dim, dim] S @adapt(metric);\n  }\n  step {\n    move(q + metric .* q);\n  }\n}\n",
+            Some(2),
+        );
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!(ds[0].line, 6);
+        // eigendecompose_sym: listed with its signature, and type-checked
+        let b = builtins();
+        let e = b
+            .iter()
+            .find(|b| b.name == "eigendecompose_sym")
+            .expect("listed");
+        assert_eq!(
+            e.signatures,
+            ["tuple(matrix, vector) eigendecompose_sym(matrix m)"]
+        );
+        let ds = check_lapkernel(
+            "k.lapkernel",
+            "kernel k {\n  step {\n    (matrix[dim, dim] V, vector[dim] l) = eigendecompose_sym(identity_matrix(dim));\n    (vector[dim] w, matrix[dim, dim] U) = eigendecompose_sym(identity_matrix(dim));\n    move(q);\n  }\n}\n",
+            Some(2),
+        );
+        assert!(
+            !ds.is_empty() && ds.iter().all(|d| d.line == 4),
+            "only the swapped destructuring: {ds:#?}"
+        );
+        let lf = b.iter().find(|b| b.name == "leapfrog").unwrap();
+        assert_eq!(lf.signatures.len(), 2, "vector and matrix metric");
+    }
+
+    /// Extensions A3: `stat()`, string literals and the generalized
+    /// `@adapt(step_size, ...)` reach the editor: listed, documented, and
+    /// diagnosed at the right place.
+    /// A5: shared functions in the editor. Diagnostics see the package on
+    /// disk; `shared_functions` gives hover and go-to-definition data.
+    #[test]
+    fn shared_functions_in_the_editor() {
+        let root = std::env::temp_dir().join(format!("laplace-a5-editor-{}", std::process::id()));
+        let (pkg, other) = (root.join("pkg"), root.join("other"));
+        for d in [&pkg, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let common = "functions {\n  // Half of s.\n  // Used by every walker.\n  real half(real s) {\n    return 0.5 * s;\n  }\n}\n";
+        std::fs::write(pkg.join("common.lapkernel"), common).unwrap();
+        let kernel =
+            "kernel rw {\n  step {\n    propose(q + half(1) * std_normal_rng(dim), 0);\n  }\n}\n";
+        // The edited file need not be saved: only its siblings are read.
+        let path = pkg.join("rw.lapkernel").display().to_string();
+        assert_eq!(check_lapkernel(&path, kernel, None), vec![]);
+        let ds = check_lapkernel(
+            &other.join("rw.lapkernel").display().to_string(),
+            kernel,
+            None,
+        );
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!((ds[0].line, ds[0].column), (3, 17));
+        assert_eq!(ds[0].message, "unknown function `half`");
+        // A clash is reported in the file it is in, naming the other.
+        let mine = kernel.replace(
+            "  step {",
+            "  functions {\n    real half(real s) {\n      return s;\n    }\n  }\n  step {",
+        );
+        let ds = check_lapkernel(&path, &mine, None);
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!((ds[0].file.as_str(), ds[0].line), (path.as_str(), 3));
+        assert!(ds[0]
+            .message
+            .contains("already a shared function of this package"));
+        assert!(ds[0]
+            .message
+            .contains(&format!("{}:4:3", pkg.join("common.lapkernel").display())));
+        // An error inside a sibling's shared function is that file's.
+        std::fs::write(
+            pkg.join("common.lapkernel"),
+            common.replace("0.5 * s", "0.5 * nope"),
+        )
+        .unwrap();
+        let ds = check_lapkernel(&path, kernel, None);
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!(
+            ds[0].file,
+            pkg.join("common.lapkernel").display().to_string()
+        );
+        assert_eq!(ds[0].line, 5);
+        std::fs::write(pkg.join("common.lapkernel"), common).unwrap();
+        // Hover / go-to-definition: the package's, then the file's own.
+        let own = format!("functions {{\n  int one() {{\n    return 1;\n  }}\n}}\n{kernel}");
+        let fs = shared_functions(&path, &own);
+        assert_eq!(
+            fs.iter()
+                .map(|f| (f.name.as_str(), f.signature.as_str(), f.line, f.column))
+                .collect::<Vec<_>>(),
+            [
+                ("half", "real half(real s)", 4, 3),
+                ("one", "int one()", 2, 3)
+            ]
+        );
+        assert_eq!(
+            fs[0].file,
+            pkg.join("common.lapkernel").display().to_string()
+        );
+        assert_eq!(
+            fs[0].doc.as_deref(),
+            Some("Half of s.\nUsed by every walker.")
+        );
+        assert_eq!(
+            (fs[1].file.as_str(), fs[1].doc.as_deref()),
+            (path.as_str(), None)
+        );
+        // A functions-only file checks on its own.
+        assert_eq!(
+            check_lapkernel(
+                &pkg.join("common.lapkernel").display().to_string(),
+                common,
+                None
+            ),
+            vec![]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// E5: `init { optimize(...) }` in the editor: its errors, and the
+    /// hover data the symbol API gives for it.
+    #[test]
+    fn init_optimize_in_the_editor() {
+        let dir = Path::new(".");
+        let project = Project::current();
+        let src = |init: &str| {
+            format!("sampler s {{\n  kernel {{ rest : rwm() }}\n  init {{\n    {init}\n  }}\n}}\n")
+        };
+        for item in crate::symbols::init_items() {
+            assert_eq!(
+                check_lapsampler("s.lapsampler", &src(item.example), dir, &project),
+                vec![]
+            );
+        }
+        let ds = check_lapsampler(
+            "s.lapsampler",
+            &src("optimize(starts = 0, on_failure = retry);"),
+            dir,
+            &project,
+        );
+        assert_eq!(
+            ds.iter()
+                .map(|d| (d.line, d.column, d.message.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (4, 14, "`starts` must be a whole number >= 1, got 0"),
+                (4, 26, "`on_failure = retry`: expected error or restart"),
+            ]
+        );
+        let ds = check_lapsampler("s.lapsampler", &src("optimize(starts = )"), dir, &project);
+        assert_eq!(ds.len(), 1);
+        assert!(
+            ds[0].message.starts_with("syntax error"),
+            "{}",
+            ds[0].message
+        );
+        let opt = &crate::symbols::init_items()[0];
+        assert_eq!(opt.name, "optimize");
+        assert!(opt.doc.contains("Jacobian") && opt.doc.contains("R-hat"));
+        // B1: every init setting, with every word, checks; another word is
+        // diagnosed at the value.
+        assert!(opt.doc.contains("metric = hessian"));
+        for (name, words) in crate::symbols::init_settings() {
+            for w in *words {
+                let s = src(&format!("optimize(); {name} = {w};"));
+                assert_eq!(check_lapsampler("s.lapsampler", &s, dir, &project), vec![]);
+            }
+        }
+        let ds = check_lapsampler(
+            "s.lapsampler",
+            &src("optimize(); metric = diag;"),
+            dir,
+            &project,
+        );
+        assert_eq!(
+            ds.iter()
+                .map(|d| (d.line, d.column, d.message.as_str()))
+                .collect::<Vec<_>>(),
+            [(
+                4,
+                26,
+                "`metric = diag`: expected hessian (the dense metric -H^-1 at each chain's \
+                 optimum, kept) or hessian_adapt (-H^-1, then adapted in warmup)"
+            )]
+        );
+        assert!(crate::symbols::sampler_sections().contains(&"init"));
+        // B1: `hessian = ...;`, every word checks; another is diagnosed at it.
+        let top = |h: &str| format!("sampler s {{\n  kernel {{ rest : rwm() }}\n  {h}\n}}\n");
+        for set in crate::symbols::sampler_settings() {
+            assert!(set.doc.contains("Experimental") && set.doc.contains("--hessian"));
+            for w in set.words {
+                assert_eq!(
+                    check_lapsampler(
+                        "s.lapsampler",
+                        &top(&format!("{} = {w};", set.name)),
+                        dir,
+                        &project
+                    ),
+                    vec![]
+                );
+            }
+        }
+        let ds = check_lapsampler("s.lapsampler", &top("hessian = exact;"), dir, &project);
+        assert_eq!(
+            ds.iter()
+                .map(|d| (d.line, d.column, d.message.as_str()))
+                .collect::<Vec<_>>(),
+            [(3, 13, "`hessian = exact`: expected finite-diff or autodiff")]
+        );
+    }
+
+    #[test]
+    fn warmup_state_in_the_editor() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../laplace-sample/tests/fixtures"
+        );
+        let src = std::fs::read_to_string(format!("{dir}/demcz.lapkernel")).unwrap();
+        assert_eq!(check_lapkernel("demcz.lapkernel", &src, None), vec![]);
+        // @warmup on a local: at the tag.
+        let k = "kernel k {\n  step {\n    real x = 1 @warmup;\n    propose(q, x);\n  }\n}\n";
+        let ds = check_lapkernel("k.lapkernel", k, None);
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!((ds[0].line, ds[0].column), (3, 16));
+        assert!(ds[0].message.contains("only allowed on state fields"));
+        // Appending the wrong element type: at the call.
+        let k = "kernel k {\n  state {\n    array[] vector[dim] a @warmup;\n  }\n  step {\n    append(a, 1.0);\n    propose(q, 0);\n  }\n}\n";
+        let ds = check_lapkernel("k.lapkernel", k, None);
+        assert_eq!(ds.len(), 2, "{ds:#?}");
+        assert_eq!(
+            (ds[0].line, ds[0].column, ds[0].severity),
+            (6, 5, Severity::Error)
+        );
+        assert!(ds[0].message.contains("a holds vector, x is real"));
+        // And it is unguarded (Q33), at the same place.
+        assert_eq!(
+            (ds[1].line, ds[1].column, ds[1].severity),
+            (6, 5, Severity::Warning)
+        );
+        // A syntax slip in the new type: an error, not a crash.
+        let ds = check_lapkernel("k.lapkernel", &k.replace("array[]", "array[2]"), None);
+        assert!(
+            ds.iter()
+                .any(|d| d.message.starts_with("syntax error") && d.line == 3),
+            "{ds:#?}"
+        );
+        // Q33: an unguarded write is a warning, beside any errors.
+        let k = "kernel k {\n  state {\n    real s @warmup;\n  }\n  step {\n    s = 1;\n    propose(q, nope);\n  }\n}\n";
+        let ds = check_lapkernel("k.lapkernel", k, None);
+        assert_eq!(ds.len(), 2, "{ds:#?}");
+        assert_eq!(
+            (ds[0].line, ds[0].column, ds[0].severity),
+            (6, 5, Severity::Warning)
+        );
+        assert!(ds[0].message.contains("outside `if (is_warmup)`"));
+        assert_eq!((ds[1].line, ds[1].severity), (7, Severity::Error));
+        // Listed and documented.
+        let b = builtins();
+        for (name, kind) in [
+            ("is_warmup", BuiltinKind::Value),
+            ("iteration", BuiltinKind::Value),
+            ("append", BuiltinKind::Function),
+        ] {
+            let e = b.iter().find(|b| b.name == name).expect(name);
+            assert_eq!(e.kind, kind, "{name}");
+            assert!(e.doc.contains("Experimental") && e.needs_chain, "{name}");
+        }
+        let size = b.iter().find(|b| b.name == "size").unwrap();
+        assert!(size.signatures.contains(&"int size(array[] T a)"));
+        assert!(WARMUP_DOC.contains("frozen") && WARMUP_DOC.contains("is_warmup"));
+        assert!(ARRAY_DOC.contains("append(a, x)"));
+    }
+
+    #[test]
+    fn adapt_objectives_and_stat_in_the_editor() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../laplace-sample/tests/fixtures"
+        );
+        for f in ["ghmc.lapkernel", "hmc_energy.lapkernel"] {
+            let src = std::fs::read_to_string(format!("{dir}/{f}")).unwrap();
+            assert_eq!(check_lapkernel(f, &src, None), vec![], "{f}");
+        }
+        let ok = "kernel k {\n  tuning {\n    real<lower=0> h = 0.5 @adapt(step_size, stat = \"err\", target = 0.1, increases = true);\n  }\n  step {\n    stat(\"err\", h);\n    propose(q + h * std_normal_rng(dim), 0);\n  }\n}\n";
+        assert_eq!(check_lapkernel("k.lapkernel", ok, None), vec![]);
+        // Q24: a move() kernel adapting toward an acceptance it never reports.
+        let ds = check_lapkernel(
+            "k.lapkernel",
+            "kernel k {\n  tuning {\n    real<lower=0> h = 0.5 @adapt(step_size, target_accept = 0.6);\n  }\n  step {\n    move(q);\n  }\n}\n",
+            None,
+        );
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!((ds[0].line, ds[0].column), (3, 27), "on the tag");
+        assert!(ds[0].message.contains("stat(\"accept\", a)"));
+        // The tagged statistic is never reported: the error is on the tag.
+        let ds = check_lapkernel("k.lapkernel", &ok.replace("stat(\"err\", h);", ""), None);
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!(ds[0].line, 3);
+        assert!(ds[0].message.contains("never reports stat(\"err\", ...)"));
+        // A malformed string: a syntax error, not a crash.
+        let ds = check_lapkernel(
+            "k.lapkernel",
+            &ok.replace("stat(\"err\", h)", "stat(\"err, h)"),
+            None,
+        );
+        assert!(
+            ds.iter()
+                .any(|d| d.message.starts_with("syntax error") && d.line == 6),
+            "{ds:#?}"
+        );
+        // Listed and documented.
+        let b = builtins();
+        let e = b.iter().find(|b| b.name == "stat").expect("stat is listed");
+        assert_eq!(e.signatures, ["void stat(string name, real value)"]);
+        assert_eq!(e.kind, BuiltinKind::Function);
+        assert!(e.needs_chain && e.rng == "none");
+        assert!(e.doc.contains("Experimental") && e.doc.contains("increases"));
+        let tag = crate::symbols::adapt_tags()
+            .iter()
+            .find(|t| t.name == "step_size")
+            .unwrap();
+        assert!(tag
+            .doc
+            .contains("stat = \"name\", target = x, increases = true|false"));
+        assert!(tag.doc.contains("shorthand"));
+        assert!(tag.doc.contains("`gain = x`") && tag.doc.contains("0.25"));
+        // gain is diagnosed at its value.
+        let ds = check_lapkernel(
+            "k.lapkernel",
+            &ok.replace("increases = true", "increases = true, gain = 0"),
+            None,
+        );
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert!(ds[0].message.contains("gain must be a positive number"));
+    }
+
+    /// Extensions E6: `@adapt(trajectory_length)` is documented as
+    /// experimental and diagnosed at the offending argument.
+    #[test]
+    fn trajectory_length_in_the_editor() {
+        let src = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../laplace-sample/tests/fixtures/mclmc.lapkernel"
+        ))
+        .unwrap();
+        assert!(check_lapkernel("mclmc.lapkernel", &src, None).is_empty());
+        let tag = crate::symbols::adapt_tags()
+            .iter()
+            .find(|t| t.name == "trajectory_length")
+            .expect("listed");
+        assert!(tag.doc.contains("Experimental") && tag.doc.contains("l_factor"));
+        assert!(tag.doc.contains("approximate (unadjusted)"));
+        assert!(tag.doc.contains("laplace_trajectory_length"));
+        let bad = src.replace("from = \"ess\")", "from = \"ess\", factor = 0)");
+        let ds = check_lapkernel("mclmc.lapkernel", &bad, None);
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert!(ds[0].message.contains("factor must be a positive number"));
+        let line = bad.lines().position(|l| l.contains("factor = 0")).unwrap() + 1;
+        assert_eq!(ds[0].line, line);
+        assert_eq!(
+            ds[0].column,
+            bad.lines().nth(line - 1).unwrap().find("0)").unwrap() + 1
+        );
+    }
+
+    /// Extensions A2: `log_density_hessian` and `hessian_vector` are listed,
+    /// documented as experimental, and diagnosed like any context function.
+    #[test]
+    fn hessian_functions_in_the_editor() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../laplace-sample/tests/fixtures"
+        );
+        let src = std::fs::read_to_string(format!("{dir}/smmala_softabs.lapkernel")).unwrap();
+        assert_eq!(
+            check_lapkernel("smmala_softabs.lapkernel", &src, None),
+            vec![]
+        );
+        let b = builtins();
+        for (name, sig) in [
+            (
+                "log_density_hessian",
+                "tuple(real, vector[dim], matrix[dim, dim]) log_density_hessian(vector[dim] x)",
+            ),
+            (
+                "hessian_vector",
+                "tuple(real, vector[dim]) hessian_vector(vector[dim] x, vector[dim] v)",
+            ),
+        ] {
+            let e = b.iter().find(|b| b.name == name).expect(name);
+            assert_eq!(e.signatures, [sig]);
+            assert_eq!(e.kind, BuiltinKind::Function);
+            assert!(e.needs_chain && e.rng == "none");
+            assert!(
+                e.doc.contains("Experimental") && e.doc.contains("n_hess__"),
+                "{name}"
+            );
+        }
+        // wrong arity, wrong destructuring, and use in a tuning default
+        let ds = check_lapkernel(
+            "k.lapkernel",
+            "kernel k {\n  tuning {\n    real x = hessian_vector(rep_vector(0, dim), rep_vector(0, dim)).1;\n  }\n  step {\n    (real a, vector[dim] g) = log_density_hessian(q);\n    (real b, vector[dim] w) = hessian_vector(q);\n    move(q);\n  }\n}\n",
+            Some(2),
+        );
+        let at: Vec<usize> = ds.iter().map(|d| d.line).collect();
+        assert!(
+            at.contains(&3) && at.contains(&6) && at.contains(&7),
+            "{ds:#?}"
+        );
+        assert!(
+            ds.iter()
+                .any(|d| d.message.contains("needs a running chain")),
+            "{ds:#?}"
+        );
+    }
+
+    /// C2 (E7, E11): `uses population`, its context names, and
+    /// `population { }`, in the editor: one case per rule.
+    #[test]
+    fn population_mode_in_the_editor() {
+        let k = |head: &str, body: &str| {
+            format!("kernel k{head} {{\n  step {{\n    {body}\n  }}\n}}\n")
+        };
+        let msgs = |ds: Vec<Diagnostic>| {
+            ds.into_iter()
+                .map(|d| (d.line, d.column, d.severity, d.message))
+                .collect::<Vec<_>>()
+        };
+        // Every context name reads in a population kernel.
+        let read = "propose(q + 0 * (col(others, 1) + col(shared_archive, 1)) \
+                    + 0 * (n_others + n_shared_archive + sum(others_lp)), 0);";
+        assert_eq!(
+            check_lapkernel("k.lapkernel", &k(" uses population", read), None),
+            vec![]
+        );
+        // ...and is unknown elsewhere, with a pointer to `uses population`.
+        let ds = msgs(check_lapkernel(
+            "k.lapkernel",
+            &k("", "propose(col(others, 1), 0);"),
+            None,
+        ));
+        assert!(
+            ds[0]
+                .3
+                .contains("only defined in a kernel that `uses population`"),
+            "{ds:?}"
+        );
+        // Outside a population kernel the names stay ordinary identifiers.
+        let ok = "vector[dim] others = q;\n    propose(others, 0);";
+        assert_eq!(check_lapkernel("k.lapkernel", &k("", ok), None), vec![]);
+        // Inside one they cannot be redeclared.
+        let ds = msgs(check_lapkernel(
+            "k.lapkernel",
+            &k(" uses population", ok),
+            None,
+        ));
+        assert!(ds[0].3.contains("cannot be redeclared"), "{ds:?}");
+        // `uses` is not reserved either.
+        let uses = "real uses = 1;\n    propose(q * uses, 0);";
+        assert_eq!(check_lapkernel("k.lapkernel", &k("", uses), None), vec![]);
+        // Hover data: the population names, separately from the others.
+        let pop = population_builtins();
+        let names: Vec<&str> = pop.iter().map(|b| b.name).collect();
+        assert_eq!(
+            names,
+            [
+                "others",
+                "others_lp",
+                "n_others",
+                "shared_archive",
+                "n_shared_archive"
+            ]
+        );
+        assert!(pop
+            .iter()
+            .all(|b| b.kind == BuiltinKind::Value && !b.doc.is_empty()));
+        assert!(builtins().iter().all(|b| !names.contains(&b.name)));
+
+        // ---- .lapsampler ----------------------------------------------------
+        let dir = &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../laplace-sample/tests/fixtures/population");
+        let project = Project {
+            dir: dir.to_path_buf(),
+            cache_root: dir.join("no-cache"),
+        };
+        let s = |kernel: &str, pop: &str| {
+            format!("sampler s {{\n  kernel {{ rest : {kernel} }}\n{pop}}}\n")
+        };
+        let check = |src: &str| msgs(check_lapsampler("s.lapsampler", src, dir, &project));
+        for f in ["demc", "mixed", "rwm_pop", "rwm_ordinary"] {
+            let src = std::fs::read_to_string(dir.join(format!("{f}.lapsampler"))).unwrap();
+            assert_eq!(check(&src), vec![], "{f}");
+        }
+        // Every setting and every word checks.
+        let full = "  population {\n    size = 8; adapt = per_member; init_jitter = 0;\n    \
+                    shared_archive { initial = 20; thin = 2; max = 50; }\n  }\n";
+        assert_eq!(check(&s("adapt(./demcz.lapkernel)", full)), vec![]);
+        for w in population_settings()[1].words {
+            let p = format!("  population {{ size = 6; adapt = {w}; }}\n");
+            assert_eq!(check(&s("adapt(./demc.lapkernel)", &p)), vec![]);
+        }
+        // A population kernel needs the section, at the kernel.
+        let ds = check(&s("adapt(./demc.lapkernel)", ""));
+        assert_eq!((ds[0].0, ds[0].1), (2, 25), "{ds:?}");
+        assert!(ds[0].3.contains("needs a `population { size = N; }`"));
+        // The section needs a population kernel.
+        let ds = check(&s("rwm()", "  population { size = 8; }\n"));
+        assert!(
+            ds[0]
+                .3
+                .contains("no kernel in this sampler `uses population`"),
+            "{ds:?}"
+        );
+        // E11: size >= 6.
+        let ds = check(&s(
+            "adapt(./demc.lapkernel)",
+            "  population { size = 5; }\n",
+        ));
+        assert_eq!((ds[0].0, ds[0].1), (3, 16), "{ds:?}");
+        assert!(ds[0].3.contains("at least 6 (E11)"), "{ds:?}");
+        // Settings: values, names, duplicates.
+        for (p, want) in [
+            (
+                "size = 8; adapt = pooled;",
+                "`adapt = pooled`: expected shared",
+            ),
+            (
+                "size = 8; init_jitter = -1;",
+                "`init_jitter` must be a number >= 0",
+            ),
+            ("size = 8; sise = 3;", "unknown population setting `sise`"),
+            ("size = 8; size = 9;", "`size` is given twice"),
+            (
+                "size = 8; shared_archive { every = 2; }",
+                "unknown shared_archive setting `every`",
+            ),
+            (
+                "size = 8; shared_archive { } shared_archive { }",
+                "`shared_archive { }` is given twice",
+            ),
+        ] {
+            let ds = check(&s(
+                "adapt(./demcz.lapkernel)",
+                &format!("  population {{ {p} }}\n"),
+            ));
+            assert!(ds.iter().any(|d| d.3.contains(want)), "{p}: {ds:?}");
+        }
+        // Warnings: an archive nobody reads; a reader with no archive.
+        let ds = check(&s(
+            "adapt(./demc.lapkernel)",
+            "  population { size = 8; shared_archive { } }\n",
+        ));
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert_eq!(ds[0].2, Severity::Warning);
+        assert!(ds[0].3.contains("no kernel reads `shared_archive`"));
+        let ds = check(&s(
+            "adapt(./demcz.lapkernel)",
+            "  population { size = 8; }\n",
+        ));
+        assert_eq!(ds[0].2, Severity::Warning, "{ds:?}");
+        assert!(ds[0].3.contains("has no `shared_archive { }`"));
+        // Q27: not with init { optimize }.
+        let ds = check(&s(
+            "adapt(./demc.lapkernel)",
+            "  population { size = 8; }\n  init { optimize(); }\n",
+        ));
+        assert!(ds.iter().any(|d| d.3.contains("(Q27)")), "{ds:?}");
+        // Hover data.
+        assert!(crate::symbols::sampler_sections().contains(&"population"));
+        assert!(POPULATION_DOC.contains("Experimental") && SHARED_ARCHIVE_DOC.contains("Frozen"));
+        let names: Vec<&str> = population_settings().iter().map(|s| s.name).collect();
+        assert_eq!(names, ["size", "adapt", "init_jitter"]);
+        let names: Vec<&str> = shared_archive_settings().iter().map(|s| s.name).collect();
+        assert_eq!(names, ["initial", "thin", "max"]);
     }
 
     #[test]

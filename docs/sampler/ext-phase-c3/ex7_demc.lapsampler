@@ -1,0 +1,6 @@
+sampler ex7_demc {
+  kernel { rest : adapt(../../../laplace-sample/tests/fixtures/population/demc.lapkernel) }
+  population { size = 72; }
+  warmup { iterations = 5000; }
+  draws  { iterations = 5000; }
+}

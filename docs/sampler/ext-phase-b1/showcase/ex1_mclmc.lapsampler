@@ -1,0 +1,18 @@
+// B1 showcase: optimize + MCLMC on axon README example 1, as written.
+//
+// Every setting is a default or comes from somewhere other than this
+// model, fixed before the run:
+// - the kernel is laplace-sample/tests/fixtures/mclmc.lapkernel, unchanged
+//   (BlackJAX's energy target 5e-4, factor 0.4);
+// - warmup 2000, draws 10000 thinned 1:10 by run.sh: the counts its suite
+//   config (mclmc.test.toml) uses on the reference targets;
+// - optimize(starts = 4): the four chains of the NUTS baselines, with
+//   L-BFGS's defaults.
+sampler ex1_mclmc {
+  kernel {
+    rest : adapt(../../../../laplace-sample/tests/fixtures/mclmc.lapkernel)
+  }
+  init {
+    optimize(starts = 4);
+  }
+}

@@ -1,0 +1,55 @@
+//@laplace
+//@brief Simplified manifold MALA with the SoftAbs metric (extensions A2 fixture)
+//@param eps Step size, adapted toward 0.574 acceptance
+//@param alpha SoftAbs sharpness: curvatures of -H below about 1/alpha are lifted to 1/alpha
+// Simplified MMALA (Girolami & Calderhead 2011, section 5): the metric
+// G(q) is held fixed over the step, so the metric-derivative terms drop
+// and the proposal is Gaussian,
+//   q' ~ N(mu(q), eps^2 G(q)^-1),   mu(q) = q + eps^2/2 G(q)^-1 grad(q),
+// made exact by Metropolis-Hastings with the reverse density at G(q').
+// G = SoftAbs(-H) (Betancourt 2013): each eigenvalue l of -H becomes
+// l * coth(alpha * l), which is smooth, close to |l| for large |l|, and at
+// least 1/alpha, so G is positive definite where the target is not
+// log-concave (a funnel's neck, between a mixture's modes).
+kernel smmala_softabs {
+  tuning {
+    real<lower=0> eps = 0.8 @adapt(step_size, target_accept = 0.574);
+    real<lower=0> alpha = 100;
+  }
+  functions {
+    // l * coth(alpha * l), with its limit 1/alpha at l = 0. Vectorized
+    // (A4 review): l ./ tanh(alpha * l) is accurate for every l except
+    // exactly 0, where it is 0 / 0, and select() replaces just that.
+    // About a third faster than a loop over the eigenvalues (A3 review,
+    // item 2).
+    vector softabs(vector l, real alpha) {
+      return select(l, l ./ tanh(alpha * l), 1 / alpha);
+    }
+
+    // At a point with gradient g and Hessian h: the proposal mean, a factor
+    // L with L L' = G^-1, the metric G, and log det G.
+    tuple(vector, matrix, matrix, real) proposal(vector x, vector g, matrix h, real alpha, real eps) {
+      (matrix[rows(x), rows(x)] V, vector[rows(x)] l) = eigendecompose_sym(-h);
+      vector[rows(x)] s = softabs(l, alpha);
+      matrix[rows(x), rows(x)] L = V * diag_matrix(1 ./ sqrt(s));
+      matrix[rows(x), rows(x)] G = tcrossprod(V * diag_matrix(sqrt(s)));
+      vector[rows(x)] mu = x + (0.5 * eps ^ 2) * (tcrossprod(L) * g);
+      return (mu, L, G, sum(log(s)));
+    }
+  }
+  step {
+    (real lp0, vector[dim] g0, matrix[dim, dim] h0) = log_density_hessian(q);
+    (vector[dim] mu0, matrix[dim, dim] L0, matrix[dim, dim] G0, real ld0) = proposal(q, g0, h0, alpha, eps);
+    vector[dim] q1 = mu0 + eps * (L0 * std_normal_rng(dim));
+    (real lp1, vector[dim] g1, matrix[dim, dim] h1) = log_density_hessian(q1);
+    if (is_inf(lp1) == 1) {
+      propose(q1, 0); // lp(q1) = -inf: rejected whatever the correction
+    } else {
+      (vector[dim] mu1, matrix[dim, dim] L1, matrix[dim, dim] G1, real ld1) = proposal(q1, g1, h1, alpha, eps);
+      // log N(x | mu, eps^2 G^-1) up to the shared constant
+      real fwd = 0.5 * ld0 - quad_form(G0, q1 - mu0) / (2 * eps ^ 2);
+      real rev = 0.5 * ld1 - quad_form(G1, q - mu1) / (2 * eps ^ 2);
+      propose(q1, rev - fwd);
+    }
+  }
+}

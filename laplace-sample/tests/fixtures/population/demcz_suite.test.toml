@@ -1,0 +1,9 @@
+# Extensions C3: DE-MC-Z (shared archive) on the reference suite.
+# chains = populations (K). C4: the fewest draws that keep every verdict
+# under the C4 nested R-hat limit: 12000 passes at the suite's seed and at
+# seed 7, 10000 does not (C3: 20000).
+kernel = "demcz"
+[defaults]
+chains = 8
+warmup = 2000
+draws = 12000

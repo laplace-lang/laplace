@@ -45,7 +45,7 @@ fn call(name: &str, args: &[Value], seed: u64) -> (Value, ChainRng, u64) {
     let mut ev = Evaluator::new(&t);
     let state = ChainState::at(vec![0.2, 0.3, -0.4], &mut ev).unwrap();
     let mut r = rng(seed);
-    let metric = DVector::from_column_slice(&[1.0, 4.0, 0.25]);
+    let metric = Value::Vector(DVector::from_column_slice(&[1.0, 4.0, 0.25]));
     let before = ev.n_grad();
     let out = {
         let mut ctx = Ctx {
@@ -54,6 +54,8 @@ fn call(name: &str, args: &[Value], seed: u64) -> (Value, ChainRng, u64) {
             ev: Some(&mut ev),
             rng: Some(&mut r),
             metric: Some(&metric),
+            phase: Default::default(),
+            population: None,
         };
         match Natives::standard().get(name) {
             Some(Native::Function(f)) => f(&mut ctx, args).unwrap(),
@@ -104,12 +106,8 @@ fn registry_entries_are_unique_and_documented() {
         assert!(reg.get(required).is_some(), "missing {required}");
     }
     // Post-v1 candidates are deliberately absent (open-questions.md).
-    for later in [
-        "hessian",
-        "hessian_vector_product",
-        "is_warmup",
-        "iteration",
-    ] {
+    // `is_warmup` and `iteration` were on this list until extensions A4 (E4).
+    for later in ["hessian", "hessian_vector_product"] {
         assert!(reg.get(later).is_none(), "{later} is post-v1");
     }
 }
@@ -140,6 +138,8 @@ fn metric_defaults_to_ones_without_an_adapted_one() {
         ev: None,
         rng: None,
         metric: None,
+        phase: Default::default(),
+        population: None,
     };
     assert_eq!(vec_of(&get(&ctx).unwrap()), vec![1.0, 1.0]);
 }
@@ -338,6 +338,8 @@ fn run(src: &str, steps: usize, seed: u64) -> (Vec<Value>, Vec<Outcome>) {
         ev: Some(&mut ev),
         rng: Some(&mut r),
         metric: None,
+        phase: Default::default(),
+        population: None,
     };
     let mut vars = interp.init_state(&mut ctx, &tuning).unwrap();
     let outcomes = (0..steps)
@@ -360,6 +362,8 @@ fn run_err(src: &str) -> String {
         ev: Some(&mut ev),
         rng: Some(&mut r),
         metric: None,
+        phase: Default::default(),
+        population: None,
     };
     let mut vars = interp.init_state(&mut ctx, &tuning).unwrap();
     interp
@@ -1019,6 +1023,8 @@ fn draws(name: &str, args: &[Value], n: usize) -> Vec<f64> {
         ev: Some(&mut ev),
         rng: Some(&mut r),
         metric: None,
+        phase: Default::default(),
+        population: None,
     };
     let Some(Native::Function(f)) = Natives::standard().get(name) else {
         panic!("{name}")
@@ -1126,6 +1132,8 @@ fn stdlib_vector_rngs_and_multivariate() {
         ev: Some(&mut ev),
         rng: Some(&mut r),
         metric: None,
+        phase: Default::default(),
+        population: None,
     };
     let Some(Native::Function(f)) = Natives::standard().get("multi_normal_rng") else {
         panic!()
@@ -1305,6 +1313,117 @@ fn stdlib_conversions_and_errors() {
     );
 }
 
+/// Extensions A1: `eigendecompose_sym` against a matrix with known
+/// eigenpairs, and its agreement with the two-call form.
+#[test]
+fn eigendecompose_sym_known_matrix() {
+    // [[2, 1], [1, 2]]: eigenvalues 1 and 3, eigenvectors (1, -1)/√2 and (1, 1)/√2.
+    let a = DMatrix::from_column_slice(2, 2, &[2.0, 1.0, 1.0, 2.0]);
+    let am = Value::Matrix(a.clone());
+    let Value::Tuple(parts) = call("eigendecompose_sym", std::slice::from_ref(&am), 1).0 else {
+        panic!("not a tuple")
+    };
+    let (Value::Matrix(vecs), Value::Vector(vals)) = (&parts[0], &parts[1]) else {
+        panic!("not (matrix, vector): {parts:?}")
+    };
+    assert!(
+        (vals[0] - 1.0).abs() < 1e-12 && (vals[1] - 3.0).abs() < 1e-12,
+        "{vals}"
+    );
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    // eigenvectors are defined up to sign
+    assert!((vecs[(0, 0)].abs() - s).abs() < 1e-12 && (vecs[(0, 0)] + vecs[(1, 0)]).abs() < 1e-12);
+    assert!((vecs[(0, 1)].abs() - s).abs() < 1e-12 && (vecs[(0, 1)] - vecs[(1, 1)]).abs() < 1e-12);
+    assert!((&a * vecs - vecs * DMatrix::from_diagonal(vals)).norm() < 1e-12);
+    // the same values as the two separate functions, bit for bit
+    assert_eq!(
+        call("eigenvalues_sym", std::slice::from_ref(&am), 1).0,
+        parts[1]
+    );
+    assert_eq!(
+        call("eigenvectors_sym", std::slice::from_ref(&am), 1).0,
+        parts[0]
+    );
+    // from a kernel, destructured as Stan writes it
+    let (vars, _) = run(
+        "kernel k {
+           state { vector[3] ev; }
+           step {
+             (matrix[3, 3] V, vector[3] lambda) = eigendecompose_sym(diag_matrix(reverse(linspaced_vector(3, 1, 3))));
+             ev = lambda;
+             move(q);
+           } }",
+        1,
+        1,
+    );
+    assert_eq!(vec_of(&vars[0]), vec![1.0, 2.0, 3.0]);
+}
+
+/// Extensions A1: every linear-algebra function with a definiteness,
+/// symmetry or singularity precondition names it in its error.
+#[test]
+fn linear_algebra_errors_name_the_precondition() {
+    // [[-1, 1], [1, -1]]: symmetric, eigenvalues 0 and -2
+    let not_pd = "rep_matrix(1, 2, 2) - diag_matrix(rep_vector(2, 2))";
+    // [[1, 3], [2, 4]] (column-major)
+    let not_sym = "to_matrix(linspaced_vector(4, 1, 4), 2, 2)";
+    let singular = "rep_matrix(1, 2, 2)";
+    let cases = [
+        (
+            format!("matrix[2, 2] r = cholesky_decompose({not_pd});"),
+            "cholesky_decompose: the matrix is not positive definite",
+        ),
+        (
+            format!("vector[2] r = mdivide_left_spd({not_pd}, rep_vector(1, 2));"),
+            "mdivide_left_spd: the matrix is not positive definite",
+        ),
+        (
+            format!("vector[2] r = multi_normal_rng(rep_vector(0, 2), {not_pd});"),
+            "multi_normal_rng: the matrix is not positive definite",
+        ),
+        (
+            format!("real r = multi_normal_lpdf(rep_vector(0, 2) | rep_vector(0, 2), {not_pd});"),
+            "multi_normal_lpdf: the matrix is not positive definite",
+        ),
+        (
+            format!("matrix[2, 2] r = cholesky_decompose({not_sym});"),
+            "cholesky_decompose: the matrix is not symmetric",
+        ),
+        (
+            format!("vector[2] r = eigenvalues_sym({not_sym});"),
+            "eigenvalues_sym: the matrix is not symmetric",
+        ),
+        (
+            format!("matrix[2, 2] r = eigenvectors_sym({not_sym});"),
+            "eigenvectors_sym: the matrix is not symmetric",
+        ),
+        (
+            format!("(matrix[2, 2] V, vector[2] l) = eigendecompose_sym({not_sym});"),
+            "eigendecompose_sym: the matrix is not symmetric",
+        ),
+        (
+            "vector[2] r = mdivide_left_tri_low(rep_matrix(0, 2, 2), rep_vector(1, 2));"
+                .to_string(),
+            "mdivide_left_tri_low: a diagonal element of L is zero",
+        ),
+        (
+            format!("vector[2] r = mdivide_left({singular}, rep_vector(1, 2));"),
+            "mdivide_left: the matrix is singular",
+        ),
+        (
+            format!("matrix[2, 2] r = inverse({singular});"),
+            "inverse: the matrix is singular",
+        ),
+    ];
+    for (stmt, want) in cases {
+        let e = run_err(&format!("kernel k {{ step {{\n  {stmt}\n  move(q);\n}} }}"));
+        assert!(
+            e.starts_with("t.lapkernel:2:") && e.contains(want),
+            "{stmt}: {e}"
+        );
+    }
+}
+
 /// The whole library from a kernel: densities take `|` (also `_lpmf`,
 /// `_lcdf`, `_lccdf`), int results flow into int variables and indices.
 #[test]
@@ -1345,4 +1464,73 @@ fn stdlib_from_a_kernel() {
         check("t.lapkernel", &k, Some(3), &Registry::standard()).unwrap_err()
     );
     assert!(e.contains("write poisson_lpmf(y | ...)"), "{e}");
+}
+
+/// Extensions A2 (E2): the Hessian and the Hessian-vector product from a
+/// kernel, on the analytic target (exact Hessian `diag(-1/sd^2)`), and
+/// the checker's `uses_hessian`.
+#[test]
+fn hessian_and_hessian_vector_from_a_kernel() {
+    let src = "kernel k {
+       state { matrix[3, 3] H; vector[3] g; vector[3] hv; real l1; real l2; }
+       step {
+         (real a, vector[dim] gg, matrix[dim, dim] h) = log_density_hessian(q);
+         (real b, vector[dim] w) = hessian_vector(q, linspaced_vector(dim, 1, dim));
+         H = h; g = gg; hv = w; l1 = a; l2 = b;
+         move(q);
+       } }";
+    assert!(compile(src, 3).uses_hessian);
+    assert!(!compile("kernel k { step { move(q); } }", 3).uses_hessian);
+    let (vars, _) = run(src, 1, 1);
+    let Value::Matrix(h) = &vars[0] else {
+        panic!("{:?}", vars[0])
+    };
+    let want = DMatrix::from_diagonal(&DVector::from_column_slice(&[-1.0, -0.25, -4.0]));
+    assert_eq!(h, &want);
+    // gradient and lp: the same as log_density_grad's
+    let t = target();
+    let (q, mut g) = ([0.2, 0.3, -0.4], [0.0; 3]);
+    let lp = t.log_density_gradient(&q, &mut g).unwrap();
+    assert_eq!(vec_of(&vars[1]), g.to_vec());
+    assert_eq!((real(&vars[3]), real(&vars[4])), (lp, lp));
+    // H v with v = (1, 2, 3)
+    assert_eq!(vec_of(&vars[2]), vec![-1.0, -0.5, -12.0]);
+}
+
+#[test]
+fn hessian_functions_type_check() {
+    let bad = |body: &str| {
+        let src = format!("kernel k {{ step {{ {body} move(q); }} }}");
+        let k = parse("t.lapkernel", &src).unwrap();
+        let es = check("t.lapkernel", &k, Some(3), &Registry::standard()).unwrap_err();
+        es.iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        bad("real x = log_density_hessian(q);").contains("tuple(real, vector[3], matrix[3, 3])"),
+        "{}",
+        bad("real x = log_density_hessian(q);")
+    );
+    let e = bad("(real a, vector[dim] w) = hessian_vector(q);");
+    assert!(
+        e.contains("hessian_vector(vector[dim] x, vector[dim] v)"),
+        "{e}"
+    );
+    let e = bad("(real a, vector[dim] w) = hessian_vector(q, rep_vector(1, 2));");
+    assert!(e.contains("hessian_vector"), "{e}");
+    // not in a tuning default: it needs a chain
+    let k = parse(
+        "t.lapkernel",
+        "kernel k { tuning { real x = log_density_hessian(rep_vector(0, dim)).1; } step { move(q); } }",
+    )
+    .unwrap();
+    let e = check("t.lapkernel", &k, Some(3), &Registry::standard()).unwrap_err();
+    assert!(
+        e[0].to_string()
+            .contains("`log_density_hessian` needs a running chain"),
+        "{}",
+        e[0]
+    );
 }

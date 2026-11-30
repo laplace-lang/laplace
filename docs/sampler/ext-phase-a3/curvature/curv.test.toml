@@ -1,0 +1,5 @@
+# A3 review item 3: SMMALA vs MALA where curvature varies (report only).
+[defaults]
+warmup = 1000
+draws = 20000
+thin = 10

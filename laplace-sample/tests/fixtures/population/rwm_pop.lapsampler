@@ -1,0 +1,8 @@
+// Extensions C2 reduction check: a population kernel that never reads its
+// population, adapted per member, must reproduce ordinary rwm exactly.
+sampler rwm_pop {
+  kernel {
+    rest : adapt(./rwm_pop.lapkernel)
+  }
+  population { size = 6; adapt = per_member; }
+}

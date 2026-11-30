@@ -1,0 +1,11 @@
+// Extensions B1: each chain starts at its mode with the dense metric -H^-1
+// there, kept; dense Adaptive Metropolis adapts only its step size.
+sampler hessian_metric {
+  kernel {
+    rest : adapt(../am_dense.lapkernel)
+  }
+  init {
+    optimize(starts = 4);
+    metric = hessian;
+  }
+}

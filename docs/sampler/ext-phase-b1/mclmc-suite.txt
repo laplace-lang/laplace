@@ -1,0 +1,48 @@
+settings: laplace-sample/tests/fixtures/mclmc.test.toml; seed 20261123
+running std_normal_10 ...
+Compiler: clang++ (from CmdStan's /home/metodi/.cmdstan/cmdstan-2.39.0/make/local)
+running corr_gauss_10 ...
+Compiler: clang++ (from CmdStan's /home/metodi/.cmdstan/cmdstan-2.39.0/make/local)
+running eight_schools_nc ...
+Compiler: clang++ (from CmdStan's /home/metodi/.cmdstan/cmdstan-2.39.0/make/local)
+running funnel_10 ...
+Compiler: clang++ (from CmdStan's /home/metodi/.cmdstan/cmdstan-2.39.0/make/local)
+running banana_2 ...
+Compiler: clang++ (from CmdStan's /home/metodi/.cmdstan/cmdstan-2.39.0/make/local)
+running mixture_2 ...
+Compiler: clang++ (from CmdStan's /home/metodi/.cmdstan/cmdstan-2.39.0/make/local)
+laplace sampler test: laplace-sample/tests/fixtures/mclmc.lapkernel
+
+target            tier         verdict           max|z|   R-hat min ESS      grads      logps  ESS/grad     ESS/s  vs NUTS  (per s)
+std_normal_10     must pass    pass                3.82  1.0013    3637      40000          0   0.09093      4583     0.83     0.03
+corr_gauss_10     must pass    pass                2.69  1.0051    1149      40000          0   0.02872      1371     1.43     0.10
+eight_schools_nc  must pass    FAIL                5.21  1.0029    3399      40000          0   0.08498      4102     1.24     0.08
+funnel_10         report only  did-not-converge    5.24  1.0959      35      40000          0   0.00087        43     8.59     0.32
+banana_2          report only  FAIL               11.93  1.0020    1382      40000          0   0.03454      1638     9.47     0.26
+mixture_2         report only  did-not-converge    2.88  1.0135     269      40000          0   0.00671       317     1.47     0.06
+
+ESS = minimum bulk ESS over the checked quantities; grads and logps = gradient and density-only evaluations while sampling; ESS/s = per second of sampling, summed over chains; vs NUTS = ESS/grad ratio to plain NUTS on the same target (then ESS/s). Ratios are information, never a threshold.
+
+eight_schools_nc FAILED: healthy chains, wrong answer (|z| >= 4) -- the kernel does not target the right distribution:
+  E[tau]: estimate 3.2863, truth 3.5957, z -4.80, R-hat 1.0026, bulk ESS 3399
+  E[theta.5^2]: estimate 40.6598, truth 34.6378, z 5.21, R-hat 0.9999, bulk ESS 3776
+
+funnel_10 did not converge (4 chains x 10000 draws, thin 10): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.funnel_10]
+  draws = 100000
+  thin = 100
+  E[v]: estimate 0.4152, truth 0.0000, z 1.08, R-hat 1.0959, bulk ESS 35
+  E[v^2]: estimate 5.4488, truth 9.0000, z -5.24, R-hat 1.0195, bulk ESS 141
+
+banana_2 FAILED: healthy chains, wrong answer (|z| >= 4) -- the kernel does not target the right distribution:
+  E[x1^2]: estimate 0.7868, truth 1.0000, z -7.86, R-hat 1.0011, bulk ESS 2054
+  E[x2]: estimate 0.7793, truth 1.0000, z -7.81, R-hat 1.0018, bulk ESS 2111
+  E[x2^2]: estimate 1.7992, truth 3.2500, z -11.93, R-hat 1.0016, bulk ESS 2087
+
+mixture_2 did not converge (4 chains x 10000 draws, thin 10): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.mixture_2]
+  draws = 100000
+  thin = 100
+  P[x.1 + x.2 > 0]: estimate 0.5865, truth 0.5000, z 2.88, R-hat 1.0135, bulk ESS 269
+
+result: a must-pass target did not pass (or the sampler runs on none of them: test its kernels instead)

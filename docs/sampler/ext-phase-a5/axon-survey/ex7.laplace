@@ -1,0 +1,30 @@
+library {
+  import axon
+}
+
+@use axon::dense_params(L1, H, P, 1.0, 1.0);
+@use axon::out_params(L1, H, 1.0);
+
+data {
+  int<lower=1> N;
+  int<lower=1> P;
+  int<lower=1> H;
+  matrix[N, P] X;
+  vector[N] y;
+  int<lower=1> M;
+  matrix[M, P] X_new;       // new inputs or a fixed probe set, standardised like X
+}
+parameters {
+  real<lower=0> sigma;
+}
+transformed parameters {
+  vector[N] f = axon::mlp1(X, L1_W, L1_b, L1_v, 0, axon::act_tanh);
+}
+model {
+  sigma ~ exponential(1);
+  y ~ normal(f, sigma);
+}
+generated quantities {
+  vector[M] f_new = axon::mlp1(X_new, L1_W, L1_b, L1_v, 0, axon::act_tanh);
+  array[M] real y_new = normal_rng(f_new, sigma);
+}

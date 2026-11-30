@@ -1,0 +1,15 @@
+//@laplace
+//@brief Adaptive Metropolis with a diagonal metric (extensions A1 fixture)
+//@param eps Step size, adapted toward 0.234 acceptance
+//@param m Diagonal inverse metric, adapted to the warmup variance
+// Twin of am_dense.lapkernel: same random numbers, same arithmetic when the
+// dense metric is a diagonal matrix.
+kernel am_diag {
+  tuning {
+    real<lower=0> eps = 0.75 @adapt(step_size, target_accept = 0.234);
+    vector<lower=0>[dim] m = rep_vector(1, dim) @adapt(metric);
+  }
+  step {
+    propose(q + (eps * sqrt(metric)) .* std_normal_rng(dim), 0);
+  }
+}

@@ -1,0 +1,49 @@
+//@laplace
+//@brief Static HMC adapting its step size toward an energy-error target (extensions A3 fixture)
+//@param eps Leapfrog step size, adapted until the worst squared energy error per dimension along the trajectory is about 5e-4
+//@param steps Leapfrog steps per iteration
+// The statistic grows with the step size (increases = true) and its target
+// is far from 1, the case Q23's scale-free error exists for: dual
+// averaging sees 0.25 * clamp(ln(stat / target), -1, 1) (the default gain
+// for a statistic, Q31), not target - stat. The
+// target is the one BlackJAX's MCLMC tuner uses for Var[E] / dim.
+//
+// The statistic is the *worst* energy error along the trajectory, not the
+// endpoint's. On a Gaussian the endpoint's error is not monotone in the
+// step size: leapfrog's energy error oscillates along the trajectory, and
+// at eps * steps near a half period (about pi on the standard normal) it
+// nearly cancels, so dual averaging would see "too small" at a step that
+// is too large. The oscillation's amplitude grows with eps, so its maximum
+// does too.
+//
+// Each step's value is used as is. Smoothing it in `state` (a running
+// mean, or a running geometric mean) breaks dual averaging, which needs
+// the error to respond to the step size it just used (A3 report).
+// The step still ends in propose(), so the kernel is exact.
+kernel hmc_energy {
+  tuning {
+    real<lower=0> eps = 0.2 @adapt(step_size, stat = "max_energy_sq", target = 5e-4, increases = true);
+    int<lower=1> steps = 8;
+    vector<lower=0>[dim] m = rep_vector(1, dim) @adapt(metric);
+  }
+  step {
+    vector[dim] p = std_normal_rng(dim) ./ sqrt(metric);
+    real h0 = -lp + 0.5 * dot_product(p, metric .* p);
+    vector[dim] q1 = q;
+    vector[dim] p1 = p;
+    real lp1 = lp;
+    vector[dim] g1 = grad;
+    real worst = 0;
+    for (i in 1:steps) {
+      (q1, p1, lp1, g1) = leapfrog(q1, p1, eps, 1, metric);
+      if (is_inf(lp1) == 1) {
+        break;
+      }
+      worst = fmax(worst, (-lp1 + 0.5 * dot_product(p1, metric .* p1) - h0) ^ 2);
+    }
+    real h1 = -lp1 + 0.5 * dot_product(p1, metric .* p1);
+    // Not finite when lp1 is -inf: counts as "step much too large".
+    stat("max_energy_sq", fmax(worst, (h1 - h0) ^ 2) / dim);
+    propose(q1, h0 - h1 - (lp1 - lp));
+  }
+}

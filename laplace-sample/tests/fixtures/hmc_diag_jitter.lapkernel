@@ -1,0 +1,19 @@
+//@laplace
+//@brief HMC, path length jittered, with a diagonal metric (extensions A1 fixture)
+// Twin of hmc_dense.lapkernel.
+kernel hmc_diag_jitter {
+  tuning {
+    real<lower=0> eps = 0.2 @adapt(step_size, target_accept = 0.8);
+    int<lower=1> steps = 8;
+    vector<lower=0>[dim] m = rep_vector(1, dim) @adapt(metric);
+  }
+  step {
+    // Jitter as the built-in hmc: n uniform on 1..2*steps-1 (mean steps).
+    int n = discrete_range_rng(1, 2 * steps - 1);
+    vector[dim] p = std_normal_rng(dim) ./ sqrt(metric);
+    (vector[dim] q1, vector[dim] p1, real lp1, vector[dim] g1) = leapfrog(q, p, eps, n, metric);
+    real h0 = -lp + 0.5 * dot_product(p, metric .* p);
+    real h1 = -lp1 + 0.5 * dot_product(p1, metric .* p1);
+    propose(q1, h0 - h1 - (lp1 - lp));
+  }
+}

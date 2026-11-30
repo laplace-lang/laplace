@@ -1,0 +1,22 @@
+sbc: 50/200 replicates
+sbc: 100/200 replicates
+sbc: 150/200 replicates
+sbc: 200/200 replicates
+laplace sampler test --sbc: k2/ghmc.lapkernel
+
+200 replicates of a hierarchical normal (J = 8), 500 warmup, 99 kept draws thinned 1:4; family-wise alpha 0.01 (Bonferroni over 10 quantities)
+
+quantity result   min tail p       band  at rank   ECDF - uniform at deciles (x0.01)
+mu       FAIL         0.00e0    2.97e-5        8   +9 +9 +9 +3 -7 -9 -9 -9 -9
+tau      FAIL         0.00e0    2.97e-5        8   +9 +9 +9 +9 +9 +6 -4 -9 -9
+eta.1    FAIL         0.00e0    2.97e-5        8   +9 +9 +9 +9 -1 -9 -9 -9 -9
+eta.2    FAIL         0.00e0    2.97e-5        8   +9 +9 +9 +7 -3 -9 -9 -9 -9
+eta.3    FAIL         0.00e0    2.97e-5        8   +9 +9 +9 +9 +3 -7 -9 -9 -9
+eta.4    FAIL         0.00e0    2.97e-5        8   +9 +9 +9 +9 +2 -8 -9 -9 -9
+eta.5    FAIL         0.00e0    2.97e-5        8   +9 +9 +9 +7 -3 -9 -9 -9 -9
+eta.6    FAIL         0.00e0    2.97e-5        8   +9 +9 +9 +9  0 -9 -9 -9 -9
+eta.7    FAIL         0.00e0    2.97e-5        8   +9 +9 +9 +9 +4 -6 -9 -9 -9
+eta.8    FAIL         0.00e0    2.97e-5        8   +9 +9 +9 +7 -3 -9 -9 -9 -9
+
+result: ranks are NOT uniform: the sampler does not target the posterior. Reading the deciles: positive throughout = true values rank low, the sampler's draws sit too high (negative: too low); positive then negative = too many extreme ranks, its draws are too narrow (negative then positive: too wide)
+exit=1 wall=1s

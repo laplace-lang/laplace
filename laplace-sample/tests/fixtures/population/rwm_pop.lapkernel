@@ -1,0 +1,19 @@
+//@laplace
+//@brief Random-walk Metropolis declared `uses population` that never reads it (extensions C2 fixture)
+//@param eps Step size (adapted toward 0.234 acceptance)
+//@param m Diagonal inverse metric (adapted in warmup)
+//
+// laplace-sample/kernels/rwm.lapkernel, line for line, with `uses
+// population`. It reads nothing of its population, so under
+// `adapt = per_member` each member must reproduce the ordinary kernel's
+// draws on the member's stream exactly (the C2 reduction check).
+kernel rwm_pop uses population {
+  tuning {
+    real<lower=0> eps = 1 @adapt(step_size, target_accept = 0.234);
+    vector<lower=0>[dim] m = rep_vector(1, dim) @adapt(metric);
+  }
+  step {
+    vector[dim] q_new = q + eps * sqrt(m) .* std_normal_rng(dim);
+    propose(q_new, 0);
+  }
+}

@@ -50,9 +50,13 @@ These are unchanged. See `docs/sampler/wiki/Level-3-Write-kernels.md`.
 | --- | --- |
 | `q`, `lp`, `grad`, `dim`, `metric` | chain state and the adapted metric |
 | `log_density(x)`, `log_density_grad(x)`, `leapfrog(q, p, eps, steps, m)` | the target |
+| `log_density_hessian(x)`, `hessian_vector(x, v)` | *experimental (extensions A2)*: `(lp, grad, H)` and `(lp, H v)`; counted in `n_hess__` |
 | `std_normal_rng()`, `std_normal_rng(n)`, `normal_rng(mu, sigma)`, `uniform_rng(a, b)` | random numbers |
 | `normal_lpdf(y \| mu, sigma)`, `std_normal_lpdf(y)` | log densities |
 | `propose(q_new, log_correction)`, `move(q_new)` | end the step |
+| `is_warmup`, `iteration` | *experimental (extensions A4)*: 1 during warmup, else 0; this kernel's own step count, 1 on the first step |
+| `append(a, x)` | *experimental (extensions A4)*: adds `x` at the end of the growable array `a` (`array[] T`); `size(a)` is its length |
+| `stat("name", v)` | *experimental (extensions A3)*: reports a statistic of the step for `@adapt(step_size, stat = "name", ...)`; `step { }` only. `"name"` is the only place a string literal may appear |
 
 ## Elementwise, one argument: `real f(real)`, `vector f(vector)`, `matrix f(matrix)`
 
@@ -107,6 +111,7 @@ These are unchanged. See `docs/sampler/wiki/Level-3-Write-kernels.md`.
 | `lbeta(a, b)` | ln B(a, b) | through `lgamma` |
 | `lchoose(n, k)` | ln of the binomial coefficient | through `lgamma`: real n and k allowed |
 | `log_mix(theta, lp1, lp2)` | ln(θ e^lp1 + (1 − θ) e^lp2) | reals only; no overflow |
+| `select(c, a, b)` | elementwise if: `a` where `c` is nonzero, else `b` | *experimental (A4 review)*. A real `c` picks all of `a` or all of `b` (same shape). A vector or matrix `c` picks element by element, and a real `a` or `b` stands for every element. NaN in `c` counts as nonzero, as in `if`. Both branches are computed, so a NaN or infinity in the unpicked one is harmless: `select(l, l ./ tanh(k * l), 1 / k)`. Comparisons are scalar, so `c` is usually a value that is 0 exactly where the special case is |
 
 ## Reductions: a vector or matrix (or two reals) to a real
 
@@ -152,7 +157,7 @@ a matrix as well, over all its elements.
 | `to_int(x)` | `int`: x truncated toward zero | an error for NaN, ±inf or out of the 64-bit range |
 | `int_step(x)` | `int`: 1 if x > 0, else 0 | |
 | `choose(n, k)` | `int`: binomial coefficient | exact; an error on overflow |
-| `size(x)`, `num_elements(x)` | `int`: number of elements | rows · cols for a matrix |
+| `size(x)`, `num_elements(x)` | `int`: number of elements | rows · cols for a matrix; for `size` only, the length of a growable array (`array[] T`, *experimental*, A4) |
 | `to_vector(m)` | the elements of m, column-major | as Stan; also a vector or a real |
 | `to_matrix(v, r, c)` | v filled column-major into r × c | `to_matrix(v)` is one column; a matrix is reshaped the same way |
 
@@ -210,6 +215,7 @@ transpose operator (`'`) in a kernel; `crossprod`, `tcrossprod` and the
 | `inverse(m)` | m⁻¹ | an error if singular |
 | `cholesky_decompose(m)` | lower-triangular L, L L' = m | an error unless symmetric (to 1e-8) and positive definite |
 | `eigenvalues_sym(m)`, `eigenvectors_sym(m)` | eigen-decomposition of a symmetric m | ascending, as Stan; vectors as columns |
+| `eigendecompose_sym(m)` | `(eigenvectors, eigenvalues)` as one tuple | *experimental (extensions A1)*; Stan's order, the same values as the two above; an error unless symmetric |
 | `crossprod(m)`, `tcrossprod(m)` | m' m, m m' | |
 | `multiply_lower_tri_self_transpose(L)` | L L' | reads the lower triangle only |
 | `quad_form(A, v)` | v' A v | |
@@ -290,17 +296,36 @@ defines its own `log1p_exp` and still checks. Context names (`q`,
 `_rng` is the one kind of addition that can clash with a kernel's own
 function of that name.
 
+## Algorithm-specific helpers: kernel code, not built-ins
+
+The registry holds general math, linear algebra, densities and RNGs:
+building blocks any kernel could use. A helper that belongs to one
+algorithm is kernel code, even when it is the expensive part. Examples:
+a SoftAbs metric from a Hessian, a DE-MC-Z jump, a NUTS tree. The A3
+review measured exactly such a case: SMMALA spends most of its time
+building its metric. The fix there was a general built-in (`select`,
+which lets the SoftAbs map be one vector expression, 32% faster), not a
+`softabs_metric`.
+- **In one kernel** it is a function in the kernel's own `functions { }`
+  block (`softabs` in
+  `laplace-sample/tests/fixtures/smmala_softabs.lapkernel`).
+- **In a kernel package** it belongs to the package, written once and
+  shared by every kernel that needs it (*experimental*, extensions A5).
+  Put a `functions { }` block outside the kernel, typically in a file
+  holding only shared functions, such as `kernels/common.lapkernel`. See
+  Level 3, "Shared functions".
+
 ## Candidates, not yet added
 
 - **A transpose operator** (`m'`) and a `row_vector` type: a grammar change,
   so not a library addition. `crossprod`, `tcrossprod` and `mdivide_` cover
   most uses.
-- **Arrays** (`array[K] vector[dim]`): also a grammar change. Use the
-  columns of a matrix.
+- **Fixed-size arrays** (`array[K] vector[dim]`): a grammar change. Use the
+  columns of a matrix, or (*experimental*, A4) a growable `array[] T`.
 - **Integer `min`/`max`/`abs`**: they return `real` today, and changing
   that would change what existing kernels compute.
 - **More distributions** as needed: `weibull`, `frechet`, `inv_gamma`,
   `wishart`, `lkj_corr_cholesky`, `neg_binomial`. Each is one row in each
   stdlib file.
-- From the original list: Hessian, Hessian-vector product, `is_warmup`,
-  `iteration` (`docs/sampler/open-questions.md`).
+- From the original list, all shipped: the Hessian and Hessian-vector
+  product (A2), `is_warmup` and `iteration` (A4).

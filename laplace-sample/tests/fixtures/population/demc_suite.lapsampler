@@ -1,0 +1,8 @@
+// Extensions C3: demc on the reference suite and SBC
+// (laplace sampler test; draw counts in demc_suite.test.toml).
+sampler demc_suite {
+  kernel {
+    rest : adapt(./demc.lapkernel)
+  }
+  population { size = 20; }
+}

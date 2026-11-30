@@ -23,6 +23,7 @@ fn rule_name(r: &Rule) -> String {
     match r {
         Rule::EOI => "end of file".into(),
         Rule::kw_kernel => "`kernel`".into(),
+        Rule::kw_functions => "`functions {`".into(),
         Rule::ident => "a name".into(),
         Rule::expr | Rule::operand | Rule::arith_expr => "an expression".into(),
         Rule::stmt => "a statement".into(),
@@ -32,7 +33,7 @@ fn rule_name(r: &Rule) -> String {
         Rule::tuning_block => "`tuning {`".into(),
         Rule::state_block => "`state {`".into(),
         Rule::init_block => "`init {`".into(),
-        Rule::functions_block => "`functions {`".into(),
+        Rule::functions_block | Rule::shared_functions => "`functions {`".into(),
         Rule::step_block => "`step {`".into(),
         Rule::block => "`{`".into(),
         Rule::adapt_tag => "`@adapt(...)`".into(),
@@ -78,6 +79,11 @@ fn dedupe(msg: &str) -> String {
             }
         }
     }
+    // At the top of a file (A5: shared functions, a kernel, or nothing
+    // more), "end of file" is never what was meant.
+    if items.contains(&"`kernel`") {
+        items.retain(|i| *i != "end of file");
+    }
     match items.len() {
         0 => msg.to_string(),
         1 => format!("expected {}", items[0]),
@@ -100,8 +106,33 @@ pub fn parse(file: &str, src: &str) -> Result<KernelFile, LapError> {
         LapError::new(file, Span { line, col }, format!("syntax error: {msg}"))
     })?;
     let file_pair = pairs.next().expect("file rule");
-    let kernel = file_pair.into_inner().next().expect("kernel rule");
-    let mut k = build_kernel(kernel);
+    let mut kernel = None;
+    let mut shared = vec![];
+    for p in file_pair.into_inner() {
+        match p.as_rule() {
+            Rule::kernel => kernel = Some(build_kernel(p)),
+            Rule::shared_functions => shared.extend(p.into_inner().skip(1).map(|f| FunDef {
+                origin: Some(file.to_string()),
+                ..build_fundef(f)
+            })),
+            _ => {}
+        }
+    }
+    let mut k = kernel.unwrap_or_else(|| KernelFile {
+        docs: Docs::default(),
+        name: String::new(),
+        span: Span { line: 1, col: 1 },
+        tuning: vec![],
+        state: vec![],
+        init: None,
+        functions: vec![],
+        step: None,
+        sections: vec![],
+        has_kernel: false,
+        shared: vec![],
+        uses_population: false,
+    });
+    k.shared = shared;
     k.docs = doc_comments(src);
     Ok(k)
 }
@@ -148,6 +179,9 @@ fn build_kernel(p: Pair<Rule>) -> KernelFile {
         functions: vec![],
         step: None,
         sections: vec![],
+        has_kernel: true,
+        shared: vec![],
+        uses_population: false,
     };
     for s in it {
         let sec_span = span(&s);
@@ -168,6 +202,7 @@ fn build_kernel(p: Pair<Rule>) -> KernelFile {
                 k.sections.push((Section::Functions, sec_span));
                 k.functions.extend(s.into_inner().skip(1).map(build_fundef));
             }
+            Rule::uses_population => k.uses_population = true,
             Rule::step_block => {
                 k.sections.push((Section::Step, sec_span));
                 k.step = Some(build_block(s.into_inner().nth(1).expect("block")));
@@ -196,6 +231,14 @@ fn build_bounds(p: Pair<Rule>) -> Bounds {
 fn build_sized_type(p: Pair<Rule>) -> (TypeExpr, Bounds) {
     let inner = p.into_inner().next().expect("type");
     let rule = inner.as_rule();
+    if rule == Rule::array_type {
+        let elem = inner
+            .into_inner()
+            .find(|c| c.as_rule() == Rule::sized_type)
+            .expect("element type");
+        let (t, b) = build_sized_type(elem);
+        return (TypeExpr::Array(Box::new(t)), b);
+    }
     let mut bounds = Bounds::default();
     let mut exprs = vec![];
     let mut tuple = vec![];
@@ -230,6 +273,12 @@ fn build_fun_type(p: Pair<Rule>) -> TypeExpr {
         Rule::kw_real => TypeExpr::Real,
         Rule::kw_vector => TypeExpr::Vector(None),
         Rule::kw_matrix => TypeExpr::Matrix(None),
+        Rule::fun_array_type => TypeExpr::Array(Box::new(build_fun_type(
+            inner
+                .into_inner()
+                .find(|c| c.as_rule() == Rule::fun_type)
+                .expect("element type"),
+        ))),
         Rule::fun_tuple_type => TypeExpr::Tuple(
             inner
                 .into_inner()
@@ -248,8 +297,10 @@ fn build_decl(p: Pair<Rule>) -> Decl {
     let name = it.next().expect("name").as_str().to_string();
     let mut init = None;
     let mut adapt = None;
+    let mut warmup = None;
     for c in it {
         match c.as_rule() {
+            Rule::warmup_tag => warmup = Some(span(&c)),
             Rule::expr => init = Some(build_expr(c)),
             Rule::adapt_tag => {
                 let tsp = span(&c);
@@ -277,6 +328,7 @@ fn build_decl(p: Pair<Rule>) -> Decl {
         name,
         init,
         adapt,
+        warmup,
         span: sp,
     }
 }
@@ -305,6 +357,7 @@ fn build_fundef(p: Pair<Rule>) -> FunDef {
         params,
         body: body.expect("body"),
         span: sp,
+        origin: None,
     }
 }
 
@@ -548,6 +601,14 @@ fn build_primary(p: Pair<Rule>) -> Expr {
     match p.as_rule() {
         Rule::int_lit => Expr {
             kind: ExprKind::Int(p.as_str().parse().expect("int")),
+            span: sp,
+        },
+        Rule::string_lit => Expr {
+            kind: ExprKind::Str(
+                p.into_inner()
+                    .next()
+                    .map_or(String::new(), |b| b.as_str().to_string()),
+            ),
             span: sp,
         },
         Rule::real_lit => Expr {

@@ -7,9 +7,9 @@ use nalgebra::DVector;
 
 use super::check::{AdaptKind, Checked};
 use super::interp::{Interp, Outcome};
-use super::natives::Ctx;
+use super::natives::{Ctx, Phase, PopulationContext};
 use super::types::Value;
-use crate::kernel::{mh_accept, ChainRng, Cost, Kernel, StepInfo, Tuning};
+use crate::kernel::{mh_accept, ChainRng, Cost, InvMetric, Kernel, StepInfo, Tuning};
 use crate::state::{ChainState, Evaluator};
 
 /// Parsed and checked in laplace-sampler-syntax; re-exported at its old path.
@@ -24,9 +24,30 @@ pub struct InterpretedKernel {
     dim: usize,
     tuning: Vec<Value>,
     state: Vec<Value>,
+    /// `is_warmup` and `iteration` (E4).
+    phase: Phase,
+    /// C2 (E7): the population context for the next step, set by the
+    /// population runner; `None` outside a population run.
+    population: Option<Arc<PopulationContext>>,
 }
 
 impl InterpretedKernel {
+    /// `kernel name uses population` (C2, E7).
+    pub fn uses_population(&self) -> bool {
+        self.interp.checked.uses_population
+    }
+
+    /// The kernel reads `shared_archive` (C2).
+    pub fn reads_shared_archive(&self) -> bool {
+        self.interp.checked.reads_shared_archive
+    }
+
+    /// The population context the next steps read (C2): set by the
+    /// population runner before every step of a population block.
+    pub fn set_population(&mut self, ctx: Option<Arc<PopulationContext>>) {
+        self.population = ctx;
+    }
+
     /// Check `file` for a block of `dim` coordinates and set the tuning
     /// values to their defaults, then apply `sets` (name, value) on top.
     pub fn new(
@@ -34,6 +55,13 @@ impl InterpretedKernel {
         dim: usize,
         sets: &[(String, f64)],
     ) -> anyhow::Result<Self> {
+        if !file.has_kernel() {
+            anyhow::bail!(
+                "{} defines no kernel, only shared functions for the other kernels in its \
+                 package; name one of those kernels instead",
+                file.path
+            );
+        }
         let checked = Arc::new(file.check(Some(dim))?);
         let interp = Interp::new(checked);
         let tuning = interp
@@ -47,6 +75,8 @@ impl InterpretedKernel {
             dim,
             tuning,
             state: vec![],
+            phase: Phase::default(),
+            population: None,
         };
         for (name, value) in sets {
             k.set_named(name, *value)?;
@@ -99,23 +129,28 @@ impl InterpretedKernel {
         match kind {
             AdaptKind::StepSize => self.checked().step_size.is_some(),
             AdaptKind::Metric => self.checked().metric.is_some(),
+            AdaptKind::TrajectoryLength => self.checked().trajectory_length.is_some(),
         }
     }
 
-    fn metric_value(&self) -> Option<DVector<f64>> {
-        self.checked()
-            .metric
-            .and_then(|i| self.tuning[i].as_vector().cloned())
+    /// The `@adapt(metric)` value: a vector, or a matrix for a dense metric.
+    fn metric_value(&self) -> Option<Value> {
+        self.checked().metric.map(|i| self.tuning[i].clone())
     }
 }
 
 impl Kernel for InterpretedKernel {
+    fn visit(&mut self, f: &mut dyn FnMut(crate::kernel::Node<'_>)) {
+        f(crate::kernel::Node::Interpreted(self))
+    }
     fn name(&self) -> &'static str {
         self.name
     }
 
     fn source(&self) -> Cow<'static, str> {
-        Cow::Owned(self.file.source.clone())
+        // With shared functions from other package files (A5), those too:
+        // they are part of what runs. Exactly the file otherwise.
+        Cow::Owned(self.file.full_source())
     }
 
     fn version(&self) -> String {
@@ -130,6 +165,8 @@ impl Kernel for InterpretedKernel {
         crate::kernel::Adaptable {
             step_size,
             metric,
+            dense_metric: self.checked().metric_dense,
+            trajectory_length: self.checked().trajectory_length.map(|(_, f)| f),
             missing: format!(
                 "{} has nothing to adapt: tag its step size @adapt(step_size, target_accept = ...) \
                  and/or its inverse metric @adapt(metric)",
@@ -142,12 +179,20 @@ impl Kernel for InterpretedKernel {
         self.target_accept()
     }
 
+    fn adapt_objective(&self) -> Option<crate::adapt::Objective> {
+        self.checked()
+            .step_objective
+            .as_ref()
+            .map(crate::adapt::Objective::from_tag)
+    }
+
     fn init(
         &mut self,
         state: &ChainState,
         ev: &mut Evaluator,
         rng: &mut ChainRng,
     ) -> anyhow::Result<()> {
+        self.phase = Phase::default();
         let metric = self.metric_value();
         let mut state = state.clone();
         if self.interp.checked.uses_grad {
@@ -159,6 +204,8 @@ impl Kernel for InterpretedKernel {
             ev: Some(ev),
             rng: Some(rng),
             metric: metric.as_ref(),
+            phase: self.phase,
+            population: self.population.as_deref(),
         };
         self.state = self
             .interp
@@ -174,6 +221,7 @@ impl Kernel for InterpretedKernel {
         rng: &mut ChainRng,
     ) -> anyhow::Result<StepInfo> {
         let before = Cost::now(ev);
+        self.phase.iteration += 1;
         let metric = self.metric_value();
         if self.interp.checked.uses_grad {
             state.grad(ev)?;
@@ -185,11 +233,16 @@ impl Kernel for InterpretedKernel {
                 ev: Some(&mut *ev),
                 rng: Some(&mut *rng),
                 metric: metric.as_ref(),
+                phase: self.phase,
+                population: self.population.as_deref(),
             };
-            self.interp
-                .step(&mut ctx, &self.tuning, &mut self.state)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
+            crate::profile::time(
+                || "step (interpreted)".into(),
+                || self.interp.step(&mut ctx, &self.tuning, &mut self.state),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?
         };
+        let stats = self.interp.take_stats();
         let accept_prob = match outcome {
             Outcome::Propose {
                 q_new,
@@ -228,11 +281,16 @@ impl Kernel for InterpretedKernel {
                     lp: lp_new,
                     grad: None,
                 };
-                None
+                // E3: a move() kernel's own acceptance, if it reports one.
+                stats
+                    .iter()
+                    .find(|(n, _)| n == super::check::ACCEPT_STAT)
+                    .map(|(_, a)| *a)
             }
         };
         Ok(StepInfo {
             accept_prob,
+            stats,
             ..before.since(ev)
         })
     }
@@ -243,8 +301,34 @@ impl Kernel for InterpretedKernel {
                 .checked()
                 .step_size
                 .and_then(|i| self.tuning[i].as_real()),
-            inv_metric: self.metric_value().map(|m| m.iter().copied().collect()),
+            inv_metric: self.metric_value().and_then(|m| match m {
+                Value::Vector(v) => Some(InvMetric::Diag(v.iter().copied().collect())),
+                Value::Matrix(m) => Some(InvMetric::Dense(m)),
+                _ => None,
+            }),
         }
+    }
+
+    fn trajectory_length(&self) -> Option<f64> {
+        self.checked()
+            .trajectory_length
+            .and_then(|(i, _)| self.tuning[i].as_real())
+    }
+
+    fn set_trajectory_length(&mut self, l: f64) -> anyhow::Result<()> {
+        let (i, _) = self.checked().trajectory_length.ok_or_else(|| {
+            anyhow::anyhow!("{} has no @adapt(trajectory_length) value", self.file.path)
+        })?;
+        self.tuning[i] = self
+            .interp
+            .check_tuning(i, &Value::Real(l), self.dim)
+            .map_err(|m| anyhow::anyhow!("{}: adapted trajectory length: {m}", self.file.path))?;
+        Ok(())
+    }
+
+    fn end_warmup(&mut self) -> anyhow::Result<()> {
+        self.phase.is_warmup = false;
+        Ok(())
     }
 
     fn set_tuning(&mut self, t: &Tuning) -> anyhow::Result<()> {
@@ -262,7 +346,18 @@ impl Kernel for InterpretedKernel {
                 .checked()
                 .metric
                 .ok_or_else(|| anyhow::anyhow!("{} has no @adapt(metric) value", self.file.path))?;
-            let v = Value::Vector(DVector::from_column_slice(m));
+            let v = match (m, self.checked().metric_dense) {
+                (InvMetric::Diag(m), false) => Value::Vector(DVector::from_column_slice(m)),
+                (InvMetric::Dense(m), true) => Value::Matrix(m.clone()),
+                (InvMetric::Diag(_), true) => anyhow::bail!(
+                    "{}: its @adapt(metric) is a matrix[dim, dim]; got a diagonal metric",
+                    self.file.path
+                ),
+                (InvMetric::Dense(_), false) => anyhow::bail!(
+                    "{}: its @adapt(metric) is a vector[dim]; got a dense metric",
+                    self.file.path
+                ),
+            };
             self.tuning[i] = self
                 .interp
                 .check_tuning(i, &v, self.dim)
@@ -333,7 +428,9 @@ mod tests {
         let s = Sampler::from_arg(&shipped("mala"), &sets(&["eps=0.05", "adapt=false"])).unwrap();
         let out = run(&s, 30, 20);
         assert!(out.iter().all(|(t, _)| t.step_size == Some(0.05)));
-        assert!(out.iter().all(|(t, _)| t.inv_metric == Some(vec![1.0; 3])));
+        assert!(out
+            .iter()
+            .all(|(t, _)| t.inv_metric == Some(InvMetric::Diag(vec![1.0; 3]))));
         assert!(out
             .iter()
             .all(|(_, i)| i.accept_prob.is_some() && i.n_grad == 1));
@@ -347,7 +444,7 @@ mod tests {
         assert_ne!(first.step_size, Some(1.0), "step size adapted in warmup");
         assert_ne!(
             first.inv_metric,
-            Some(vec![1.0; 3]),
+            Some(InvMetric::Diag(vec![1.0; 3])),
             "metric adapted in warmup"
         );
         assert!(

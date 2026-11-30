@@ -1,0 +1,32 @@
+settings: curv.test.toml; seed 3
+laplace sampler test: laplace-sample/tests/fixtures/smmala_softabs.lapkernel
+
+target            tier         verdict           max|z|   R-hat min ESS      grads      logps  ESS/grad     ESS/s  vs NUTS  (per s)
+funnel_10         report only  did-not-converge    0.52  1.0949      32          0      80000       n/a         5      n/a      n/a
+banana_2          report only  did-not-converge    2.64  1.0154     231          0      80000       n/a        84      n/a      n/a
+mixture_2         report only  did-not-converge    0.79  1.0591      79          0      80000       n/a        27      n/a      n/a
+
+ESS = minimum bulk ESS over the checked quantities; grads and logps = gradient and density-only evaluations while sampling; ESS/s = per second of sampling, summed over chains; vs NUTS = ESS/grad ratio to plain NUTS on the same target (then ESS/s). Ratios are information, never a threshold.
+Hessian and Hessian-vector evaluations while sampling (not counted in grads): funnel_10 80000, banana_2 80000, mixture_2 80000.
+
+funnel_10 did not converge (4 chains x 20000 draws, thin 10): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.funnel_10]
+  draws = 200000
+  thin = 100
+  E[v]: estimate -0.2452, truth 0.0000, z -0.49, R-hat 1.0949, bulk ESS 32
+  E[v^2]: estimate 8.1659, truth 9.0000, z -0.52, R-hat 1.0763, bulk ESS 40
+
+banana_2 did not converge (4 chains x 20000 draws, thin 10): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.banana_2]
+  draws = 200000
+  thin = 100
+  E[x1]: estimate -0.0251, truth 0.0000, z -0.38, R-hat 1.0074, bulk ESS 231
+  E[x2]: estimate 0.9070, truth 1.0000, z -1.47, R-hat 1.0154, bulk ESS 257
+
+mixture_2 did not converge (4 chains x 20000 draws, thin 10): the run says nothing either way. Give it more draws in tests/<kernel>.test.toml:
+  [targets.mixture_2]
+  draws = 200000
+  thin = 100
+  P[x.1 + x.2 > 0]: estimate 0.4556, truth 0.5000, z -0.79, R-hat 1.0591, bulk ESS 79
+
+result: a must-pass target did not pass (or the sampler runs on none of them: test its kernels instead)

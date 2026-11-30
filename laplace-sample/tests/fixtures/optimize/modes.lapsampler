@@ -1,0 +1,11 @@
+// Extensions E5: every chain starts at a mode found by L-BFGS.
+sampler modes {
+  kernel {
+    rest : rwm()
+  }
+  init {
+    optimize(starts = 6, iterations = 200);
+  }
+  warmup { iterations = 50; }
+  draws  { iterations = 50; }
+}

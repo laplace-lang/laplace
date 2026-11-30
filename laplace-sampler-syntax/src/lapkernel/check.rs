@@ -9,9 +9,16 @@
 //!   no statement may run after one, and none may sit inside a loop (the
 //!   count would depend on the data). They are only allowed in `step`.
 //! - **`@adapt`.** Only on tuning declarations; the tag is `step_size` (on a
-//!   `real`, with the author's `target_accept = <real in (0, 1)>`, which
-//!   is required: the right target depends on the kernel) or `metric` (on a
-//!   `vector[dim]`); at most one of each.
+//!   `real`, with the author's objective, which is required because the
+//!   right target depends on the kernel: `target_accept = <real in (0, 1)>`,
+//!   or (E3) `stat = "name", target = <real > 0>, increases = true|false`
+//!   for a statistic the step reports with `stat("name", v)`;
+//!   `target_accept = x` is shorthand for `stat = "accept", target = x`, and
+//!   a kernel ending in `move()` must report `stat("accept", a)` to use it,
+//!   Q24) or `metric` (on a
+//!   `vector[dim]` for a diagonal inverse metric, or a `matrix[dim, dim]`
+//!   for a dense one; the context `metric` then has the same type); at most
+//!   one of each.
 //! - **Scopes.** Tuning values are read-only to the kernel (adaptation and
 //!   `--set` change them); context values (`q`, `lp`, ...) are read-only;
 //!   names may not shadow a variable, a function or a reserved built-in
@@ -42,7 +49,13 @@ pub struct TuningInfo {
 pub enum AdaptKind {
     StepSize,
     Metric,
+    /// `@adapt(trajectory_length, from = "ess")` (extensions E6).
+    TrajectoryLength,
 }
+
+/// `@adapt(trajectory_length, from = "ess", factor = x)` when not given:
+/// BlackJAX's `l_factor` (`mclmc_find_L_and_step_size`).
+pub const DEFAULT_LENGTH_FACTOR: f64 = 0.4;
 
 /// A kernel that passed every check.
 #[derive(Clone, Debug)]
@@ -54,12 +67,74 @@ pub struct Checked {
     pub step_size: Option<usize>,
     /// Index into `tuning` of the `@adapt(metric)` value.
     pub metric: Option<usize>,
-    /// `@adapt(step_size, target_accept = ...)`, if given.
+    /// Index into `tuning` of the `@adapt(trajectory_length, ...)` value
+    /// (E6), with its `factor`.
+    pub trajectory_length: Option<(usize, f64)>,
+    /// The `@adapt(metric)` value is a `matrix[dim, dim]` (a dense inverse
+    /// metric) rather than a `vector[dim]`.
+    pub metric_dense: bool,
+    /// `@adapt(step_size, target_accept = ...)`, if given; also set for the
+    /// long form with `stat = "accept"`.
     pub target_accept: Option<f64>,
+    /// What `@adapt(step_size, ...)` adapts toward (E3), if tagged.
+    pub step_objective: Option<StepObjective>,
+    /// The names the step reports with `stat("name", v)`, sorted.
+    pub stats: Vec<String>,
+    /// The `@warmup` state fields (E4), in declaration order.
+    pub warmup_fields: Vec<String>,
+    /// Warnings (Q33): the kernel checks, but something looks wrong.
+    pub warnings: Vec<LapError>,
     /// The kernel reads the built-in `grad` (the gradient at `q`). When it
     /// does not, the chain never pays for a gradient on its behalf.
     pub uses_grad: bool,
+    /// The kernel calls `log_density_hessian` or `hessian_vector` (E2): the
+    /// CSV then has an `n_hess__` column, and `--hessian autodiff` applies.
+    pub uses_hessian: bool,
+    /// `kernel name uses population` (extensions C2, E7).
+    pub uses_population: bool,
+    /// The kernel reads `others`, `others_lp` or `n_others`.
+    pub reads_others: bool,
+    /// The kernel reads `shared_archive` or `n_shared_archive`.
+    pub reads_shared_archive: bool,
 }
+
+/// What dual averaging steers the step size toward (E3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepObjective {
+    /// `"accept"` for the acceptance probability (`target_accept = x` is
+    /// shorthand for it), else a name the step reports with `stat()`.
+    pub stat: String,
+    pub target: f64,
+    /// The statistic grows with the step size (an energy error); `false`
+    /// for one that falls (an acceptance probability).
+    pub increases: bool,
+    /// Scales the dual-averaging error (Q31): `gain = x` in the tag, else
+    /// [`default_gain`].
+    pub gain: f64,
+}
+
+/// The default `gain` (Q31): 1 for the acceptance rate, Stan's dual
+/// averaging unchanged; 0.25 for any other statistic, whose clamped log
+/// error is about 4x noisier than an acceptance error.
+pub fn default_gain(stat: &str) -> f64 {
+    if stat == ACCEPT_STAT {
+        1.0
+    } else {
+        0.25
+    }
+}
+
+impl StepObjective {
+    pub fn is_accept(&self) -> bool {
+        self.stat == ACCEPT_STAT
+    }
+}
+
+/// The statistic `target_accept` is shorthand for.
+pub const ACCEPT_STAT: &str = "accept";
+
+/// The context functions that evaluate the Hessian (E2).
+pub const HESSIAN_FUNCTIONS: [&str; 2] = ["log_density_hessian", "hessian_vector"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ctx {
@@ -82,6 +157,8 @@ struct Var {
 struct FunSig {
     ret: Ty,
     params: Vec<Ty>,
+    /// A package-level shared function (A5).
+    shared: bool,
 }
 
 struct Checker<'r> {
@@ -94,9 +171,32 @@ struct Checker<'r> {
     ctx: Ctx,
     fun_ret: Option<Ty>,
     uses_grad: bool,
+    uses_hessian: bool,
+    /// The kernel tags a `matrix[dim, dim]` @adapt(metric): the context
+    /// `metric` is then that matrix.
+    metric_dense: bool,
     /// Enclosing `for`/`while` loops at the statement being checked, for
     /// `break` and `continue`. Function bodies start again at 0.
     loop_depth: usize,
+    /// `stat("name", v)` calls in step, with their spans (E3).
+    stats: Vec<(String, Span)>,
+    /// The step calls `propose()` / `move()` somewhere.
+    has_propose: bool,
+    has_move: bool,
+    /// `@warmup` state fields (E4).
+    warmup_fields: Vec<String>,
+    warnings: Vec<LapError>,
+    /// Checking a shared function's body (A5).
+    in_shared: bool,
+    /// Enclosing `if`/`while` statements whose condition mentions
+    /// `is_warmup` (Q33).
+    warmup_guards: usize,
+    /// `kernel name uses population` (C2, E7): the population context is
+    /// defined. `kernel_name` names the kernel in messages.
+    population: bool,
+    kernel_name: String,
+    reads_others: bool,
+    reads_shared_archive: bool,
 }
 
 /// Check a parsed kernel. `dim` is the size of the block it will update,
@@ -107,20 +207,25 @@ pub fn check(
     dim: Option<usize>,
     reg: &Registry,
 ) -> Result<Checked, Vec<LapError>> {
-    let mut c = Checker {
-        file: file.to_string(),
-        reg,
-        dim,
-        errors: vec![],
-        funs: HashMap::new(),
-        scopes: vec![HashMap::new()],
-        ctx: Ctx::TuningDefault,
-        fun_ret: None,
-        uses_grad: false,
-        loop_depth: 0,
-    };
-    let checked = c.kernel(k);
+    check_in_package(file, k, &[], dim, reg)
+}
+
+/// [`check`] with the shared functions of the other files in the kernel's
+/// package (A5), each with its `origin`. The result's `kernel.functions`
+/// is every shared function (the package's, then this file's) followed by
+/// the kernel's own: what the interpreter runs.
+pub fn check_in_package(
+    file: &str,
+    k: &KernelFile,
+    package: &[FunDef],
+    dim: Option<usize>,
+    reg: &Registry,
+) -> Result<Checked, Vec<LapError>> {
+    let mut c = Checker::new(file, reg, dim);
+    let mut checked = c.kernel(&merged(k, package));
+    c.warnings.sort_by_key(|e| (e.span.line, e.span.col));
     if c.errors.is_empty() {
+        checked.warnings = c.warnings;
         Ok(checked)
     } else {
         c.errors.sort_by_key(|e| (e.span.line, e.span.col));
@@ -128,16 +233,118 @@ pub fn check(
     }
 }
 
+/// [`check`], plus the warnings whether or not the kernel checks: an
+/// editor shows both.
+pub fn check_with_warnings(
+    file: &str,
+    k: &KernelFile,
+    package: &[FunDef],
+    dim: Option<usize>,
+    reg: &Registry,
+) -> (Result<Checked, Vec<LapError>>, Vec<LapError>) {
+    let mut c = Checker::new(file, reg, dim);
+    let mut checked = c.kernel(&merged(k, package));
+    c.warnings.sort_by_key(|e| (e.span.line, e.span.col));
+    let warnings = c.warnings.clone();
+    if c.errors.is_empty() {
+        checked.warnings = c.warnings;
+        (Ok(checked), warnings)
+    } else {
+        c.errors.sort_by_key(|e| (e.span.line, e.span.col));
+        (Err(c.errors), warnings)
+    }
+}
+
+/// The kernel with every function it can call (A5): the package's shared
+/// functions, this file's, then its own.
+fn merged(k: &KernelFile, package: &[FunDef]) -> KernelFile {
+    let mut m = k.clone();
+    m.functions = package
+        .iter()
+        .chain(&k.shared)
+        .chain(&k.functions)
+        .cloned()
+        .collect();
+    m
+}
+
+/// Does `e` mention the name `n` anywhere (Q33: a name search, not an
+/// interpretation of the condition)?
+fn mentions(e: &Expr, n: &str) -> bool {
+    match &e.kind {
+        ExprKind::Var(v) => v == n,
+        ExprKind::Int(_) | ExprKind::Real(_) | ExprKind::Str(_) => false,
+        ExprKind::Call { args, .. } | ExprKind::Tuple(args) => args.iter().any(|a| mentions(a, n)),
+        ExprKind::Binary(_, a, b) => mentions(a, n) || mentions(b, n),
+        ExprKind::Unary(_, a) | ExprKind::TupleIndex(a, _) => mentions(a, n),
+        ExprKind::Index(a, idx) => mentions(a, n) || idx.iter().any(|i| mentions(i, n)),
+    }
+}
+
 const TERMINALS: &str = "propose()/move()";
 
 impl<'r> Checker<'r> {
+    fn new(file: &str, reg: &'r Registry, dim: Option<usize>) -> Self {
+        Checker {
+            file: file.to_string(),
+            reg,
+            dim,
+            errors: vec![],
+            funs: HashMap::new(),
+            scopes: vec![HashMap::new()],
+            ctx: Ctx::TuningDefault,
+            fun_ret: None,
+            uses_grad: false,
+            uses_hessian: false,
+            metric_dense: false,
+            loop_depth: 0,
+            stats: vec![],
+            has_propose: false,
+            has_move: false,
+            warmup_fields: vec![],
+            warnings: vec![],
+            in_shared: false,
+            warmup_guards: 0,
+            population: false,
+            kernel_name: String::new(),
+            reads_others: false,
+            reads_shared_archive: false,
+        }
+    }
+
     fn err(&mut self, span: Span, msg: impl Into<String>) {
         self.errors.push(LapError::new(&self.file, span, msg));
+    }
+
+    /// Q33: a write in step to a `@warmup` state field, not inside an `if`
+    /// or `while` whose condition mentions `is_warmup`. A warning: the
+    /// guard may be elsewhere (a helper function's condition, a counter
+    /// that stops growing in warmup), and the run-time check (E4) is the
+    /// rule.
+    fn warmup_write(&mut self, name: &str, span: Span) {
+        if self.ctx != Ctx::Step
+            || self.warmup_guards > 0
+            || !self.warmup_fields.iter().any(|f| f == name)
+            || self.lookup(name).is_none_or(|v| v.what != "state variable")
+        {
+            return;
+        }
+        self.warnings.push(LapError::new(
+            &self.file,
+            span,
+            format!(
+                "`{name}` is a @warmup field written outside `if (is_warmup)`: if this runs \
+                 after warmup, the run stops with an error. Guard the write (or ignore this \
+                 if a condition elsewhere ensures it)"
+            ),
+        ));
     }
 
     // ---- kernel ------------------------------------------------------------
 
     fn kernel(&mut self, k: &KernelFile) -> Checked {
+        self.population = k.uses_population;
+        self.kernel_name = k.name.clone();
         let mut seen: Vec<Section> = vec![];
         for (s, sp) in &k.sections {
             if seen.contains(s) {
@@ -145,7 +352,16 @@ impl<'r> Checker<'r> {
             }
             seen.push(*s);
         }
-        if k.step.is_none() {
+        if !k.has_kernel {
+            // A5: a file of shared functions only.
+            if k.shared.is_empty() {
+                self.err(
+                    k.span,
+                    "this file defines no kernel (`kernel <name> { ... }`) and no shared \
+                     functions (`functions { ... }`)",
+                );
+            }
+        } else if k.step.is_none() {
             self.err(
                 k.span,
                 format!("kernel `{}` has no `step {{ }}` block", k.name),
@@ -153,28 +369,75 @@ impl<'r> Checker<'r> {
         }
 
         // Function signatures first, so any block can call any function.
+        // A shared function's errors are reported in its own file.
+        let mut defined: HashMap<String, &FunDef> = HashMap::new();
+        let own_file = self.file.clone();
         for f in &k.functions {
-            if self.reg.reserved(&f.name) {
+            self.file = f.origin.clone().unwrap_or_else(|| own_file.clone());
+            if self.reg.reserved(&f.name)
+                || (self.population && self.reg.get_population(&f.name).is_some())
+            {
                 self.err(
                     f.span,
                     format!("function `{}` has the name of a built-in", f.name),
                 );
-            } else if self.funs.contains_key(&f.name) {
-                self.err(f.span, format!("function `{}` is defined twice", f.name));
+            } else if let Some(first) = defined.get(&f.name) {
+                let msg = match (&first.origin, &f.origin) {
+                    (None, None) => format!("function `{}` is defined twice", f.name),
+                    (Some(o), Some(_)) => format!(
+                        "shared function `{}` is defined twice in this package: here and at \
+                         {o}:{}; a package has one function of each name",
+                        f.name, first.span
+                    ),
+                    (Some(o), None) => format!(
+                        "function `{}` is already a shared function of this package ({o}:{}); \
+                         a kernel cannot define its own: rename one of them",
+                        f.name, first.span
+                    ),
+                    (None, Some(_)) => unreachable!("shared functions come first"),
+                };
+                self.err(f.span, msg);
+            }
+            // A shared function that a later definition collides with stays
+            // the one callers see, so its callers report nothing more.
+            let keep_shared = defined.get(&f.name).is_some_and(|d| d.origin.is_some());
+            defined.entry(f.name.clone()).or_insert(f);
+            if keep_shared {
+                continue;
             }
             let sig = FunSig {
                 ret: self.unsized_ty(&f.ret),
                 params: f.params.iter().map(|(t, _)| self.unsized_ty(t)).collect(),
+                shared: f.origin.is_some(),
             };
             self.funs.insert(f.name.clone(), sig);
         }
+        self.file = own_file.clone();
 
         // Tuning.
         let mut tuning = vec![];
-        let (mut step_size, mut metric, mut target_accept) = (None, None, None);
+        let (mut step_size, mut metric) = (None, None);
+        let mut trajectory_length: Option<(usize, f64, Span)> = None;
+        let mut objective: Option<(StepObjective, Span)> = None;
         for d in &k.tuning {
             self.ctx = Ctx::TuningDefault;
             let ty = self.declared_ty(&d.ty, d.span);
+            if let Some(sp) = d.warmup {
+                self.err(
+                    sp,
+                    "@warmup is only allowed on state fields: tuning values are never written \
+                     by the kernel",
+                );
+            }
+            if matches!(ty, Ty::Array(_)) {
+                self.err(
+                    d.span,
+                    format!(
+                        "tuning value `{}` cannot be an array: arrays are for state and locals",
+                        d.name
+                    ),
+                );
+            }
             self.bounds(&d.bounds);
             let adapt = d.adapt.as_ref().and_then(|t| self.adapt_tag(t, d, &ty));
             match adapt {
@@ -186,11 +449,25 @@ impl<'r> Checker<'r> {
                     d.adapt.as_ref().unwrap().span,
                     "only one tuning value may be tagged @adapt(metric)",
                 ),
+                Some(AdaptKind::TrajectoryLength) if trajectory_length.is_some() => self.err(
+                    d.adapt.as_ref().unwrap().span,
+                    "only one tuning value may be tagged @adapt(trajectory_length)",
+                ),
+                Some(AdaptKind::TrajectoryLength) => {
+                    let tag = d.adapt.as_ref().unwrap();
+                    if let Some(f) = self.length_factor(tag) {
+                        trajectory_length = Some((tuning.len(), f, tag.span));
+                    }
+                }
                 Some(AdaptKind::StepSize) => {
                     step_size = Some(tuning.len());
-                    target_accept = self.target_accept(d.adapt.as_ref().unwrap());
+                    let tag = d.adapt.as_ref().unwrap();
+                    objective = self.step_objective(tag).map(|o| (o, tag.span));
                 }
-                Some(AdaptKind::Metric) => metric = Some(tuning.len()),
+                Some(AdaptKind::Metric) => {
+                    metric = Some(tuning.len());
+                    self.metric_dense = matches!(ty, Ty::Matrix(..));
+                }
                 None => {}
             }
             match &d.init {
@@ -199,7 +476,7 @@ impl<'r> Checker<'r> {
                         self.assignable(&ty, &t, e.span, &format!("tuning value `{}`", d.name));
                     }
                 }
-                None if adapt == Some(AdaptKind::Metric) => {} // defaults to all ones
+                None if adapt == Some(AdaptKind::Metric) => {} // all ones, or the identity
                 None => self.err(
                     d.span,
                     format!(
@@ -217,6 +494,14 @@ impl<'r> Checker<'r> {
             });
         }
 
+        if let (Some((_, _, sp)), None) = (&trajectory_length, step_size) {
+            self.err(
+                *sp,
+                "@adapt(trajectory_length) sets L = factor * step size * the warmup draws' \
+                 autocorrelation time, so the kernel needs an @adapt(step_size) value",
+            );
+        }
+
         // State.
         self.ctx = Ctx::StateDefault;
         for d in &k.state {
@@ -225,6 +510,8 @@ impl<'r> Checker<'r> {
 
         // Function bodies: parameters, other functions and built-ins only.
         for f in &k.functions {
+            self.file = f.origin.clone().unwrap_or_else(|| own_file.clone());
+            self.in_shared = f.origin.is_some();
             self.ctx = Ctx::Function;
             let saved = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
             let sig = self.funs[&f.name].clone();
@@ -245,6 +532,8 @@ impl<'r> Checker<'r> {
             self.fun_ret = None;
             self.scopes = saved;
         }
+        self.file = own_file;
+        self.in_shared = false;
 
         if let Some(b) = &k.init {
             self.ctx = Ctx::Init;
@@ -265,6 +554,14 @@ impl<'r> Checker<'r> {
                 self.err(b.span, msg);
             }
         }
+        self.stat_rules(objective.as_ref());
+        let target_accept = objective
+            .as_ref()
+            .filter(|(o, _)| o.is_accept())
+            .map(|(o, _)| o.target);
+        let mut stats: Vec<String> = self.stats.iter().map(|(n, _)| n.clone()).collect();
+        stats.sort();
+        stats.dedup();
 
         Checked {
             file: self.file.clone(),
@@ -272,8 +569,18 @@ impl<'r> Checker<'r> {
             tuning,
             step_size,
             metric,
+            trajectory_length: trajectory_length.map(|(i, f, _)| (i, f)),
+            metric_dense: self.metric_dense,
             target_accept,
+            step_objective: objective.map(|(o, _)| o),
+            stats,
+            warmup_fields: self.warmup_fields.clone(),
+            warnings: vec![],
             uses_grad: self.uses_grad,
+            uses_hessian: self.uses_hessian,
+            uses_population: self.population,
+            reads_others: self.reads_others,
+            reads_shared_archive: self.reads_shared_archive,
         }
     }
 
@@ -281,10 +588,14 @@ impl<'r> Checker<'r> {
         let kind = match t.name.as_str() {
             "step_size" => AdaptKind::StepSize,
             "metric" => AdaptKind::Metric,
+            "trajectory_length" => AdaptKind::TrajectoryLength,
             other => {
                 self.err(
                     t.span,
-                    format!("unknown @adapt tag `{other}`: expected step_size or metric"),
+                    format!(
+                        "unknown @adapt tag `{other}`: expected step_size, metric or \
+                         trajectory_length"
+                    ),
                 );
                 return None;
             }
@@ -297,35 +608,45 @@ impl<'r> Checker<'r> {
                         format!("@adapt(step_size) needs a real, `{}` is {ty}", d.name),
                     );
                 }
-                for (n, _) in &t.args {
-                    if n != "target_accept" {
-                        self.err(
-                            t.span,
-                            format!("@adapt(step_size) takes only target_accept, not `{n}`"),
-                        );
-                    }
-                }
-                if !t.args.iter().any(|(n, _)| n == "target_accept") {
+            }
+            AdaptKind::TrajectoryLength => {
+                if *ty != Ty::Real {
                     self.err(
                         t.span,
-                        "@adapt(step_size) needs the kernel's default acceptance target, e.g. \
-                         @adapt(step_size, target_accept = 0.574); adapt(k, target_accept = ...) \
-                         in a .lapsampler can override it",
+                        format!(
+                            "@adapt(trajectory_length) needs a real, `{}` is {ty}",
+                            d.name
+                        ),
                     );
                 }
             }
             AdaptKind::Metric => {
-                let ok = match ty {
-                    Ty::Vector(Size::Known(n)) => Some(*n) == self.dim || self.dim.is_none(),
-                    Ty::Vector(Size::Unknown) => {
-                        matches!(&d.ty, TypeExpr::Vector(Some(e)) if e.kind == ExprKind::Var("dim".into()))
+                let is_dim = |e: &Expr| e.kind == ExprKind::Var("dim".into());
+                let sized = |n: &Size| match n {
+                    Size::Known(n) => Some(*n) == self.dim || self.dim.is_none(),
+                    Size::Unknown => false,
+                };
+                let ok = match (ty, &d.ty) {
+                    (Ty::Vector(n), TypeExpr::Vector(e)) => {
+                        sized(n) || e.as_deref().is_some_and(is_dim)
+                    }
+                    (Ty::Matrix(r, c), TypeExpr::Matrix(e)) => {
+                        let (er, ec) = match e {
+                            Some((er, ec)) => (is_dim(er), is_dim(ec)),
+                            None => (false, false),
+                        };
+                        (sized(r) || er) && (sized(c) || ec)
                     }
                     _ => false,
                 };
                 if !ok {
                     self.err(
                         t.span,
-                        format!("@adapt(metric) needs a vector[dim], `{}` is {ty}", d.name),
+                        format!(
+                            "@adapt(metric) needs a vector[dim] (diagonal) or a matrix[dim, dim] \
+                             (dense), `{}` is {ty}",
+                            d.name
+                        ),
                     );
                 }
                 if !t.args.is_empty() {
@@ -336,22 +657,273 @@ impl<'r> Checker<'r> {
         Some(kind)
     }
 
-    fn target_accept(&mut self, t: &AdaptTag) -> Option<f64> {
-        let (_, e) = t.args.iter().find(|(n, _)| n == "target_accept")?;
-        let v = match &e.kind {
-            ExprKind::Real(x) => Some(*x),
-            ExprKind::Int(i) => Some(*i as f64),
-            _ => None,
+    /// `@adapt(trajectory_length, from = "ess", factor = x)` (E6): the
+    /// factor, or `None` after reporting what is wrong.
+    fn length_factor(&mut self, t: &AdaptTag) -> Option<f64> {
+        let mut from = None;
+        let mut factor = DEFAULT_LENGTH_FACTOR;
+        for (i, (n, e)) in t.args.iter().enumerate() {
+            if t.args[..i].iter().any(|(m, _)| m == n) {
+                self.err(e.span, format!("`{n}` is given twice"));
+                return None;
+            }
+            match n.as_str() {
+                "from" => match &e.kind {
+                    ExprKind::Str(s) if s == "ess" => from = Some(()),
+                    _ => {
+                        self.err(
+                            e.span,
+                            "from = \"ess\" is the only rule: L from the effective sample size \
+                             of the last warmup draws",
+                        );
+                        return None;
+                    }
+                },
+                "factor" => match literal(e) {
+                    Some(f) if f > 0.0 && f.is_finite() => factor = f,
+                    _ => {
+                        self.err(
+                            e.span,
+                            "factor must be a positive number (BlackJAX's l_factor)",
+                        );
+                        return None;
+                    }
+                },
+                other => {
+                    self.err(
+                        e.span,
+                        format!("@adapt(trajectory_length) takes from and factor; not `{other}`"),
+                    );
+                    return None;
+                }
+            }
+        }
+        if from.is_none() {
+            self.err(
+                t.span,
+                "@adapt(trajectory_length) needs from = \"ess\" (the rule that sets it)",
+            );
+            return None;
+        }
+        Some(factor)
+    }
+
+    /// The objective of `@adapt(step_size, ...)` (E3): `target_accept = x`,
+    /// or `stat = "name", target = x, increases = true|false`.
+    fn step_objective(&mut self, t: &AdaptTag) -> Option<StepObjective> {
+        const ARGS: [&str; 5] = ["target_accept", "stat", "target", "increases", "gain"];
+        let mut ok = true;
+        for (i, (n, e)) in t.args.iter().enumerate() {
+            if !ARGS.contains(&n.as_str()) {
+                self.err(
+                    e.span,
+                    format!(
+                        "@adapt(step_size) takes target_accept, or stat, target and increases, \
+                         and optionally gain; not `{n}`"
+                    ),
+                );
+                ok = false;
+            } else if t.args[..i].iter().any(|(m, _)| m == n) {
+                self.err(e.span, format!("`{n}` is given twice"));
+                ok = false;
+            }
+        }
+        if !ok {
+            return None;
+        }
+        let arg = |n: &str| t.args.iter().find(|(m, _)| m == n).map(|(_, e)| e);
+        let gain = match arg("gain") {
+            None => None,
+            Some(e) => match literal(e) {
+                Some(g) if g > 0.0 && g.is_finite() => Some(g),
+                _ => {
+                    self.err(
+                        e.span,
+                        "gain must be a positive number: it scales dual averaging's error",
+                    );
+                    return None;
+                }
+            },
         };
-        match v {
+        let (ta, stat, target, increases) = (
+            arg("target_accept"),
+            arg("stat"),
+            arg("target"),
+            arg("increases"),
+        );
+        if let Some(e) = ta {
+            if let Some(o) = stat.or(target).or(increases) {
+                self.err(
+                    o.span,
+                    "write either target_accept = x or stat = ..., target = ...: target_accept = x \
+                     is shorthand for stat = \"accept\", target = x",
+                );
+                return None;
+            }
+            let x = self.probability(e, "target_accept")?;
+            return Some(StepObjective {
+                stat: ACCEPT_STAT.into(),
+                target: x,
+                increases: false,
+                gain: gain.unwrap_or(default_gain(ACCEPT_STAT)),
+            });
+        }
+        let Some(stat) = stat else {
+            let at = target.or(increases).map_or(t.span, |e| e.span);
+            self.err(
+                at,
+                "@adapt(step_size) needs the kernel's objective: a default acceptance target, \
+                 e.g. @adapt(step_size, target_accept = 0.574) (adapt(k, target_accept = ...) in \
+                 a .lapsampler can override it), or a statistic the step reports, \
+                 @adapt(step_size, stat = \"name\", target = x, increases = true|false)",
+            );
+            return None;
+        };
+        let name = match &stat.kind {
+            ExprKind::Str(s) if valid_stat_name(s) => s.clone(),
+            ExprKind::Str(s) => {
+                self.err(
+                    stat.span,
+                    format!("`\"{s}\"` is not a statistic name: use letters, digits and `_`"),
+                );
+                return None;
+            }
+            _ => {
+                self.err(
+                    stat.span,
+                    "stat takes the statistic's name in quotes, e.g. stat = \"energy\"",
+                );
+                return None;
+            }
+        };
+        let accept = name == ACCEPT_STAT;
+        let Some(target) = target else {
+            self.err(
+                stat.span,
+                format!(
+                    "@adapt(step_size, stat = \"{name}\") needs target = <the value to aim for>"
+                ),
+            );
+            return None;
+        };
+        let target = if accept {
+            self.probability(target, "target")?
+        } else {
+            match literal(target) {
+                Some(x) if x > 0.0 && x.is_finite() => x,
+                _ => {
+                    self.err(
+                        target.span,
+                        "target must be a positive number: the error is scale-free, \
+                         ln(stat / target)",
+                    );
+                    return None;
+                }
+            }
+        };
+        let increases = match increases.map(|e| (&e.kind, e.span)) {
+            None if accept => false,
+            None => {
+                self.err(
+                    stat.span,
+                    format!(
+                        "@adapt(step_size, stat = \"{name}\") needs increases = true (the \
+                         statistic grows with the step size, like an energy error) or \
+                         increases = false (it falls, like an acceptance rate)"
+                    ),
+                );
+                return None;
+            }
+            Some((ExprKind::Var(v), sp)) => match v.as_str() {
+                "true" if accept => {
+                    self.err(
+                        sp,
+                        "the acceptance probability falls as the step size grows: \
+                         increases = false, or leave it out",
+                    );
+                    return None;
+                }
+                "true" => true,
+                "false" => false,
+                _ => {
+                    self.err(sp, "increases must be true or false");
+                    return None;
+                }
+            },
+            Some((_, sp)) => {
+                self.err(sp, "increases must be true or false");
+                return None;
+            }
+        };
+        Some(StepObjective {
+            gain: gain.unwrap_or(default_gain(&name)),
+            stat: name,
+            target,
+            increases,
+        })
+    }
+
+    fn probability(&mut self, e: &Expr, what: &str) -> Option<f64> {
+        match literal(e) {
             Some(x) if x > 0.0 && x < 1.0 => Some(x),
             _ => {
                 self.err(
                     e.span,
-                    "target_accept must be a number strictly between 0 and 1",
+                    format!("{what} must be a number strictly between 0 and 1"),
                 );
                 None
             }
+        }
+    }
+
+    /// E3 rules that need the whole step: the tagged statistic is reported,
+    /// a `move()` kernel reports its own acceptance (Q24), and `"accept"` is
+    /// not reported where `propose()` already reports it.
+    fn stat_rules(&mut self, objective: Option<&(StepObjective, Span)>) {
+        if self.has_propose {
+            let dup: Vec<Span> = self
+                .stats
+                .iter()
+                .filter(|(n, _)| n == ACCEPT_STAT)
+                .map(|(_, s)| *s)
+                .collect();
+            for sp in dup {
+                self.err(
+                    sp,
+                    "propose() already reports the acceptance probability as \"accept\"; give \
+                     this statistic another name",
+                );
+            }
+        }
+        let Some((o, span)) = objective else { return };
+        let reported = self.stats.iter().any(|(n, _)| *n == o.stat);
+        if o.is_accept() {
+            if self.has_move && !reported && !self.has_propose {
+                self.err(
+                    *span,
+                    "this kernel ends in move(), which reports no acceptance probability, so \
+                     @adapt(step_size) would shrink the step size to 0: report one with \
+                     stat(\"accept\", a) before move(), or adapt toward another statistic the \
+                     step reports (stat = \"name\", target = x, increases = ...)",
+                );
+            } else if self.has_move && self.has_propose {
+                self.err(
+                    *span,
+                    "this kernel ends in move() on some paths and propose() on others; only \
+                     propose() reports an acceptance probability, so @adapt(step_size) toward \
+                     target_accept would see none on the move() paths: adapt toward a \
+                     statistic every path reports with stat(\"name\", v)",
+                );
+            }
+        } else if !reported {
+            self.err(
+                *span,
+                format!(
+                    "@adapt(step_size, stat = \"{0}\"): step {{ }} never reports \
+                     stat(\"{0}\", ...)",
+                    o.stat
+                ),
+            );
         }
     }
 
@@ -374,6 +946,16 @@ impl<'r> Checker<'r> {
             self.err(
                 span,
                 format!("`{name}` is a built-in and cannot be redeclared"),
+            );
+            return;
+        }
+        if self.population && self.reg.get_population(name).is_some() {
+            self.err(
+                span,
+                format!(
+                    "`{name}` is the population's in a `uses population` kernel and cannot be \
+                     redeclared; rename this one"
+                ),
             );
             return;
         }
@@ -450,6 +1032,7 @@ impl<'r> Checker<'r> {
             TypeExpr::Tuple(ts) => {
                 Ty::Tuple(ts.iter().map(|t| self.declared_ty(t, span)).collect())
             }
+            TypeExpr::Array(t) => Ty::Array(Box::new(self.declared_ty(t, span))),
         }
     }
 
@@ -461,6 +1044,7 @@ impl<'r> Checker<'r> {
             TypeExpr::Vector(_) => Ty::Vector(Size::Unknown),
             TypeExpr::Matrix(_) => Ty::Matrix(Size::Unknown, Size::Unknown),
             TypeExpr::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.unsized_ty(t)).collect()),
+            TypeExpr::Array(t) => Ty::Array(Box::new(self.unsized_ty(t))),
         }
     }
 
@@ -486,10 +1070,29 @@ impl<'r> Checker<'r> {
         if let Some(t) = &d.adapt {
             self.err(t.span, "@adapt(...) is only allowed on tuning declarations");
         }
+        match (d.warmup, what) {
+            (Some(_), "state variable") => self.warmup_fields.push(d.name.clone()),
+            (Some(sp), _) => self.err(
+                sp,
+                "@warmup is only allowed on state fields: it marks one that may only be \
+                 written during warmup",
+            ),
+            (None, _) => {}
+        }
         if d.bounds.lower.is_some() || d.bounds.upper.is_some() {
             self.bounds(&d.bounds);
         }
         let ty = self.declared_ty(&d.ty, d.span);
+        if matches!(ty, Ty::Array(_)) && (d.bounds.lower.is_some() || d.bounds.upper.is_some()) {
+            self.err(
+                d.span,
+                format!(
+                    "`{}`: a growable array cannot have bounds; check its elements where \
+                     they are computed",
+                    d.name
+                ),
+            );
+        }
         if let Some(e) = &d.init {
             if let Some(t) = self.expr(e) {
                 self.assignable(&ty, &t, e.span, &format!("`{}`", d.name));
@@ -538,6 +1141,7 @@ impl<'r> Checker<'r> {
             Stmt::Assign {
                 target, op, value, ..
             } => {
+                self.warmup_write(&target.name, target.span);
                 let tt = self.lvalue(target);
                 let vt = self.expr(value);
                 if let (Some(tt), Some(vt)) = (tt, vt) {
@@ -595,6 +1199,7 @@ impl<'r> Checker<'r> {
                             self.declare(name, ty, true, "local variable", *sp);
                         }
                         DestructTarget::Existing(name, sp) => {
+                            self.warmup_write(name, *sp);
                             let lv = LValue {
                                 name: name.clone(),
                                 index: vec![],
@@ -611,10 +1216,13 @@ impl<'r> Checker<'r> {
                 cond, then, els, ..
             } => {
                 self.condition(cond);
+                let guard = mentions(cond, "is_warmup") as usize;
+                self.warmup_guards += guard;
                 self.stmt_in_scope(then);
                 if let Some(e) = els {
                     self.stmt_in_scope(e);
                 }
+                self.warmup_guards -= guard;
             }
             Stmt::For {
                 var,
@@ -639,9 +1247,12 @@ impl<'r> Checker<'r> {
             }
             Stmt::While { cond, body, .. } => {
                 self.condition(cond);
+                let guard = mentions(cond, "is_warmup") as usize;
+                self.warmup_guards += guard;
                 self.loop_depth += 1;
                 self.stmt_in_scope(body);
                 self.loop_depth -= 1;
+                self.warmup_guards -= guard;
             }
             Stmt::Break(span) | Stmt::Continue(span) => {
                 if self.loop_depth == 0 {
@@ -693,7 +1304,9 @@ impl<'r> Checker<'r> {
 
     fn lvalue(&mut self, lv: &LValue) -> Option<Ty> {
         let Some(v) = self.lookup(&lv.name).cloned() else {
-            if self.reg.get(&lv.name).is_some() {
+            if self.reg.get(&lv.name).is_some()
+                || (self.population && self.reg.get_population(&lv.name).is_some())
+            {
                 self.err(
                     lv.span,
                     format!("`{}` is a built-in and cannot be assigned", lv.name),
@@ -730,6 +1343,9 @@ impl<'r> Checker<'r> {
         }
         match (base, idx.len()) {
             (Ty::Vector(_), 1) | (Ty::Matrix(_, _), 2) => Some(Ty::Real),
+            // E4: a[i] is an element; a[i, ...] indexes into it.
+            (Ty::Array(t), 1) => Some(t.as_ref().clone()),
+            (Ty::Array(t), _) => self.index_ty(t, &idx[1..], span),
             (t, n) => {
                 self.err(
                     span,
@@ -784,13 +1400,19 @@ impl<'r> Checker<'r> {
         match &e.kind {
             ExprKind::Int(_) => Some(Ty::Int),
             ExprKind::Real(_) => Some(Ty::Real),
+            ExprKind::Str(_) => Some(Ty::Str),
             ExprKind::Var(name) => {
                 if let Some(v) = self.lookup(name) {
                     return Some(v.ty.clone());
                 }
                 match self.reg.get(name).map(|en| (en.needs_chain, &en.kind)) {
                     Some((needs_chain, Kind::Value { ty, .. })) => {
-                        let ty = ty(self.dim);
+                        let ty = if name == "metric" && self.metric_dense {
+                            let n = self.dim.map_or(Size::Unknown, Size::Known);
+                            Ty::Matrix(n, n)
+                        } else {
+                            ty(self.dim)
+                        };
                         if name == "grad" {
                             self.uses_grad = true;
                         }
@@ -804,10 +1426,7 @@ impl<'r> Checker<'r> {
                         );
                         None
                     }
-                    None => {
-                        self.err(e.span, format!("unknown name `{name}`"));
-                        None
-                    }
+                    None => self.population_value(name, e.span),
                 }
             }
             ExprKind::Tuple(es) => {
@@ -860,6 +1479,39 @@ impl<'r> Checker<'r> {
         }
     }
 
+    /// C2 (E7): a population context name, or an unknown name.
+    fn population_value(&mut self, name: &str, span: Span) -> Option<Ty> {
+        let Some(en) = self.reg.get_population(name) else {
+            self.err(span, format!("unknown name `{name}`"));
+            return None;
+        };
+        if !self.population {
+            let k = if self.kernel_name.is_empty() {
+                "name"
+            } else {
+                &self.kernel_name
+            };
+            self.err(
+                span,
+                format!(
+                    "`{name}` is only defined in a kernel that `uses population` \
+                     (kernel {k} uses population {{ ... }})"
+                ),
+            );
+            return None;
+        }
+        let Kind::Value { ty } = &en.kind else {
+            unreachable!("population entries are values")
+        };
+        if name.ends_with("shared_archive") {
+            self.reads_shared_archive = true;
+        } else {
+            self.reads_others = true;
+        }
+        self.chain_allowed(name, true, span);
+        Some(ty(self.dim))
+    }
+
     fn chain_allowed(&mut self, name: &str, needs_chain: bool, span: Span) {
         if needs_chain && self.ctx == Ctx::TuningDefault {
             self.err(
@@ -893,6 +1545,18 @@ impl<'r> Checker<'r> {
         }
         let tys: Vec<Ty> = tys.into_iter().collect::<Option<_>>()?;
         if let Some(f) = self.funs.get(name).cloned() {
+            // A5: a shared function is checked once for the whole package,
+            // so it cannot depend on one kernel's own functions.
+            if self.in_shared && !f.shared {
+                self.err(
+                    span,
+                    format!(
+                        "a shared function can only call built-ins and other shared functions; \
+                         `{name}` is this kernel's own function"
+                    ),
+                );
+                return None;
+            }
             if f.params.len() != tys.len() || f.params.iter().zip(&tys).any(|(p, t)| !p.accepts(t))
             {
                 let want: Vec<String> = f.params.iter().map(|t| t.to_string()).collect();
@@ -921,6 +1585,22 @@ impl<'r> Checker<'r> {
             }
         };
         let needs_chain = entry.needs_chain;
+        if HESSIAN_FUNCTIONS.contains(&name) {
+            self.uses_hessian = true;
+        }
+        if self.ctx == Ctx::Step {
+            match name {
+                "propose" => self.has_propose = true,
+                "move" => self.has_move = true,
+                _ => {}
+            }
+        }
+        if name == "stat" {
+            self.stat_call(args, span);
+        }
+        if name == "append" {
+            self.append_call(args, span);
+        }
         if terminal && self.ctx != Ctx::Step {
             self.err(
                 span,
@@ -938,6 +1618,63 @@ impl<'r> Checker<'r> {
                 self.err(span, format!("{name}: {m}"));
                 None
             }
+        }
+    }
+
+    /// `append(a, x)` (E4): `a` must be a variable the kernel may write.
+    /// The types are the registry's rule.
+    fn append_call(&mut self, args: &[Expr], span: Span) {
+        let Some(Expr {
+            kind: ExprKind::Var(n),
+            ..
+        }) = args.first()
+        else {
+            self.err(
+                span,
+                "append(a, x) needs an array variable as its first argument",
+            );
+            return;
+        };
+        if let Some(v) = self.lookup(n) {
+            if !v.writable {
+                let what = v.what;
+                self.err(
+                    span,
+                    format!("cannot append to `{n}`: it is a read-only {what}"),
+                );
+            }
+        }
+        let n = n.clone();
+        self.warmup_write(&n, span);
+    }
+
+    /// `stat("name", v)` (E3): only in step, with a literal, well-formed
+    /// name. The types are the registry's rule.
+    fn stat_call(&mut self, args: &[Expr], span: Span) {
+        if self.ctx != Ctx::Step {
+            self.err(
+                span,
+                "stat() reports a statistic of the step and is only allowed in step { }",
+            );
+        }
+        if let Some(Expr {
+            kind: ExprKind::Str(n),
+            span: nsp,
+        }) = args.first()
+        {
+            if valid_stat_name(n) {
+                self.stats.push((n.clone(), span));
+            } else {
+                self.err(
+                    *nsp,
+                    format!("`\"{n}\"` is not a statistic name: use letters, digits and `_`"),
+                );
+            }
+        } else if let Some(e) = args.first() {
+            self.err(
+                e.span,
+                "stat() takes the statistic's name as a string literal, e.g. stat(\"accept\", a)",
+            );
         }
     }
 
@@ -1062,6 +1799,24 @@ fn always_returns(stmts: &[Stmt]) -> bool {
     })
 }
 
+/// A statistic's name: letters, digits and `_`, not starting with a digit.
+fn valid_stat_name(s: &str) -> bool {
+    let mut c = s.chars();
+    c.next()
+        .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+        && c.all(|x| x.is_ascii_alphanumeric() || x == '_')
+}
+
+/// A numeric literal in a tag, possibly negated.
+fn literal(e: &Expr) -> Option<f64> {
+    match &e.kind {
+        ExprKind::Real(x) => Some(*x),
+        ExprKind::Int(i) => Some(*i as f64),
+        ExprKind::Unary(UnOp::Neg, x) => literal(x).map(|v| -v),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::parse::parse;
@@ -1081,7 +1836,7 @@ mod tests {
     }
 
     fn kernel(step: &str) -> String {
-        format!("kernel k {{\n  tuning {{\n    real<lower=0> eps = 0.5 @adapt(step_size, target_accept = 0.5);\n  }}\n  step {{\n{step}\n  }}\n}}\n")
+        format!("kernel k {{\n  tuning {{\n    real<lower=0> eps = 0.5;\n  }}\n  step {{\n{step}\n  }}\n}}\n")
     }
 
     const MALA: &str = r#"kernel mala {
@@ -1423,9 +2178,249 @@ mod tests {
         let src = "kernel k {\n  tuning {\n    real eps = 1 @adapt(step_size);\n  }\n  step { move(q); }\n}\n";
         let e = one_error(src, None);
         assert!(
-            e.starts_with("3:18: @adapt(step_size) needs the kernel's default acceptance target"),
+            e.starts_with(
+                "3:18: @adapt(step_size) needs the kernel's objective: a default acceptance target"
+            ),
             "{e}"
         );
+        assert!(e.contains("stat = \"name\", target = x, increases = true|false"));
+    }
+
+    fn adapt_kernel(tag: &str, step: &str) -> String {
+        format!(
+            "kernel k {{\n  tuning {{\n    real<lower=0> eps = 0.5 @adapt(step_size{tag});\n  }}\n  step {{\n{step}\n  }}\n}}\n"
+        )
+    }
+
+    /// E3: the long form, and `target_accept` as its shorthand.
+    #[test]
+    fn step_size_objectives() {
+        let obj = |tag: &str, step: &str| {
+            let src = adapt_kernel(tag, step);
+            let k = super::super::parse::parse("k.lapkernel", &src).unwrap();
+            let c = check("k.lapkernel", &k, None, &Registry::standard()).unwrap();
+            (c.step_objective.unwrap(), c.target_accept, c.stats)
+        };
+        let accept = StepObjective {
+            stat: "accept".into(),
+            target: 0.6,
+            increases: false,
+            gain: 1.0,
+        };
+        // Shorthand and long form are the same objective.
+        assert_eq!(
+            obj(", target_accept = 0.6", "    propose(q, 0);"),
+            (accept.clone(), Some(0.6), vec![])
+        );
+        assert_eq!(
+            obj(", stat = \"accept\", target = 0.6", "    propose(q, 0);"),
+            (accept.clone(), Some(0.6), vec![])
+        );
+        // move() reporting its own acceptance (Q24's way out).
+        assert_eq!(
+            obj(
+                ", target_accept = 0.6",
+                "    stat(\"accept\", 0.5);\n    move(q);"
+            ),
+            (accept, Some(0.6), vec!["accept".into()])
+        );
+        // An increasing statistic, reported more than once.
+        let (o, ta, stats) = obj(
+            ", stat = \"energy_err\", target = 5e-4, increases = true",
+            "    stat(\"energy_err\", 1);\n    stat(\"energy_err\", 2);\n    stat(\"other\", 0);\n    move(q);",
+        );
+        assert_eq!(
+            o,
+            StepObjective {
+                stat: "energy_err".into(),
+                target: 5e-4,
+                increases: true,
+                gain: 0.25,
+            }
+        );
+        // Q31: an explicit gain, on either form.
+        let g = |tag: &str| obj(tag, "    stat(\"e\", 1);\n    propose(q, 0);").0.gain;
+        assert_eq!(g(", target_accept = 0.6, gain = 0.5"), 0.5);
+        assert_eq!(
+            g(", stat = \"e\", target = 1, increases = true, gain = 1"),
+            1.0
+        );
+        assert_eq!(ta, None, "not an acceptance target");
+        assert_eq!(stats, ["energy_err", "other"]);
+    }
+
+    #[test]
+    fn step_size_objective_errors() {
+        let e = |tag: &str, step: &str| one_error(&adapt_kernel(tag, step), None);
+        let p = "    propose(q, 0);";
+        // Q24: move() with an acceptance target and no stat("accept").
+        let m = e(", target_accept = 0.6", "    move(q);");
+        assert!(
+            m.starts_with(
+                "3:29: this kernel ends in move(), which reports no acceptance probability"
+            ),
+            "{m}"
+        );
+        assert!(m.contains("stat(\"accept\", a)"));
+        let m = e(
+            ", target_accept = 0.6",
+            "    if (lp > 0) { propose(q, 0); } else { stat(\"x\", 1); move(q); }",
+        );
+        assert!(
+            m.contains("move() on some paths and propose() on others"),
+            "{m}"
+        );
+        // The named statistic must be reported.
+        assert_eq!(
+            e(", stat = \"energy\", target = 1, increases = true", p),
+            "3:29: @adapt(step_size, stat = \"energy\"): step { } never reports stat(\"energy\", ...)"
+        );
+        // propose() already reports "accept".
+        assert_eq!(
+            e(", target_accept = 0.6", "    stat(\"accept\", 1);\n    propose(q, 0);"),
+            "6:5: propose() already reports the acceptance probability as \"accept\"; give this statistic another name"
+        );
+        // Argument shapes.
+        let m = e(", target_accept = 0.6, target = 0.5", p);
+        assert!(
+            m.starts_with("3:") && m.contains("write either target_accept = x or stat"),
+            "{m}"
+        );
+        assert!(e(", stat = \"e\", increases = true", p)
+            .contains("needs target = <the value to aim for>"));
+        assert!(e(
+            ", stat = \"e\", target = 1",
+            "    stat(\"e\", 1);\n    propose(q, 0);"
+        )
+        .contains("needs increases = true"));
+        assert!(e(
+            ", stat = \"e\", target = 0, increases = true",
+            "    stat(\"e\", 1);\n    propose(q, 0);"
+        )
+        .contains("target must be a positive number"));
+        assert!(e(", stat = \"accept\", target = 2", p)
+            .contains("target must be a number strictly between 0 and 1"));
+        assert!(e(", stat = \"accept\", target = 0.5, increases = true", p)
+            .contains("falls as the step size grows"));
+        assert!(e(
+            ", stat = \"e\", target = 1, increases = yes",
+            "    stat(\"e\", 1);\n    propose(q, 0);"
+        )
+        .contains("increases must be true or false"));
+        assert!(e(", stat = energy, target = 1, increases = true", p).contains("name in quotes"));
+        assert!(e(", stat = \"a b\", target = 1, increases = true", p)
+            .contains("is not a statistic name"));
+        assert!(e(", goal = 1", p).contains("not `goal`"));
+        for bad in ["0", "-1", "x"] {
+            let m = e(&format!(", target_accept = 0.5, gain = {bad}"), p);
+            assert!(m.contains("gain must be a positive number"), "{m}");
+        }
+        assert!(e(", target_accept = 0.5, target_accept = 0.6", p).contains("given twice"));
+    }
+
+    #[test]
+    fn stat_calls() {
+        let e = |src: &str| one_error(src, None);
+        // Only in step.
+        let src = "kernel k {\n  functions {\n    void f() { stat(\"x\", 1); }\n  }\n  step { propose(q, 0); }\n}\n";
+        assert!(e(src).contains("only allowed in step { }"), "{}", e(src));
+        // A literal name, a real value.
+        assert!(e(&kernel("    stat(\"x\", q);\n    propose(q, 0);",))
+            .contains("stat: expected stat(\"name\", real value)"));
+        assert!(e(&kernel("    stat(\"1x\", 1);\n    propose(q, 0);"))
+            .contains("is not a statistic name"));
+        // A string is nothing but a name.
+        assert!(e(&kernel("    real x = \"a\";\n    propose(q, 0);")).contains("string"));
+    }
+
+    /// Extensions A4 (E4): growable arrays, `@warmup`, `is_warmup`,
+    /// `iteration`.
+    #[test]
+    fn warmup_state_and_arrays() {
+        let ok = |src: &str| {
+            let c = run(src, Some(3)).unwrap_or_else(|e| panic!("{e:?}"));
+            c.warmup_fields
+        };
+        let src = "kernel k {\n  state {\n    array[] vector[dim] a @warmup;\n    real s @warmup;\n    int n;\n  }\n  step {\n    array[] array[] real xs;\n    array[] real x;\n    append(x, 1);\n    append(xs, x);\n    real y = xs[1, 1] + x[size(x)];\n    vector[dim] v = a[1];\n    real w = a[1, 2];\n    if (is_warmup == 1 && iteration > 1) {\n      append(a, q);\n      s = y + w;\n    }\n    n = size(a);\n    propose(q + v, 0);\n  }\n}\n";
+        assert_eq!(ok(src), ["a", "s"]);
+        // Functions take and return arrays.
+        let src = "kernel k {\n  functions {\n    array[] real two(array[] real a) {\n      array[] real b = a;\n      append(b, 2);\n      return b;\n    }\n  }\n  step {\n    array[] real a;\n    a = two(a);\n    propose(q, a[1]);\n  }\n}\n";
+        assert!(ok(src).is_empty());
+
+        let e = |src: &str| one_error(src, None);
+        assert!(e(&kernel("    real x @warmup;\n    propose(q, 0);"))
+            .contains("@warmup is only allowed on state fields"));
+        let src = "kernel k {\n  tuning {\n    real eps = 1 @warmup;\n  }\n  step { propose(q, 0); }\n}\n";
+        assert!(
+            e(src).contains("tuning values are never written"),
+            "{}",
+            e(src)
+        );
+        let src =
+            "kernel k {\n  tuning {\n    array[] real eps;\n  }\n  step { propose(q, 0); }\n}\n";
+        let all = format!("{:?}", run(src, None).unwrap_err());
+        assert!(all.contains("cannot be an array"), "{all}");
+        assert!(
+            e(&kernel("    array[] real<lower=0> x;\n    propose(q, 0);"))
+                .contains("cannot have bounds")
+        );
+        assert!(e(&kernel(
+            "    array[] vector[dim] x;\n    append(x, 1.0);\n    propose(q, 0);"
+        ))
+        .contains("append: a holds vector, x is real"));
+        assert!(e(&kernel(
+            "    array[] array[] real x;\n    append(x[1], 1.0);\n    propose(q, 0);"
+        ))
+        .contains("needs an array variable"));
+        assert!(e(&kernel("    append(q, 1.0);\n    propose(q, 0);")).contains("append"));
+        // No promotion of a whole array.
+        assert!(e(&kernel(
+            "    array[] int i;\n    array[] real r = i;\n    propose(q, 0);"
+        ))
+        .contains("array[] int"));
+        // Reserved: a kernel cannot declare them.
+        assert!(e(&kernel("    int iteration = 1;\n    propose(q, 0);")).contains("iteration"));
+        // Not in a tuning default (no chain there).
+        let src = "kernel k {\n  tuning {\n    real eps = iteration;\n  }\n  step { propose(q, 0); }\n}\n";
+        assert!(e(src).contains("iteration"), "{}", e(src));
+    }
+
+    /// Q33: a write to a `@warmup` field outside `if (is_warmup)` is a
+    /// warning; the kernel still checks.
+    #[test]
+    fn unguarded_warmup_writes_warn() {
+        let warnings = |step: &str| {
+            let src = format!(
+                "kernel k {{\n  state {{\n    array[] vector[dim] a @warmup;\n    real s @warmup;\n    real t;\n  }}\n  step {{\n{step}\n    propose(q, 0);\n  }}\n}}\n"
+            );
+            let c = run(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
+            c.warnings
+                .iter()
+                .map(|w| format!("{}:{} {}", w.span.line, w.span.col, w.message))
+                .collect::<Vec<_>>()
+        };
+        // Guarded, in any branch of an if or while mentioning is_warmup.
+        for ok in [
+            "    if (is_warmup) {\n      append(a, q);\n      s = 1;\n    }",
+            "    if (is_warmup == 1 && iteration % 10 == 0) s += 1;",
+            "    if (!is_warmup) { t = 1; } else { (s, t) = (1.0, 2.0); }",
+            "    while (is_warmup && size(a) < 5) append(a, q);",
+            "    t = 2;",
+        ] {
+            assert_eq!(warnings(ok), Vec::<String>::new(), "{ok}");
+        }
+        let w = warnings("    append(a, q);\n    s = 1;\n    if (t > 0) {\n      s += t;\n      (s, t) = (1.0, 2.0);\n    }");
+        assert_eq!(w.len(), 4, "{w:#?}");
+        assert!(
+            w[0].starts_with("8:5 `a` is a @warmup field written outside `if (is_warmup)`"),
+            "{w:#?}"
+        );
+        assert!(w[1].starts_with("9:5 `s`"));
+        assert!(w[2].starts_with("11:7 `s`"));
+        assert!(w[3].starts_with("12:8 `s`"));
+        // init may write it; there is no warning outside step.
+        let src = "kernel k {\n  state {\n    real s @warmup;\n  }\n  init {\n    s = 1;\n  }\n  step {\n    propose(q, s);\n  }\n}\n";
+        assert!(run(src, None).unwrap().warnings.is_empty());
     }
 
     #[test]
@@ -1433,13 +2428,103 @@ mod tests {
         let src = "kernel k {\n  tuning {\n    real eps = 1 @adapt(stepsize);\n  }\n  step { move(q); }\n}\n";
         assert_eq!(
             one_error(src, None),
-            "3:18: unknown @adapt tag `stepsize`: expected step_size or metric"
+            "3:18: unknown @adapt tag `stepsize`: expected step_size, metric or trajectory_length"
         );
+    }
+
+    /// E6: `@adapt(trajectory_length, from = "ess", factor = x)`.
+    #[test]
+    fn trajectory_length_tag() {
+        let src = |tag: &str, ty: &str| {
+            format!(
+                "kernel k {{\n  tuning {{\n    real eps = 1 @adapt(step_size, stat = \"e\", target = 1, increases = true);\n    {ty} L = 1 {tag};\n  }}\n  step {{\n    stat(\"e\", 1);\n    move(q);\n  }}\n}}\n"
+            )
+        };
+        let ok = run(
+            &src("@adapt(trajectory_length, from = \"ess\")", "real"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.trajectory_length, Some((1, DEFAULT_LENGTH_FACTOR)));
+        let ok = run(
+            &src(
+                "@adapt(trajectory_length, from = \"ess\", factor = 0.25)",
+                "real",
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.trajectory_length, Some((1, 0.25)));
+        for (tag, ty, msg) in [
+            ("@adapt(trajectory_length)", "real", "4:16: @adapt(trajectory_length) needs from = \"ess\" (the rule that sets it)"),
+            (
+                "@adapt(trajectory_length, from = \"acf\")",
+                "real",
+                "4:49: from = \"ess\" is the only rule: L from the effective sample size of the last warmup draws",
+            ),
+            (
+                "@adapt(trajectory_length, from = \"ess\", factor = -1)",
+                "real",
+                "4:65: factor must be a positive number (BlackJAX's l_factor)",
+            ),
+            (
+                "@adapt(trajectory_length, from = \"ess\", jitter = 1)",
+                "real",
+                "4:65: @adapt(trajectory_length) takes from and factor; not `jitter`",
+            ),
+            (
+                "@adapt(trajectory_length, from = \"ess\")",
+                "int",
+                "4:15: @adapt(trajectory_length) needs a real, `L` is int",
+            ),
+        ] {
+            assert_eq!(one_error(&src(tag, ty), None), msg, "{tag}");
+        }
+        // L = factor * step size * tau: no step size, no rule.
+        let src = "kernel k {\n  tuning {\n    real L = 1 @adapt(trajectory_length, from = \"ess\");\n  }\n  step { move(q); }\n}\n";
+        assert_eq!(
+            one_error(src, None),
+            "3:16: @adapt(trajectory_length) sets L = factor * step size * the warmup draws' \
+             autocorrelation time, so the kernel needs an @adapt(step_size) value"
+        );
+        let src = "kernel k {\n  tuning {\n    real eps = 1 @adapt(step_size, target_accept = 0.5);\n    real L = 1 @adapt(trajectory_length, from = \"ess\");\n    real M = 1 @adapt(trajectory_length, from = \"ess\");\n  }\n  step { propose(q, 0); }\n}\n";
+        assert_eq!(
+            one_error(src, None),
+            "5:16: only one tuning value may be tagged @adapt(trajectory_length)"
+        );
+    }
+
+    /// Extensions A1 (E1): a `matrix[dim, dim]` @adapt(metric) is a dense
+    /// inverse metric, and the context `metric` takes its type.
+    #[test]
+    fn dense_metric_tag() {
+        let src = "kernel k {\n  tuning {\n    real<lower=0> eps = 0.5 @adapt(step_size, target_accept = 0.234);\n    matrix[dim, dim] S = identity_matrix(dim) @adapt(metric);\n  }\n  step {\n    matrix[dim, dim] L = cholesky_decompose(metric);\n    propose(q + eps * L * std_normal_rng(dim), 0);\n  }\n}\n";
+        for dim in [Some(3), None] {
+            let c = run(src, dim).unwrap();
+            assert_eq!(c.metric, Some(1));
+            assert!(c.metric_dense);
+        }
+        // no default: the identity (checked at run time), like all ones for a vector
+        let src = "kernel k {\n  tuning {\n    matrix[dim, dim] S @adapt(metric);\n  }\n  step { move(q); }\n}\n";
+        assert!(run(src, Some(2)).unwrap().metric_dense);
+        // a diagonal tag keeps the vector context
+        let src = "kernel k {\n  tuning {\n    vector[dim] m = rep_vector(1, dim) @adapt(metric);\n  }\n  step { move(q + metric .* q); }\n}\n";
+        assert!(!run(src, Some(2)).unwrap().metric_dense);
+        // ...and the dense context is a matrix: elementwise with a vector is an error
+        let src = "kernel k {\n  tuning {\n    matrix[dim, dim] S = identity_matrix(dim) @adapt(metric);\n  }\n  step { move(q + metric .* q); }\n}\n";
+        let e = one_error(src, Some(2));
+        assert!(e.starts_with("5:"), "{e}");
+        // leapfrog takes either form
+        let lf = |m: &str| {
+            format!("kernel k {{\n  tuning {{\n    {m} @adapt(metric);\n  }}\n  step {{\n    (vector[dim] q1, vector[dim] p1, real lp1, vector[dim] g1) = leapfrog(q, std_normal_rng(dim), 0.1, 3, metric);\n    move(q1);\n  }}\n}}\n")
+        };
+        run(&lf("matrix[dim, dim] S = identity_matrix(dim)"), Some(3)).unwrap();
+        run(&lf("vector[dim] m = rep_vector(1, dim)"), Some(3)).unwrap();
     }
 
     #[test]
     fn adapt_tag_types() {
-        let src = "kernel k {\n  tuning {\n    vector[dim] eps = rep_vector(1, dim) @adapt(step_size, target_accept = 0.5);\n  }\n  step { move(q); }\n}\n";
+        let src = "kernel k {\n  tuning {\n    vector[dim] eps = rep_vector(1, dim) @adapt(step_size, target_accept = 0.5);\n  }\n  step { propose(q, 0); }\n}\n";
         assert_eq!(
             one_error(src, Some(4)),
             "3:42: @adapt(step_size) needs a real, `eps` is vector[4]"
@@ -1447,14 +2532,19 @@ mod tests {
         let src = "kernel k {\n  tuning {\n    vector[3] m = rep_vector(1, 3) @adapt(metric);\n  }\n  step { move(q); }\n}\n";
         assert_eq!(
             one_error(src, Some(4)),
-            "3:36: @adapt(metric) needs a vector[dim], `m` is vector[3]"
+            "3:36: @adapt(metric) needs a vector[dim] (diagonal) or a matrix[dim, dim] (dense), `m` is vector[3]"
+        );
+        let src = "kernel k {\n  tuning {\n    matrix[dim, 2] m = rep_matrix(0, dim, 2) @adapt(metric);\n  }\n  step { move(q); }\n}\n";
+        assert_eq!(
+            one_error(src, Some(4)),
+            "3:46: @adapt(metric) needs a vector[dim] (diagonal) or a matrix[dim, dim] (dense), `m` is matrix[4, 2]"
         );
         let src = "kernel k {\n  tuning {\n    real a = 1 @adapt(step_size, target_accept = 1.5);\n  }\n  step { move(q); }\n}\n";
         assert_eq!(
             one_error(src, None),
             "3:50: target_accept must be a number strictly between 0 and 1"
         );
-        let src = "kernel k {\n  tuning {\n    real a = 1 @adapt(step_size, target_accept = 0.5);\n    real b = 1 @adapt(step_size, target_accept = 0.5);\n  }\n  step { move(q); }\n}\n";
+        let src = "kernel k {\n  tuning {\n    real a = 1 @adapt(step_size, target_accept = 0.5);\n    real b = 1 @adapt(step_size, target_accept = 0.5);\n  }\n  step { propose(q, 0); }\n}\n";
         assert_eq!(
             one_error(src, None),
             "4:16: only one tuning value may be tagged @adapt(step_size)"

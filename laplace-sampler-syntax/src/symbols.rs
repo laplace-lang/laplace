@@ -15,7 +15,7 @@ use crate::builtin_kernels::BuiltIn;
 use crate::lapkernel::builtins::{Kind, Registry};
 use crate::lapkernel::doc::{kernel_doc, render, KernelDoc};
 use crate::lapkernel::file::LapKernelFile;
-use crate::libraries::{display_path, installed, resolve_import, KernelPackage, Project};
+use crate::libraries::{installed, resolve_import, KernelPackage, Project};
 
 // ---- .lapkernel built-ins ------------------------------------------------------
 
@@ -49,7 +49,25 @@ pub fn builtins() -> Vec<Builtin> {
     Registry::standard()
         .entries()
         .iter()
-        .map(|e| Builtin {
+        .map(to_builtin)
+        .collect()
+}
+
+/// *Experimental (extensions C2).* The context values of a kernel that
+/// `uses population` (`others`, `others_lp`, `n_others`, `shared_archive`,
+/// `n_shared_archive`). Offer them **only** in such a kernel: elsewhere
+/// they are ordinary identifiers.
+pub fn population_builtins() -> Vec<Builtin> {
+    Registry::standard()
+        .population_entries()
+        .iter()
+        .map(to_builtin)
+        .collect()
+}
+
+fn to_builtin(e: &crate::lapkernel::builtins::Entry) -> Builtin {
+    {
+        Builtin {
             name: e.name,
             kind: match e.kind {
                 Kind::Value { .. } => BuiltinKind::Value,
@@ -60,8 +78,8 @@ pub fn builtins() -> Vec<Builtin> {
             doc: e.doc,
             rng: e.rng,
             needs_chain: e.needs_chain,
-        })
-        .collect()
+        }
+    }
 }
 
 // ---- @adapt tags ----------------------------------------------------------------
@@ -86,7 +104,52 @@ come from a fixed kernel.
 - **Starting values.** The declared default, or `--set name=...` / \
 `k(name = ...)`, is where adaptation starts.
 - **Rules.** Only in `tuning { }`; at most one `step_size` (on a `real`) and \
-one `metric` (on a `vector[dim]`) per kernel.";
+one `metric` (on a `vector[dim]`, or a `matrix[dim, dim]` for a dense metric) \
+per kernel.";
+
+/// Hover text for `@warmup` on a `state` field (E4).
+pub const WARMUP_DOC: &str = "\
+*Experimental (sampler extensions A4).* Marks a `state` field that may only \
+be **written during warmup**:
+
+```lapkernel
+state {
+  array[] vector[dim] archive @warmup;
+}
+```
+
+- **After warmup it is frozen.** Any write once warmup has ended (`=`, \
+`+=`, `append`, destructuring) stops the run with an error naming the \
+kernel, the field and the iteration. Guard writes with `if (is_warmup)`. \
+Reading it is always fine.
+- **Why.** Saved draws must come from one fixed kernel. A field that keeps \
+changing after warmup (an archive, an estimated scale) would make every draw \
+come from a different one; `@warmup` turns that convention into a check.
+- **Only `state { }`.** Tuning values are never written by the kernel, and a \
+local lives for one step. `init { }` runs before warmup, so it may write it.
+- The rule is checked at run time: whether a write happens after warmup \
+depends on the kernel's own conditions. The checker also **warns** about a \
+write in `step { }` that is not inside an `if` or `while` whose condition \
+mentions `is_warmup`. It is only a warning: a guard in a helper function, \
+or a condition that is false after warmup for another reason, is not seen.";
+
+/// Hover text for the `array[] T` type (E4).
+pub const ARRAY_DOC: &str = "\
+*Experimental (sampler extensions A4).* A **growable array**, one index:
+
+```lapkernel
+array[] real xs;               // empty
+append(xs, 1.5);               // size(xs) is 1, xs[1] is 1.5
+array[] vector[dim] archive;   // a[i] is a vector, a[i, j] a real
+```
+
+- Starts empty; `append(a, x)` adds at the end, `size(a)` is the length, \
+`a[i]` an element (1-based, checked), `a[i] = x` replaces one.
+- The element type includes its sizes: `x` must fit it exactly.
+- Allowed in `state { }`, as a local, and as a function parameter or \
+result. Not a tuning value, and no bounds (`array[] real<lower=0>` is an \
+error).
+- `array` is not reserved: it only means this type before `[]`.";
 
 /// One tag that `@adapt(...)` accepts.
 #[derive(Clone, Debug, PartialEq)]
@@ -106,25 +169,45 @@ pub fn adapt_tags() -> &'static [AdaptTag] {
             signature: "real<lower=0> eps = 0.5 @adapt(step_size, target_accept = 0.574);",
             doc: "\
 Adapts a `real` step size by **dual averaging** (Hoffman & Gelman 2014, Stan's \
-constants: gamma 0.05, kappa 0.75, t0 10) so that the mean acceptance \
-statistic of `propose()` approaches `target_accept`.
+constants: gamma 0.05, kappa 0.75, t0 10) toward the kernel's objective:
 
-- `target_accept` (required, strictly between 0 and 1) is the kernel's \
-default. Good targets depend on the kernel: about 0.234 for random-walk \
-Metropolis, 0.574 for MALA, about 0.4 for Barker. `--set target_accept=...` \
-or `adapt(k, target_accept = ...)` overrides it.
+```lapkernel
+@adapt(step_size, target_accept = 0.574)
+@adapt(step_size, stat = \"name\", target = x, increases = true|false)
+```
+
+- **`target_accept = x`** (strictly between 0 and 1): the mean acceptance \
+statistic approaches `x`. Good targets depend on the kernel: about 0.234 for \
+random-walk Metropolis, 0.574 for MALA, about 0.4 for Barker. \
+`--set target_accept=...` or `adapt(k, target_accept = ...)` overrides it. \
+The statistic is `min(1, exp(log_alpha))` from `propose()`. A kernel ending \
+in `move()` must report its own with `stat(\"accept\", a)`; without it the \
+tag is a check error.
+- **`stat = \"name\", target = x, increases = ...`** *(experimental, \
+sampler extensions A3)*: any statistic the step reports with \
+`stat(\"name\", v)`. `increases = true` for one that grows with the step \
+size (an energy error), `false` for one that falls. `target_accept = x` is \
+shorthand for `stat = \"accept\", target = x` and behaves identically. \
+Another statistic must be `>= 0`, `target` must be positive, and the error fed \
+to dual averaging is `clamp(ln(stat / target), -1, 1)` (negated when \
+`increases = false`), so a target of 5e-4 adapts as readily as one of 0.8. A \
+statistic that is not finite counts as \"step much too large\". A warmup step \
+that does not report it stops the run.
+- **`gain = x`** *(optional, positive)* scales the error: default 1 for \
+`\"accept\"` (Stan's dual averaging unchanged), 0.25 for any other \
+statistic, whose clamped log error is about 4x noisier.
 - Updated after every warmup step; the step size used after warmup is the \
 running average, not the last iterate.
-- Restarted around the current value each time the metric is updated.
-- The statistic is `min(1, exp(log_alpha))` from `propose()`. A step that ends \
-in `move()` reports none, which counts as 0 and drives the step size down.",
+- Restarted around the current value each time the metric is updated.",
         },
         AdaptTag {
             name: "metric",
             signature: "vector<lower=0>[dim] m = rep_vector(1, dim) @adapt(metric);",
             doc: "\
-Adapts a `vector[dim]` **diagonal inverse metric**: the per-coordinate \
-variance of the chain, estimated in Stan's warmup windows.
+Adapts the **inverse metric** in Stan's warmup windows: on a `vector[dim]`, \
+a diagonal one (the chain's per-coordinate variance); on a `matrix[dim, dim]`, \
+a dense one (the chain's covariance, as Stan's `metric=dense_e`). \
+*Dense: experimental.*
 
 - Schedule: an initial buffer (75 iterations by default) adapts the step size \
 only; then slow windows of 25, 50, 100, ... iterations each collect draws of \
@@ -132,12 +215,47 @@ only; then slow windows of 25, 50, 100, ... iterations each collect draws of \
 only. Short warmups shrink these to 15% / 75% / 10% of warmup, and a warmup \
 under 20 iterations adapts no metric.
 - Each window sets `n/(n+5) * var + 1e-3 * 5/(n+5)` (Stan's regularisation \
-toward 1e-3), so a variance is never 0.
+toward 1e-3), so a variance is never 0; a dense metric gets \
+`n/(n+5) * cov + 1e-3 * 5/(n+5) * I`, so it stays positive definite.
 - The value is a variance (a scale squared): scale proposals by `sqrt(m)`, as \
-in `eps * sqrt(m) .* std_normal_rng(dim)`.
-- Inside the kernel the same value is also readable as the built-in `metric`. \
-With no default it starts at all ones.
+in `eps * sqrt(m) .* std_normal_rng(dim)`; a dense one by its Cholesky \
+factor, `eps * cholesky_decompose(S) * std_normal_rng(dim)`.
+- Inside the kernel the same value is also readable as the built-in `metric`, \
+with the same type. With no default it starts at all ones (dense: the \
+identity).
+- Any positive-definite metric leaves the sampler exact: after warmup the \
+kernel is a fixed one. A poorly estimated dense metric costs *efficiency*, \
+not correctness, and can be slower than a diagonal one. HMC estimates a \
+covariance well in a normal warmup; a random walk needs a long one to \
+benefit. With HMC, jitter the number of leapfrog steps.
 - Takes no arguments.",
+        },
+        AdaptTag {
+            name: "trajectory_length",
+            signature: "real<lower=0> L = sqrt(dim) @adapt(trajectory_length, from = \"ess\");",
+            doc: "\
+*Experimental (sampler extensions E6).* Sets a `real` trajectory length \
+(MCLMC's momentum-decoherence length L) from the warmup draws' \
+autocorrelation, by BlackJAX's rule (`mclmc_find_L_and_step_size`, stage 3). \
+**MCLMC is approximate (unadjusted):** with no accept/reject step its \
+draws are biased, less so at smaller step sizes.
+
+```lapkernel
+@adapt(trajectory_length, from = \"ess\")
+@adapt(trajectory_length, from = \"ess\", factor = 0.4)
+```
+
+- Warmup then has a **length stage**: Stan's windows (step size, metric) \
+run over the first 90% of warmup, and the last 10% (BlackJAX's \
+`frac_tune3`) runs with everything frozen and keeps `q`.
+- At the end of warmup, `L = factor * eps * mean_j(n / ESS_j)`: `eps` the \
+adapted step size, `n` the stage's draws, `ESS_j` coordinate `j`'s \
+single-chain, unsplit ESS (equal to BlackJAX's `effective_sample_size`), \
+the mean over coordinates where it is finite. Fewer than 2 draws, or no \
+finite coordinate, leave L at its default.
+- `factor` (positive, default 0.4: BlackJAX's `l_factor`).
+- Needs an `@adapt(step_size)` value, and is set once: never after warmup. \
+The CSV records it as `# laplace_trajectory_length = ...` after warmup.",
         },
     ]
 }
@@ -211,6 +329,219 @@ const COMBINATORS: &[Combinator] = &[
 /// The combinators: `seq`, `mix`, `repeat`, `adapt`, `on`.
 pub fn combinators() -> &'static [Combinator] {
     COMBINATORS
+}
+
+// ---- .lapsampler init { } (extensions E5, experimental) -------------------------
+
+/// A statement of a `.lapsampler`'s `init { }` block, for hover and
+/// completion.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InitItem {
+    pub name: &'static str,
+    /// As written: `optimize(method = lbfgs, starts = N, ...)`.
+    pub signature: &'static str,
+    /// Markdown.
+    pub doc: &'static str,
+    /// Its named arguments, with their allowed words where they take one.
+    pub settings: &'static [(&'static str, &'static [&'static str])],
+    /// A use that checks (tests parse it).
+    pub example: &'static str,
+}
+
+const INIT_ITEMS: &[InitItem] = &[InitItem {
+    name: "optimize",
+    signature: "optimize(method = lbfgs, starts = N, iterations = 2000, on_failure = restart)",
+    doc: "\
+*Experimental (sampler extensions E5).* Each chain starts at a **mode**: \
+L-BFGS from the chain's random start (the usual `--init` radius), then \
+warmup and sampling from there.
+
+- The objective is `lp__` on the unconstrained scale **with the Jacobian**, \
+the density the chain samples. This differs from `$optimize()`'s default, \
+which drops the Jacobian.
+- **`starts = N`** sets the number of chains, one optimum each. `--chains` \
+with another value is an error. Without `starts`, `--chains` decides.
+- **`iterations`** (default 2000): at most this many L-BFGS iterations; not \
+converging by then fails the start.
+- **`on_failure = restart | error`**: a failed start (not converged, a \
+non-finite density on the way, a line search that stalls away from a mode) \
+is redrawn from the chain's own stream, up to 3 times (`restart`, the \
+default), or stops the run, naming the reason (`error`). The CSV header \
+records the redrawn starts and why each failed \
+(`laplace_optimum_restarts`).
+- The CSV header records each chain's optimum (`laplace_optimum_*`) and \
+labels the run an optimization-started ensemble: chains that start at \
+different modes may stay there, so cross-chain R-hat is not meaningful.
+- Deterministic: the same seed gives the same optima.
+- **`metric = hessian;`** (experimental, B1), a separate statement in \
+`init { }`: each chain's dense metric is `-H^-1`, the inverse of the \
+negated Hessian of `lp__` at its optimum (by the model's `--hessian` \
+mode), **kept for the whole run**: warmup adapts only the step size. \
+`metric = hessian_adapt;` starts there and lets warmup adapt the metric as \
+usual. Either needs a kernel on the whole model with a `matrix[dim, dim]` \
+@adapt(metric).
+  - Suits **near-Gaussian** posteriors, where the curvature at the mode \
+describes the whole posterior. Hierarchical models can have degenerate \
+modes (a scale at 0), where it does not.
+  - A warning when `-H` is not positive definite at an optimum (that chain \
+keeps the kernel's default metric) or its condition number exceeds 1e8.",
+    settings: &[
+        ("method", &["lbfgs"]),
+        ("starts", &[]),
+        ("iterations", &[]),
+        ("on_failure", &["error", "restart"]),
+    ],
+    example: "optimize(starts = 4, iterations = 1000, on_failure = error);",
+}];
+
+/// What an `init { }` block may contain.
+pub fn init_items() -> &'static [InitItem] {
+    INIT_ITEMS
+}
+
+/// The `name = word;` settings `init { }` accepts, with their words (B1).
+/// Documented in the `optimize` item.
+pub fn init_settings() -> &'static [(&'static str, &'static [&'static str])] {
+    &[("metric", &["hessian", "hessian_adapt"])]
+}
+
+/// The sections of a `.lapsampler`, in the order they are usually written:
+/// `library`, `kernel`, `warmup`, `draws`, `init`, `population`.
+pub fn sampler_sections() -> &'static [&'static str] {
+    &["library", "kernel", "warmup", "draws", "init", "population"]
+}
+
+/// Hover text for the `population` section (C2).
+pub const POPULATION_DOC: &str = "\
+*Experimental (sampler extensions C2).* Runs `--chains K` independent \
+**populations** of `size` interacting members each, for kernels that \
+`uses population` (DE-MC, ensemble moves).
+
+```lapsampler
+population {
+  size = 32;
+  adapt = shared;
+  init_jitter = 0.1;
+  shared_archive { initial = 100; thin = 10; max = 1000; }
+}
+```
+
+- Each population block updates in two fixed halves: members of half A \
+read half B's positions (`others`), then B reads A's new ones. Ordinary \
+blocks update every member on its own.
+- Output: one CSV per member, `<model>-<k>-<j>.csv`. Members interact, so \
+R-hat across them is not meaningful: compare populations (nested R-hat; \
+cmdlaplacer's `laplace_population_summary()`).
+- Deterministic: the same seed gives byte-identical CSVs for any \
+`--parallel-chains`.
+- Not with `init { optimize(...) }`.";
+
+/// Hover text for `shared_archive { }` inside `population { }` (C2).
+pub const SHARED_ARCHIVE_DOC: &str = "\
+*Experimental (sampler extensions C2).* A per-population archive of past \
+positions, owned by the runtime, read by kernels as `shared_archive` / \
+`n_shared_archive` (DE-MC-Z).
+
+- **Seed:** the members' initial positions, then jittered copies up to \
+`initial` entries.
+- **Warmup:** every `thin` iterations the members' positions are appended \
+in member order; at most `max` entries are kept, oldest (seed) first.
+- **Frozen after warmup**, with the seed removed once enough visited \
+states exist, so saved draws come from one fixed kernel.
+- The header records the resolved sizes \
+(`laplace_population_shared_archive`).";
+
+/// A setting of `population { }` or of its `shared_archive { }` (C2).
+pub struct PopulationSetting {
+    pub name: &'static str,
+    /// Allowed words; empty for a number.
+    pub words: &'static [&'static str],
+    /// The default, as text.
+    pub default: &'static str,
+    /// Markdown.
+    pub doc: &'static str,
+}
+
+/// The `population { }` settings (C2).
+pub fn population_settings() -> &'static [PopulationSetting] {
+    &[
+        PopulationSetting {
+            name: "size",
+            words: &[],
+            default: "required",
+            doc: "Members per population, at least 6 (two halves of at least 3). \
+                  A warning when it is less than twice a population block's dimension (E11).",
+        },
+        PopulationSetting {
+            name: "adapt",
+            words: &["shared", "per_member"],
+            default: "shared",
+            doc: "`shared`: one adaptation per population, pooling every member's warmup \
+                  steps in member order, so all members end warmup with identical tuning. \
+                  `per_member`: each member adapts on its own, like an ordinary chain.",
+        },
+        PopulationSetting {
+            name: "init_jitter",
+            words: &[],
+            default: "0.1",
+            doc: "With a JSON `--init`: each member starts at the file's point plus \
+                  uniform(-init_jitter, init_jitter) per unconstrained coordinate, from its own \
+                  stream (recorded as `laplace_init_jitter`). Without it, identical starts give \
+                  an ensemble move nothing to move along.",
+        },
+    ]
+}
+
+/// The `shared_archive { }` settings (C2); defaults depend on the block's
+/// dimension `d`.
+pub fn shared_archive_settings() -> &'static [PopulationSetting] {
+    &[
+        PopulationSetting {
+            name: "initial",
+            words: &[],
+            default: "10 * d",
+            doc: "Entries in the seed: the members' starts, then jittered copies.",
+        },
+        PopulationSetting {
+            name: "thin",
+            words: &[],
+            default: "10",
+            doc: "Append the members' positions every `thin` warmup iterations.",
+        },
+        PopulationSetting {
+            name: "max",
+            words: &[],
+            default: "1000 * ceil(d / 10)",
+            doc: "Keep at most this many entries; the oldest leave first.",
+        },
+    ]
+}
+
+/// The top-level `name = word;` statements of a `.lapsampler` (B1, Q29),
+/// with their words and hover docs.
+pub fn sampler_settings() -> &'static [SamplerSetting] {
+    &[SamplerSetting {
+        name: "hessian",
+        words: crate::lapsampler::HESSIAN_MODES,
+        doc: "\
+*Experimental (sampler extensions B1).* `hessian = autodiff;` or \
+`hessian = finite-diff;`: how the model's Hessian is computed for this \
+sampler's `log_density_hessian` / `hessian_vector` calls and \
+`init { metric = hessian; }`.
+
+- Precedence: `--hessian` on the command line, then this statement, then \
+finite differences.
+- `laplace sampler test` and `--sbc` use it too.
+- `autodiff` for a sampler that never uses a Hessian is an error.",
+    }]
+}
+
+/// A top-level `.lapsampler` statement (see [`sampler_settings`]).
+pub struct SamplerSetting {
+    pub name: &'static str,
+    pub words: &'static [&'static str],
+    /// Markdown.
+    pub doc: &'static str,
 }
 
 // ---- kernels -------------------------------------------------------------------
@@ -304,6 +635,8 @@ pub fn kernel_index(project: &Project, from: &Path) -> (Vec<KernelEntry>, Vec<St
     for file in files {
         let name = relative_name(from, &file);
         kernels.push(match LapKernelFile::load(&file) {
+            // A5: shared functions only, not a kernel a sampler can name.
+            Ok(f) if !f.has_kernel() => continue,
             Ok(f) => file_entry(&f, name.clone(), KernelOrigin::Local, file, "local file"),
             Err(e) => failed(name, KernelOrigin::Local, file, e),
         });
@@ -467,9 +800,7 @@ fn relative_name(from: &Path, file: &Path) -> String {
 
 /// A kernel of an imported package, loaded and checked.
 pub fn load_package_kernel(p: &KernelPackage, name: &str) -> anyhow::Result<LapKernelFile> {
-    let file = p.kernel_file(name).map_err(anyhow::Error::msg)?;
-    let src = std::fs::read_to_string(&file)?;
-    LapKernelFile::from_source(&display_path(&p.name, name), src)
+    p.load_kernel(name)
 }
 
 fn package_origin(p: &KernelPackage, name: &str) -> String {

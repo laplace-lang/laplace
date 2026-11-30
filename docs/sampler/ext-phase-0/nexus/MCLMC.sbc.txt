@@ -1,0 +1,22 @@
+sbc: 50/200 replicates
+sbc: 100/200 replicates
+sbc: 150/200 replicates
+sbc: 200/200 replicates
+laplace sampler test --sbc: k/MCLMC.lapkernel
+
+200 replicates of a hierarchical normal (J = 8), 500 warmup, 99 kept draws thinned 1:4; family-wise alpha 0.01 (Bonferroni over 10 quantities)
+
+quantity result   min tail p       band  at rank   ECDF - uniform at deciles (x0.01)
+mu       pass        3.20e-2    2.97e-5       99   -4 -4 -1 +2 -1 +1  0  0 +1
+tau      pass        5.24e-2    2.97e-5       43   +1 +2 -4 -6 -3 +2 -2 -3 -2
+eta.1    pass        1.26e-1    2.97e-5       63   +2  0 -1 -2 -4 -5 -3 -3 -2
+eta.2    pass        5.70e-3    2.97e-5       16   -4 -5 -5 -6 -4 -5 -7 -5 -5
+eta.3    pass        1.81e-2    2.97e-5       95   +2 +2 -1 -2 +1 -1 +3 +1 +4
+eta.4    pass        1.61e-1    2.97e-5       92   +1 +1 +2 -1 +2 +3 +3 -1 -2
+eta.5    pass        3.05e-2    2.97e-5       96   -1 -1 -1 +2  0 +1 +1 -3 -3
+eta.6    pass        8.66e-3    2.97e-5       56   -2 -6 -7 -7 -7 -7 -5 -5 -2
+eta.7    pass        6.91e-2    2.97e-5       37    0 +1 +4 +5 +4 +2 +2 -2  0
+eta.8    pass        8.03e-2    2.97e-5       97   +2 +2  0 -4 -2 -2 -2 -5 -3
+
+result: ranks are uniform: no evidence the sampler targets the wrong posterior
+exit=0 wall=0s

@@ -68,6 +68,30 @@ fn the_combinators_are_the_grammars() {
     assert_eq!(ours, grammar);
 }
 
+/// Every `init { }` statement keyword in the grammar (`kw_optimize`) has
+/// an `init_items()` entry, and the other way round.
+#[test]
+fn the_init_items_are_the_grammars() {
+    let g = include_str!("../lapsampler/grammar.pest");
+    let mut grammar: Vec<String> = g
+        .lines()
+        .filter_map(|l| {
+            let (rule, body) = l.split_once('=')?;
+            let name = rule.trim().strip_suffix("_stmt")?;
+            body.trim()
+                .starts_with(&format!("{{ kw_{name} "))
+                .then(|| name.to_string())
+        })
+        .collect();
+    let mut ours: Vec<String> = crate::symbols::init_items()
+        .iter()
+        .map(|i| i.name.to_string())
+        .collect();
+    grammar.sort();
+    ours.sort();
+    assert_eq!(ours, grammar);
+}
+
 fn sampler(kernel: &str) -> String {
     format!("sampler s {{\n  kernel {{\n    rest : {kernel}\n  }}\n}}\n")
 }
@@ -416,11 +440,32 @@ fn a_built_ins_source_is_its_implementation() {
 #[test]
 fn adapt_tags_are_the_checkers() {
     let names: Vec<_> = adapt_tags().iter().map(|t| t.name).collect();
-    assert_eq!(names, ["step_size", "metric"]);
+    assert_eq!(names, ["step_size", "metric", "trajectory_length"]);
+    // E1: the metric tag's dense form checks too.
+    let dense = "matrix[dim, dim] S = identity_matrix(dim) @adapt(metric);";
+    // E6: a trajectory length needs a step size beside it.
+    let with_step = |sig: &str| {
+        if sig.contains("trajectory_length") {
+            format!("real eps = 1 @adapt(step_size, target_accept = 0.5);\n    {sig}")
+        } else {
+            sig.to_string()
+        }
+    };
+    for sig in adapt_tags()
+        .iter()
+        .map(|t| with_step(t.signature))
+        .chain([dense.to_string()])
+    {
+        let src = format!(
+            "kernel k {{\n  tuning {{\n    {sig}\n  }}\n  step {{\n    propose(q, 0);\n  }}\n}}\n"
+        );
+        let ds = crate::editor::check_lapkernel("k.lapkernel", &src, None);
+        assert!(ds.is_empty(), "{sig}: {ds:?}");
+    }
     for t in adapt_tags() {
         let src = format!(
             "kernel k {{\n  tuning {{\n    {}\n  }}\n  step {{\n    propose(q, 0);\n  }}\n}}\n",
-            t.signature
+            with_step(t.signature)
         );
         let ds = crate::editor::check_lapkernel("k.lapkernel", &src, None);
         assert!(ds.is_empty(), "{}: {ds:?}", t.name);

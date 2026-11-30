@@ -369,7 +369,7 @@ fn a_kernel_without_target_accept_is_a_check_error() {
     );
     assert!(
         all.contains(
-            "k.lapkernel:2:25: @adapt(step_size) needs the kernel's default acceptance target"
+            "k.lapkernel:2:25: @adapt(step_size) needs the kernel's objective: a default acceptance target"
         ),
         "{all}"
     );
@@ -546,5 +546,148 @@ fn no_combinator_re_tunes_after_warmup() {
     );
     assert_frozen_after_warmup(
         "sampler s {\n  kernel {\n    block(a) : repeat(2, seq(nuts(), adapt(mala())))\n    rest : adapt(./kernels/rwm.lapkernel, target_accept = 0.3)\n  }\n}\n",
+    );
+}
+
+// ---- init { optimize(...) } (extensions E5) -----------------------------------
+
+fn with_init(init: &str) -> String {
+    format!("sampler s {{\n  kernel {{ rest : rwm() }}\n  init {{ {init} }}\n}}\n")
+}
+
+#[test]
+fn optimize_settings_default_and_parse() {
+    use crate::optimize::{OptimizeSettings, DEFAULT_OPTIMIZE_ITERATIONS};
+    let f = load(&with_init("optimize();")).unwrap();
+    assert_eq!(
+        f.optimize(),
+        Some(OptimizeSettings {
+            starts: None,
+            iterations: DEFAULT_OPTIMIZE_ITERATIONS,
+            restart: true,
+            metric: None,
+        })
+    );
+    let f = load(&with_init(
+        "optimize(method = lbfgs, starts = 8, iterations = 500, on_failure = error);",
+    ))
+    .unwrap();
+    let o = f.optimize().unwrap();
+    assert_eq!((o.starts, o.iterations, o.restart), (Some(8), 500, false));
+    assert_eq!(
+        o.text(),
+        "optimize(method = lbfgs, starts = 8, iterations = 500, on_failure = error)"
+    );
+    assert_eq!(load(PLAN).unwrap().optimize(), None);
+    // B1: metric = hessian.
+    let f = load(&with_init("optimize(starts = 2); metric = hessian;")).unwrap();
+    let o = f.optimize().unwrap();
+    assert!(o.metric == Some(crate::optimize::InitMetric::Hessian) && f.uses_hessian());
+    assert_eq!(
+        o.text(),
+        "optimize(method = lbfgs, starts = 2, iterations = 2000, on_failure = restart); metric = hessian"
+    );
+    let o = load(&with_init("optimize(); metric = hessian_adapt;"))
+        .unwrap()
+        .optimize()
+        .unwrap();
+    assert_eq!(o.metric, Some(crate::optimize::InitMetric::HessianAdapt));
+    assert!(o.text().ends_with("; metric = hessian_adapt"));
+}
+
+#[test]
+fn optimize_errors() {
+    for (init, msg) in [
+        ("optimize(method = bfgs);", "3:19: `method = bfgs`: the only method is lbfgs"),
+        ("optimize(starts = 0);", "3:19: `starts` must be a whole number >= 1, got 0"),
+        ("optimize(starts = 2.5);", "3:19: `starts` must be a whole number >= 1, got 2.5"),
+        ("optimize(iterations = many);", "3:19: `iterations` must be a whole number >= 1, got many"),
+        ("optimize(on_failure = retry);", "3:19: `on_failure = retry`: expected error or restart"),
+        (
+            "optimize(tolerance = 1);",
+            "3:19: unknown optimize setting `tolerance`; expected method, starts, iterations or on_failure",
+        ),
+        ("optimize(starts = 2, starts = 3);", "3:31: `starts` is given twice"),
+        ("optimize(); optimize();", "3:22: `optimize(...)` is given twice in `init { }`"),
+        ("", "3:3: `init { }` is empty: write `optimize(...);` or remove it"),
+        ("optimize(); colour = blue;", "3:22: unknown init setting `colour`; expected metric"),
+        ("optimize(); metric = hessian; metric = hessian;", "3:40: `metric` is given twice in `init { }`"),
+    ] {
+        assert_eq!(one_error(&with_init(init)), msg, "{init}");
+    }
+    let e = one_error(&with_init("optimize(starts = )"));
+    assert!(e.starts_with("3:28: syntax error"), "{e}");
+    let e = one_error(
+        "sampler s {\n  kernel { rest : rwm() }\n  init { optimize(); }\n  init { optimize(); }\n}\n",
+    );
+    assert_eq!(e, "4:3: duplicate `init` block");
+}
+
+#[test]
+fn chains_and_starts() {
+    use crate::optimize::OptimizeSettings;
+    use crate::sample::resolve_chains;
+    let o = |starts| OptimizeSettings {
+        starts,
+        iterations: 10,
+        restart: false,
+        metric: None,
+    };
+    assert_eq!(resolve_chains(None, None).unwrap(), 4);
+    assert_eq!(resolve_chains(Some(2), None).unwrap(), 2);
+    assert_eq!(resolve_chains(None, Some(&o(Some(6)))).unwrap(), 6);
+    assert_eq!(resolve_chains(Some(6), Some(&o(Some(6)))).unwrap(), 6);
+    assert_eq!(resolve_chains(Some(3), Some(&o(None))).unwrap(), 3);
+    assert_eq!(resolve_chains(None, Some(&o(None))).unwrap(), 4);
+    let e = resolve_chains(Some(4), Some(&o(Some(6))))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("--chains 4 disagrees with the sampler's `optimize(starts = 6)`"),
+        "{e}"
+    );
+    assert!(resolve_chains(Some(0), None).is_err());
+}
+
+/// B1 (Q29): `hessian = ...;` in the file, `--hessian` over it, finite
+/// differences without either.
+#[test]
+fn hessian_setting_and_precedence() {
+    use crate::model::HessianMode::{Autodiff, FiniteDiff};
+    use crate::runner::Sampler;
+    let src = |kernel: &str, h: &str| {
+        format!("sampler s {{\n  kernel {{ rest : {kernel} }}\n  {h}\n}}\n")
+    };
+    let probe = "./tests/fixtures/hessian_probe.lapkernel";
+    let sampler = |s: String| Sampler::Composite(std::sync::Arc::new(load(&s).unwrap()));
+    // Uses a Hessian.
+    let s = sampler(src(probe, "hessian = autodiff;"));
+    assert_eq!(s.hessian(), Some(Autodiff));
+    assert_eq!(s.resolve_hessian(None).unwrap(), Autodiff);
+    assert_eq!(s.resolve_hessian(Some(FiniteDiff)).unwrap(), FiniteDiff);
+    let s = sampler(src(probe, "hessian = finite-diff;"));
+    assert_eq!(s.resolve_hessian(None).unwrap(), FiniteDiff);
+    assert_eq!(s.resolve_hessian(Some(Autodiff)).unwrap(), Autodiff);
+    let s = sampler(src(probe, ""));
+    assert_eq!(s.hessian(), None);
+    assert_eq!(s.resolve_hessian(None).unwrap(), FiniteDiff);
+    // Uses none: autodiff is an error that says where it came from.
+    let s = sampler(src("rwm()", "hessian = autodiff;"));
+    let e = s.resolve_hessian(None).unwrap_err().to_string();
+    assert!(
+        e.starts_with("`hessian = autodiff;` in s") && e.contains("never calls"),
+        "{e}"
+    );
+    let e = s.resolve_hessian(Some(Autodiff)).unwrap_err().to_string();
+    assert!(e.starts_with("--hessian autodiff"), "{e}");
+    assert_eq!(s.resolve_hessian(Some(FiniteDiff)).unwrap(), FiniteDiff);
+    // Checker errors.
+    assert_eq!(
+        one_error(&src("rwm()", "hessian = exact;")),
+        "3:13: `hessian = exact`: expected finite-diff or autodiff"
+    );
+    assert_eq!(
+        one_error(&src("rwm()", "hessian = autodiff; hessian = autodiff;")),
+        "3:23: `hessian = ...;` is given twice"
     );
 }

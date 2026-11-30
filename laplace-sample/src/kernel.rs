@@ -25,12 +25,18 @@ pub struct StepInfo {
     pub n_grad: u64,
     /// Real density-only evaluations this step (`n_logp__`).
     pub n_logp: u64,
+    /// Hessian and Hessian-vector evaluations this step (`n_hess__`, a
+    /// column only for samplers that can make them).
+    pub n_hess: u64,
     pub divergent: Option<bool>,
     /// Hamiltonian at the returned state (`energy__`).
     pub energy: Option<f64>,
     pub treedepth: Option<u64>,
     pub n_leapfrog: Option<u64>,
     pub extra: Vec<(&'static str, f64)>,
+    /// `stat("name", v)` values a `.lapkernel` step reported (E3), in first-
+    /// report order, one per name (the last value reported).
+    pub stats: Vec<(String, f64)>,
     /// Per-block statistics of a composite step (Phase 3), in the order the
     /// blocks were updated; empty for a kernel on the whole model.
     pub blocks: Vec<BlockInfo>,
@@ -51,6 +57,12 @@ pub struct BlockInfo {
 pub struct Adaptable {
     pub step_size: bool,
     pub metric: bool,
+    /// The metric is dense (a `matrix[dim, dim]` @adapt(metric)): adapted
+    /// to the warmup covariance rather than the per-coordinate variance.
+    pub dense_metric: bool,
+    /// `@adapt(trajectory_length, from = "ess", factor = x)` (E6): the
+    /// factor. Set from the ESS of the last warmup draws.
+    pub trajectory_length: Option<f64>,
     /// Why neither, for the error `adapt()` gives.
     pub missing: String,
 }
@@ -60,6 +72,8 @@ impl Adaptable {
         Self {
             step_size: true,
             metric: true,
+            dense_metric: false,
+            trajectory_length: None,
             missing: String::new(),
         }
     }
@@ -67,6 +81,8 @@ impl Adaptable {
         Self {
             step_size: false,
             metric: false,
+            dense_metric: false,
+            trajectory_length: None,
             missing: why.to_string(),
         }
     }
@@ -77,13 +93,50 @@ impl Adaptable {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tuning {
     pub step_size: Option<f64>,
-    /// Diagonal inverse metric (per-coordinate variance scale).
-    pub inv_metric: Option<Vec<f64>>,
+    /// The inverse metric: diagonal (per-coordinate variance scale) or
+    /// dense (a covariance).
+    pub inv_metric: Option<InvMetric>,
+}
+
+/// An inverse metric. The built-in Rust kernels take only [`InvMetric::Diag`];
+/// a `.lapkernel` takes whichever its `@adapt(metric)` declares (E1).
+#[derive(Clone, Debug, PartialEq)]
+pub enum InvMetric {
+    Diag(Vec<f64>),
+    /// Symmetric positive definite, `dim` x `dim`.
+    Dense(nalgebra::DMatrix<f64>),
+}
+
+impl InvMetric {
+    /// The diagonal values, for a kernel that has only a diagonal metric;
+    /// an error naming `kernel` for a dense one.
+    pub fn diag(&self, kernel: &str) -> anyhow::Result<&[f64]> {
+        match self {
+            InvMetric::Diag(v) => Ok(v),
+            InvMetric::Dense(_) => anyhow::bail!(
+                "{kernel} has a diagonal metric only; a dense metric needs a .lapkernel \
+                 that tags a matrix[dim, dim] @adapt(metric)"
+            ),
+        }
+    }
+}
+
+/// A node of a kernel tree that the population runner (C2) needs to
+/// reach: an `adapt()` wrapper (shared adaptation), or an interpreted
+/// kernel (the population context).
+pub enum Node<'a> {
+    Adapt(&'a mut crate::adapt::Adapt),
+    Interpreted(&'a mut crate::lapkernel::kernel::InterpretedKernel),
 }
 
 /// Not `Send`: a kernel is built and used inside its own chain's thread
 /// (nuts-rs chains are `!Send`).
 pub trait Kernel {
+    /// Call `f` on every [`Node`] of this kernel tree, in tree order
+    /// (combinators forward to their children in order). Default: a leaf
+    /// that is neither.
+    fn visit(&mut self, _f: &mut dyn FnMut(Node<'_>)) {}
+
     /// Name used on the command line and in the CSV provenance line.
     fn name(&self) -> &'static str;
 
@@ -138,10 +191,61 @@ pub trait Kernel {
         None
     }
 
+    /// What `adapt()` steers the step size toward when the sampler gives
+    /// no target (E3). Default: the acceptance rate, at
+    /// [`Kernel::default_target_accept`].
+    fn adapt_objective(&self) -> Option<crate::adapt::Objective> {
+        self.default_target_accept()
+            .map(crate::adapt::Objective::accept)
+    }
+
     /// Called exactly once, after the last warmup step and before the first
     /// saved one. Adaptation freezes here; combinators pass it on.
     fn end_warmup(&mut self) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// The trajectory length L (E6, a `.lapkernel`'s
+    /// `@adapt(trajectory_length)` value); `None` for a kernel without one.
+    fn trajectory_length(&self) -> Option<f64> {
+        None
+    }
+
+    /// Set L. Only called on a kernel whose [`Kernel::adaptable`] says it
+    /// has one.
+    fn set_trajectory_length(&mut self, _l: f64) -> anyhow::Result<()> {
+        anyhow::bail!("{} has no trajectory length to set", self.name())
+    }
+
+    /// B1 `metric = hessian`: set `m` as the inverse metric of every
+    /// component whose metric is dense and `m`-sized (a kernel on the whole
+    /// model); the number set. `adapt = false`: an [`crate::adapt::Adapt`]
+    /// around such a component stops adapting its metric (the step size
+    /// still adapts).
+    fn set_dense_metrics(
+        &mut self,
+        m: &nalgebra::DMatrix<f64>,
+        adapt: bool,
+    ) -> anyhow::Result<usize> {
+        let _ = adapt;
+        match self.tuning().inv_metric {
+            Some(InvMetric::Dense(old)) if old.nrows() == m.nrows() => {
+                self.set_tuning(&Tuning {
+                    step_size: None,
+                    inv_metric: Some(InvMetric::Dense(m.clone())),
+                })?;
+                Ok(1)
+            }
+            _ => Ok(0),
+        }
+    }
+
+    /// Every component's trajectory length, with its path in the kernel tree
+    /// (as [`Kernel::tunings`]); empty when none has one.
+    fn lengths(&self) -> Vec<(String, f64)> {
+        self.trajectory_length()
+            .map(|l| vec![(self.name().to_string(), l)])
+            .unwrap_or_default()
     }
 
     /// Every component's tuning, each with its path in the kernel tree
@@ -204,6 +308,7 @@ mod tests {
 pub struct Cost {
     n_grad: u64,
     n_logp: u64,
+    n_hess: u64,
 }
 
 impl Cost {
@@ -211,6 +316,7 @@ impl Cost {
         Self {
             n_grad: ev.n_grad(),
             n_logp: ev.n_logp(),
+            n_hess: ev.n_hess(),
         }
     }
 
@@ -219,6 +325,7 @@ impl Cost {
         StepInfo {
             n_grad: ev.n_grad() - self.n_grad,
             n_logp: ev.n_logp() - self.n_logp,
+            n_hess: ev.n_hess() - self.n_hess,
             ..Default::default()
         }
     }

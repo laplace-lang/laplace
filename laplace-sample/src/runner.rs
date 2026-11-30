@@ -63,7 +63,8 @@ pub fn initial_state(
             let s = ChainState::at(q.clone(), ev)?;
             anyhow::ensure!(
                 ok(&s),
-                "the log density or its gradient is not finite at the given initial values"
+                "the log density or its gradient is not finite at the given initial values; {}",
+                ev.explain(&s)
             );
             Ok(s)
         }
@@ -71,7 +72,8 @@ pub fn initial_state(
             let s = ChainState::at(vec![0.0; d], ev)?;
             anyhow::ensure!(
                 ok(&s),
-                "the log density or its gradient is not finite at zero"
+                "the log density or its gradient is not finite at zero; {}",
+                ev.explain(&s)
             );
             Ok(s)
         }
@@ -80,16 +82,21 @@ pub fn initial_state(
                 r.is_finite() && *r > 0.0,
                 "init radius must be >= 0, got {r}"
             );
+            let mut last = None;
             for _ in 0..MAX_INIT_TRIES {
                 let q: Vec<f64> = (0..d).map(|_| rng.random_range(-r..*r)).collect();
                 let s = ChainState::at(q, ev)?;
                 if ok(&s) {
                     return Ok(s);
                 }
+                last = Some(s);
             }
+            // Explained once, at the last point tried: the same RNG draws
+            // and evaluations as before for every chain that starts.
+            let why = last.map(|s| ev.explain(&s)).unwrap_or_default();
             anyhow::bail!(
                 "no finite log density after {MAX_INIT_TRIES} random initial points in (-{r}, {r}); \
-                 try --init with a JSON file or a smaller radius"
+                 at the last one, {why}; try --init with a JSON file or a smaller radius"
             )
         }
     }
@@ -105,6 +112,9 @@ pub struct ChainSummary {
     /// Density-only evaluations (cost accounting, Phase 4).
     pub warmup_logps: u64,
     pub draw_logps: u64,
+    /// Hessian and Hessian-vector evaluations (E2).
+    pub warmup_hess: u64,
+    pub draw_hess: u64,
 }
 
 /// Run one chain: `warmup` adapted iterations, then `draws` saved ones.
@@ -126,6 +136,7 @@ pub fn run_chain(
     kernel.init(&state, &mut ev, rng)?;
     let (mut warmup_grads, mut draw_grads) = (0, 0);
     let (mut warmup_logps, mut draw_logps) = (0, 0);
+    let (mut warmup_hess, mut draw_hess) = (0, 0);
     for it in 0..warmup + draws {
         if it == warmup {
             kernel.end_warmup()?;
@@ -136,9 +147,11 @@ pub fn run_chain(
         if it < warmup {
             warmup_grads += info.n_grad;
             warmup_logps += info.n_logp;
+            warmup_hess += info.n_hess;
         } else {
             draw_grads += info.n_grad;
             draw_logps += info.n_logp;
+            draw_hess += info.n_hess;
             on_draw(&state, &info, &tuning)?;
         }
     }
@@ -152,6 +165,8 @@ pub fn run_chain(
         draw_grads,
         warmup_logps,
         draw_logps,
+        warmup_hess,
+        draw_hess,
     })
 }
 
@@ -277,6 +292,11 @@ impl Sampler {
             )?));
         }
         let file = Arc::new(LapKernelFile::load(std::path::Path::new(arg))?);
+        anyhow::ensure!(
+            !file.uses_population(),
+            "{arg} is a population kernel (`uses population`): run it from a .lapsampler with \
+             `population {{ size = N; }}`, e.g. `rest : adapt({arg})`"
+        );
         let mut fs = FileSampler {
             file: file.clone(),
             sets: vec![],
@@ -330,6 +350,29 @@ impl Sampler {
         Ok(Sampler::File(fs))
     }
 
+    /// Whether a kernel can evaluate the Hessian (E2): the CSV then has an
+    /// `n_hess__` column, and `--hessian autodiff` applies. The built-in
+    /// Rust kernels never do.
+    pub fn uses_hessian(&self) -> bool {
+        match self {
+            Sampler::BuiltIn(_) => false,
+            Sampler::File(f) => f.file.uses_hessian(),
+            Sampler::Composite(c) => c.uses_hessian(),
+        }
+    }
+
+    /// Whether the metric is dense (E1): a `.lapkernel`, or a `.lapsampler`
+    /// kernel, that tags a `matrix[dim, dim]` @adapt(metric). Decides the
+    /// CSV's `# metric = dense_e`.
+    pub fn dense_metric(&self) -> bool {
+        let dense = |f: &LapKernelFile| f.check(None).map(|c| c.metric_dense).unwrap_or(false);
+        match self {
+            Sampler::BuiltIn(_) => false,
+            Sampler::File(f) => dense(&f.file),
+            Sampler::Composite(c) => c.kernels.iter().any(|(_, k)| dense(k)),
+        }
+    }
+
     /// Whether warmup adapts anything (the CSV then records the adapted
     /// step size and metric, as CmdStan does).
     pub fn adapts(&self) -> bool {
@@ -350,6 +393,56 @@ impl Sampler {
             Sampler::BuiltIn(s) => s.kind.name().to_string(),
             Sampler::File(f) => f.file.path.clone(),
             Sampler::Composite(f) => f.path.clone(),
+        }
+    }
+
+    /// A `.lapsampler`'s `init { optimize(...) }` (E5).
+    /// The `.lapsampler`'s `hessian = ...;` (B1, Q29); `None` without one.
+    pub fn hessian(&self) -> Option<crate::model::HessianMode> {
+        match self {
+            // The checker accepted it, so it parses.
+            Sampler::Composite(f) => f
+                .hessian()
+                .map(|h| crate::model::HessianMode::parse(h).expect("checked")),
+            _ => None,
+        }
+    }
+
+    /// How this run computes the Hessian (Q29): `--hessian` (`cli`), else the
+    /// `.lapsampler`'s `hessian = ...;`, else finite differences. Autodiff for
+    /// a sampler that never uses a Hessian is an error naming where it was
+    /// asked for.
+    pub fn resolve_hessian(
+        &self,
+        cli: Option<crate::model::HessianMode>,
+    ) -> anyhow::Result<crate::model::HessianMode> {
+        use crate::model::HessianMode;
+        let (mode, from) = match (cli, self.hessian()) {
+            (Some(m), _) => (m, "--hessian autodiff".to_string()),
+            (None, Some(m)) => (m, format!("`hessian = autodiff;` in {}", self.name())),
+            (None, None) => (HessianMode::FiniteDiff, String::new()),
+        };
+        anyhow::ensure!(
+            mode == HessianMode::FiniteDiff || self.uses_hessian(),
+            "{from}: `{}` never calls log_density_hessian or hessian_vector, so there is no \
+             Hessian to build for",
+            self.name()
+        );
+        Ok(mode)
+    }
+
+    pub fn optimize(&self) -> Option<crate::optimize::OptimizeSettings> {
+        match self {
+            Sampler::Composite(f) => f.optimize(),
+            _ => None,
+        }
+    }
+
+    /// `population { }` (C2), for a `.lapsampler` that has one.
+    pub fn population(&self) -> Option<crate::lapsampler::PopulationSettings> {
+        match self {
+            Sampler::Composite(f) => f.population(),
+            _ => None,
         }
     }
 
@@ -588,6 +681,54 @@ mod tests {
         let e = initial_state(&Init::Radius(2.0), &mut ev, &mut chain_rng(1, 1)).unwrap_err();
         assert!(
             e.to_string().contains("no finite log density after 100"),
+            "{e}"
+        );
+        assert!(e.to_string().contains("the log density is -inf"), "{e}");
+    }
+
+    /// A model that throws: its own message reaches the init error, for
+    /// every kind of init, and under a block view.
+    #[test]
+    fn init_errors_carry_the_models_exception() {
+        struct Throws;
+        impl Target for Throws {
+            fn dim(&self) -> usize {
+                2
+            }
+            fn log_density_gradient(&self, _: &[f64], _: &mut [f64]) -> anyhow::Result<f64> {
+                Ok(f64::NEG_INFINITY)
+            }
+            fn explain_failure(&self, _: &[f64]) -> Option<String> {
+                Some("Exception: add: m1 (200, 8) and m2 (8, 8) must match in size".into())
+            }
+        }
+        let msg = "the model threw: Exception: add: m1 (200, 8) and m2 (8, 8) must match in size";
+        for init in [
+            Init::Radius(2.0),
+            Init::Radius(0.0),
+            Init::Point(vec![0.5, 0.5]),
+        ] {
+            let mut ev = Evaluator::new(&Throws);
+            let e = initial_state(&init, &mut ev, &mut chain_rng(1, 1)).unwrap_err();
+            assert!(e.to_string().contains(msg), "{init:?}: {e}");
+        }
+        // A finite density with a non-finite gradient says which coordinate.
+        struct BadGrad;
+        impl Target for BadGrad {
+            fn dim(&self) -> usize {
+                2
+            }
+            fn log_density_gradient(&self, _: &[f64], g: &mut [f64]) -> anyhow::Result<f64> {
+                g[0] = 0.0;
+                g[1] = f64::NAN;
+                Ok(0.0)
+            }
+        }
+        let mut ev = Evaluator::new(&BadGrad);
+        let e = initial_state(&Init::Radius(0.0), &mut ev, &mut chain_rng(1, 1)).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("the gradient is not finite (coordinate 2)"),
             "{e}"
         );
     }

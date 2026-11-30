@@ -65,6 +65,18 @@ pub fn ess(chains: &[Vec<f64>]) -> f64 {
     ess_of_split(&split(chains))
 }
 
+/// The ESS of one chain, **not** split: what BlackJAX's
+/// `effective_sample_size` returns for a single chain (shape `(1, n)`), and
+/// what MCLMC's trajectory-length rule uses (extensions E6;
+/// `tests/fixtures/blackjax_ess.json` holds BlackJAX's own values). `NaN`
+/// for a constant chain.
+pub fn ess_single(chain: &[f64]) -> f64 {
+    if chain.len() < 4 {
+        return f64::NAN;
+    }
+    ess_of_split(&[chain.to_vec()])
+}
+
 fn ess_of_split(s: &[Vec<f64>]) -> f64 {
     let m = s.len() as f64;
     let n = s[0].len();
@@ -231,6 +243,122 @@ pub fn rhat(chains: &[Vec<f64>]) -> f64 {
     bulk.max(tail)
 }
 
+// ---- population mode (extensions C2, E10; design §7.2) ----------------------
+//
+// `pops[k][j]` is member j's draws in population k. The members of one
+// population interact, so populations are the independent units.
+
+/// Nested R-hat (Margossian et al. 2024) on draws as given: populations are
+/// the superchains, members the subchains. `sqrt(1 + B / W)` with B the
+/// variance of the population means and W the mean over populations of
+/// (the variance of its members' means + its members' mean within-member
+/// variance). `NaN` with fewer than 2 populations.
+pub fn nested_rhat_raw(pops: &[Vec<Vec<f64>>]) -> f64 {
+    let k = pops.len();
+    if k < 2 || pops.iter().any(|p| p.is_empty()) {
+        return f64::NAN;
+    }
+    let pop_means: Vec<f64> = pops
+        .iter()
+        .map(|p| mean(&p.iter().map(|m| mean(m)).collect::<Vec<_>>()))
+        .collect();
+    let b = var(&pop_means);
+    let w = pops
+        .iter()
+        .map(|p| {
+            let member_means: Vec<f64> = p.iter().map(|m| mean(m)).collect();
+            let between = if p.len() > 1 { var(&member_means) } else { 0.0 };
+            let within = p
+                .iter()
+                .map(|m| if m.len() > 1 { var(m) } else { 0.0 })
+                .sum::<f64>()
+                / p.len() as f64;
+            between + within
+        })
+        .sum::<f64>()
+        / k as f64;
+    (1.0 + b / w).sqrt()
+}
+
+/// Nested R-hat on rank-normalized draws (as [`rhat`]'s bulk part): the
+/// population-mode R-hat (decided at the C1 review, §11 C1).
+pub fn nested_rhat(pops: &[Vec<Vec<f64>>]) -> f64 {
+    let flat: Vec<Vec<f64>> = pops.iter().flatten().cloned().collect();
+    let z = rank_normalize(&flat);
+    let mut it = z.into_iter();
+    let zp: Vec<Vec<Vec<f64>>> = pops
+        .iter()
+        .map(|p| (0..p.len()).map(|_| it.next().unwrap()).collect())
+        .collect();
+    nested_rhat_raw(&zp)
+}
+
+/// Option (a) of design §7.2, `ess_members`: bulk ESS over every member as
+/// if they were independent chains (the members' autocorrelations averaged,
+/// as emcee does). Overstates the ESS when members are correlated.
+pub fn ess_members(pops: &[Vec<Vec<f64>>]) -> f64 {
+    let flat: Vec<Vec<f64>> = pops.iter().flatten().cloned().collect();
+    ess_bulk(&flat)
+}
+
+/// Option (b) of design §7.2, the population ESS (decided at the C1
+/// review): from each population's mean series `m_k(t)`, on rank-normalized
+/// draws, `ESS_m * s^2 / s_m^2`, where `ESS_m` is the bulk ESS of the K
+/// mean series, `s^2` the pooled variance of the draws and `s_m^2` that of
+/// the means. Independent members give `s_m^2 = s^2 / N` and (a); members
+/// that move together give a larger `s_m^2` and a lower ESS, as they should.
+pub fn population_ess(pops: &[Vec<Vec<f64>>]) -> f64 {
+    let (means, s2) = population_mean_series(pops);
+    let all_m: Vec<f64> = means.iter().flatten().copied().collect();
+    let sm2 = var(&all_m);
+    if sm2.is_nan() || sm2 <= 0.0 {
+        return f64::NAN;
+    }
+    ess_of_split(&split(&means)) * s2 / sm2
+}
+
+/// Each population's mean series `m_k(t)` on rank-normalized draws, and
+/// the pooled variance `s^2` of those draws.
+fn population_mean_series(pops: &[Vec<Vec<f64>>]) -> (Vec<Vec<f64>>, f64) {
+    let flat: Vec<Vec<f64>> = pops.iter().flatten().cloned().collect();
+    let z = rank_normalize(&flat);
+    let s2 = var(&z.iter().flatten().copied().collect::<Vec<_>>());
+    let mut it = z.into_iter();
+    let means = pops
+        .iter()
+        .map(|p| {
+            let members: Vec<Vec<f64>> = (0..p.len()).map(|_| it.next().unwrap()).collect();
+            let t = members.iter().map(Vec::len).min().unwrap_or(0);
+            (0..t)
+                .map(|i| members.iter().map(|m| m[i]).sum::<f64>() / members.len() as f64)
+                .collect()
+        })
+        .collect();
+    (means, s2)
+}
+
+/// C4: each population's own ESS, `ESS_k`, for the nested R-hat threshold
+/// ([`nested_rhat_threshold`]). From population k's mean series **alone**
+/// (split in halves, as every ESS here), scaled to the pooled variance as
+/// [`population_ess`] is: `ESS(m_k) * s^2 / var(m_k)`, so `1 / ESS_k` is
+/// the variance of population k's mean relative to the posterior's. Using
+/// only population k's own series means disagreement *between*
+/// populations cannot lower ESS_k and so loosen the threshold. `NaN` for a
+/// series too short or constant.
+pub fn population_ess_each(pops: &[Vec<Vec<f64>>]) -> Vec<f64> {
+    let (means, s2) = population_mean_series(pops);
+    means
+        .iter()
+        .map(|m| {
+            let vm = var(m);
+            if m.len() < 4 || vm.is_nan() || vm <= 0.0 {
+                return f64::NAN;
+            }
+            ess_of_split(&split(std::slice::from_ref(m))) * s2 / vm
+        })
+        .collect()
+}
+
 /// Monte Carlo standard error of the mean.
 pub fn mcse_mean(chains: &[Vec<f64>]) -> f64 {
     let all: Vec<f64> = chains.iter().flatten().copied().collect();
@@ -248,9 +376,24 @@ pub struct Moment {
     pub z: f64,
     /// Rank-normalised R-hat ([`rhat`]).
     pub rhat: f64,
-    /// Bulk ESS ([`ess_bulk`]).
+    /// Bulk ESS ([`ess_bulk`]); for a population run, the population ESS
+    /// ([`population_ess`]).
     pub ess_bulk: f64,
+    /// The R-hat this row must stay below: [`MAX_RHAT`], or for a
+    /// population run the nested R-hat threshold
+    /// ([`nested_rhat_threshold`]).
+    pub rhat_max: f64,
+    /// A population row: `rhat` is nested R-hat, `ess_bulk` the population
+    /// ESS.
+    pub population: bool,
 }
+
+/// The paper's guidance on reading nested R-hat, as stderr, the suite and
+/// cmdlaplacer show it (C4).
+pub const NESTED_RHAT_GUIDANCE: &str = "nested R-hat should stay below sqrt(1 + mean_k(1/ESS_k) + \
+tau), with ESS_k each population's own ESS and tau = 1/(5 ESS target) (1/2000 for ESS 400), and \
+never above 1.01 (Margossian et al. 2024, Bayesian Analysis, section 3.4: eq. 29 and its \
+\"Alternatively\" option for long chains)";
 
 /// `z = (estimate - truth) / MCSE` for the mean of `f(x)` over the draws.
 pub fn moment(name: &str, chains: &[Vec<f64>], truth: f64) -> Moment {
@@ -265,7 +408,105 @@ pub fn moment(name: &str, chains: &[Vec<f64>], truth: f64) -> Moment {
         z: (estimate - truth) / mcse,
         rhat: rhat(chains),
         ess_bulk: ess_bulk(chains),
+        rhat_max: MAX_RHAT,
+        population: false,
     }
+}
+
+/// Like [`moment`] for a population run (C3): `pops[k][j]` is member j's
+/// draws in population k. Populations are the independent units, so the
+/// MCSE comes from the population ESS ([`population_ess`]), R-hat is
+/// nested R-hat on rank-normalized draws ([`nested_rhat`]), and its limit
+/// is [`nested_rhat_threshold`] for `MIN_ESS_BULK`.
+pub fn population_moment(name: &str, pops: &[Vec<Vec<f64>>], truth: f64) -> Moment {
+    let all: Vec<f64> = pops.iter().flatten().flatten().copied().collect();
+    let estimate = mean(&all);
+    let ess = population_ess(pops);
+    let mcse = (var(&all) / ess).sqrt();
+    let members = pops.first().map_or(0, Vec::len);
+    let draws = pops.first().and_then(|p| p.first()).map_or(0, Vec::len);
+    let each = if draws > 1 {
+        population_ess_each(pops)
+    } else {
+        vec![]
+    };
+    Moment {
+        name: name.to_string(),
+        estimate,
+        truth,
+        mcse,
+        z: (estimate - truth) / mcse,
+        rhat: nested_rhat(pops),
+        ess_bulk: ess,
+        rhat_max: nested_rhat_threshold(members, draws, &each, MIN_ESS_BULK),
+        population: true,
+    }
+}
+
+/// [`population_moment`] against a reference with its own Monte Carlo
+/// error, as [`moment_vs_reference`].
+pub fn population_moment_vs_reference(
+    name: &str,
+    pops: &[Vec<Vec<f64>>],
+    reference: f64,
+    reference_mcse: f64,
+) -> Moment {
+    let mut m = population_moment(name, pops, reference);
+    m.z = (m.estimate - reference) / (m.mcse * m.mcse + reference_mcse * reference_mcse).sqrt();
+    m
+}
+
+/// The nested R-hat threshold (C4), after Margossian, Hoffman, Sountsov,
+/// Riou-Durand, Vehtari and Gelman, "Nested R-hat: assessing the
+/// convergence of Markov chain Monte Carlo when running many short chains",
+/// Bayesian Analysis (2024), arXiv:2110.13017v6, section 3.4.
+///
+/// nR-hat^2 - 1 = B/W measures the variance of a population's mean,
+/// relative to the posterior's, which has two parts: nonstationary
+/// (what we want to bound, by `tau`) and persistent (Monte Carlo noise,
+/// which is there even at stationarity). The paper corrects for the
+/// persistent part:
+///
+/// - with one draw per chain (`draws == 1`), exactly, eq. (29):
+///   `nR-hat <= sqrt(1 + 1/M + tau)`, M members (subchains) per population
+///   (superchain), the persistent part being 1/M (Corollary 3.5);
+/// - with longer chains, by its "Alternatively" option: "we could attempt
+///   to calculate the persistent variance using an estimator of the ESS
+///   ... if N is sufficiently large". We do, from each population's own
+///   series ([`population_ess_each`]):
+///   `nR-hat <= sqrt(1 + mean_k(1 / ESS_k) + tau)`.
+///   In the paper's own setting (one draw, M independent chains) ESS_k is
+///   M and this is eq. (29). It replaces C3's `sqrt(1 + tau)`, the
+///   paper's "likely conservative" option, which stationary runs failed
+///   until ESS_k was far above 1/tau (C4 report section 3). Members of a
+///   population interact, so the paper's 1/M does not apply to them; their
+///   ESS does.
+///
+/// `tau` bounds the nonstationary variance relative to the posterior's.
+/// Section 4.2 sets it to a fifth of the relative variance tolerated at the
+/// target ESS of the final estimate, `tau = 1 / (5 * ESS)` (footnote 4;
+/// their ESS 2000 gives 1e-4 and about 1.004 at M = 128). Here the target
+/// is the suite's ESS rule, 400.
+///
+/// **Never looser than [`MAX_RHAT`]** (1.01), ordinary R-hat's threshold.
+/// A missing or invalid ESS_k (a constant or very short series) gives the
+/// conservative `sqrt(1 + tau)`. Section 5 recommends K between 8 and 256
+/// populations.
+pub fn nested_rhat_threshold(
+    members: usize,
+    draws: usize,
+    ess_each: &[f64],
+    target_ess: f64,
+) -> f64 {
+    let tau = 1.0 / (5.0 * target_ess);
+    let persistent = if draws <= 1 {
+        1.0 / members.max(1) as f64
+    } else if !ess_each.is_empty() && ess_each.iter().all(|e| e.is_finite() && *e > 0.0) {
+        ess_each.iter().map(|e| 1.0 / e).sum::<f64>() / ess_each.len() as f64
+    } else {
+        0.0
+    };
+    (1.0 + persistent + tau).sqrt().min(MAX_RHAT)
 }
 
 /// Like [`moment`], against a reference that has its own Monte Carlo error
@@ -314,7 +555,7 @@ impl Verdict {
 
 /// Is this row's chain health acceptable?
 pub fn healthy(m: &Moment) -> bool {
-    m.rhat.is_finite() && m.ess_bulk.is_finite() && m.rhat < MAX_RHAT && m.ess_bulk > MIN_ESS_BULK
+    m.rhat.is_finite() && m.ess_bulk.is_finite() && m.rhat < m.rhat_max && m.ess_bulk > MIN_ESS_BULK
 }
 
 /// Judge a moment check: did-not-converge if any row is unhealthy, else
@@ -334,6 +575,233 @@ mod tests {
     use super::*;
     use rand::{RngExt, SeedableRng};
     use rand_distr::StandardNormal;
+
+    fn ar1(phi: f64, n: usize, rng: &mut rand::rngs::ChaCha8Rng) -> Vec<f64> {
+        let mut x = 0.0;
+        (0..n)
+            .map(|_| {
+                let e: f64 = rng.sample(StandardNormal);
+                x = phi * x + (1.0 - phi * phi).sqrt() * e;
+                x
+            })
+            .collect()
+    }
+
+    /// C2: nested R-hat and both population ESS estimators equal
+    /// posterior 1.7.0's (`rhat_nested`, `ess_bulk`, `ess_basic`) on the
+    /// same draws (`tests/fixtures/population_diagnostics.json`).
+    #[test]
+    fn population_diagnostics_match_posterior() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/population_diagnostics.json"
+        ))
+        .unwrap();
+        for c in fixture["cases"].as_array().unwrap() {
+            let pops: Vec<Vec<Vec<f64>>> = c["x"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    p.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|m| {
+                            m.as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|v| v.as_f64().unwrap())
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect();
+            for (got, key) in [
+                (nested_rhat_raw(&pops), "rhat_nested_raw"),
+                (nested_rhat(&pops), "rhat_nested_rank"),
+                (ess_members(&pops), "ess_members"),
+                (population_ess(&pops), "population_ess"),
+            ] {
+                let want = c[key].as_f64().unwrap();
+                assert!(
+                    (got - want).abs() < 1e-9 * want.abs().max(1.0),
+                    "{key}: {got} vs {want}"
+                );
+            }
+            // C4: each population's own ESS (cmdlaplacer's
+            // population_ess_each, from posterior::ess_basic) and the limit.
+            let each = population_ess_each(&pops);
+            let want: Vec<f64> = c["ess_each"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap())
+                .collect();
+            assert_eq!(each.len(), want.len());
+            for (g, w) in each.iter().zip(&want) {
+                assert!(
+                    (g - w).abs() < 1e-9 * w.abs().max(1.0),
+                    "ess_each: {g} vs {w}"
+                );
+            }
+            let draws = pops[0][0].len();
+            let limit = nested_rhat_threshold(pops[0].len(), draws, &each, MIN_ESS_BULK);
+            let want = c["rhat_nested_limit"].as_f64().unwrap();
+            assert!((limit - want).abs() < 1e-12, "limit: {limit} vs {want}");
+            // These short cases are capped; the uncapped value is the formula.
+            let tau = 1.0 / (5.0 * MIN_ESS_BULK);
+            let mean_inv = each.iter().map(|e| 1.0 / e).sum::<f64>() / each.len() as f64;
+            assert_eq!(limit, (1.0 + mean_inv + tau).sqrt().min(MAX_RHAT));
+        }
+    }
+
+    /// C3: the paper's thresholds (arXiv:2110.13017v6 eq. 29 and section
+    /// 4.2), and a population row judged by its own limit.
+    #[test]
+    fn nested_rhat_threshold_follows_the_paper() {
+        // Section 4.2: ESS 2000, M = 128, one draw: about 1.004.
+        let t = nested_rhat_threshold(128, 1, &[], 2000.0);
+        assert!((t - (1.0f64 + 1.0 / 128.0 + 1e-4).sqrt()).abs() < 1e-15);
+        assert!((t - 1.004).abs() < 1e-4, "{t}");
+        // C4, the "Alternatively" option: the persistent part from the
+        // populations' own ESS, tau for ESS 400.
+        let tau = 1.0 / (5.0 * MIN_ESS_BULK);
+        let t = nested_rhat_threshold(20, 1000, &[2000.0, 4000.0], MIN_ESS_BULK);
+        assert_eq!(t, (1.0 + (1.0 / 2000.0 + 1.0 / 4000.0) / 2.0 + tau).sqrt());
+        // In the paper's setting, ESS_k = M gives eq. (29).
+        let t = nested_rhat_threshold(128, 1000, &[128.0; 8], 2000.0);
+        assert!((t - (1.0f64 + 1.0 / 128.0 + 1e-4).sqrt()).abs() < 1e-15);
+        // Never looser than 1.01; no usable ESS_k: the conservative form.
+        assert_eq!(
+            nested_rhat_threshold(20, 1000, &[10.0; 8], MIN_ESS_BULK),
+            MAX_RHAT
+        );
+        assert_eq!(nested_rhat_threshold(4, 1, &[], MIN_ESS_BULK), MAX_RHAT);
+        let t = nested_rhat_threshold(20, 1000, &[f64::NAN, 3000.0], MIN_ESS_BULK);
+        assert_eq!(t, (1.0 + tau).sqrt());
+        assert_eq!(
+            nested_rhat_threshold(20, 1000, &[], MIN_ESS_BULK),
+            (1.0 + tau).sqrt()
+        );
+        // A stationary population run: the limit sits just above
+        // sqrt(1 + tau), by about 1/ESS_k; the row is healthy, and a
+        // nested R-hat of 1.001 (fine for ordinary R-hat) is not.
+        let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(9);
+        let pops: Vec<Vec<Vec<f64>>> = (0..8)
+            .map(|_| (0..10).map(|_| ar1(0.0, 6000, &mut rng)).collect())
+            .collect();
+        let each = population_ess_each(&pops);
+        assert_eq!(each.len(), 8);
+        // 10 independent members x 6000 draws: ESS_k near 60000.
+        assert!(
+            each.iter().all(|e| (20000.0..120000.0).contains(e)),
+            "{each:?}"
+        );
+        let m = population_moment("x", &pops, 0.0);
+        assert!(
+            m.rhat_max > (1.0 + tau).sqrt() && m.rhat_max < 1.0003,
+            "{m:?}"
+        );
+        assert!(healthy(&m) && m.z.abs() < 4.0, "{m:?}");
+        let mut bad = m.clone();
+        bad.rhat = 1.001;
+        assert!(!healthy(&bad));
+        // ESS_k is each population's own: a shifted population does not
+        // lower the others' ESS, nor its own.
+        let mut shifted = pops.clone();
+        for member in &mut shifted[0] {
+            for x in member.iter_mut() {
+                *x += 3.0;
+            }
+        }
+        let m = population_moment("x", &shifted, 0.0);
+        assert!(m.rhat > 1.1 && !healthy(&m), "{m:?}");
+        assert!(m.rhat_max < 1.0003, "{m:?}");
+    }
+
+    /// C2: nested R-hat by hand on a small case, and its behaviour.
+    #[test]
+    fn nested_rhat_is_one_for_agreeing_populations_and_large_for_shifted_ones() {
+        // Two populations of two members of two draws: population means 1
+        // and 3 (B = 2); members' means 0, 2 and 2, 4 (between 2 each);
+        // within-member variances 2 (W = 2 + 2 = 4).
+        let pops = vec![
+            vec![vec![-1.0, 1.0], vec![1.0, 3.0]],
+            vec![vec![1.0, 3.0], vec![3.0, 5.0]],
+        ];
+        assert!((nested_rhat_raw(&pops) - (1.0f64 + 2.0 / 4.0).sqrt()).abs() < 1e-12);
+        assert!(nested_rhat_raw(&pops[..1]).is_nan());
+        let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(5);
+        let mut draw = |shift: f64| -> Vec<Vec<f64>> {
+            (0..8)
+                .map(|_| ar1(0.5, 400, &mut rng).iter().map(|x| x + shift).collect())
+                .collect()
+        };
+        let same: Vec<_> = (0..4).map(|_| draw(0.0)).collect();
+        let r = nested_rhat(&same);
+        assert!(r < 1.01, "{r}");
+        let shifted = vec![draw(0.0), draw(0.0), draw(0.0), draw(1.0)];
+        let r = nested_rhat(&shifted);
+        assert!(r > 1.1, "{r}");
+    }
+
+    /// C2: the population ESS matches the members' on independent AR(1)
+    /// members, with tau = (1 + phi) / (1 - phi), and is lower than the
+    /// members' when the members of a population move together.
+    #[test]
+    fn population_ess_is_the_members_for_independent_ones_and_lower_for_correlated() {
+        let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(6);
+        let (k, n, t, phi) = (4, 16, 2000, 0.6);
+        let pops: Vec<Vec<Vec<f64>>> = (0..k)
+            .map(|_| (0..n).map(|_| ar1(phi, t, &mut rng)).collect())
+            .collect();
+        let expect = (k * n * t) as f64 * (1.0 - phi) / (1.0 + phi);
+        let (a, b) = (ess_members(&pops), population_ess(&pops));
+        assert!((a / expect - 1.0).abs() < 0.15, "a {a} expect {expect}");
+        assert!((b / expect - 1.0).abs() < 0.3, "b {b} expect {expect}");
+        // A shared component per population: members are correlated at
+        // each iteration.
+        let shared: Vec<Vec<Vec<f64>>> = (0..k)
+            .map(|_| {
+                let common = ar1(phi, t, &mut rng);
+                (0..n)
+                    .map(|_| {
+                        let own = ar1(phi, t, &mut rng);
+                        own.iter()
+                            .zip(&common)
+                            .map(|(o, c)| 0.5 * o + 0.85 * c)
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        let (a, b) = (ess_members(&shared), population_ess(&shared));
+        assert!(b < 0.5 * a, "population {b} vs members {a}");
+    }
+
+    /// E6: the unsplit single-chain ESS equals BlackJAX's on the same
+    /// sequences (AR(1), phi in {0.9, 0.5, 0, -0.5}, n in {50, 200, 1000}).
+    #[test]
+    fn ess_single_matches_blackjax() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/blackjax_ess.json")).unwrap();
+        for c in fixture["cases"].as_array().unwrap() {
+            let x: Vec<f64> = c["x"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap())
+                .collect();
+            let want = c["ess"].as_f64().unwrap();
+            let got = ess_single(&x);
+            assert!(
+                (got - want).abs() <= 1e-9 * want.abs().max(1.0),
+                "phi {} n {}: ours {got}, BlackJAX {want}",
+                c["phi"],
+                c["n"]
+            );
+        }
+        assert!(ess_single(&[1.0; 10]).is_nan());
+    }
 
     fn iid(seed: u64, chains: usize, n: usize) -> Vec<Vec<f64>> {
         let mut r = rand::rngs::ChaCha8Rng::seed_from_u64(seed);
@@ -383,6 +851,8 @@ mod tests {
             z,
             rhat,
             ess_bulk,
+            rhat_max: MAX_RHAT,
+            population: false,
         };
         assert_eq!(verdict(&[row(1.0, 1.001, 900.0)]), Verdict::Pass);
         assert_eq!(verdict(&[row(5.0, 1.001, 900.0)]), Verdict::Fail);

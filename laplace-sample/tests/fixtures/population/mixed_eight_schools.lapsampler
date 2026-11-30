@@ -1,0 +1,12 @@
+// Extensions C3 (plan item 2): a population block next to a NUTS block, on
+// non-centred eight schools. DE-MC moves the hyperparameters from the
+// population's other half; NUTS moves each member's school effects with
+// the hyperparameters held fixed. Must pass the eight-schools reference
+// (laplace sampler test; draw counts in mixed_eight_schools.test.toml).
+sampler mixed_eight_schools {
+  kernel {
+    block(mu, tau) as hyper : adapt(./demc.lapkernel)
+    block(theta_tilde)      : nuts()
+  }
+  population { size = 8; }
+}

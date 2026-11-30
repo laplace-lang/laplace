@@ -16,8 +16,16 @@
 WHITESPACE = _{ " " | "\t" | "\r" | "\n" }
 COMMENT    = _{ ("//" ~ (!"\n" ~ ANY)*) | ("/*" ~ (!"*/" ~ ANY)* ~ "*/") }
 
-file   = { SOI ~ kernel ~ EOI }
-kernel = { kw_kernel ~ ident ~ "{" ~ section* ~ "}" }
+// A5: package-level shared functions. `functions { }` blocks outside the
+// kernel are shared with every kernel in the package (the file's
+// directory); a file may hold only such blocks.
+file   = { SOI ~ shared_functions* ~ (kernel ~ shared_functions*)? ~ EOI }
+shared_functions = { kw_functions ~ "{" ~ fundef* ~ "}" }
+kernel = { kw_kernel ~ ident ~ uses_population? ~ "{" ~ section* ~ "}" }
+// Extensions C2 (E7): `kernel demc uses population { ... }` reads the other
+// members of its population (`others`, `shared_archive`). `uses` and
+// `population` are not reserved: they are keywords only here.
+uses_population = { kw_uses ~ kw_population }
 
 section         = _{ tuning_block | state_block | init_block | functions_block | step_block }
 tuning_block    =  { kw_tuning ~ "{" ~ decl* ~ "}" }
@@ -27,21 +35,27 @@ functions_block =  { kw_functions ~ "{" ~ fundef* ~ "}" }
 step_block      =  { kw_step ~ block }
 
 // ---- types ---------------------------------------------------------------
-sized_type  = { int_type | real_type | vector_type | matrix_type | tuple_type }
+sized_type  = { int_type | real_type | vector_type | matrix_type | tuple_type | array_type }
 int_type    = { kw_int ~ bounds? }
 real_type   = { kw_real ~ bounds? }
 vector_type = { kw_vector ~ bounds? ~ "[" ~ expr ~ "]" }
 matrix_type = { kw_matrix ~ bounds? ~ "[" ~ expr ~ "," ~ expr ~ "]" }
 tuple_type  = { kw_tuple ~ "(" ~ sized_type ~ ("," ~ sized_type)* ~ ")" }
+// E4: a growable array, empty until append(). `array` is not reserved: an
+// index is never empty, so `array[] ...` cannot be an expression.
+array_type  = { kw_array ~ "[" ~ "]" ~ sized_type }
 bounds      = { "<" ~ bound ~ ("," ~ bound)? ~ ">" }
 bound       = { (kw_lower | kw_upper) ~ "=" ~ arith_expr }
 
 // Function signatures use unsized types, as in Stan.
-fun_type       = { kw_void | kw_int | kw_real | kw_vector | kw_matrix | fun_tuple_type }
+fun_type       = { kw_void | kw_int | kw_real | kw_vector | kw_matrix | fun_tuple_type | fun_array_type }
+fun_array_type = { kw_array ~ "[" ~ "]" ~ fun_type }
 fun_tuple_type = { kw_tuple ~ "(" ~ fun_type ~ ("," ~ fun_type)* ~ ")" }
 
 // ---- declarations --------------------------------------------------------
-decl      = { sized_type ~ ident ~ ("=" ~ expr)? ~ adapt_tag? ~ ";" }
+decl      = { sized_type ~ ident ~ ("=" ~ expr)? ~ (adapt_tag | warmup_tag)? ~ ";" }
+// E4: a state field written only during warmup.
+warmup_tag = { "@warmup" ~ !ident_char }
 adapt_tag = { "@adapt" ~ "(" ~ ident ~ ("," ~ adapt_arg)* ~ ")" }
 adapt_arg = { ident ~ "=" ~ expr }
 
@@ -99,7 +113,7 @@ postfix   = _{ index | tuple_idx }
 index     = { "[" ~ expr ~ ("," ~ expr)* ~ "]" }
 tuple_idx = ${ "." ~ ASCII_DIGIT+ }
 
-primary  = _{ real_lit | int_lit | call | ident | tuple_lit | "(" ~ expr ~ ")" }
+primary  = _{ string_lit | real_lit | int_lit | call | ident | tuple_lit | "(" ~ expr ~ ")" }
 tuple_lit = { "(" ~ expr ~ ("," ~ expr)+ ~ ")" }
 call     = { ident ~ "(" ~ args? ~ ")" }
 args     = { expr ~ (cond_bar ~ expr)? ~ ("," ~ expr)* }
@@ -112,6 +126,11 @@ real_lit = @{
     | ASCII_DIGIT+ ~ exponent )
 }
 exponent = @{ ^"e" ~ ("+" | "-")? ~ ASCII_DIGIT+ }
+
+// E3: a statistic's name, in stat("name", v) and @adapt(..., stat = "name").
+// No escapes and no newlines: it is a name, not text.
+string_lit = ${ "\"" ~ string_body ~ "\"" }
+string_body = @{ (!("\"" | "\n") ~ ANY)* }
 
 // ---- identifiers and keywords --------------------------------------------
 ident_char = _{ ASCII_ALPHANUMERIC | "_" }
@@ -128,11 +147,14 @@ kw_state     = @{ "state" ~ !ident_char }
 kw_init      = @{ "init" ~ !ident_char }
 kw_functions = @{ "functions" ~ !ident_char }
 kw_step      = @{ "step" ~ !ident_char }
+kw_uses       = @{ "uses" ~ !ident_char }
+kw_population = @{ "population" ~ !ident_char }
 kw_int       = @{ "int" ~ !ident_char }
 kw_real      = @{ "real" ~ !ident_char }
 kw_vector    = @{ "vector" ~ !ident_char }
 kw_matrix    = @{ "matrix" ~ !ident_char }
 kw_tuple     = @{ "tuple" ~ !ident_char }
+kw_array     = @{ "array" ~ !ident_char }
 kw_void      = @{ "void" ~ !ident_char }
 kw_lower     = @{ "lower" ~ !ident_char }
 kw_upper     = @{ "upper" ~ !ident_char }

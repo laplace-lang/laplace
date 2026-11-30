@@ -65,6 +65,17 @@ pub trait SamplerRuntime {
         warmup: u64,
         draws: u64,
     ) -> anyhow::Result<Built>;
+
+    /// [`SamplerRuntime::instantiate`], with the tree as the concrete
+    /// [`Seq`] of its lines (C2: a population steps the lines one at a
+    /// time). `instantiate` is this, boxed.
+    fn instantiate_seq(
+        &self,
+        params: &[Param],
+        full: Arc<dyn Target>,
+        warmup: u64,
+        draws: u64,
+    ) -> anyhow::Result<(Seq, Built)>;
 }
 
 impl SamplerRuntime for SamplerFile {
@@ -152,6 +163,20 @@ impl SamplerRuntime for SamplerFile {
         warmup: u64,
         draws: u64,
     ) -> anyhow::Result<Built> {
+        let (seq, built) = self.instantiate_seq(params, full, warmup, draws)?;
+        Ok(Built {
+            kernel: Box::new(seq),
+            ..built
+        })
+    }
+
+    fn instantiate_seq(
+        &self,
+        params: &[Param],
+        full: Arc<dyn Target>,
+        warmup: u64,
+        draws: u64,
+    ) -> anyhow::Result<(Seq, Built)> {
         let blocks = self.blocks(params).map_err(errors)?;
         let mut items: Vec<Box<dyn Kernel>> = vec![];
         let mut lines = vec![];
@@ -170,12 +195,15 @@ impl SamplerRuntime for SamplerFile {
             labels.push(b.label.clone());
             items.push(Box::new(On { block: b, inner }));
         }
-        Ok(Built {
-            kernel: Box::new(Seq { items }),
-            lines,
-            labels,
-            dims,
-        })
+        Ok((
+            Seq { items },
+            Built {
+                kernel: Box::new(Seq { items: vec![] }),
+                lines,
+                labels,
+                dims,
+            },
+        ))
     }
 }
 
@@ -220,7 +248,7 @@ impl Build for SamplerFile {
                 }
                 KExpr::Path { path, .. } => {
                     local = true;
-                    sources += &self.kernel_file(path).source;
+                    sources += &self.kernel_file(path).full_source();
                 }
                 KExpr::Library { package, .. } => {
                     let lib = self
@@ -229,7 +257,7 @@ impl Build for SamplerFile {
                         .find(|l| &l.name == package)
                         .expect("resolved at check time");
                     libs.push(format!("{}@{}", lib.name, lib.version));
-                    sources += &self.kernel_file(&kernel_key(k).unwrap()).source;
+                    sources += &self.kernel_file(&kernel_key(k).unwrap()).full_source();
                 }
                 KExpr::Seq(ks, _) => walk.extend(ks.iter()),
                 KExpr::Mix(ks, _) => walk.extend(ks.iter().map(|(_, k)| k)),

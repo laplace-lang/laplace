@@ -1,0 +1,32 @@
+# A3 review item 2: SoftAbs SMMALA on eight_schools_nc, 1 chain, 1000 warmup + 10000 draws, finite-difference Hessian
+# cargo test -p laplace-sample --release [--features profile] --test smmala_softabs -- --ignored --nocapture profile_
+# uninstrumented wall (3 runs): 1.002 s, 1.004 s, 1.022 s; instrumented ~1.20 s (timer overhead ~0.2 s, mostly on the ~900k tiny calls)
+
+eight_schools_nc, 1 chain, 1000 warmup + 10000 draws: wall 1.211 s
+counter                                               s   %wall      calls   us/call
+step (interpreted)                                1.192   98.4%      11000    108.35
+fn proposal (inclusive)                           0.829   68.5%      22000     37.69
+fn softabs (inclusive)                            0.429   35.5%      22000     19.51
+native log_density_hessian                        0.240   19.9%      22000     10.92
+native eigendecompose_sym                         0.116    9.6%      22000      5.29
+native tcrossprod                                 0.020    1.6%      44000      0.44
+op matrix * matrix                                0.019    1.6%      44000      0.43
+native tanh                                       0.009    0.8%     219999      0.04
+native rows                                       0.008    0.7%     242000      0.03
+native abs                                        0.008    0.6%     220000      0.03
+op matrix * vector                                0.004    0.3%      33000      0.12
+native log                                        0.003    0.3%      22000      0.15
+native diag_matrix                                0.002    0.2%      44000      0.06
+op vector + vector                                0.002    0.2%      33000      0.07
+native quad_form                                  0.002    0.2%      22000      0.10
+native sqrt                                       0.002    0.2%      44000      0.05
+op real * vector                                  0.002    0.2%      33000      0.06
+native std_normal_rng                             0.002    0.1%      11000      0.15
+op int ./ vector                                  0.002    0.1%      22000      0.07
+op vector - vector                                0.001    0.1%      22000      0.07
+native sum                                        0.001    0.1%      22000      0.04
+native is_inf                                     0.000    0.0%      11000      0.04
+
+# temporary variant, not committed: softabs() as l ./ tanh(alpha * l) (no loop)
+# uninstrumented wall (3 runs): 0.668 s, 0.664 s, 0.666 s
+# instrumented: step 0.788 s, fn proposal 0.432 s, log_density_hessian 0.238 s, eigendecompose_sym 0.116 s, fn softabs 0.032 s

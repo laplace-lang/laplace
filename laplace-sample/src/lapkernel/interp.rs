@@ -20,7 +20,7 @@ use super::ast::*;
 use super::builtins::{Kind, Registry};
 use super::check::{AdaptKind, Checked};
 use super::natives::{Ctx, Native, Natives};
-use super::types::Value;
+use super::types::{Size, Ty, Value};
 use super::LapError;
 
 /// How a step ended (the terminal statement and its arguments).
@@ -53,6 +53,14 @@ pub struct Interp {
     natives: Natives,
     /// Function name -> index in `checked.kernel.functions`.
     funs: HashMap<String, usize>,
+    /// `stat()` values reported by the step running now (E3).
+    stats: std::cell::RefCell<Vec<(String, f64)>>,
+    /// How deep in user-function calls the interpreter is: a function sees
+    /// only its parameters, so only at depth 0 is `scopes[1]` the state.
+    fn_depth: std::cell::Cell<usize>,
+    /// The file of each user function being run, innermost last: `Some`
+    /// for a shared function from another file (A5).
+    fn_files: std::cell::RefCell<Vec<Option<String>>>,
 }
 
 impl Interp {
@@ -69,16 +77,24 @@ impl Interp {
             reg: Registry::standard(),
             natives: Natives::standard(),
             funs,
+            stats: Default::default(),
+            fn_depth: Default::default(),
+            fn_files: Default::default(),
         }
     }
 
     fn err(&self, span: Span, msg: impl Into<String>) -> LapError {
-        LapError::new(&self.checked.file, span, msg)
+        // Inside a package-level shared function (A5), spans are in its file.
+        match self.fn_files.borrow().last() {
+            Some(Some(f)) => LapError::new(f, span, msg),
+            _ => LapError::new(&self.checked.file, span, msg),
+        }
     }
 
     /// Tuning defaults, in declaration order: initializers evaluated with no
     /// chain (the checker allows only chain-free expressions there); an
-    /// `@adapt(metric)` value without one is all ones.
+    /// `@adapt(metric)` value without one is all ones (the identity for a
+    /// dense one).
     pub fn tuning_defaults(&self, dim: usize) -> Result<Vec<Value>, LapError> {
         let mut ctx = Ctx {
             dim,
@@ -86,6 +102,8 @@ impl Interp {
             ev: None,
             rng: None,
             metric: None,
+            phase: Default::default(),
+            population: None,
         };
         let mut scopes: Vec<Scope> = vec![Scope::new()];
         let mut out = vec![];
@@ -96,7 +114,11 @@ impl Interp {
                     self.conform(&d.ty, v, &mut scopes, &mut ctx, d.span, &d.name)?
                 }
                 None if info.adapt == Some(AdaptKind::Metric) => {
-                    Value::Vector(DVector::from_element(dim, 1.0))
+                    if self.checked.metric_dense {
+                        Value::Matrix(nalgebra::DMatrix::identity(dim, dim))
+                    } else {
+                        Value::Vector(DVector::from_element(dim, 1.0))
+                    }
                 }
                 None => {
                     return Err(
@@ -120,6 +142,8 @@ impl Interp {
             ev: None,
             rng: None,
             metric: None,
+            phase: Default::default(),
+            population: None,
         };
         let mut scopes = vec![Scope::new()];
         let v = self
@@ -196,13 +220,28 @@ impl Interp {
     ) -> Result<Outcome, LapError> {
         let k = &self.checked.kernel;
         let step = k.step.as_ref().expect("checked: has step");
-        let mut scopes = self.base_scopes(tuning, state);
-        let flow = self.block(step, &mut scopes, ctx)?;
-        self.save_state(&scopes, state);
-        match flow {
+        // The state moves into the step's scope and back, never copied: a
+        // growable archive (E4) can be large.
+        let mut scopes = self.base_scopes(tuning, &[]);
+        for (d, slot) in k.state.iter().zip(state.iter_mut()) {
+            scopes[1].insert(d.name.clone(), std::mem::replace(slot, Value::Void));
+        }
+        self.stats.borrow_mut().clear();
+        let flow = self.block(step, &mut scopes, ctx);
+        for (d, slot) in k.state.iter().zip(state.iter_mut()) {
+            if let Some(v) = scopes[1].remove(&d.name) {
+                *slot = v;
+            }
+        }
+        match flow? {
             Flow::End(o) => Ok(o),
             _ => Err(self.err(step.span, "step finished without propose() or move()")),
         }
+    }
+
+    /// The `stat()` values the last [`Interp::step`] reported.
+    pub fn take_stats(&self) -> Vec<(String, f64)> {
+        std::mem::take(&mut *self.stats.borrow_mut())
     }
 
     // ---- statements ------------------------------------------------------------
@@ -268,6 +307,46 @@ impl Interp {
             Stmt::Block(b) => self.block(b, scopes, ctx),
             Stmt::Expr(e) => {
                 if let ExprKind::Call { name, args, .. } = &e.kind {
+                    if name == "append" {
+                        // Checked: append(variable, value of its element type).
+                        let ExprKind::Var(a) = &args[0].kind else {
+                            return Err(self.err(e.span, "append(): needs an array variable"));
+                        };
+                        let x = self.eval(&args[1], scopes, ctx)?;
+                        self.warmup_guard(a, scopes, ctx, e.span)?;
+                        let slot = scopes
+                            .iter_mut()
+                            .rev()
+                            .find_map(|s| s.get_mut(a))
+                            .ok_or_else(|| self.err(e.span, format!("unknown variable `{a}`")))?;
+                        let Value::Array { elem, items } = slot else {
+                            return Err(self.err(e.span, format!("`{a}` is not an array")));
+                        };
+                        if !elem.accepts(&x.ty()) {
+                            return Err(self.err(
+                                args[1].span,
+                                format!("append(): `{a}` holds {elem}, this is a {}", x.ty()),
+                            ));
+                        }
+                        items.push(match (&*elem, x) {
+                            (Ty::Real, Value::Int(i)) => Value::Real(i as f64),
+                            (_, x) => x,
+                        });
+                        return Ok(Flow::Normal);
+                    }
+                    if name == "stat" {
+                        // Checked: stat("literal name", real).
+                        let ExprKind::Str(stat) = &args[0].kind else {
+                            return Err(self.err(e.span, "stat(): the name must be a string"));
+                        };
+                        let v = self.real(&args[1], scopes, ctx)?;
+                        let mut stats = self.stats.borrow_mut();
+                        match stats.iter_mut().find(|(n, _)| n == stat) {
+                            Some(slot) => slot.1 = v,
+                            None => stats.push((stat.clone(), v)),
+                        }
+                        return Ok(Flow::Normal);
+                    }
                     if let Some(entry) = self.reg.get(name) {
                         if matches!(entry.kind, Kind::Function { terminal: true, .. }) {
                             let vals = self.args(args, scopes, ctx)?;
@@ -421,12 +500,31 @@ impl Interp {
             let mut sc = scopes.to_vec();
             self.indices(&lv.index, &mut sc, ctx)?
         };
+        self.warmup_guard(&lv.name, scopes, ctx, lv.span)?;
         let slot = scopes
             .iter_mut()
             .rev()
             .find_map(|s| s.get_mut(&lv.name))
             .ok_or_else(|| self.err(lv.span, format!("unknown variable `{}`", lv.name)))?;
+        // E4: a[i] = x replaces an element, a[i, ...] = x indexes into it.
+        let (slot, idx) = self.array_slot(slot, &idx, lv.span)?;
         if idx.is_empty() {
+            // A whole array: every element must fit the declared element
+            // type, which the variable keeps.
+            if let Value::Array { elem, .. } = &*slot {
+                let Value::Array { items, .. } = v else {
+                    return Err(self.err(lv.span, format!("`{}` is an array", lv.name)));
+                };
+                if let Some(x) = items.iter().find(|x| !elem.accepts(&x.ty())) {
+                    return Err(self.err(
+                        lv.span,
+                        format!("`{}` holds {elem}, the value has a {}", lv.name, x.ty()),
+                    ));
+                }
+                let elem = elem.clone();
+                *slot = Value::Array { elem, items };
+                return Ok(());
+            }
             let same_shape = match (&*slot, &v) {
                 (Value::Vector(a), Value::Vector(b)) => a.len() == b.len(),
                 (Value::Matrix(a), Value::Matrix(b)) => a.shape() == b.shape(),
@@ -444,7 +542,7 @@ impl Interp {
         let x = v
             .as_real()
             .ok_or_else(|| self.err(lv.span, "an indexed element must be assigned a number"))?;
-        match (slot, idx.as_slice()) {
+        match (slot, idx) {
             (Value::Vector(vec), [i]) => {
                 let i = self.pos(*i, vec.len(), lv.span)?;
                 vec[i] = x;
@@ -459,6 +557,84 @@ impl Interp {
             _ => return Err(self.err(lv.span, "bad index")),
         }
         Ok(())
+    }
+
+    /// E4: a write to a `@warmup` state field after warmup is an error
+    /// naming the kernel, the field and the iteration. Only the step's own
+    /// scopes can hold the state (a function sees just its parameters, and
+    /// `init { }` runs before warmup), so a local of the same name in an
+    /// inner scope shadows it and is fine to write.
+    fn warmup_guard(
+        &self,
+        name: &str,
+        scopes: &[Scope],
+        ctx: &Ctx<'_, '_>,
+        span: Span,
+    ) -> Result<(), LapError> {
+        if ctx.phase.is_warmup
+            || self.fn_depth.get() > 0
+            || !self.checked.warmup_fields.iter().any(|f| f == name)
+        {
+            return Ok(());
+        }
+        let holder = scopes.iter().rposition(|s| s.contains_key(name));
+        if holder == Some(1) && scopes.len() >= 2 {
+            return Err(self.err(
+                span,
+                format!(
+                    "kernel `{}`: `{name}` is a @warmup field, written at iteration {} after \
+                     warmup ended. A @warmup field is frozen once warmup ends, so the draws come \
+                     from one fixed kernel; guard the write with `if (is_warmup)`",
+                    self.checked.kernel.name, ctx.phase.iteration
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Walks `idx` into nested arrays: the element slot the remaining
+    /// (vector or matrix) indices apply to.
+    fn array_slot<'v, 'i>(
+        &self,
+        slot: &'v mut Value,
+        idx: &'i [i64],
+        span: Span,
+    ) -> Result<(&'v mut Value, &'i [i64]), LapError> {
+        match (slot, idx) {
+            (Value::Array { items, .. }, [i, rest @ ..]) => {
+                let p = self.pos(*i, items.len(), span)?;
+                self.array_slot(&mut items[p], rest, span)
+            }
+            (slot, idx) => Ok((slot, idx)),
+        }
+    }
+
+    /// A declared type with its sizes evaluated: an array's element type,
+    /// kept so an empty array still knows what it holds.
+    fn runtime_ty(
+        &self,
+        t: &TypeExpr,
+        scopes: &mut Vec<Scope>,
+        ctx: &mut Ctx<'_, '_>,
+    ) -> Result<Ty, LapError> {
+        Ok(match t {
+            TypeExpr::Void => Ty::Void,
+            TypeExpr::Int => Ty::Int,
+            TypeExpr::Real => Ty::Real,
+            TypeExpr::Vector(Some(n)) => Ty::Vector(Size::Known(self.size_of(n, scopes, ctx)?)),
+            TypeExpr::Vector(None) => Ty::Vector(Size::Unknown),
+            TypeExpr::Matrix(Some((r, c))) => Ty::Matrix(
+                Size::Known(self.size_of(r, scopes, ctx)?),
+                Size::Known(self.size_of(c, scopes, ctx)?),
+            ),
+            TypeExpr::Matrix(None) => Ty::Matrix(Size::Unknown, Size::Unknown),
+            TypeExpr::Tuple(ts) => Ty::Tuple(
+                ts.iter()
+                    .map(|t| self.runtime_ty(t, scopes, ctx))
+                    .collect::<Result<_, _>>()?,
+            ),
+            TypeExpr::Array(t) => Ty::Array(Box::new(self.runtime_ty(t, scopes, ctx)?)),
+        })
     }
 
     // ---- values ------------------------------------------------------------------
@@ -511,6 +687,19 @@ impl Interp {
                 }
                 Ok(Value::Matrix(m))
             }
+            (TypeExpr::Array(_), Value::Array { items, .. }) => {
+                let elem = self.runtime_ty(ty, scopes, ctx)?;
+                let Ty::Array(elem) = elem else {
+                    unreachable!()
+                };
+                if let Some(x) = items.iter().find(|x| !elem.accepts(&x.ty())) {
+                    return Err(self.err(
+                        span,
+                        format!("`{name}` holds {elem}, the value has a {}", x.ty()),
+                    ));
+                }
+                Ok(Value::Array { elem: *elem, items })
+            }
             (TypeExpr::Tuple(ts), Value::Tuple(vs)) => Ok(Value::Tuple(
                 ts.iter()
                     .zip(vs)
@@ -543,6 +732,10 @@ impl Interp {
                     .map(|t| self.zero(t, scopes, ctx, span))
                     .collect::<Result<_, _>>()?,
             ),
+            TypeExpr::Array(t) => Value::Array {
+                elem: self.runtime_ty(t, scopes, ctx)?,
+                items: vec![],
+            },
             _ => return Err(self.err(span, "cannot create a value of this type")),
         })
     }
@@ -590,6 +783,20 @@ impl Interp {
         match self.natives.get(name) {
             Some(Native::Value(get)) => {
                 get(ctx).map_err(|m| self.err(span, format!("`{name}`: {m}")))
+            }
+            _ if laplace_sampler_syntax::lapkernel::builtins::POPULATION_CONTEXT
+                .contains(&name) =>
+            {
+                match ctx.population.and_then(|p| p.value(name)) {
+                    Some(v) => Ok(v),
+                    None => Err(self.err(
+                        span,
+                        format!(
+                            "`{name}`: this kernel `uses population` and runs only in a \
+                             population (a .lapsampler with `population {{ size = N; }}`)"
+                        ),
+                    )),
+                }
             }
             _ => Err(self.err(span, format!("unknown name `{name}`"))),
         }
@@ -646,6 +853,14 @@ impl Interp {
 
     fn index(&self, base: &Value, idx: &[i64], span: Span) -> Result<Value, LapError> {
         match (base, idx) {
+            (Value::Array { items, .. }, [i, rest @ ..]) => {
+                let x = &items[self.pos(*i, items.len(), span)?];
+                if rest.is_empty() {
+                    Ok(x.clone())
+                } else {
+                    self.index(x, rest, span)
+                }
+            }
             (Value::Vector(v), [i]) => Ok(Value::Real(v[self.pos(*i, v.len(), span)?])),
             (Value::Matrix(m), [i, j]) => Ok(Value::Real(
                 m[(
@@ -675,6 +890,10 @@ impl Interp {
         match &e.kind {
             ExprKind::Int(i) => Ok(Value::Int(*i)),
             ExprKind::Real(x) => Ok(Value::Real(*x)),
+            ExprKind::Str(_) => Err(self.err(
+                e.span,
+                "a string is only a statistic's name in stat(\"name\", v)",
+            )),
             ExprKind::Var(name) => self.lookup(name, scopes, ctx, e.span),
             ExprKind::Tuple(es) => Ok(Value::Tuple(self.args(es, scopes, ctx)?)),
             ExprKind::TupleIndex(b, n) => match self.eval(b, scopes, ctx)? {
@@ -682,6 +901,19 @@ impl Interp {
                 _ => Err(self.err(e.span, format!(".{n} is out of range"))),
             },
             ExprKind::Index(b, idx) => {
+                // A variable is indexed where it is, not copied first.
+                if let ExprKind::Var(n) = &b.kind {
+                    let idx = self.indices(idx, scopes, ctx)?;
+                    if let Some(v) = scopes.iter().rev().find_map(|s| s.get(n)) {
+                        return self.index(v, &idx, e.span);
+                    }
+                    // C3: `others[i, j]`, `shared_archive[...]` in place.
+                    if let Some(v) = ctx.population.and_then(|p| p.get(n)) {
+                        return self.index(v, &idx, e.span);
+                    }
+                    let base = self.eval(b, scopes, ctx)?;
+                    return self.index(&base, &idx, e.span);
+                }
                 let base = self.eval(b, scopes, ctx)?;
                 let idx = self.indices(idx, scopes, ctx)?;
                 self.index(&base, &idx, e.span)
@@ -716,16 +948,65 @@ impl Interp {
             ExprKind::Binary(op, a, b) => {
                 let va = self.eval(a, scopes, ctx)?;
                 let vb = self.eval(b, scopes, ctx)?;
-                self.binop(*op, va, vb, e.span)
+                // Operators on vectors and matrices are linear algebra.
+                if matches!(va, Value::Vector(_) | Value::Matrix(_))
+                    || matches!(vb, Value::Vector(_) | Value::Matrix(_))
+                {
+                    let (ta, tb) = (va.type_name(), vb.type_name());
+                    let label = || format!("op {ta} {} {tb}", op.symbol());
+                    crate::profile::time(label, move || self.binop(*op, va, vb, e.span))
+                } else {
+                    self.binop(*op, va, vb, e.span)
+                }
+            }
+            ExprKind::Call { name, args, .. }
+                if name == "col"
+                    && args.len() == 2
+                    && matches!(&args[0].kind, ExprKind::Var(n)
+                        if ctx.population.is_some_and(|p| p.get(n).is_some())
+                            && !scopes.iter().any(|s| s.get(n).is_some())) =>
+            {
+                // C3: `col(others, r)` / `col(shared_archive, r)` without
+                // copying the matrix (a population name cannot be
+                // redeclared, so it is never shadowed; checked anyway).
+                let ExprKind::Var(n) = &args[0].kind else {
+                    unreachable!()
+                };
+                let j = self.eval(&args[1], scopes, ctx)?;
+                let m = ctx.population.and_then(|p| p.get(n)).expect("matched");
+                crate::lapkernel::natives::col(m, &j)
+                    .map_err(|msg| self.err(e.span, format!("`col`: {msg}")))
             }
             ExprKind::Call { name, args, .. } => {
+                // size() of an array variable, without copying the array.
+                if let (
+                    "size",
+                    [Expr {
+                        kind: ExprKind::Var(n),
+                        ..
+                    }],
+                ) = (name.as_str(), &args[..])
+                {
+                    if !self.funs.contains_key("size") {
+                        if let Some(Value::Array { items, .. }) =
+                            scopes.iter().rev().find_map(|s| s.get(n))
+                        {
+                            return Ok(Value::Int(items.len() as i64));
+                        }
+                    }
+                }
                 let vals = self.args(args, scopes, ctx)?;
                 if let Some(&i) = self.funs.get(name.as_str()) {
-                    return self.call_user(&self.checked.kernel.functions[i], vals, ctx, e.span);
+                    let f = &self.checked.kernel.functions[i];
+                    return crate::profile::time(
+                        || format!("fn {} (inclusive)", f.name),
+                        || self.call_user(f, vals, ctx, e.span),
+                    );
                 }
                 match self.natives.get(name) {
                     Some(Native::Function(call)) => {
-                        call(ctx, &vals).map_err(|m| self.err(e.span, format!("{name}: {m}")))
+                        crate::profile::time(|| format!("native {name}"), || call(ctx, &vals))
+                            .map_err(|m| self.err(e.span, format!("{name}: {m}")))
                     }
                     _ => Err(self.err(e.span, format!("`{name}` cannot be called here"))),
                 }
@@ -754,7 +1035,12 @@ impl Interp {
             })
             .collect();
         let mut scopes = vec![scope];
-        match self.block(&f.body, &mut scopes, ctx)? {
+        self.fn_depth.set(self.fn_depth.get() + 1);
+        self.fn_files.borrow_mut().push(f.origin.clone());
+        let flow = self.block(&f.body, &mut scopes, ctx);
+        self.fn_files.borrow_mut().pop();
+        self.fn_depth.set(self.fn_depth.get() - 1);
+        match flow? {
             Flow::Return(v) => Ok(match (&f.ret, v) {
                 (TypeExpr::Real, Value::Int(i)) => Value::Real(i as f64),
                 (_, v) => v,

@@ -118,7 +118,11 @@ pub(super) fn push(entries: &mut Vec<(&'static str, Native)>) {
             }
             Ok(Value::Matrix(DMatrix::from_column_slice(r, c, x)))
         }),
-        ("size", |_, a| Ok(Value::Int(elems(&a[0])?.len() as i64))),
+        ("select", |_, a| select(&a[0], &a[1], &a[2])),
+        ("size", |_, a| match &a[0] {
+            Value::Array { items, .. } => Ok(Value::Int(items.len() as i64)),
+            v => Ok(Value::Int(elems(v)?.len() as i64)),
+        }),
         ("num_elements", |_, a| {
             Ok(Value::Int(elems(&a[0])?.len() as i64))
         }),
@@ -288,6 +292,10 @@ pub(super) fn push(entries: &mut Vec<(&'static str, Native)>) {
         }),
         ("eigenvectors_sym", |_, a| {
             eigen_sym(mat_arg(&a[0])?).map(|(_, m)| Value::Matrix(m))
+        }),
+        ("eigendecompose_sym", |_, a| {
+            eigen_sym(mat_arg(&a[0])?)
+                .map(|(v, m)| Value::Tuple(vec![Value::Matrix(m), Value::Vector(v)]))
         }),
         ("crossprod", |_, a| {
             let m = mat_arg(&a[0])?;
@@ -650,6 +658,68 @@ pub(super) fn push(entries: &mut Vec<(&'static str, Native)>) {
 }
 
 // ---- argument checks -----------------------------------------------------------------
+
+/// `select(c, a, b)`: elementwise if, nonzero (and NaN) picking `a`.
+fn select(c: &Value, a: &Value, b: &Value) -> Result<Value, String> {
+    let pick = |x: f64| x != 0.0;
+    // Element i of a value of the condition's shape, or a real broadcast.
+    let at = |v: &Value, i: usize| -> Result<f64, String> {
+        match v {
+            Value::Int(k) => Ok(*k as f64),
+            Value::Real(x) => Ok(*x),
+            v => Ok(elems(v)?[i]),
+        }
+    };
+    match c {
+        Value::Int(_) | Value::Real(_) => {
+            let chosen = if pick(c.as_real().unwrap_or(0.0)) {
+                a
+            } else {
+                b
+            };
+            Ok(match chosen {
+                Value::Int(k) => Value::Real(*k as f64),
+                v => v.clone(),
+            })
+        }
+        Value::Vector(cv) => {
+            for v in [a, b] {
+                if let Value::Vector(x) = v {
+                    if x.len() != cv.len() {
+                        return Err(format!("sizes {} and {} differ", x.len(), cv.len()));
+                    }
+                }
+            }
+            let mut out = cv.clone();
+            for (i, ci) in cv.iter().enumerate() {
+                out[i] = if pick(*ci) { at(a, i)? } else { at(b, i)? };
+            }
+            Ok(Value::Vector(out))
+        }
+        Value::Matrix(cm) => {
+            for v in [a, b] {
+                if let Value::Matrix(x) = v {
+                    if x.shape() != cm.shape() {
+                        return Err(format!(
+                            "shapes {:?} and {:?} differ",
+                            x.shape(),
+                            cm.shape()
+                        ));
+                    }
+                }
+            }
+            let mut out = cm.clone();
+            for (i, ci) in cm.iter().enumerate() {
+                out.as_mut_slice()[i] = if pick(*ci) { at(a, i)? } else { at(b, i)? };
+            }
+            Ok(Value::Matrix(out))
+        }
+        v => Err(format!(
+            "the condition must be a number, vector or matrix, got {}",
+            v.type_name()
+        )),
+    }
+}
 
 fn int_arg(v: &Value) -> Result<i64, String> {
     v.as_int()
@@ -1136,6 +1206,41 @@ mod tests {
         assert!(close(digamma(-0.5), 0.03648997397857652, 1e-12));
         assert!(digamma(-2.0).is_nan());
         assert!(close(lchoose(10.0, 3.0), 120f64.ln(), 1e-13));
+    }
+
+    /// `select`: elementwise if, both branches computed, reals broadcast.
+    #[test]
+    fn select_is_an_elementwise_if() {
+        use nalgebra::{DMatrix, DVector};
+        let v = |x: &[f64]| Value::Vector(DVector::from_column_slice(x));
+        let l: [f64; 3] = [0.0, 2.0, -3.0];
+        let k: f64 = 100.0;
+        let soft = DVector::from_iterator(3, l.iter().map(|x| x / (k * x).tanh()));
+        assert!(soft[0].is_nan());
+        let out = select(&v(&l), &Value::Vector(soft), &Value::Real(1.0 / k)).unwrap();
+        assert_eq!(out, v(&[0.01, 2.0, 3.0]));
+        // NaN in the condition picks a, as `if` would.
+        assert_eq!(
+            select(&v(&[f64::NAN, 0.0]), &Value::Real(1.0), &Value::Int(2)).unwrap(),
+            v(&[1.0, 2.0])
+        );
+        // A real condition picks a whole value.
+        assert_eq!(
+            select(&Value::Int(0), &v(&[1.0]), &v(&[5.0])).unwrap(),
+            v(&[5.0])
+        );
+        assert_eq!(
+            select(&Value::Real(1.0), &Value::Int(3), &Value::Real(0.5)).unwrap(),
+            Value::Real(3.0)
+        );
+        // Matrices, column-major like everything else.
+        let c = Value::Matrix(DMatrix::from_column_slice(2, 2, &[1.0, 0.0, 0.0, 1.0]));
+        let a = Value::Matrix(DMatrix::from_column_slice(2, 2, &[1.0, 2.0, 3.0, 4.0]));
+        assert_eq!(
+            select(&c, &a, &Value::Real(0.0)).unwrap(),
+            Value::Matrix(DMatrix::from_column_slice(2, 2, &[1.0, 0.0, 0.0, 4.0]))
+        );
+        assert!(select(&v(&[1.0, 0.0]), &v(&[1.0]), &Value::Real(0.0)).is_err());
     }
 
     #[test]

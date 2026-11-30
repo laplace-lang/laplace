@@ -1,0 +1,12 @@
+// Extensions B1, measurement only: the metric from the Hessian, never
+// adapted, nor the step size (a bare kernel is not adapted); eps keeps am_dense's default
+// 0.75, about 2.38 / sqrt(10), the random-walk optimum for an exact metric.
+sampler hessian_metric_fixed {
+  kernel {
+    rest : ../am_dense.lapkernel
+  }
+  init {
+    optimize(starts = 4);
+    metric = hessian;
+  }
+}

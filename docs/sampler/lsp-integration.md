@@ -51,7 +51,7 @@ and `~/.laplace/packages`.
 | --- | --- |
 | `file` | The file the problem is in. Usually the path you passed. A `.lapsampler` diagnostic about a library kernel names it `<package>/kernels/<name>.lapkernel`, never a machine-specific cache path. |
 | `line`, `column` | 1-based; columns count characters (Unicode scalar values: not bytes, not UTF-16 code units, so an editor speaking LSP converts). Where the problem **starts**: a point, not a range. Highlight the token or line there. `0, 0` means the whole file (it could not be read). |
-| `severity` | `Error` or `Warning`. Every diagnostic today is an `Error`: the file would be refused by `laplace sample`. `Warning` is in the API so adding warnings later is not a breaking change. |
+| `severity` | `Error` or `Warning`. An `Error` means `laplace sample` would refuse the file. A `Warning` means it runs but something looks wrong. The one warning today (*experimental*, A4 review, Q33) is a write to a `@warmup` state field outside an `if`/`while` whose condition mentions `is_warmup`. `check_lapkernel` returns warnings beside errors, sorted together by position. In a `.lapsampler`, a local kernel's warnings are not reported (only its errors). |
 | `message` | One line, apart from one case below. |
 
 **The multi-line case:** a `.lapsampler` that refers to a kernel file that
@@ -113,11 +113,46 @@ let (kernels, problems) = kernel_index(&project, sampler_dir);
   - `signatures` has one entry per overload, with types:
     `real log_density(vector[dim] x)`. A test checks each signature against
     the type rule.
+  - *Experimental (extensions A4):* the context values `is_warmup` and
+    `iteration`, the function `append`, and `size` on a growable array
+    (`int size(array[] T a)`, where `T` stands for any element type).
+- **Hover text that is not a built-in** (Markdown constants):
+  - `ADAPT_DOC` and `adapt_tags()`, for `@adapt(...)`;
+  - *experimental (A4):* `WARMUP_DOC` for `@warmup` on a state field, and
+    `ARRAY_DOC` for the `array[] T` type. `array` is not a keyword: hover
+    it only where `[]` follows.
+- **`shared_functions(path, source)`** (*experimental*, extensions A5):
+  the package-level shared functions a `.lapkernel` at `path` can call.
+  Those are the shared functions of every `.lapkernel` in its directory,
+  then its own file's.
+  - Each entry has `name`, `signature` (`real half(real s)`), `file`,
+    `line` and `column` (go-to-definition), and `doc` (the `//` lines just
+    above the definition).
+  - Offer them in completion inside that package only: they are private
+    to it.
+  - `check_lapkernel` reads the same sibling files from disk. Only the
+    edited file's text comes from the editor. An error inside a sibling's
+    shared function is reported with that sibling's `file`.
 - **`combinators()`:** `seq`, `mix`, `repeat`, `adapt` and `on`.
   - `settings` lists the named arguments after the kernel (`adapt` takes
     `target_accept`).
   - `in_kernel_lines` is false for `on`: a kernel line already means
     `on(block, kernel)`, so don't offer it in completion.
+- **`sampler_sections()`** and **`init_items()`** (*experimental*,
+  extensions E5): the `.lapsampler` sections (`library`, `kernel`,
+  `warmup`, `draws`, `init`) and what `init { }` may contain.
+  - Each `init_items()` entry has `name` (`optimize`), `signature`, `doc`
+    (Markdown, for hover), `settings` (each argument with the words it
+    accepts, e.g. `on_failure`: `error`, `restart`) and an `example` that
+    checks.
+  - `check_lapsampler` reports `init { }` errors at the argument.
+  - **`init_settings()`** (B1): the `name = word;` statements `init { }`
+    takes, with their words (`metric`: `hessian`). They are documented in
+    the `optimize` item's `doc`.
+- **`sampler_settings()`** (*experimental*, B1): the top-level
+  `name = word;` statements of a `.lapsampler`. Today there is one,
+  `hessian`, with words `finite-diff` and `autodiff` and a hover `doc`. An
+  unknown word is reported at the word.
 - **`kernel_index(project, from)`:** every kernel a `.lapsampler` in
   directory `from` can name.
   - The kinds:

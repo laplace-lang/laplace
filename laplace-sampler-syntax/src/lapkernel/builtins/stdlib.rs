@@ -129,8 +129,18 @@ pub(super) fn push(entries: &mut Vec<Entry>) {
             "v filled into r rows and c columns in column-major order (as Stan); one column if no \
              sizes are given. A matrix is reshaped the same way. r * c must equal the number of elements",
             NONE, to_matrix_sig),
-        ("size", &["int size(vector v)", "int size(matrix m)"],
-            "number of elements (rows * cols for a matrix)", NONE, size_sig),
+        ("select", &["real select(real c, real a, real b)", "vector select(real c, vector a, vector b)",
+                      "matrix select(real c, matrix a, matrix b)",
+                      "vector select(vector c, real|vector a, real|vector b)",
+                      "matrix select(matrix c, real|matrix a, real|matrix b)"],
+            "elementwise if: where c is nonzero (NaN counts as nonzero, as in `if`), a, else b. \
+             A real c picks all of a or all of b; a vector or matrix c picks element by element, \
+             and a real a or b stands for every element. Both a and b are computed, so a NaN or \
+             an infinity in the unpicked one is harmless (`select(l, l ./ tanh(k * l), 1 / k)`)",
+            NONE, select_sig),
+        ("size", &["int size(vector v)", "int size(matrix m)", "int size(array[] T a)"],
+            "number of elements (rows * cols for a matrix); for a growable array, its \
+             length", NONE, size_or_length_sig),
         ("num_elements", &["int num_elements(vector v)", "int num_elements(matrix m)"],
             "number of elements (rows * cols for a matrix)", NONE, size_sig),
         // ---- reductions --------------------------------------------------------
@@ -178,6 +188,9 @@ pub(super) fn push(entries: &mut Vec<Entry>) {
             "eigenvalues of a symmetric matrix, ascending (as Stan)", NONE, eigenvalues_sig),
         ("eigenvectors_sym", &["matrix eigenvectors_sym(matrix m)"],
             "eigenvectors of a symmetric matrix as columns, in the order of eigenvalues_sym", NONE, square_sig),
+        ("eigendecompose_sym", &["tuple(matrix, vector) eigendecompose_sym(matrix m)"],
+            "eigenvectors (as columns) and eigenvalues (ascending) of a symmetric matrix in one call, \
+             as Stan: the same values as eigenvectors_sym and eigenvalues_sym", NONE, eigendecompose_sig),
         ("crossprod", &["matrix crossprod(matrix m)"], "m' * m", NONE, crossprod_sig),
         ("tcrossprod", &["matrix tcrossprod(matrix m)"], "m * m'", NONE, tcrossprod_sig),
         ("multiply_lower_tri_self_transpose", &["matrix multiply_lower_tri_self_transpose(matrix L)"],
@@ -405,6 +418,56 @@ fn size_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
     }
 }
 
+fn select_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    let num = |t: &Ty| t.is_scalar();
+    match a {
+        // A real condition: one of two values of the same shape.
+        [c, x, y] if num(c) => match (x, y) {
+            (x, y) if num(x) && num(y) => Ok(Ty::Real),
+            (Ty::Vector(n), Ty::Vector(m)) if n.agrees(*m) => Ok(Ty::Vector(n.meet(*m))),
+            (Ty::Matrix(r, c), Ty::Matrix(s, d)) if r.agrees(*s) && c.agrees(*d) => {
+                Ok(Ty::Matrix(r.meet(*s), c.meet(*d)))
+            }
+            _ => Err(format!(
+                "select(c, a, b) with a real c: a and b must have the same shape, got {x} and {y}"
+            )),
+        },
+        // Elementwise: a and b are the condition's shape, or reals.
+        [Ty::Vector(n), x, y] => {
+            for t in [x, y] {
+                match t {
+                    t if num(t) => {}
+                    Ty::Vector(m) if m.agrees(*n) => {}
+                    t => return Err(format!("select(c, a, b) with c a vector[{n}]: a and b must be reals or vectors of its size, got {t}")),
+                }
+            }
+            Ok(Ty::Vector(*n))
+        }
+        [Ty::Matrix(r, c), x, y] => {
+            for t in [x, y] {
+                match t {
+                    t if num(t) => {}
+                    Ty::Matrix(s, d) if s.agrees(*r) && d.agrees(*c) => {}
+                    t => return Err(format!("select(c, a, b) with c a matrix[{r}, {c}]: a and b must be reals or matrices of its shape, got {t}")),
+                }
+            }
+            Ok(Ty::Matrix(*r, *c))
+        }
+        _ => Err(bad_args("select(real|vector|matrix c, a, b)", a)),
+    }
+}
+
+fn size_or_length_sig(a: &[Ty], k: Consts, d: Option<usize>) -> Result<Ty, String> {
+    match a {
+        [Ty::Array(_)] => Ok(Ty::Int),
+        [Ty::Vector(_) | Ty::Matrix(..)] => size_sig(a, k, d),
+        _ => Err(bad_args(
+            "size(vector v), size(matrix m) or size(array[] T a)",
+            a,
+        )),
+    }
+}
+
 fn two_vectors_real_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
     match a {
         [Ty::Vector(x), Ty::Vector(y)] if x.agrees(*y) => Ok(Ty::Real),
@@ -572,6 +635,15 @@ fn eigenvalues_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> 
     match a {
         [Ty::Matrix(r, c)] => square(*r, *c).map(Ty::Vector),
         _ => Err(bad_args("eigenvalues_sym(matrix m)", a)),
+    }
+}
+
+fn eigendecompose_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    match a {
+        [Ty::Matrix(r, c)] => {
+            square(*r, *c).map(|n| Ty::Tuple(vec![Ty::Matrix(n, n), Ty::Vector(n)]))
+        }
+        _ => Err(bad_args("eigendecompose_sym(matrix m)", a)),
     }
 }
 

@@ -14,7 +14,8 @@
 //! Adding a built-in is one `entries.push(...)` in [`Registry::standard`]
 //! plus its implementation in `natives`.
 //! Candidates recorded for after v1 (`docs/sampler/open-questions.md`):
-//! Hessian, Hessian-vector product, `is_warmup`, `iteration`.
+//! `is_warmup`, `iteration` (extensions A4). The Hessian and the
+//! Hessian-vector product arrived in extensions A2.
 //!
 //! Elementwise arithmetic (`+ - * / .* ./ ^`, unary `-`) is built into the
 //! interpreter, not this table.
@@ -52,7 +53,21 @@ pub struct Entry {
 
 pub struct Registry {
     entries: Vec<Entry>,
+    /// The population context (extensions C2, E7): defined only in a
+    /// `kernel ... uses population` kernel. Kept apart from `entries` so
+    /// that these names are never reserved elsewhere: an ordinary kernel
+    /// may declare its own `others`.
+    population: Vec<Entry>,
 }
+
+/// The names of the population context, in documentation order.
+pub const POPULATION_CONTEXT: [&str; 5] = [
+    "others",
+    "others_lp",
+    "n_others",
+    "shared_archive",
+    "n_shared_archive",
+];
 
 impl Registry {
     pub fn get(&self, name: &str) -> Option<&Entry> {
@@ -61,6 +76,15 @@ impl Registry {
 
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    /// A population context value (only in a `uses population` kernel).
+    pub fn get_population(&self, name: &str) -> Option<&Entry> {
+        self.population.iter().find(|e| e.name == name)
+    }
+
+    pub fn population_entries(&self) -> &[Entry] {
+        &self.population
     }
 
     /// A name a kernel may not declare as a function or variable: a context
@@ -123,6 +147,41 @@ impl Registry {
             kind: Kind::Value { ty: dim_vector },
         });
 
+        // ---- warmup-only state (E4) ---------------------------------------
+        entries.push(Entry {
+            name: "is_warmup",
+            signatures: &["int is_warmup"],
+            doc: IS_WARMUP_DOC,
+            rng: "none",
+            needs_chain: true,
+            kind: Kind::Value { ty: |_| Ty::Int },
+        });
+        entries.push(Entry {
+            name: "iteration",
+            signatures: &["int iteration"],
+            doc: ITERATION_DOC,
+            rng: "none",
+            needs_chain: true,
+            kind: Kind::Value { ty: |_| Ty::Int },
+        });
+        entries.push(Entry {
+            name: "append",
+            signatures: &["void append(array[] T a, T x)"],
+            doc: APPEND_DOC,
+            rng: "none",
+            // Reserved (it writes its first argument), and like every
+            // writing statement not allowed in a tuning default.
+            needs_chain: true,
+            kind: Kind::Function {
+                sig: |a, _, _| match a {
+                    [Ty::Array(t), x] if t.accepts(x) => Ok(Ty::Void),
+                    [Ty::Array(t), x] => Err(format!("a holds {t}, x is {x}")),
+                    _ => Err(bad_args("append(array[] T a, T x)", a)),
+                },
+                terminal: false,
+            },
+        });
+
         // ---- context functions -------------------------------------------
         entries.push(Entry {
             name: "log_density",
@@ -157,19 +216,66 @@ impl Registry {
             },
         });
         entries.push(Entry {
+            name: "log_density_hessian",
+            signatures: &[
+                "tuple(real, vector[dim], matrix[dim, dim]) log_density_hessian(vector[dim] x)",
+            ],
+            doc: LOG_DENSITY_HESSIAN_DOC,
+            rng: "none",
+            needs_chain: true,
+            kind: Kind::Function {
+                sig: |a, _, d| {
+                    let n = dim_size(d);
+                    expect(a, &[Ty::Vector(n)], "log_density_hessian(vector[dim] x)")?;
+                    Ok(Ty::Tuple(vec![Ty::Real, Ty::Vector(n), Ty::Matrix(n, n)]))
+                },
+                terminal: false,
+            },
+        });
+        entries.push(Entry {
+            name: "hessian_vector",
+            signatures: &["tuple(real, vector[dim]) hessian_vector(vector[dim] x, vector[dim] v)"],
+            doc: HESSIAN_VECTOR_DOC,
+            rng: "none",
+            needs_chain: true,
+            kind: Kind::Function {
+                sig: |a, _, d| {
+                    let n = dim_size(d);
+                    expect(
+                        a,
+                        &[Ty::Vector(n), Ty::Vector(n)],
+                        "hessian_vector(vector[dim] x, vector[dim] v)",
+                    )?;
+                    Ok(Ty::Tuple(vec![Ty::Real, Ty::Vector(n)]))
+                },
+                terminal: false,
+            },
+        });
+        entries.push(Entry {
             name: "leapfrog",
-            signatures: &["tuple(vector, vector, real, vector) leapfrog(vector q, vector p, real eps, int steps, vector metric)"],
+            signatures: &[
+                "tuple(vector, vector, real, vector) leapfrog(vector q, vector p, real eps, int steps, vector metric)",
+                "tuple(vector, vector, real, vector) leapfrog(vector q, vector p, real eps, int steps, matrix metric)",
+            ],
             doc: LEAPFROG_DOC,
             rng: "none",
             needs_chain: true,
             kind: Kind::Function {
                 sig: |a, _, d| {
-                    let v = Ty::Vector(dim_size(d));
-                    expect(
-                        a,
-                        &[v.clone(), v.clone(), Ty::Real, Ty::Int, v.clone()],
-                        "leapfrog(vector q, vector p, real eps, int steps, vector metric)",
-                    )?;
+                    let n = dim_size(d);
+                    let v = Ty::Vector(n);
+                    let m = Ty::Matrix(n, n);
+                    let lead = [v.clone(), v.clone(), Ty::Real, Ty::Int];
+                    let with = |metric: &Ty| [&lead[..], std::slice::from_ref(metric)].concat();
+                    expect(a, &with(&v), "")
+                        .or_else(|_| expect(a, &with(&m), ""))
+                        .map_err(|_| {
+                            bad_args(
+                                "leapfrog(vector q, vector p, real eps, int steps, vector metric) or \
+                                 leapfrog(..., matrix metric)",
+                                a,
+                            )
+                        })?;
                     Ok(Ty::Tuple(vec![v.clone(), v.clone(), Ty::Real, v]))
                 },
                 terminal: false,
@@ -207,6 +313,22 @@ impl Registry {
                     Ok(Ty::Void)
                 },
                 terminal: true,
+            },
+        });
+
+        // ---- statistics (E3) ----------------------------------------------
+        entries.push(Entry {
+            name: "stat",
+            signatures: &["void stat(string name, real value)"],
+            doc: STAT_DOC,
+            rng: "none",
+            needs_chain: true,
+            kind: Kind::Function {
+                sig: |a, _, _| {
+                    expect(a, &[Ty::Str, Ty::Real], "stat(\"name\", real value)")?;
+                    Ok(Ty::Void)
+                },
+                terminal: false,
             },
         });
 
@@ -491,9 +613,87 @@ impl Registry {
 
         stdlib::push(&mut entries);
 
-        Registry { entries }
+        Registry {
+            entries,
+            population: population_entries(),
+        }
     }
 }
+
+/// Extensions C2 (E7): what a `uses population` kernel reads besides its
+/// own chain. Every value is read-only and refreshed by the runtime before
+/// each step of the population block.
+fn population_entries() -> Vec<Entry> {
+    let value = |name, signature, doc, ty: fn(Option<usize>) -> Ty| Entry {
+        name,
+        signatures: signature,
+        doc,
+        rng: "none",
+        needs_chain: true,
+        kind: Kind::Value { ty },
+    };
+    vec![
+        value(
+            "others",
+            &["matrix[dim, n_others] others"],
+            OTHERS_DOC,
+            |d| Ty::Matrix(dim_size(d), Size::Unknown),
+        ),
+        value(
+            "others_lp",
+            &["vector[n_others] others_lp"],
+            OTHERS_LP_DOC,
+            |_| Ty::Vector(Size::Unknown),
+        ),
+        value("n_others", &["int n_others"], N_OTHERS_DOC, |_| Ty::Int),
+        value(
+            "shared_archive",
+            &["matrix[dim, n_shared_archive] shared_archive"],
+            SHARED_ARCHIVE_DOC,
+            |d| Ty::Matrix(dim_size(d), Size::Unknown),
+        ),
+        value(
+            "n_shared_archive",
+            &["int n_shared_archive"],
+            N_SHARED_ARCHIVE_DOC,
+            |_| Ty::Int,
+        ),
+    ]
+}
+
+const OTHERS_DOC: &str = "\
+**Population kernels only** (`kernel name uses population { ... }`). The \
+current positions of the *other half* of this member's population, for this \
+block: one column per member, in member order. **Read-only.**
+
+- The population is split into halves A and B. Members of A update reading \
+B's positions, frozen for the update; then B updates reading A's new ones \
+(split-half updates, E8). A member never sees its own half.
+- Columns are the block's coordinates, like `q`.";
+
+const OTHERS_LP_DOC: &str = "\
+**Population kernels only.** The log density (`lp`, the whole model's, \
+Jacobian included) of each member in `others`, in the same order. \
+**Read-only.**";
+
+const N_OTHERS_DOC: &str = "\
+**Population kernels only.** The number of columns of `others`: the size of \
+the other half of the population (`floor(size / 2)` or `ceil(size / 2)`).";
+
+const SHARED_ARCHIVE_DOC: &str = "\
+**Population kernels only.** The population's shared archive of past \
+positions for this block (`population { shared_archive { } }`), one column \
+per entry, oldest first. **Read-only**: the runtime owns it.
+
+- Seeded with the members' initial positions (`initial`, default \
+10 x dim), grown during warmup by every member's position every `thin`-th \
+iteration (default 10), at most `max` entries (oldest dropped first).
+- **Frozen after warmup**, so every saved draw comes from one fixed kernel.
+- No `shared_archive { }` in the sampler: 0 columns.";
+
+const N_SHARED_ARCHIVE_DOC: &str = "\
+**Population kernels only.** The number of columns of `shared_archive`; \
+constant after warmup.";
 
 fn dim_size(d: Option<usize>) -> Size {
     d.map_or(Size::Unknown, Size::Known)
@@ -742,6 +942,34 @@ all. A kernel that never reads it runs density-only (counted in the CSV's \
 - Under a block, the partial derivatives for that block's coordinates only.
 - The gradient at a proposal comes from `log_density_grad(q_new)`.";
 
+const IS_WARMUP_DOC: &str = "\
+*Experimental (sampler extensions A4).* 1 during warmup, 0 after it.
+
+- Warmup ends once per chain, at the same point for every kernel of a \
+combinator, just before the first saved draw.
+- A `state` field marked `@warmup` may only be written while this is 1: \
+see `@warmup`.";
+
+const ITERATION_DOC: &str = "\
+*Experimental (sampler extensions A4).* How many times this kernel has run \
+`step { }`, counting the one running now: 1 on the first step, warmup \
+included.
+
+- Under `seq(...)` that is the chain's iteration. Under `repeat(k, n)` it \
+grows by n per chain iteration, and under `mix(...)`, which runs one kernel \
+per iteration, it counts only the steps this kernel was chosen for.
+- 0 in `init { }`.";
+
+const APPEND_DOC: &str = "\
+*Experimental (sampler extensions A4).* Adds `x` at the end of the growable \
+array `a`, so `size(a)` grows by one and `a[size(a)]` is `x`.
+
+- `a` must be a variable the kernel may write: a local, or a `state` field \
+(a `@warmup` one only during warmup).
+- `x` must have `a`'s element type, sizes included: an `array[] vector[dim]` \
+only takes `vector[dim]` values. An `int` appended to an `array[] real` \
+becomes a real, as in any assignment.";
+
 const DIM_DOC: &str = "\
 The number of coordinates this kernel updates: the size of `q`, `grad` and \
 `metric`.
@@ -753,15 +981,18 @@ The number of coordinates this kernel updates: the size of `q`, `grad` and \
 (`rep_vector(1, dim)`).";
 
 const METRIC_DOC: &str = "\
-The diagonal **inverse metric** (a per-coordinate variance), `vector[dim]`: \
-**read-only**.
+The **inverse metric**: **read-only**. A `vector[dim]` (diagonal: a \
+per-coordinate variance), or a `matrix[dim, dim]` (dense: a covariance) when \
+the kernel tags a `matrix[dim, dim]` with `@adapt(metric)`.
 
 - The kernel's `@adapt(metric)` tuning value if it tags one (same value under \
 either name), else all ones.
-- Adapted during warmup to the chain's variance (see `@adapt(metric)`), then \
-frozen.
-- Scale a proposal by `sqrt(metric)`, as in \
-`eps * sqrt(metric) .* std_normal_rng(dim)`; `leapfrog()` takes it as is.";
+- Adapted during warmup to the chain's variance, or its covariance for a \
+matrix (see `@adapt(metric)`), then frozen.
+- Diagonal: scale a proposal by `sqrt(metric)`, as in \
+`eps * sqrt(metric) .* std_normal_rng(dim)`. Dense: by its Cholesky factor, \
+`eps * cholesky_decompose(metric) * std_normal_rng(dim)`. `leapfrog()` takes \
+either as is. *Experimental (dense).*";
 
 const LOG_DENSITY_DOC: &str = "\
 The log density at `x`, same convention as `lp` (`propto`, Jacobian, \
@@ -783,14 +1014,54 @@ The log density and its gradient at `x`, as a tuple:
 position (a following `propose(q_new, ...)` reuses it).
 - For a correction that needs the gradient at the proposal: MALA, Barker.";
 
+const LOG_DENSITY_HESSIAN_DOC: &str = "\
+*Experimental (extensions A2).* The log density, its gradient and its \
+Hessian (second derivatives, symmetric) at `x`:
+
+```lapkernel
+(real lp_x, vector[dim] g, matrix[dim, dim] H) = log_density_hessian(q);
+```
+
+- **For small, strongly curved models**, not a general improvement over \
+MALA. A Hessian costs about `2 * dim` gradients by default, and turning it \
+into a metric (`eigendecompose_sym`, `cholesky_decompose`) costs O(dim^3).
+- Same convention as `lp` and `grad`. Under a block, the block's Hessian \
+(the other coordinates held fixed).
+- By default it is BridgeStan's finite differences of the autodiff \
+gradient: about 1e-11 from the exact Hessian, and it works for every model. \
+`--hessian autodiff` rebuilds the model with nested autodiff instead. That \
+build fails for models whose functions lack forward-mode support (ODE \
+integrators, algebra solvers).
+- Counted in the `n_hess__` column. The last two positions' Hessians are \
+cached, so evaluating at `q` and at a proposal costs one new Hessian per \
+step whether the proposal is accepted or not.
+- `H` is the Hessian of the log density, so it is negative definite near a \
+mode; a metric is `-H`, regularised (e.g. SoftAbs) where it is not positive \
+definite. When `lp_x` is `-inf` the gradient and Hessian are unspecified.";
+
+const HESSIAN_VECTOR_DOC: &str = "\
+*Experimental (extensions A2).* The log density at `x` and the Hessian at \
+`x` times `v`, without forming the Hessian:
+
+```lapkernel
+(real lp_x, vector[dim] hv) = hessian_vector(q, v);
+```
+
+- About two gradients by default (finite differences along `v`); \
+`--hessian autodiff` uses nested autodiff.
+- Counted in `n_hess__`. Under a block, `v` and the product are the \
+block's.";
+
 const LEAPFROG_DOC: &str = "\
-`steps` leapfrog (velocity Verlet) steps of Hamiltonian dynamics with a \
-diagonal inverse metric `metric`; returns `(q, p, lp, grad)` at the end.
+`steps` leapfrog (velocity Verlet) steps of Hamiltonian dynamics with the \
+inverse metric `metric`, a `vector` (diagonal) or a `matrix` (dense); returns \
+`(q, p, lp, grad)` at the end.
 
-Each step: `p += eps/2 * grad`, `q += eps * metric .* p`, then a new gradient \
-and `p += eps/2 * grad`.
+Each step: `p += eps/2 * grad`, `q += eps * metric .* p` (dense: \
+`q += (eps * metric) * p`), then a new gradient and `p += eps/2 * grad`.
 
-- Draw the momentum to match: `p = std_normal_rng(dim) ./ sqrt(metric)`.
+- Draw the momentum to match: `p = std_normal_rng(dim) ./ sqrt(metric)`; \
+dense: `p = cholesky_decompose(inverse(metric)) * std_normal_rng(dim)`.
 - One gradient evaluation per step (plus one at the start, usually cached).
 - Stops early, returning `lp = -inf`, if the density stops being finite; \
 `propose()` then rejects.";
@@ -820,6 +1091,23 @@ steers toward `target_accept`.
 - Every path through `step { }` ends in exactly one `propose()` or `move()`, \
 never inside a loop.";
 
+const STAT_DOC: &str = "\
+*Experimental (sampler extensions A3).* Reports a statistic of this step, \
+for `@adapt(step_size, stat = \"name\", target = x, increases = true|false)` \
+to adapt toward.
+
+- `name` is a string literal: letters, digits and `_`. Only `step { }` may \
+call `stat()`. If a step reports the same name twice, the last value counts.
+- `stat(\"accept\", a)` is the acceptance probability of a kernel ending in \
+`move()`, which does its own accept/reject. It is what \
+`target_accept = ...` adapts toward and what `accept_stat__` shows. A kernel \
+that calls `propose()` may not report `\"accept\"`: `propose()` already does.
+- Any other name: a statistic `>= 0`, adapted on the scale-free error \
+`clamp(ln(stat / target), -1, 1)` (sign from `increases`). Not finite \
+counts as \"step much too large\"; negative is a run-time error.
+- Warmup stops with an error on a step that does not report the statistic \
+its tag names.";
+
 const MOVE_DOC: &str = "\
 Moves the chain to `q_new` unconditionally. Ends the step.
 
@@ -830,9 +1118,10 @@ accept/reject with `uniform_rng` and moves to the winner.
 - The runtime evaluates `lp(q_new)` (free if the step already did) and **stops \
 the run** if it is not finite: a `move()` outside the support is an error, not a \
 rejection. Use `propose()` when `q_new` can leave the support.
-- `move()` reports no acceptance statistic. `@adapt(step_size)` reads that as \
-0 and keeps shrinking the step size, so a kernel that adapts its step size \
-should end in `propose()`.
+- `move()` reports no acceptance statistic of its own. A kernel ending in \
+`move()` that tags `@adapt(step_size, target_accept = ...)` must report one \
+with `stat(\"accept\", a)` before the `move()` (a check error otherwise), or \
+adapt toward another statistic it reports (`stat = \"name\"`).
 - Every path through `step { }` ends in exactly one `propose()` or `move()`, \
 never inside a loop.";
 
@@ -859,12 +1148,22 @@ mod tests {
     /// dropped: the rule is checked without a dimension).
     fn alternatives(param: &str) -> Vec<Ty> {
         let ty = param.rsplit_once(' ').map_or(param, |(t, _)| t);
+        // `array[] T a`: an array of each alternative for the element.
+        if let Some(elem) = ty.strip_prefix("array[] ") {
+            return alternatives(&format!("{elem} _"))
+                .into_iter()
+                .map(|t| Ty::Array(Box::new(t)))
+                .collect();
+        }
         ty.split('|')
             .map(|t| match t.split('[').next().unwrap() {
                 "int" => Ty::Int,
                 "real" => Ty::Real,
                 "vector" => Ty::Vector(Size::Unknown),
                 "matrix" => Ty::Matrix(Size::Unknown, Size::Unknown),
+                "string" => Ty::Str,
+                // A generic element type: checked at one instance.
+                "T" => Ty::Real,
                 other => panic!("unknown type `{other}` in a signature"),
             })
             .collect()

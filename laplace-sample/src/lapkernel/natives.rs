@@ -28,7 +28,95 @@ pub struct Ctx<'a, 't> {
     pub state: Option<&'a ChainState>,
     pub ev: Option<&'a mut Evaluator<'t>>,
     pub rng: Option<&'a mut ChainRng>,
-    pub metric: Option<&'a DVector<f64>>,
+    /// The `@adapt(metric)` value: a vector (diagonal) or a matrix (dense).
+    pub metric: Option<&'a Value>,
+    /// `is_warmup` and `iteration` (E4).
+    pub phase: Phase,
+    /// The population context of a `uses population` kernel (C2, E7);
+    /// `None` outside a population run.
+    pub population: Option<&'a PopulationContext>,
+}
+
+/// Extensions C2 (E7): what a `uses population` kernel reads of its
+/// population, for its block. The runtime builds one before each half-step
+/// and the kernel only reads it.
+#[derive(Clone, Debug)]
+pub struct PopulationContext {
+    /// `others`: the other half's block positions, one column per member
+    /// (a [`Value::Matrix`]).
+    pub others: Value,
+    /// `others_lp`: their log densities (a [`Value::Vector`]).
+    pub others_lp: Value,
+    /// `shared_archive`: `dim` x entries, oldest first (0 columns without
+    /// one); a [`Value::Matrix`], published once per archive update and
+    /// shared by every member that reads it.
+    pub shared_archive: std::sync::Arc<Value>,
+}
+
+impl PopulationContext {
+    pub fn new(
+        others: DMatrix<f64>,
+        others_lp: DVector<f64>,
+        shared_archive: std::sync::Arc<Value>,
+    ) -> Self {
+        Self {
+            others: Value::Matrix(others),
+            others_lp: Value::Vector(others_lp),
+            shared_archive,
+        }
+    }
+
+    /// A population matrix or vector, borrowed: indexing it or taking a
+    /// column (C3) reads it in place instead of copying the whole matrix.
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        match name {
+            "others" => Some(&self.others),
+            "others_lp" => Some(&self.others_lp),
+            "shared_archive" => Some(&self.shared_archive),
+            _ => None,
+        }
+    }
+
+    fn columns(v: &Value) -> i64 {
+        match v {
+            Value::Matrix(m) => m.ncols() as i64,
+            _ => 0,
+        }
+    }
+
+    /// The value of a population context name, `None` for any other name.
+    pub fn value(&self, name: &str) -> Option<Value> {
+        Some(match name {
+            "n_others" => Value::Int(Self::columns(&self.others)),
+            "n_shared_archive" => Value::Int(Self::columns(&self.shared_archive)),
+            other => self.get(other)?.clone(),
+        })
+    }
+}
+
+/// `col(m, j)` (C3: also the in-place fast path for population matrices).
+pub fn col(m: &Value, j: &Value) -> Result<Value, String> {
+    let m = mat_arg(m)?;
+    let j = line_index("column", j, m.ncols())?;
+    Ok(Value::Vector(m.column(j).into_owned()))
+}
+
+/// Where the chain is (E4): the kernel keeps it, the runner moves it on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Phase {
+    pub is_warmup: bool,
+    /// The kernel's own step count, the running step included: 0 in
+    /// `init { }`, 1 on the first step.
+    pub iteration: i64,
+}
+
+impl Default for Phase {
+    fn default() -> Self {
+        Phase {
+            is_warmup: true,
+            iteration: 0,
+        }
+    }
 }
 
 impl<'a, 't> Ctx<'a, 't> {
@@ -102,12 +190,20 @@ impl Natives {
         ));
         entries.push(("dim", Native::Value(|c| Ok(Value::Int(c.dim as i64)))));
         entries.push((
+            "is_warmup",
+            Native::Value(|c| Ok(Value::Int(c.phase.is_warmup as i64))),
+        ));
+        entries.push((
+            "iteration",
+            Native::Value(|c| Ok(Value::Int(c.phase.iteration))),
+        ));
+        entries.push((
             "metric",
             Native::Value(|c| {
-                Ok(Value::Vector(match c.metric {
+                Ok(match c.metric {
                     Some(m) => m.clone(),
-                    None => DVector::from_element(c.dim, 1.0),
-                }))
+                    None => Value::Vector(DVector::from_element(c.dim, 1.0)),
+                })
             }),
         ));
 
@@ -129,6 +225,36 @@ impl Natives {
                 Ok(Value::Tuple(vec![
                     Value::Real(lp),
                     Value::Vector(DVector::from_vec(g)),
+                ]))
+            }),
+        ));
+        entries.push((
+            "log_density_hessian",
+            Native::Function(|c, a| {
+                let x = vec_arg(&a[0])?;
+                let n = x.len();
+                let (lp, g, h) = c
+                    .ev()?
+                    .eval_hessian(x.as_slice())
+                    .map_err(|e| e.to_string())?;
+                Ok(Value::Tuple(vec![
+                    Value::Real(lp),
+                    Value::Vector(DVector::from_vec(g)),
+                    Value::Matrix(DMatrix::from_row_slice(n, n, &h)),
+                ]))
+            }),
+        ));
+        entries.push((
+            "hessian_vector",
+            Native::Function(|c, a| {
+                let (x, v) = (vec_arg(&a[0])?, vec_arg(&a[1])?);
+                let (lp, hv) = c
+                    .ev()?
+                    .eval_hessian_vector(x.as_slice(), v.as_slice())
+                    .map_err(|e| e.to_string())?;
+                Ok(Value::Tuple(vec![
+                    Value::Real(lp),
+                    Value::Vector(DVector::from_vec(hv)),
                 ]))
             }),
         ));
@@ -332,11 +458,7 @@ impl Natives {
                 Value::Matrix(m) => Ok(Value::Int(m.ncols() as i64)),
                 other => vec_arg(other).map(|_| Value::Int(1)),
             }),
-            ("col", |_, a| {
-                let m = mat_arg(&a[0])?;
-                let j = line_index("column", &a[1], m.ncols())?;
-                Ok(Value::Vector(m.column(j).into_owned()))
-            }),
+            ("col", |_, a| col(&a[0], &a[1])),
             ("row", |_, a| {
                 let m = mat_arg(&a[0])?;
                 let i = line_index("row", &a[1], m.nrows())?;
@@ -579,16 +701,51 @@ fn leapfrog(c: &mut Ctx<'_, '_>, a: &[Value]) -> Result<Value, String> {
     let mut p = vec_arg(&a[1])?.clone();
     let eps = real_arg(&a[2])?;
     let steps = a[3].as_int().ok_or("leapfrog: steps must be an int")?;
-    let m = vec_arg(&a[4])?.clone();
     same_len("leapfrog", &q, &p)?;
-    same_len("leapfrog", &q, &m)?;
+    // A diagonal metric scales each coordinate; a dense one is applied as
+    // (eps * M) * p. For a diagonal matrix that is the same arithmetic,
+    // term for term (the off-diagonal products are exact zeros), so a dense
+    // metric holding a diagonal matrix moves exactly like the vector form.
+    enum Metric {
+        Diag(DVector<f64>),
+        /// eps * M, formed once.
+        ScaledDense(DMatrix<f64>),
+    }
+    let metric = match &a[4] {
+        Value::Matrix(m) => {
+            if m.nrows() != q.len() || m.ncols() != q.len() {
+                return Err(format!(
+                    "leapfrog: the metric is {}x{}, q has {} elements",
+                    m.nrows(),
+                    m.ncols(),
+                    q.len()
+                ));
+            }
+            Metric::ScaledDense(eps * m)
+        }
+        v => {
+            let m = vec_arg(v)?.clone();
+            same_len("leapfrog", &q, &m)?;
+            Metric::Diag(m)
+        }
+    };
     let ev = c.ev()?;
     let (mut lp, g) = ev.eval(q.as_slice()).map_err(|e| e.to_string())?;
     let mut g = DVector::from_vec(g);
     for _ in 0..steps.max(0) {
-        for i in 0..q.len() {
-            p[i] += 0.5 * eps * g[i];
-            q[i] += eps * m[i] * p[i];
+        match &metric {
+            Metric::Diag(m) => {
+                for i in 0..q.len() {
+                    p[i] += 0.5 * eps * g[i];
+                    q[i] += eps * m[i] * p[i];
+                }
+            }
+            Metric::ScaledDense(em) => {
+                for i in 0..q.len() {
+                    p[i] += 0.5 * eps * g[i];
+                }
+                q += em * &p;
+            }
         }
         let (lp_new, g_new) = ev.eval(q.as_slice()).map_err(|e| e.to_string())?;
         lp = lp_new;
@@ -621,6 +778,8 @@ mod tests {
             ev: None,
             rng: None,
             metric: None,
+            phase: Default::default(),
+            population: None,
         };
         match Natives::standard().get(name) {
             Some(Native::Function(f)) => f(&mut c, args).unwrap(),
@@ -763,6 +922,8 @@ mod tests {
                 ev: None,
                 rng: None,
                 metric: None,
+                phase: Default::default(),
+                population: None,
             };
             let Some(Native::Function(f)) = Natives::standard().get(name) else {
                 panic!()
@@ -799,6 +960,8 @@ mod tests {
                     Some(Native::Function(_)),
                 ) => {}
                 (Kind::Function { terminal: true, .. }, None) => {}
+                // E3: the interpreter records stat() itself, like a terminal.
+                (Kind::Function { .. }, None) if e.name == "stat" || e.name == "append" => {}
                 (_, got) => panic!(
                     "`{}`: registry kind and implementation disagree (implementation present: {})",
                     e.name,

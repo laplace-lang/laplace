@@ -1,0 +1,18 @@
+//@laplace
+//@brief Static HMC with a dense metric (extensions A1 fixture)
+// Momentum p ~ N(0, inverse(S)): p = chol(inverse(S)) * z, so that
+// p' S p is the kinetic energy and leapfrog() moves q by (eps * S) * p.
+kernel hmc_dense {
+  tuning {
+    real<lower=0> eps = 0.2 @adapt(step_size, target_accept = 0.8);
+    int<lower=1> steps = 8;
+    matrix[dim, dim] S = identity_matrix(dim) @adapt(metric);
+  }
+  step {
+    vector[dim] p = cholesky_decompose(inverse(metric)) * std_normal_rng(dim);
+    (vector[dim] q1, vector[dim] p1, real lp1, vector[dim] g1) = leapfrog(q, p, eps, steps, metric);
+    real h0 = -lp + 0.5 * dot_product(p, metric * p);
+    real h1 = -lp1 + 0.5 * dot_product(p1, metric * p1);
+    propose(q1, h0 - h1 - (lp1 - lp));
+  }
+}

@@ -1,0 +1,7 @@
+# cargo test -p laplace-sample --release --test hessian -- --ignored --nocapture both_builds
+# 20 random unconstrained points per target, uniform(-3, 3); relative = |a - b| / max(1, |b|)
+std_normal_10  FiniteDiff: max |H - H_exact| 1.8e-11 (relative 1.8e-11)
+std_normal_10  Autodiff: max |H - H_exact| 0.0e0 (relative 0.0e0)
+corr_gauss_10  FiniteDiff: max |H - H_exact| 4.0e-11 (relative 4.0e-11)
+corr_gauss_10  Autodiff: max |H - H_exact| 6.9e-16 (relative 6.9e-16)
+eight_schools_nc finite-diff vs autodiff: max abs 3.2e-8 (relative 3.7e-10)

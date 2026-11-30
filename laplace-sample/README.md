@@ -33,6 +33,75 @@ Kernels can be packaged and shared like function libraries (`kind =
 suite (`laplace sampler test`), and checked by simulation-based calibration
 (`laplace sampler test --sbc N`).
 
+**Dense metric (experimental, sampler extensions A1).** A `.lapkernel` may tag
+a `matrix[dim, dim]` with `@adapt(metric)`; warmup then adapts the full
+covariance (CmdStan's `metric=dense_e`) instead of per-coordinate variances,
+and `leapfrog` accepts the matrix. See
+[Level 3, "Dense metric"](../docs/sampler/wiki/Level-3-Write-kernels.md#dense-metric-experimental).
+The built-in kernels keep a diagonal metric.
+
+**Adaptation targets (experimental, sampler extensions A3).**
+`@adapt(step_size, stat = "name", target = x, increases = true|false)`
+adapts the step size toward any statistic the step reports with
+`stat("name", v)`. `target_accept = x` stays, as shorthand for
+`stat = "accept", target = x`. An optional `gain` scales the error
+(default 1 for acceptance, 0.25 for any other statistic). A kernel ending
+in `move()` now adapts by
+reporting `stat("accept", a)`; without it, a step-size tag on such a kernel
+is a check error. See
+[Level 3, "Adaptation targets"](../docs/sampler/wiki/Level-3-Write-kernels.md#adaptation-targets-experimental).
+
+**Trajectory length from ESS (experimental, sampler extensions B1).** A
+kernel's `real L @adapt(trajectory_length, from = "ess")` is set at the end
+of warmup by BlackJAX's MCLMC rule, `L = 0.4 * eps * mean(n / ESS)`, using
+the draws of the last 10% of warmup. The CSV records the value. See
+[Level 3, "Trajectory length from ESS"](../docs/sampler/wiki/Level-3-Write-kernels.md#trajectory-length-from-ess-experimental).
+
+**Start at a mode (experimental, sampler extensions B1).** A
+`.lapsampler` may have `init { optimize(starts = 4); }`. Each chain then
+runs L-BFGS on `lp__` (Jacobian included) from its random start, and
+warms up from the mode it finds. `starts` is the number of chains, and the
+CSV header records each optimum. Cross-chain R-hat is not meaningful for
+such an ensemble. See
+[Level 2, "Start at a mode"](../docs/sampler/wiki/Level-2-Compose-kernels.md#start-at-a-mode-init--optimize--experimental).
+
+**Shared functions (experimental, sampler extensions A5).** A
+`functions { }` block outside the kernel is shared with every kernel in
+the same package, which is the `.lapkernel` files of one directory, so a
+helper is written once. A file may hold only shared functions
+(`kernels/common.lapkernel`). Shared functions are private to the package,
+and a name collision is an error. See
+[Level 3, "Shared functions"](../docs/sampler/wiki/Level-3-Write-kernels.md#shared-functions-experimental).
+
+**Warmup-only state (experimental, sampler extensions A4).** A `state`
+field tagged `@warmup` may only be written during warmup: a write after it
+stops the run with an error naming the kernel, the field and the iteration.
+The growable array `array[] T`, with `append(a, x)` and `size(a)`, holds
+what such a kernel learns (an archive of past points), and `is_warmup` and
+`iteration` say where the chain is. The reference kernel is single-chain
+DE-MC-Z (`tests/fixtures/demcz.lapkernel`). `is_warmup` and `iteration` are
+now reserved names. See
+[Level 3, "Warmup-only state"](../docs/sampler/wiki/Level-3-Write-kernels.md#warmup-only-state-experimental).
+
+**Hessian (experimental, sampler extensions A2).** A `.lapkernel` can call
+`log_density_hessian(x)` and `hessian_vector(x, v)`. They are for *small,
+strongly curved* models, not a general improvement over MALA:
+- a finite-difference Hessian costs about `2 * dim` gradients;
+- turning it into a metric costs O(dim³);
+- on eight schools the reference Hessian kernel was roughly 400× slower
+  per second than plain MALA.
+
+By default BridgeStan computes both by finite differences of the
+autodiff gradient: about 1e-11 from the exact Hessian, no rebuild, and
+it works for every model. `--hessian autodiff` (on `sample` and
+`sampler test`) builds the model a second time with nested autodiff,
+cached separately. That build fails for models whose functions lack
+forward-mode support (ODE integrators, algebra solvers). The CSV header
+records the mode (`# laplace_hessian = ...`). A `.lapsampler` may set it
+with a top-level `hessian = autodiff;`, which `--hessian` overrides
+(experimental, B1). See
+[Level 3, "Hessian"](../docs/sampler/wiki/Level-3-Write-kernels.md#hessian-experimental).
+
 ## When to use it, and when not
 
 **Use plain NUTS unless you have a reason not to.** Composing kernels is a
@@ -62,6 +131,23 @@ evidence about real models:
 | Bimodal Gaussian mixture | `rwm` | passes (mass in each mode) | 9.9 |
 | Banana (Rosenbrock-type) | `hmc` | passes | 13.7 |
 
+**Population mode** (*experimental*, extensions C2–C3) runs `--chains K`
+populations of N interacting members, for density-only ensemble kernels
+(DE-MC, DE-MC-Z, the stretch move). It is for models whose gradients are
+expensive or unreliable (ODE models, simulators), for strong correlations
+(the kernels are affine invariant) and for separated modes. It is not for
+models NUTS already samples well, nor for high dimensions:
+
+| Model | Sampler | Result |
+| --- | --- | --- |
+| Lotka–Volterra ODE (8 parameters) | DE-MC-Z, K = 4, N = 32, 2000 draws | population ESS 4366, about 2× NUTS's ESS per core-second; nested R-hat below its limit for every quantity (closest: `lp__`, 1.00060 against 1.00066) |
+| axon example 7 (33-parameter network) | DE-MC / DE-MC-Z, K = 4, N = 72, 5000 draws | not converged (nested R-hat 1.011 / 1.014); NUTS: bulk ESS 369 |
+
+Its diagnostics compare populations: nested R-hat and the population ESS
+(R-hat across interacting members means nothing). See
+[Level 2, "Populations"](../docs/sampler/wiki/Level-2-Compose-kernels.md#populations-population---experimental)
+for when to use it, how to read nested R-hat and what the barriers cost.
+
 **Check before you trust a sampler.** Run `laplace sampler test` on it
 (below). The CSV header records exactly which kernels produced a run, and
 `n_grad__` / `n_logp__` record what it cost.
@@ -82,11 +168,17 @@ A run writes `<model>-<chain>.csv` in the format CmdStan writes:
   built-ins), and the hash of its source.
 - **Standard columns:** `lp__`, `accept_stat__`, `stepsize__`,
   `treedepth__`, `n_leapfrog__`, `divergent__` and `energy__`. A column
-  that does not apply to a kernel is `NaN`, never 0.
+  that does not apply to a kernel is `NaN`, never 0. For a kernel ending in
+  `move()`, `accept_stat__` is the `stat("accept", a)` it reports, else
+  `NaN` (*experimental*, A3).
 - **Cost columns:**
   - `n_grad__`: gradient evaluations;
   - `n_logp__`: density-only evaluations (`rwm`, and `propose()`/`move()`
-    in a kernel that never reads `grad`).
+    in a kernel that never reads `grad`);
+  - `n_hess__` (*experimental*): real Hessian and Hessian-vector evaluations
+    (cache hits are free).
+    The column exists only for a sampler whose kernels call
+    `log_density_hessian` or `hessian_vector`.
 
   With `--thin`, a saved row counts every iteration since the previous
   saved row, so the column sums to the run's cost.
@@ -127,16 +219,42 @@ and a bimodal mixture.
 - **Draw counts:** each kernel's `tests/<kernel>.test.toml` (`laplace new
   kernel` writes one).
 - **Exit code:** non-zero when a must-pass target does not pass.
+- **Population samplers** (*experimental*, C3): `chains` counts
+  populations (default 8), `population = N` in the test file sets the
+  members.
+  - A row is judged by **nested R-hat across populations**, on
+    rank-normalized draws, and by the **population ESS > 400**.
+  - Each quantity has its own limit (C4),
+    `sqrt(1 + mean_k(1/ESS_k) + 1/(5·400))`, never above 1.01. ESS_k is
+    population k's own ESS. This is Margossian et al. 2024, §3.4: eq. 29
+    and its "Alternatively" option for long chains. The table prints the
+    range of limits under it.
+  - Population test files still need more draws than ordinary ones: the
+    fixtures use 3000–24000 per member, down from C3's 20000–60000.
+  - The release gate runs a population kernel through its
+    `tests/<kernel>.lapsampler` (below).
 
 **Simulation-based calibration.** `--sbc N` draws N datasets from a
 built-in hierarchical normal model and checks that the ranks of the true
 values among the sampler's draws are uniform, with simultaneous ECDF
 bands. NUTS passes. A MALA with its Metropolis-Hastings correction dropped
-fails on every quantity (`tests/fixtures/broken_mala.lapkernel`).
+fails on every quantity (`tests/fixtures/broken_mala.lapkernel`). For a population sampler, each replicate is one population, and the
+ranked draws rotate over its members.
 
 **The release gate.** `laplace release` on a kernel package runs every
 kernel through the must-pass tier first. `--skip-sampler-tests` opts out,
 and says so.
+
+**Population kernels** (*experimental*, C4) cannot run alone, so a kernel
+package gives each one a test sampler:
+- `tests/<kernel>.lapsampler` sits beside `tests/<kernel>.test.toml` and
+  runs the kernel in a population, e.g.
+  `kernel { rest : adapt(../kernels/<kernel>.lapkernel) }` and
+  `population { size = 20; }`.
+- `laplace sampler test kernels/<kernel>.lapkernel` runs it, and so does
+  the release gate. Rows are judged by nested R-hat and population ESS.
+- A missing test sampler, or one that does not run that kernel, is an
+  error that says what to write.
 
 ## Speed: interpreted kernels and the Rust `Kernel` trait
 

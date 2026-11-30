@@ -17,7 +17,7 @@ use crate::kernel::{BlockInfo, ChainRng, Cost, Kernel, StepInfo, Tuning};
 use crate::state::{ChainState, Evaluator, View};
 
 /// Statistics of several steps folded into one: gradients and leapfrog
-/// steps add up, acceptance is the mean, a divergence anywhere counts, tree
+/// steps add up, acceptance (and each `stat()`) is the mean, a divergence anywhere counts, tree
 /// depth is the largest, energy is the last.
 pub fn fold(infos: &[StepInfo]) -> StepInfo {
     let mean = |xs: Vec<f64>| (!xs.is_empty()).then(|| xs.iter().sum::<f64>() / xs.len() as f64);
@@ -26,6 +26,7 @@ pub fn fold(infos: &[StepInfo]) -> StepInfo {
         accept_prob: mean(infos.iter().filter_map(|i| i.accept_prob).collect()),
         n_grad: infos.iter().map(|i| i.n_grad).sum(),
         n_logp: infos.iter().map(|i| i.n_logp).sum(),
+        n_hess: infos.iter().map(|i| i.n_hess).sum(),
         divergent: infos
             .iter()
             .filter_map(|i| i.divergent)
@@ -34,8 +35,25 @@ pub fn fold(infos: &[StepInfo]) -> StepInfo {
         treedepth: infos.iter().filter_map(|i| i.treedepth).max(),
         n_leapfrog: sum_u(infos.iter().filter_map(|i| i.n_leapfrog).collect()),
         extra: vec![],
+        stats: fold_stats(infos),
         blocks: infos.iter().flat_map(|i| i.blocks.clone()).collect(),
     }
+}
+
+/// `stat()` values over several steps (E3): per name, the mean over the
+/// steps that reported it, like acceptance.
+fn fold_stats(infos: &[StepInfo]) -> Vec<(String, f64)> {
+    let mut sums: Vec<(String, f64, f64)> = vec![];
+    for (n, v) in infos.iter().flat_map(|i| &i.stats) {
+        match sums.iter_mut().find(|(m, _, _)| m == n) {
+            Some(s) => {
+                s.1 += v;
+                s.2 += 1.0;
+            }
+            None => sums.push((n.clone(), *v, 1.0)),
+        }
+    }
+    sums.into_iter().map(|(n, s, c)| (n, s / c)).collect()
 }
 
 fn no_tuning() -> Tuning {
@@ -73,6 +91,9 @@ impl On {
 }
 
 impl Kernel for On {
+    fn visit(&mut self, f: &mut dyn FnMut(crate::kernel::Node<'_>)) {
+        self.inner.visit(f)
+    }
     fn name(&self) -> &'static str {
         "on"
     }
@@ -137,6 +158,7 @@ impl Kernel for On {
             let c = before.since(ev);
             info.n_grad += c.n_grad;
             info.n_logp += c.n_logp;
+            info.n_hess += c.n_hess;
         }
         let mut flat = info.clone();
         flat.blocks.clear();
@@ -169,6 +191,20 @@ impl Kernel for On {
             .map(|(p, t)| (format!("on({})/{p}", self.block.label), t))
             .collect()
     }
+    fn set_dense_metrics(
+        &mut self,
+        m: &nalgebra::DMatrix<f64>,
+        adapt: bool,
+    ) -> anyhow::Result<usize> {
+        self.inner.set_dense_metrics(m, adapt)
+    }
+    fn lengths(&self) -> Vec<(String, f64)> {
+        self.inner
+            .lengths()
+            .into_iter()
+            .map(|(p, l)| (format!("on({})/{p}", self.block.label), l))
+            .collect()
+    }
 }
 
 /// `seq(k1, k2, ...)`: one step of each, in order.
@@ -177,6 +213,9 @@ pub struct Seq {
 }
 
 impl Kernel for Seq {
+    fn visit(&mut self, f: &mut dyn FnMut(crate::kernel::Node<'_>)) {
+        self.items.iter_mut().for_each(|k| k.visit(f))
+    }
     fn name(&self) -> &'static str {
         "seq"
     }
@@ -230,6 +269,28 @@ impl Kernel for Seq {
             })
             .collect()
     }
+    fn set_dense_metrics(
+        &mut self,
+        m: &nalgebra::DMatrix<f64>,
+        adapt: bool,
+    ) -> anyhow::Result<usize> {
+        let mut n = 0;
+        for k in self.items.iter_mut() {
+            n += k.set_dense_metrics(m, adapt)?;
+        }
+        Ok(n)
+    }
+    fn lengths(&self) -> Vec<(String, f64)> {
+        self.items
+            .iter()
+            .enumerate()
+            .flat_map(|(i, k)| {
+                k.lengths()
+                    .into_iter()
+                    .map(move |(p, l)| (format!("seq[{i}]/{p}"), l))
+            })
+            .collect()
+    }
 }
 
 /// `mix(w1: k1, w2: k2, ...)`: each step runs one kernel, chosen with
@@ -273,6 +334,9 @@ impl Mix {
 }
 
 impl Kernel for Mix {
+    fn visit(&mut self, f: &mut dyn FnMut(crate::kernel::Node<'_>)) {
+        self.items.iter_mut().for_each(|k| k.visit(f))
+    }
     fn name(&self) -> &'static str {
         "mix"
     }
@@ -330,6 +394,28 @@ impl Kernel for Mix {
             })
             .collect()
     }
+    fn set_dense_metrics(
+        &mut self,
+        m: &nalgebra::DMatrix<f64>,
+        adapt: bool,
+    ) -> anyhow::Result<usize> {
+        let mut n = 0;
+        for k in self.items.iter_mut() {
+            n += k.set_dense_metrics(m, adapt)?;
+        }
+        Ok(n)
+    }
+    fn lengths(&self) -> Vec<(String, f64)> {
+        self.items
+            .iter()
+            .enumerate()
+            .flat_map(|(i, k)| {
+                k.lengths()
+                    .into_iter()
+                    .map(move |(p, l)| (format!("mix[{i}]/{p}"), l))
+            })
+            .collect()
+    }
 }
 
 /// `repeat(n, k)`: `n` steps of `k`.
@@ -339,6 +425,9 @@ pub struct Repeat {
 }
 
 impl Kernel for Repeat {
+    fn visit(&mut self, f: &mut dyn FnMut(crate::kernel::Node<'_>)) {
+        self.inner.visit(f)
+    }
     fn name(&self) -> &'static str {
         "repeat"
     }
@@ -381,6 +470,20 @@ impl Kernel for Repeat {
             .tunings()
             .into_iter()
             .map(|(p, t)| (format!("repeat({})/{p}", self.n), t))
+            .collect()
+    }
+    fn set_dense_metrics(
+        &mut self,
+        m: &nalgebra::DMatrix<f64>,
+        adapt: bool,
+    ) -> anyhow::Result<usize> {
+        self.inner.set_dense_metrics(m, adapt)
+    }
+    fn lengths(&self) -> Vec<(String, f64)> {
+        self.inner
+            .lengths()
+            .into_iter()
+            .map(|(p, l)| (format!("repeat({})/{p}", self.n), l))
             .collect()
     }
 }

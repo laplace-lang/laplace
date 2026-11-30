@@ -46,6 +46,11 @@ pub enum Ty {
     Vector(Size),
     Matrix(Size, Size),
     Tuple(Vec<Ty>),
+    /// A string literal (E3): only a statistic's name in `stat()`. No
+    /// variable, parameter or return value can have this type.
+    Str,
+    /// `array[] T` (E4): growable; its length is a run-time matter.
+    Array(Box<Ty>),
 }
 
 impl Ty {
@@ -63,6 +68,12 @@ impl Ty {
             (Ty::Tuple(a), Ty::Tuple(b)) => {
                 a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.accepts(y))
             }
+            // No promotion inside an array: an array[] int is not an
+            // array[] real.
+            (Ty::Array(a), Ty::Array(b)) => match (a.as_ref(), b.as_ref()) {
+                (Ty::Real, Ty::Int) => false,
+                (a, b) => a.accepts(b),
+            },
             (a, b) => a == b,
         }
     }
@@ -74,6 +85,8 @@ impl fmt::Display for Ty {
             Ty::Void => f.write_str("void"),
             Ty::Int => f.write_str("int"),
             Ty::Real => f.write_str("real"),
+            Ty::Str => f.write_str("string"),
+            Ty::Array(t) => write!(f, "array[] {t}"),
             Ty::Vector(Size::Unknown) => f.write_str("vector"),
             Ty::Vector(n) => write!(f, "vector[{n}]"),
             Ty::Matrix(Size::Unknown, Size::Unknown) => f.write_str("matrix"),
@@ -101,6 +114,12 @@ pub enum Value {
     Vector(DVector<f64>),
     Matrix(DMatrix<f64>),
     Tuple(Vec<Value>),
+    /// `array[] T` (E4): the declared element type (sizes as evaluated
+    /// when declared), so an empty array still knows what it holds.
+    Array {
+        elem: Ty,
+        items: Vec<Value>,
+    },
 }
 
 impl Value {
@@ -112,6 +131,7 @@ impl Value {
             Value::Vector(_) => "vector",
             Value::Matrix(_) => "matrix",
             Value::Tuple(_) => "tuple",
+            Value::Array { .. } => "array",
         }
     }
 
@@ -123,6 +143,7 @@ impl Value {
             Value::Vector(v) => Ty::Vector(Size::Known(v.len())),
             Value::Matrix(m) => Ty::Matrix(Size::Known(m.nrows()), Size::Known(m.ncols())),
             Value::Tuple(vs) => Ty::Tuple(vs.iter().map(Value::ty).collect()),
+            Value::Array { elem, .. } => Ty::Array(Box::new(elem.clone())),
         }
     }
 

@@ -74,6 +74,15 @@ pub fn list(project: &Project) -> String {
 pub fn check_kernel(path: &Path) -> anyhow::Result<String> {
     let f = LapKernelFile::load(path)?;
     let c = f.check(None)?;
+    let shared: Vec<&str> = f.parsed.shared.iter().map(|f| f.name.as_str()).collect();
+    if !f.has_kernel() {
+        // A5: a file of shared functions only.
+        return Ok(format!(
+            "ok: {} (no kernel; shared functions for its package: {})",
+            path.display(),
+            shared.join(", ")
+        ));
+    }
     let tags: Vec<String> = c
         .tuning
         .iter()
@@ -82,12 +91,13 @@ pub fn check_kernel(path: &Path) -> anyhow::Result<String> {
                 let what = match a {
                     crate::lapkernel::check::AdaptKind::StepSize => "step size",
                     crate::lapkernel::check::AdaptKind::Metric => "metric",
+                    crate::lapkernel::check::AdaptKind::TrajectoryLength => "trajectory length",
                 };
                 format!("{} ({what})", t.name)
             })
         })
         .collect();
-    Ok(format!(
+    let mut out = format!(
         "ok: {} (kernel `{}`; {} tuning value(s){})",
         path.display(),
         f.name(),
@@ -97,7 +107,18 @@ pub fn check_kernel(path: &Path) -> anyhow::Result<String> {
         } else {
             format!("; adapted: {}", tags.join(", "))
         }
-    ))
+    );
+    if !shared.is_empty() {
+        out.push_str(&format!(
+            "\n  shares with its package: {}",
+            shared.join(", ")
+        ));
+    }
+    // Q33: the kernel checks; a warning does not change that.
+    for w in &c.warnings {
+        out.push_str(&format!("\nwarning: {w}"));
+    }
+    Ok(out)
 }
 
 /// What `laplace new kernel` scaffolds.

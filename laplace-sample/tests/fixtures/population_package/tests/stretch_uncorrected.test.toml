@@ -1,0 +1,7 @@
+# Extensions C4: the release gate for population kernels (Q39); this
+# kernel is broken on purpose and must fail at any draw count.
+kernel = "stretch_uncorrected"
+[defaults]
+chains = 8
+warmup = 2000
+draws = 10000

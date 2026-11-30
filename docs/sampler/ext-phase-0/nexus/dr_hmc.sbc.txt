@@ -1,0 +1,2 @@
+error: k/dr_hmc.lapkernel: move() to a point where the log density is -inf
+exit=1 wall=16s

@@ -1,0 +1,72 @@
+// MCLMC (extensions E6): unadjusted microcanonical Langevin dynamics with a
+// diagonal preconditioner. APPROXIMATE: no accept/reject, so the draws are
+// biased (less so at smaller step sizes); see wiki Level 3. Written to
+// match BlackJAX's blackjax.mclmc with the isokinetic leapfrog (velocity
+// Verlet) integrator, step for step:
+// esh() is BlackJAX's esh_dynamics_momentum_update_one_step, and the
+// partial refresh is its partially_refresh_momentum.
+//
+// Tuning, as blackjax.mclmc_find_L_and_step_size with diagonal
+// preconditioning, but on laplace's warmup:
+// - eps: dual averaging toward a squared energy error per dimension of 5e-4
+//   (BlackJAX's desired_energy_var), A3's statistic target;
+// - v: the diagonal inverse metric, from Stan's windows;
+// - L: from the ESS of the last 10% of warmup (BlackJAX's stage 3).
+kernel mclmc {
+  functions {
+    // One ESH velocity update by a time h along the (preconditioned)
+    // gradient g: the new unit velocity, and the kinetic energy change.
+    tuple(vector, real) esh(vector u, vector g, real h) {
+      int d = rows(u);
+      real gn = norm2(g);
+      if (gn == 0) {
+        return (u, 0.0);
+      }
+      vector[d] e = g / gn;
+      real c = dot_product(u, e);
+      real delta = h * gn / (d - 1);
+      real zeta = exp(-delta);
+      vector[d] r = e * ((1 - zeta) * (1 + zeta + c * (1 - zeta))) + 2 * zeta * u;
+      real log_a;
+      if (zeta * zeta <= 1) {
+        log_a = log(0.5 * dot_self(u + e) * (1 - zeta * zeta) + 2 * zeta * zeta);
+      } else {
+        log_a = log(0.5 * dot_self(u - e) * (zeta * zeta - 1) + 2);
+      }
+      return (r / norm2(r), (delta - log(2) + log_a) * (d - 1));
+    }
+  }
+
+  tuning {
+    real<lower=0> eps = 0.25 * sqrt(dim) @adapt(step_size, stat = "energy", target = 5e-4, increases = true);
+    vector<lower=0>[dim] v = rep_vector(1, dim) @adapt(metric);
+    real<lower=0> L = sqrt(dim) @adapt(trajectory_length, from = "ess");
+  }
+
+  state {
+    vector[dim] u = std_normal_rng(dim);
+  }
+
+  step {
+    vector[dim] s = sqrt(v);
+    vector[dim] w0 = u / norm2(u);
+    (vector[dim] u_a, real k_a) = esh(w0, s .* grad, eps / 2);
+    vector[dim] q_a = q + eps * (s .* u_a);
+    (real lp_a, vector[dim] g_a) = log_density_grad(q_a);
+    if (!(lp_a > negative_infinity())) {
+      // Off the support: stay, and tell the step size it is far too large.
+      stat("energy", positive_infinity());
+      move(q);
+    } else {
+      (vector[dim] u_b, real k_b) = esh(u_a, s .* g_a, eps / 2);
+      real de = k_a + k_b - lp_a + lp;
+      stat("energy", de * de / dim);
+      // Partial refresh of the direction (BlackJAX's
+      // partially_refresh_momentum).
+      real nu = sqrt(expm1(2 * eps / L) / dim);
+      vector[dim] z = u_b + nu * std_normal_rng(dim);
+      u = z / norm2(z);
+      move(q_a);
+    }
+  }
+}

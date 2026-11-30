@@ -1,0 +1,21 @@
+library {
+  import axon
+}
+
+@use axon::dense_params(L1, H, P, 1.0, 1.0);
+@use axon::out_params(L1, H, 1.0);
+@use axon::bias_param(L1, 1.0);
+
+data {
+  int<lower=1> N;
+  int<lower=1> P;
+  int<lower=1> H;
+  matrix[N, P] X;                        // standardised inputs
+  array[N] int<lower=0, upper=1> y;      // binary outcome
+}
+transformed parameters {
+  vector[N] eta = axon::mlp1(X, L1_W, L1_b, L1_v, L1_c, axon::act_tanh);
+}
+model {
+  y ~ bernoulli_logit(eta);
+}
