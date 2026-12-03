@@ -7,18 +7,10 @@ project uses [Semantic Versioning](https://semver.org/).
 This file tracks *compiler* releases (the `laplace` binary). A Stan library's
 own versions are its business, tagged with `laplace release`.
 
-## [Unreleased] - 0.3.0, announced in advance
+## [Unreleased] - 0.4.0, the package registry (in progress)
 
-Not released yet. What 0.3.0 will contain is described in the pre-release
-guide, `docs/laplace-for-stan-users-0.3-prerelease.tex`. Report problems
-before the release, while they can still change.
-
-### Read this first
-
-- **`.laplace`, `.laplacelib` and `laplace build` are unchanged.** A 0.2
-  project builds to the same bytes.
-- **Custom samplers are experimental.** File formats, commands and CSV
-  columns may change in 0.3.x.
+Work towards the laplace-lang package registry
+(`github.com/laplace-lang/laplace-registry`). Lands after 0.3.0.
 
 ### Added
 
@@ -35,6 +27,22 @@ before the release, while they can still change.
     that spans several lines.
 - `laplace doc <pkg>`: a package overview with its metadata and its public
   functions with their one-line briefs (also with `--html`).
+
+## [Unreleased] - 0.3.0, announced in advance
+
+Not released yet. What 0.3.0 will contain is described in the pre-release
+guide, `docs/laplace-for-stan-users-0.3-prerelease.tex`. Report problems
+before the release, while they can still change.
+
+### Read this first
+
+- **`.laplace`, `.laplacelib` and `laplace build` are unchanged.** A 0.2
+  project builds to the same bytes.
+- **Custom samplers are experimental.** File formats, commands and CSV
+  columns may change in 0.3.x.
+
+### Added
+
 - Custom samplers, run by the optional `laplace-sample` binary that
   `laplace sample`, `laplace sampler ...` and `laplace new kernel` dispatch
   to. It samples through BridgeStan 2.9.0 (downloaded and cached) and writes
