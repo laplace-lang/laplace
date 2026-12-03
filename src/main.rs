@@ -14,7 +14,7 @@ use laplace::codegen::CodegenOptions;
 use laplace::parser::library_block::{parse_library_block, ImportStatement};
 use laplace::pipeline;
 use laplace::resolve::{self, Registry};
-use laplace::{docs, init, manifest, package, release, self_update, validate};
+use laplace::{docs, init, manifest, package, release, self_update, testing, validate};
 
 #[derive(Parser)]
 #[command(
@@ -134,6 +134,35 @@ enum Command {
         /// `laplace sampler test --tier must-pass` (the release gate)
         #[arg(long)]
         skip_sampler_tests: bool,
+        /// A function library: release without running its
+        /// tests/*.laplacetest (the release gate)
+        #[arg(long)]
+        skip_tests: bool,
+    },
+    /// Run a library's tests (tests/*.laplacetest) with CmdStan. All tests
+    /// compile into one program, written to build/tests/<pkg>.stan; each
+    /// test runs once in its own scope, and a failing assertion reports its
+    /// file and line and lets the test go on
+    Test {
+        /// The package directory (default: the current directory, or its
+        /// only subdirectory holding a laplace.toml)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Run only the tests whose name contains this text
+        #[arg(long)]
+        filter: Option<String>,
+        /// Only check that the tests compile (stanc), without building or
+        /// running them
+        #[arg(long)]
+        no_run: bool,
+        /// The CmdStan installation (default: `CMDSTAN`, else the newest
+        /// ~/.cmdstan/cmdstan-<version>)
+        #[arg(long, value_name = "DIR")]
+        cmdstan: Option<PathBuf>,
+        /// Fail when a public function is not called by any test (the
+        /// registry requires every public function to be covered)
+        #[arg(long)]
+        require_coverage: bool,
     },
     /// Update the laplace compiler itself to the latest release (or
     /// `--version X`). Explicit only: laplace never checks for updates on
@@ -237,7 +266,23 @@ fn run_command(command: Command) -> Result<(), CliError> {
             dry_run,
             path,
             skip_sampler_tests,
-        } => cmd_release(&version, dry_run, path, skip_sampler_tests),
+            skip_tests,
+        } => cmd_release(&version, dry_run, path, skip_sampler_tests, skip_tests),
+        Command::Test {
+            path,
+            filter,
+            no_run,
+            cmdstan,
+            require_coverage,
+        } => cmd_test(
+            path,
+            &TestOptions {
+                filter: filter.as_deref(),
+                no_run,
+                cmdstan: cmdstan.as_deref(),
+                require_coverage,
+            },
+        ),
         Command::Version { verbose } => {
             cmd_version(verbose);
             Ok(())
@@ -361,6 +406,8 @@ enum CliError {
     Release(Box<release::ReleaseError>),
     #[error(transparent)]
     SelfUpdate(Box<self_update::SelfUpdateError>),
+    #[error(transparent)]
+    Test(Box<testing::TestError>),
     #[error("{0}")]
     Message(String),
     #[error(
@@ -368,6 +415,12 @@ enum CliError {
         .0.display()
     )]
     CheckFailed(PathBuf),
+}
+
+impl From<testing::TestError> for CliError {
+    fn from(err: testing::TestError) -> Self {
+        CliError::Test(Box::new(err))
+    }
 }
 
 // ResolveError is boxed above (clippy::result_large_err) -- write the
@@ -473,6 +526,12 @@ fn cmd_init(update: bool, prune: bool) -> Result<(), CliError> {
     report_laplacelib_visibility(scan);
     report_undeclared_imports(scan, &[]);
     report_metadata_gaps(&summary.gaps);
+    if summary.wrote_example_test {
+        println!(
+            "wrote tests/example.laplacetest -- replace it with real tests and run them with \
+             `laplace test`"
+        );
+    }
     Ok(())
 }
 
@@ -981,15 +1040,18 @@ fn cmd_release(
     dry_run: bool,
     path: Option<PathBuf>,
     skip_sampler_tests: bool,
+    skip_tests: bool,
 ) -> Result<(), CliError> {
     let start = match path {
         Some(path) => path,
         None => env::current_dir()?,
     };
     let package_dir = release::find_package_dir(&start)?;
-    let plan = release::plan(&package_dir, bump)?;
+    let mut plan = release::plan(&package_dir, bump)?;
     if !plan.kernels.is_empty() {
         sampler_release_gate(&plan, skip_sampler_tests)?;
+    } else {
+        test_release_gate(&package_dir, &mut plan, skip_tests)?;
     }
 
     for warning in &plan.warnings {
@@ -1062,6 +1124,203 @@ fn sampler_release_gate(plan: &release::ReleasePlan, skip: bool) -> Result<(), C
          nested R-hat); --skip-sampler-tests releases without the gate",
         failed.join(", ")
     )))
+}
+
+/// What `laplace test` was asked to do.
+struct TestOptions<'a> {
+    filter: Option<&'a str>,
+    no_run: bool,
+    cmdstan: Option<&'a Path>,
+    require_coverage: bool,
+}
+
+fn cmd_test(path: Option<PathBuf>, options: &TestOptions<'_>) -> Result<(), CliError> {
+    let start = match path {
+        Some(path) => path,
+        None => env::current_dir()?,
+    };
+    let package_dir = release::find_package_dir(&start)?;
+    let prepared = testing::prepare(&package_dir, options.filter, &default_cache_root())?;
+    print_notes(&prepared.notes);
+    let program = &prepared.program;
+    for warning in &program.generated.warnings {
+        eprintln!("warning: {warning}");
+    }
+    let coverage_ok = report_coverage(
+        &program.package,
+        &prepared.coverage,
+        options.require_coverage,
+    );
+
+    if prepared.files == 0 {
+        println!(
+            "no tests: {} has no .laplacetest files",
+            package_dir.join(testing::TESTS_DIR).display()
+        );
+        return finish_tests(true, coverage_ok, &program.package);
+    }
+    let file = testing::write_program(&package_dir, program)?;
+    println!("wrote {}", file.display());
+    if program.tests.is_empty() {
+        println!(
+            "no test of `{}` has a name containing {:?}",
+            program.package,
+            options.filter.unwrap_or_default()
+        );
+        return finish_tests(true, coverage_ok, &program.package);
+    }
+
+    let cmdstan = testing::cmdstan::find_cmdstan(options.cmdstan, home_dir().as_deref());
+    if options.no_run {
+        let stanc = env::var("LAPLACE_STANC")
+            .ok()
+            .unwrap_or_else(|| match &cmdstan {
+                Some(root) => root.join("bin").join("stanc").display().to_string(),
+                None => "stanc".to_string(),
+            });
+        if let Err(e) = validate::validate(&stanc, &file, &program.generated) {
+            let text = e.to_string();
+            return Err(CliError::Message(with_test_location(text, program)));
+        }
+        let n = program.tests.len();
+        println!(
+            "stanc: OK ({n} test{} compile{}; not run)",
+            if n == 1 { "" } else { "s" },
+            if n == 1 { "s" } else { "" }
+        );
+        return finish_tests(true, coverage_ok, &program.package);
+    }
+
+    let root = cmdstan.ok_or_else(|| {
+        CliError::Message(
+            "`laplace test` runs the tests with CmdStan, which was not found\n  help: set \
+             CMDSTAN or pass --cmdstan <dir> (cmdstanr's `install_cmdstan()` puts it in \
+             ~/.cmdstan); --no-run only checks that the tests compile"
+                .to_string(),
+        )
+    })?;
+    let passed = run_tests(&package_dir, &file, program, root)?;
+    finish_tests(passed, coverage_ok, &program.package)
+}
+
+/// Build and run a written test program with CmdStan, printing the
+/// report. `Ok(true)` when every test passed.
+fn run_tests(
+    package_dir: &Path,
+    file: &Path,
+    program: &testing::TestProgram,
+    cmdstan_root: PathBuf,
+) -> Result<bool, CliError> {
+    let backend = testing::cmdstan::CmdStan {
+        work_dir: testing::cmdstan::work_dir(&laplace_home(), package_dir, &program.package),
+        root: cmdstan_root,
+    };
+    use testing::cmdstan::TestBackend;
+    println!(
+        "building the test program with {} (the first build of a program takes a while)",
+        backend.describe()
+    );
+    let report = testing::run(&backend, file, program)
+        .map_err(|e| CliError::Message(with_test_location(e.to_string(), program)))?;
+    print!("{}", report.render());
+    Ok(report.ok())
+}
+
+/// A compiler error about the test program, with the test file and line it
+/// came from appended when the program line lies inside a test body.
+fn with_test_location(text: String, program: &testing::TestProgram) -> String {
+    match program.locate_error(&text) {
+        Some(at) => format!("{}\n  --> {at}", text.trim_end()),
+        None => text,
+    }
+}
+
+/// Print which public functions no test calls. `false` when that is an
+/// error (`--require-coverage`).
+fn report_coverage(package: &str, coverage: &testing::Coverage, required: bool) -> bool {
+    if coverage.uncovered.is_empty() {
+        return true;
+    }
+    let n = coverage.uncovered.len();
+    let level = if required { "error" } else { "warning" };
+    eprintln!(
+        "{level}: {n} of {} public function{} of `{package}` {} not called by any test: {}",
+        coverage.public.len(),
+        if coverage.public.len() == 1 { "" } else { "s" },
+        if n == 1 { "is" } else { "are" },
+        coverage.uncovered.join(", ")
+    );
+    !required
+}
+
+fn finish_tests(passed: bool, coverage_ok: bool, package: &str) -> Result<(), CliError> {
+    match (passed, coverage_ok) {
+        (true, true) => Ok(()),
+        (false, _) => Err(CliError::Message(format!(
+            "the tests of `{package}` failed"
+        ))),
+        (true, false) => Err(CliError::Message(format!(
+            "--require-coverage: every public function of `{package}` must be called by a test"
+        ))),
+    }
+}
+
+/// The release gate for a function library: its tests must pass. No
+/// `tests/` directory means nothing to run; no CmdStan means the tests are
+/// skipped with a warning, since a release must stay possible on a machine
+/// without it. The program is written to the build cache, never into the
+/// package, so a release does not touch the work tree.
+fn test_release_gate(
+    package_dir: &Path,
+    plan: &mut release::ReleasePlan,
+    skip: bool,
+) -> Result<(), CliError> {
+    if !package_dir.join(testing::TESTS_DIR).is_dir() {
+        plan.warnings.push(format!(
+            "`{}` has no tests/ directory; the laplace-lang registry requires tests covering \
+             every public function (`laplace init` scaffolds one)",
+            plan.package
+        ));
+        return Ok(());
+    }
+    if skip {
+        eprintln!(
+            "warning: --skip-tests: `{}` is released without running its tests",
+            plan.package
+        );
+        return Ok(());
+    }
+    let Some(root) = testing::cmdstan::find_cmdstan(None, home_dir().as_deref()) else {
+        plan.warnings.push(format!(
+            "the tests of `{}` were not run: CmdStan was not found (set CMDSTAN to run them \
+             before releasing)",
+            plan.package
+        ));
+        return Ok(());
+    };
+    let prepared = testing::prepare(package_dir, None, &default_cache_root())?;
+    let program = &prepared.program;
+    report_coverage(&program.package, &prepared.coverage, false);
+    if program.tests.is_empty() {
+        return Ok(());
+    }
+    let work_dir = testing::cmdstan::work_dir(&laplace_home(), package_dir, &program.package);
+    fs::create_dir_all(&work_dir)?;
+    let file = work_dir.join(format!("{}.stan", program.package));
+    fs::write(&file, &program.generated.source)?;
+    println!("release gate: laplace test");
+    if run_tests(package_dir, &file, program, root)? {
+        return Ok(());
+    }
+    Err(CliError::Message(format!(
+        "not released: the tests of `{}` failed (the report above says which and where)\n  \
+         help: fix them, or pass --skip-tests to release without them",
+        plan.package
+    )))
+}
+
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME").map(PathBuf::from)
 }
 
 fn cmd_self_update(

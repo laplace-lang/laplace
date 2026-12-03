@@ -6,6 +6,7 @@ pub mod directives;
 pub mod functional;
 pub mod identifiers;
 pub mod laplacelib;
+pub mod laplacetest;
 pub mod library_block;
 pub mod macros;
 pub mod origin;

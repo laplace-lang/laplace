@@ -491,14 +491,98 @@ pub fn write_project_manifest(
     path: &Path,
     manifest: &ProjectManifest,
 ) -> Result<(), ManifestError> {
-    let text = toml::to_string_pretty(manifest).map_err(|source| ManifestError::Serialize {
+    let fresh = toml::to_string_pretty(manifest).map_err(|source| ManifestError::Serialize {
         path: path.to_path_buf(),
         source,
     })?;
+    // Edit the file that is there rather than replacing it: everything
+    // this struct does not model (comments, a package's `name` and
+    // `version` when `laplace add` runs inside a library) must survive.
+    let text = match fs::read_to_string(path)
+        .ok()
+        .and_then(|old| old.parse::<toml_edit::DocumentMut>().ok())
+    {
+        Some(mut doc) => {
+            merge_project_keys(&mut doc, manifest);
+            doc.to_string()
+        }
+        None => fresh,
+    };
     fs::write(path, text).map_err(|source| ManifestError::Io {
         path: path.to_path_buf(),
         source,
     })
+}
+
+/// Make `doc`'s `laplace` key and `[dependencies]` say what `manifest`
+/// says, leaving every entry that already does untouched.
+fn merge_project_keys(doc: &mut toml_edit::DocumentMut, manifest: &ProjectManifest) {
+    use toml_edit::{Item, Table, Value};
+    match &manifest.laplace {
+        Some(range) if doc.get("laplace").and_then(|i| i.as_str()) != Some(range) => {
+            doc["laplace"] = toml_edit::value(range.clone());
+        }
+        Some(_) => {}
+        None => {
+            doc.remove("laplace");
+        }
+    }
+
+    if doc
+        .get("dependencies")
+        .and_then(Item::as_table_like)
+        .is_none()
+    {
+        if manifest.dependencies.is_empty() {
+            return;
+        }
+        doc["dependencies"] = Item::Table(Table::new());
+    }
+    let deps = doc["dependencies"]
+        .as_table_like_mut()
+        .expect("just ensured");
+    let stale: Vec<String> = deps
+        .iter()
+        .map(|(k, _)| k.to_string())
+        .filter(|k| !manifest.dependencies.contains_key(k))
+        .collect();
+    for name in stale {
+        deps.remove(&name);
+    }
+    for (name, dep) in &manifest.dependencies {
+        let current = deps.get(name).and_then(|item| {
+            let text = format!("x = {}", item_as_value_text(item)?);
+            toml::from_str::<BTreeMap<String, Dependency>>(&text)
+                .ok()?
+                .remove("x")
+        });
+        if current.as_ref() == Some(dep) {
+            continue;
+        }
+        let value: Value = match dep {
+            Dependency::Range(range) => Value::from(range.clone()),
+            other => {
+                let text = toml::to_string(&BTreeMap::from([("x", other)]))
+                    .expect("a dependency serializes");
+                let parsed: toml_edit::DocumentMut = text.parse().expect("toml writes toml");
+                match parsed["x"].clone() {
+                    Item::Table(table) => Value::InlineTable(table.into_inline_table()),
+                    Item::Value(v) => v,
+                    _ => unreachable!("a dependency is a string or a table"),
+                }
+            }
+        };
+        deps.insert(name, Item::Value(value));
+    }
+}
+
+/// An item's text as a TOML value, for re-reading it as a [`Dependency`].
+fn item_as_value_text(item: &toml_edit::Item) -> Option<String> {
+    match item {
+        toml_edit::Item::Value(v) => Some(v.to_string()),
+        toml_edit::Item::Table(t) => Some(t.clone().into_inline_table().to_string()),
+        _ => None,
+    }
 }
 
 /// Read a package's own `laplace.toml`. Unlike the project manifest, this
@@ -1140,5 +1224,37 @@ exports = ["mean_"]
 
         write_package_manifest(&path, &manifest).unwrap();
         assert_eq!(read_package_manifest(&path).unwrap(), manifest);
+    }
+
+    #[test]
+    fn writing_the_project_manifest_keeps_everything_it_does_not_model() {
+        // `laplace add` run inside a library: the package's own keys and
+        // the author's comments must survive.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("laplace.toml");
+        fs::write(
+            &path,
+            "# my library\nname = \"stats\"\nversion = \"1.0.0\"\n\n[dependencies]\n\
+             # pinned on purpose\nold = \"^1.0\"\ngone = \"^2\"\n",
+        )
+        .unwrap();
+        let mut manifest = read_project_manifest(&path).unwrap();
+        manifest.dependencies.remove("gone");
+        manifest.dependencies.insert(
+            "dist".into(),
+            Dependency::Path(PathDependency {
+                path: "../dist".into(),
+                subdir: None,
+            }),
+        );
+        write_project_manifest(&path, &manifest).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# my library\nname = \"stats\"\nversion = \"1.0.0\"\n\n[dependencies]\n\
+             # pinned on purpose\nold = \"^1.0\"\ndist = { path = \"../dist\" }\n"
+        );
+        let package = read_package_manifest(&path).unwrap();
+        assert_eq!(package.name, "stats");
+        assert_eq!(read_project_manifest(&path).unwrap(), manifest);
     }
 }

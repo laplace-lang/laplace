@@ -370,6 +370,91 @@ key order, `[dependencies]` and any other keys. An `exports` entry whose
 function no longer exists is warned about, not deleted; add `--prune` to
 delete it. Running it twice in a row changes nothing.
 
+When the package has no `tests/` directory yet, `init` also writes
+`tests/example.laplacetest`, a placeholder test that passes as written and
+shows how to call the package — see [Testing a library](#testing-a-library).
+
+### Testing a library
+
+A library's tests live in `tests/*.laplacetest` files, next to its
+`laplace.toml`, and `laplace test` runs them with CmdStan:
+
+```stan
+// tests/density.laplacetest
+test "std_normal_lpdf at 0 matches R: dnorm(0, log = TRUE)" {
+  real got = stats::std_normal_lpdf_safe(0);
+  expect_near(got, -0.91893853320467274, 1e-12);
+}
+
+test "scale multiplies every element" {
+  vector[3] v = [1, 2, 3]';
+  expect_near(stats::scale(v, 2), [2, 4, 6]', 1e-12);
+}
+```
+
+A test body is ordinary Stan statements. It calls the package the way a model
+would, through its public API (`stats::scale(...)`); a private function is
+tested through the public ones that use it. A test file may have its own
+`library { }` block to import another of the package's dependencies (for a
+reference value, say). Test names are unique within the package.
+
+| Assertion | Passes when |
+| --- | --- |
+| `expect_true(c)` | `c` is non-zero |
+| `expect_eq(a, b)` | the integers are equal |
+| `expect_near(got, expected, tol)` | `got == expected`, or both are finite and `\|got - expected\| <= tol` |
+| `expect_rel_near(got, expected, tol)` | the same, with `\|got - expected\| <= tol * max(\|got\|, \|expected\|)` |
+
+`expect_near` and `expect_rel_near` also take `vector`, `row_vector`,
+`matrix` and `array[] real`: the sizes must match, then every element must
+pass. NaN never passes, not even against NaN; `+inf` equals `+inf`. A failing
+assertion reports its file and line and the test goes on:
+
+```
+$ laplace test
+wrote build/tests/stats.stan
+building the test program with CmdStan (/home/me/.cmdstan/cmdstan-2.39.0) (the first build of a program takes a while)
+
+running 2 tests of stats 1.0.0
+test "std_normal_lpdf at 0 matches R: dnorm(0, log = TRUE)" ... ok
+test "scale multiplies every element" ... FAILED
+
+failures:
+
+---- "scale multiplies every element" (tests/density.laplacetest:6) ----
+  tests/density.laplacetest:8:3: expect_near: element [3]: got 6, expected 7 (|difference| 1 > tolerance 1e-12)
+
+test result: FAILED. 1 passed; 1 failed
+```
+
+How it runs: all of a package's tests compile into **one** Stan program,
+`build/tests/<pkg>.stan` (open it when a test fails — it is ordinary laplace
+output, with provenance comments). Each test is one `{ }` scope in
+`transformed data`, and the program runs once with
+`algorithm=fixed_param num_samples=1`. A Stan exception (a `reject`, an
+index out of range) stops the program: that test is reported as an error at
+the line it happened on, and the tests after it as not run. CmdStan builds in
+`~/.laplace/cache/tests/`, never inside the package, and an unchanged program
+is not rebuilt.
+
+- `--filter <text>` runs only the tests whose name contains the text.
+- `--no-run` only type-checks the tests with stanc.
+- `--cmdstan <dir>` picks the CmdStan installation; the default is
+  `CMDSTAN`, else the newest `~/.cmdstan/cmdstan-<version>` (where cmdstanr
+  installs it).
+- `--require-coverage` fails when a public function is not called by any
+  test. Without it that is a warning. The check is lexical: a function counts
+  as covered when `<pkg>::<name>(` appears in some test.
+
+Printed values have Stan's default six significant digits, so a failure at a
+tight tolerance can show `got` and `expected` as the same number; the
+`|difference|` it prints is what to read.
+
+A library whose sources import another package pins it for testing exactly
+as a project does: run `laplace add <dep>` (or `--git`/`--path`) inside the
+library's directory, which records it under `[dependencies]` and in a
+`laplace.lock` there.
+
 ### Requiring a compiler version
 
 A package (or a project) can state which `laplace` it needs:
@@ -493,7 +578,11 @@ commit and pushes the branch and the tag — after checking that:
 - the tag doesn't already exist, locally or on the remote;
 - the package loads the way a consumer would load it, every `// @laplace`
   block sits directly above something it documents, a `.laplacelib` package
-  has at least one `pub` item, and no dependency is a path dependency.
+  has at least one `pub` item, and no dependency is a path dependency;
+- the library's [tests](#testing-a-library) pass, when it has a `tests/`
+  directory. Without CmdStan they are skipped with a warning;
+  `--skip-tests` skips them on purpose. The gate builds in the cache and never
+  writes into the package.
 
 The tag follows whatever the repository already does — `v1.4.0` if most
 existing version tags have a `v`, `1.4.0` otherwise and for a first release —
