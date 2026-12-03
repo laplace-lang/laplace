@@ -49,6 +49,13 @@ Work towards the laplace-lang package registry
   versions are skipped for new dependencies and kept for existing pins.
   - A project whose lock uses the index gets `laplace = ">=0.4"`, because
     older compilers would misread the lock.
+  - Registered names belong to their repository. A git dependency from a
+    different repository that uses a registered name works alone, with a
+    warning; when something in the build also asks for that name by range,
+    resolution fails naming both repositories (before, it silently unified
+    whenever the versions matched). A git dependency on the registered
+    repository itself is the registered package. A path dependency may
+    stand in for a registered name, with a warning.
 
 ### Changed
 

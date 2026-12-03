@@ -509,6 +509,23 @@ keeps it. Because compilers before 0.4 cannot read such a lock, the first
 project's `laplace.toml` (appended to an existing range, which keeps any upper
 bound), and says so.
 
+**Registered names and git or path packages.** A name in the index belongs to
+one repository. A git dependency on *that* repository (any spelling of its
+URL, `git@github.com:x/y.git` or `https://github.com/x/y`) is the registered
+package, at an unreleased commit, and can satisfy version ranges on it. A git
+dependency from any *other* repository using the same name is a different
+package that happens to share the name:
+
+- on its own it works, with a warning that points at the registered package;
+- if anything in the build also asks for the name by version range — that
+  is, for the registered package — `add` refuses, naming both repositories
+  and everything that asked, since one build can only hold one package of a
+  name.
+
+A path dependency may always stand in for a registered package (that is how
+you edit and test one), with a warning; `laplace release` refuses path
+dependencies, so it cannot leak into a published package.
+
 The index is not open yet. Until it is, use git dependencies or the local
 registry below.
 
