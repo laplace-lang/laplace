@@ -95,6 +95,16 @@ Work towards the laplace-lang package registry
 
 ### Fixed
 
+- A `/** ... */` comment directly above a function was read as part of its
+  header: the comment text leaked into the return type, and with `pub` the
+  function was refused ("`pub` must be followed by a library item"). Block
+  comments are now comments, and a `/** @laplace ... */` block documents a
+  function exactly like `// @laplace` lines.
+- `laplace test` said it was building the test program even when nothing
+  needed building; it now says so only for a new or changed program. The
+  `release` and `publish` gates no longer rewrite an unchanged program,
+  which made CmdStan rebuild it on every run.
+
 - `laplace add`, `update` and `add --path` rewrote `laplace.toml` from
   scratch, dropping comments and every key they did not know. Run inside a
   library, that deleted the package's `name` and `version`. They now edit

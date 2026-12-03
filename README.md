@@ -234,6 +234,18 @@ and `@math` are all recognized. These are plain `//` Stan comments — `stanc`
 ignores them completely, so the file stays valid, usable Stan on its own even
 if you never run it through laplace.
 
+The same documentation can be written as a `/** ... */` block, Stan's own
+style for documenting functions; the two forms are equivalent:
+
+```stan
+/**
+ * @laplace
+ * @brief Squared exponential (RBF) covariance matrix.
+ * @param x Vector of input locations.
+ */
+matrix rbf_cov(vector x, real alpha, real rho) {
+```
+
 A few details of the format:
 
 - The marker may be written `// @laplace` or `//@laplace`. Ordinary comment
@@ -415,7 +427,7 @@ assertion reports its file and line and the test goes on:
 ```
 $ laplace test
 wrote build/tests/stats.stan
-building the test program with CmdStan (/home/me/.cmdstan/cmdstan-2.39.0) (the first build of a program takes a while)
+building the test program with CmdStan (/home/me/.cmdstan/cmdstan-2.39.0) (a new or changed program takes a while to compile)
 
 running 2 tests of stats 1.0.0
 test "std_normal_lpdf at 0 matches R: dnorm(0, log = TRUE)" ... ok

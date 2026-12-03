@@ -697,7 +697,7 @@ pub fn program_path(package_dir: &Path, package: &str) -> PathBuf {
 pub fn write_program(package_dir: &Path, program: &TestProgram) -> Result<PathBuf, TestError> {
     let path = program_path(package_dir, &program.package);
     fs::create_dir_all(path.parent().unwrap())?;
-    fs::write(&path, &program.generated.source)?;
+    cmdstan::write_if_changed(&path, &program.generated.source)?;
     Ok(path)
 }
 
