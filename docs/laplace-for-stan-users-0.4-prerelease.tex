@@ -120,9 +120,9 @@ then 0.4.0. Everything from 0.2 (sections~\ref{sec:model}--\ref{sec:building})
 is stable and unchanged in meaning. The custom samplers
 (sections~\ref{sec:samplers}--\ref{sec:kernelpkgs}) are \textbf{experimental}:
 file formats, commands and CSV columns may still change. The package index
-(section~\ref{sec:registry}) \textbf{opens with the 0.4.0 release}; until
-then, use git dependencies, and prepare your own libraries for it. Until 0.3.0 is out, the released compiler is 0.2.0 and
-\code{laplace self-update} installs that.}}
+(section~\ref{sec:registry}) opened with the 0.4.0 release and fills up as
+libraries are registered; until a library is there, use it as a git
+dependency.}}
 
 \tableofcontents
 \newpage
@@ -885,13 +885,12 @@ a version that passes every check is merged without a human.
 
 \par\smallskip\noindent
 \colorbox{pre}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
-\textbf{Opens with the 0.4.0 release.} The official index starts accepting
-packages when compiler 0.4.0 is released, since its checks run that release.
-Until then, prepare your libraries: write their tests, run
-\code{laplace test --no-run --require-coverage}, and rehearse the whole flow
-below against a private index (\code{LAPLACE\_INDEX}). Publish libraries
-without dependencies first: a registered package may depend only on
-registered packages.}}\par\smallskip
+\textbf{New index.} The official index opened with the 0.4.0 release and
+starts empty. Before registering a library, run
+\code{laplace test --no-run --require-coverage}; to try the whole flow
+first, rehearse it against a private index (\code{LAPLACE\_INDEX}). Publish
+libraries without dependencies first: a registered package may depend only
+on registered packages.}}\par\smallskip
 
 \subsection{Before the first release}
 

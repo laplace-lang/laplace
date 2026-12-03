@@ -7,10 +7,13 @@ project uses [Semantic Versioning](https://semver.org/).
 This file tracks *compiler* releases (the `laplace` binary). A Stan library's
 own versions are its business, tagged with `laplace release`.
 
-## [Unreleased] - 0.4.0, the package registry
+## [0.4.0] - 2026-12-03
 
-Work towards the laplace-lang package registry
-(`github.com/laplace-lang/laplace-registry`). Lands after 0.3.0.
+The package registry and library tests. The laplace-lang package index
+(`github.com/laplace-lang/laplace-registry`) opens with this release: `laplace
+add stats` resolves against it, `laplace search` and `laplace info` browse it,
+and `laplace publish` records a library release in it. `laplace test` runs a
+library's tests.
 
 The guide for this version is `docs/laplace-for-stan-users-0.4-prerelease.tex`
 (it replaces the 0.3 pre-release guide and covers 0.3 as well): new sections
@@ -113,12 +116,11 @@ on testing a library and publishing to the registry.
   library, that deleted the package's `name` and `version`. They now edit
   only the `[dependencies]` entries that change.
 
-## [Unreleased] - 0.3.0, announced in advance
+## [0.3.0] - 2026-12-03
 
-Not released yet. What 0.3.0 will contain is described in the pre-release
-guide, `docs/laplace-for-stan-users-0.3-prerelease.tex` (in the 0.3.0 tag;
-on `main` it became the 0.4 guide). Report problems
-before the release, while they can still change.
+Custom samplers. The guide for this version is
+`docs/laplace-for-stan-users-0.3-prerelease.tex` (in the 0.3.0 tag; on `main`
+it became the 0.4 guide).
 
 ### Read this first
 
@@ -259,6 +261,8 @@ published as a release; 0.2.0 is the first.
   and statement macros (`@macro`/`@expand`).
 - `laplace build --validate` (type-check with `stanc`) and `laplace init`.
 
-[Unreleased]: https://github.com/laplace-lang/laplace/compare/v0.2.0...main
+[Unreleased]: https://github.com/laplace-lang/laplace/compare/v0.4.0...main
+[0.4.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.4.0
+[0.3.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.3.0
 [0.2.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.2.0
 [0.1.0]: https://github.com/laplace-lang/laplace/tree/d603268
