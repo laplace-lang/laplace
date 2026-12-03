@@ -22,6 +22,19 @@ before the release, while they can still change.
 
 ### Added
 
+- Package metadata in a package's `laplace.toml`: `description`, `authors`,
+  `license` (an SPDX expression), `repository` and `credits`. All optional,
+  and none of them changes a build; older compilers ignore them.
+  - `laplace init` scaffolds them: `authors` from git, `license` from a
+    `LICENSE` file it recognises without doubt, `repository` from the
+    `origin` remote (as an `https://` URL, credentials removed).
+    `laplace new kernel` does the same for a new kernel package.
+    `init --update` adds missing keys and never touches present ones.
+  - `laplace release` warns when `license` or `authors` is missing, and
+    refuses a `license` that is not an SPDX expression or a `description`
+    that spans several lines.
+- `laplace doc <pkg>`: a package overview with its metadata and its public
+  functions with their one-line briefs (also with `--html`).
 - Custom samplers, run by the optional `laplace-sample` binary that
   `laplace sample`, `laplace sampler ...` and `laplace new kernel` dispatch
   to. It samples through BridgeStan 2.9.0 (downloaded and cached) and writes

@@ -763,6 +763,16 @@ fn release_dry_run_changes_nothing() {
         "{text}"
     );
     assert!(text.contains("nothing was changed"), "{text}");
+    // No license or authors: warned about, not refused.
+    let err = stderr(&out);
+    assert!(
+        err.contains("warning: laplace.toml has no `license`"),
+        "{err}"
+    );
+    assert!(
+        err.contains("warning: laplace.toml has no `authors`"),
+        "{err}"
+    );
 
     assert!(read(&work.join("laplace.toml")).contains("version = \"0.1.0\""));
     assert_eq!(git(&work, &["rev-parse", "HEAD"]), head);
@@ -956,6 +966,49 @@ fn release_refuses_a_package_that_is_not_ready() {
     );
     assert!(err.contains("`stats` is a path dependency"), "{err}");
     assert_eq!(remote_tags(&bare), "");
+}
+
+#[test]
+fn release_refuses_a_malformed_license_and_accepts_complete_metadata() {
+    let env = setup();
+    let (work, bare) = git_repo(
+        &env,
+        "gps",
+        &[
+            (
+                "laplace.toml",
+                "name = \"gps\"\nversion = \"0.1.0\"\nauthors = [\"A. Person\"]\n\
+                 license = \"MIT/Apache-2.0\"\n",
+            ),
+            ("gps.laplacelib", GPS_LAPLACELIB),
+        ],
+    );
+    let out = env.run_in(&work, &["release", "patch", "--dry-run"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("`license = \"MIT/Apache-2.0\"` is not an SPDX license expression"),
+        "{err}"
+    );
+    assert!(err.contains("write `MIT OR Apache-2.0`"), "{err}");
+    assert_eq!(remote_tags(&bare), "");
+
+    // Fixed: no metadata warning at all.
+    std::fs::write(
+        work.join("laplace.toml"),
+        "name = \"gps\"\nversion = \"0.1.0\"\nauthors = [\"A. Person\"]\n\
+         license = \"MIT OR Apache-2.0\"\n",
+    )
+    .unwrap();
+    git(&work, &["commit", "-qam", "fix the license"]);
+    git(&work, &["push", "-q"]);
+    let out = env.run_in(&work, &["release", "patch", "--dry-run"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        !stderr(&out).contains("warning: laplace.toml"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 // -- Phase 7: `laplace self-update` -------------------------------------------

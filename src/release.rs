@@ -428,6 +428,8 @@ fn validate_package(
         ));
     }
 
+    check_metadata(pkg_manifest, &mut problems, warnings);
+
     for (name, dep) in &pkg_manifest.dependencies {
         if let Dependency::Path(path_dep) = dep {
             problems.push(format!(
@@ -459,6 +461,55 @@ fn validate_package(
         Ok(())
     } else {
         Err(ReleaseError::Invalid(problems))
+    }
+}
+
+/// The package metadata (registry patch, phase 1). Missing metadata is a
+/// warning: a git dependency works without it, and only the registry will
+/// require it. Metadata that is present but malformed is a problem, since a
+/// release would publish it as is.
+fn check_metadata(
+    pkg_manifest: &manifest::PackageManifest,
+    problems: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    const REGISTRY: &str = "the laplace-lang registry will require";
+    match pkg_manifest.license.as_deref() {
+        None => warnings.push(format!(
+            "laplace.toml has no `license` -- {REGISTRY} one (an SPDX expression such as \
+             `license = \"MIT\"`)"
+        )),
+        Some(license) => {
+            if let Err(why) = crate::metadata::validate_license(license) {
+                problems.push(format!(
+                    "laplace.toml's `license = \"{license}\"` is not an SPDX license \
+                     expression: {why}"
+                ));
+            }
+        }
+    }
+    if pkg_manifest.authors.iter().all(|a| a.trim().is_empty()) {
+        warnings.push(format!(
+            "laplace.toml has no `authors` -- {REGISTRY} at least one \
+             (`authors = [\"Your Name\"]`)"
+        ));
+    }
+    if let Some(description) = &pkg_manifest.description {
+        if description.contains('\n') {
+            problems.push(
+                "laplace.toml's `description` spans several lines -- it is one line saying \
+                 what the package is for"
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(repository) = &pkg_manifest.repository {
+        if !(repository.starts_with("https://") || repository.starts_with("http://")) {
+            warnings.push(format!(
+                "laplace.toml's `repository = \"{repository}\"` is not a web URL \
+                 (https://...)"
+            ));
+        }
     }
 }
 
@@ -582,6 +633,45 @@ mod tests {
         assert_eq!(tag_prefix(&tags(&["v0.1.0", "v0.2.0", "docs"])).0, "v");
         assert_eq!(tag_prefix(&tags(&["0.1.0", "0.2.0", "v0.0.1"])).0, "");
         assert!(tag_prefix(&tags(&["v0.1.0"])).1.contains("`v` prefix"));
+    }
+
+    fn metadata_findings(toml_text: &str) -> (Vec<String>, Vec<String>) {
+        let m: manifest::PackageManifest = toml::from_str(toml_text).unwrap();
+        let (mut problems, mut warnings) = (Vec::new(), Vec::new());
+        check_metadata(&m, &mut problems, &mut warnings);
+        (problems, warnings)
+    }
+
+    #[test]
+    fn complete_metadata_passes_quietly() {
+        let (problems, warnings) = metadata_findings(
+            "name = \"gps\"\nversion = \"1.0.0\"\ndescription = \"GPs\"\nauthors = [\"A\"]\n\
+             license = \"BSD-3-Clause\"\nrepository = \"https://github.com/someone/gps\"\n",
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn missing_license_and_authors_are_warnings_naming_the_registry() {
+        let (problems, warnings) =
+            metadata_findings("name = \"gps\"\nversion = \"1.0.0\"\nauthors = [\" \"]\n");
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().all(|w| w.contains("laplace-lang registry")));
+    }
+
+    #[test]
+    fn malformed_metadata_is_a_problem() {
+        let (problems, warnings) = metadata_findings(
+            "name = \"gps\"\nversion = \"1.0.0\"\nauthors = [\"A\"]\nlicense = \"mit or apache\"\n\
+             description = \"two\\nlines\"\nrepository = \"git@github.com:someone/gps.git\"\n",
+        );
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("upper case"), "{problems:?}");
+        assert!(problems[1].contains("several lines"), "{problems:?}");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("not a web URL"), "{warnings:?}");
     }
 
     #[test]

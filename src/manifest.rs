@@ -197,6 +197,26 @@ pub(crate) fn validate_subdir(subdir: &str) -> Result<(), &'static str> {
 pub struct PackageManifest {
     pub name: String,
     pub version: String,
+    /// One line saying what the package is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// `"Name"` or `"Name <email>"`, one per author.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<String>,
+    /// An SPDX license expression (`"MIT"`, `"MIT OR Apache-2.0"`). Only
+    /// its shape is checked, by `laplace release`
+    /// ([`crate::metadata::validate_license`]); reading a manifest never
+    /// fails over it, so a consumer's build cannot break on a dependency's
+    /// metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    /// Where the source lives, as a web URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    /// Code ported or adapted from elsewhere, one line each, with its
+    /// origin and license.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credits: Vec<String>,
     /// Semver range the running `laplace` must satisfy to build this
     /// package, e.g. `">=0.2"` for a package that uses `pub`. `None` means
     /// any compiler.
@@ -218,6 +238,11 @@ impl PackageManifest {
         PackageManifest {
             name: name.into(),
             version: version.into(),
+            description: None,
+            authors: Vec::new(),
+            license: None,
+            repository: None,
+            credits: Vec::new(),
             laplace: None,
             kind: PackageKind::Functions,
             exports,
@@ -1014,6 +1039,97 @@ mod tests {
         ] {
             assert!(!r(bad), "{bad}");
         }
+    }
+
+    const WITH_METADATA: &str = r#"name = "stats"
+version = "1.0.0"
+description = "Common statistical helper functions"
+authors = ["A. Person <a@example.org>", "B. Person"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/someone/stats"
+credits = ["softmax_stable adapted from somewhere, BSD-3-Clause"]
+exports = ["mean_"]
+"#;
+
+    #[test]
+    fn package_metadata_parses_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("laplace.toml");
+        fs::write(&path, WITH_METADATA).unwrap();
+        let m = read_package_manifest(&path).unwrap();
+        assert_eq!(
+            m.description.as_deref(),
+            Some("Common statistical helper functions")
+        );
+        assert_eq!(m.authors, vec!["A. Person <a@example.org>", "B. Person"]);
+        assert_eq!(m.license.as_deref(), Some("MIT OR Apache-2.0"));
+        assert_eq!(
+            m.repository.as_deref(),
+            Some("https://github.com/someone/stats")
+        );
+        assert_eq!(m.credits.len(), 1);
+
+        write_package_manifest(&path, &m).unwrap();
+        assert_eq!(read_package_manifest(&path).unwrap(), m);
+    }
+
+    #[test]
+    fn a_manifest_without_metadata_writes_none_of_the_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("laplace.toml");
+        write_package_manifest(&path, &PackageManifest::new("gps", "0.1.0", vec![])).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        for key in ["description", "authors", "license", "repository", "credits"] {
+            assert!(!text.contains(key), "{key} in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_license_never_stops_a_manifest_from_reading() {
+        // Consumers read their dependencies' manifests on every build;
+        // metadata must not be able to break that. `laplace release` is
+        // where the license's shape is checked.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("laplace.toml");
+        fs::write(
+            &path,
+            "name = \"gps\"\nversion = \"0.1.0\"\nlicense = \"MIT/Apache\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_package_manifest(&path).unwrap().license.as_deref(),
+            Some("MIT/Apache")
+        );
+    }
+
+    /// Compilers released before these keys existed must keep reading
+    /// manifests that use them, which is why using them needs no
+    /// `laplace = ">=..."` gate. That holds only while `PackageManifest`
+    /// ignores keys it does not know: this test fails if someone adds
+    /// `#[serde(deny_unknown_fields)]`.
+    #[test]
+    fn unknown_keys_are_ignored_so_older_compilers_read_newer_manifests() {
+        /// `PackageManifest` as laplace 0.3 had it, before the metadata keys.
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct PreMetadataManifest {
+            name: String,
+            version: String,
+            #[serde(default)]
+            laplace: Option<String>,
+            #[serde(default)]
+            exports: Vec<String>,
+            #[serde(default)]
+            dependencies: BTreeMap<String, Dependency>,
+        }
+        let old: PreMetadataManifest = toml::from_str(WITH_METADATA).unwrap();
+        assert_eq!(old.name, "stats");
+
+        // The same rule, forward: today's struct reads a key from a future
+        // compiler.
+        let future = format!("{WITH_METADATA}some_future_key = {{ anything = 1 }}\n");
+        let m: PackageManifest = toml::from_str(&future).unwrap();
+        assert_eq!(m.name, "stats");
     }
 
     #[test]

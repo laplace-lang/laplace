@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use laplace::manifest::{self, PackageKind, KERNEL_PACKAGES_REQUIREMENT};
+use laplace::metadata::{self, Detected};
 use laplace::package::{KERNELS_DIR, LAPKERNEL_EXTENSION};
 
 use crate::lapkernel::doc::kernel_doc;
@@ -234,6 +235,47 @@ fn write_new(path: &Path, contents: &str, created: &mut Vec<PathBuf>) -> anyhow:
     Ok(())
 }
 
+/// What `laplace new kernel` can fill in from git and a license file (see
+/// [`laplace::metadata::detect`]). Unit tests get nothing, so they never
+/// read the developer's own git identity; [`kernel_package_manifest`] is
+/// tested with fixed values instead.
+fn detect_metadata(dir: &Path) -> Detected {
+    if cfg!(test) {
+        Detected::default()
+    } else {
+        metadata::detect(dir)
+    }
+}
+
+/// A new kernel package's `laplace.toml`: the same metadata keys
+/// `laplace init` scaffolds for a function library (an empty
+/// `description`, `authors` from git, `license` and `repository` only
+/// when detected), then the kernel-package keys.
+fn kernel_package_manifest(pkg_name: &str, detected: &Detected) -> String {
+    let quote = |s: &str| toml::Value::String(s.to_string()).to_string();
+    let authors = detected
+        .authors
+        .iter()
+        .map(|a| quote(a))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut text = format!(
+        "name = \"{pkg_name}\"\nversion = \"0.1.0\"\ndescription = \"\"\nauthors = [{authors}]\n"
+    );
+    if let Some(license) = detected.license.exact() {
+        text.push_str(&format!("license = {}\n", quote(license)));
+    }
+    if let Some(repository) = &detected.repository {
+        text.push_str(&format!("repository = {}\n", quote(repository)));
+    }
+    text.push_str(&format!(
+        "kind = \"kernels\"\n\
+         # Kernel packages need a compiler that knows them (older ones refuse it).\n\
+         laplace = \"{KERNEL_PACKAGES_REQUIREMENT}\"\n"
+    ));
+    text
+}
+
 /// `laplace new kernel <name> [--package <pkg>]`. Inside a kernel package
 /// (`dir` has a laplace.toml with `kind = "kernels"`): the kernel and its
 /// test file. Anywhere else: a new kernel package `<dir>/<pkg>/` named
@@ -283,11 +325,7 @@ pub fn new_kernel(
             anyhow::ensure!(!pkg.exists(), "{} already exists", pkg.display());
             write_new(
                 &pkg.join("laplace.toml"),
-                &format!(
-                    "name = \"{pkg_name}\"\nversion = \"0.1.0\"\nkind = \"kernels\"\n\
-                     # Kernel packages need a compiler that knows them (older ones refuse it).\n\
-                     laplace = \"{KERNEL_PACKAGES_REQUIREMENT}\"\n"
-                ),
+                &kernel_package_manifest(pkg_name, &detect_metadata(dir)),
                 &mut created,
             )?;
             write_new(&pkg.join("README.md"), &readme(pkg_name, name), &mut created)?;
@@ -449,5 +487,40 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("is the function library `fns`"), "{e}");
+    }
+
+    #[test]
+    fn a_new_kernel_package_manifest_carries_the_detected_metadata() {
+        let detected = Detected {
+            authors: vec!["A. \"Quoted\" Person".to_string()],
+            repository: Some("https://github.com/someone/langevin".to_string()),
+            license: metadata::LicenseGuess::Exact("MIT"),
+        };
+        let text = kernel_package_manifest("langevin", &detected);
+        assert_eq!(
+            text,
+            "name = \"langevin\"\nversion = \"0.1.0\"\ndescription = \"\"\n\
+             authors = ['A. \"Quoted\" Person']\nlicense = \"MIT\"\n\
+             repository = \"https://github.com/someone/langevin\"\nkind = \"kernels\"\n\
+             # Kernel packages need a compiler that knows them (older ones refuse it).\n\
+             laplace = \">=0.3\"\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("laplace.toml");
+        std::fs::write(&path, &text).unwrap();
+        let m = manifest::read_package_manifest(&path).unwrap();
+        assert_eq!(m.authors, vec!["A. \"Quoted\" Person".to_string()]);
+        assert_eq!(m.kind, PackageKind::Kernels);
+    }
+
+    #[test]
+    fn without_detected_metadata_the_manifest_has_only_the_placeholders() {
+        let text = kernel_package_manifest("langevin", &Detected::default());
+        assert!(
+            text.contains("description = \"\"\nauthors = []\n"),
+            "{text}"
+        );
+        assert!(!text.contains("license ="), "{text}");
+        assert!(!text.contains("repository"), "{text}");
     }
 }
