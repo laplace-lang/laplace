@@ -49,7 +49,7 @@ puts `laplace` in `~/.local/bin` (override with `LAPLACE_INSTALL_DIR`; pin a
 release with `LAPLACE_VERSION=0.2.0`):
 
 ```sh
-curl -fsSL https://github.com/mlatinov/laplace/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/laplace-lang/laplace/releases/latest/download/install.sh | sh
 ```
 
 **Arch Linux:** `laplace-bin` (release binary) or `laplace-git` (built from
@@ -59,7 +59,7 @@ curl -fsSL https://github.com/mlatinov/laplace/releases/latest/download/install.
 toolchain works):
 
 ```sh
-cargo install --locked --git https://github.com/mlatinov/laplace
+cargo install --locked --git https://github.com/laplace-lang/laplace
 # or, from a checkout:
 cargo install --locked --path . --root ~/.local
 ```

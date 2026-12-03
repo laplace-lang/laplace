@@ -15,7 +15,7 @@ pkgver=0.2.0
 pkgrel=1
 pkgdesc="Package manager, namespaced imports and doc lookup for Stan (prebuilt binary)"
 arch=('x86_64' 'aarch64')
-url="https://github.com/mlatinov/laplace"
+url="https://github.com/laplace-lang/laplace"
 license=('MIT')
 # git fetches git-sourced Stan packages at `laplace add --git` / `install`.
 depends=('git' 'gcc-libs' 'glibc')

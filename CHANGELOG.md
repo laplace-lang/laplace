@@ -152,6 +152,6 @@ published as a release; 0.2.0 is the first.
   and statement macros (`@macro`/`@expand`).
 - `laplace build --validate` (type-check with `stanc`) and `laplace init`.
 
-[Unreleased]: https://github.com/mlatinov/laplace/compare/v0.2.0...main
-[0.2.0]: https://github.com/mlatinov/laplace/releases/tag/v0.2.0
-[0.1.0]: https://github.com/mlatinov/laplace/tree/d603268
+[Unreleased]: https://github.com/laplace-lang/laplace/compare/v0.2.0...main
+[0.2.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.2.0
+[0.1.0]: https://github.com/laplace-lang/laplace/tree/d603268

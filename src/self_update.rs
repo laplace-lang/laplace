@@ -25,10 +25,10 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Where releases are published.
-pub const DEFAULT_RELEASES_URL: &str = "https://api.github.com/repos/mlatinov/laplace";
+pub const DEFAULT_RELEASES_URL: &str = "https://api.github.com/repos/laplace-lang/laplace";
 
 /// The repository, for `cargo install --git`.
-pub const REPO_URL: &str = "https://github.com/mlatinov/laplace";
+pub const REPO_URL: &str = "https://github.com/laplace-lang/laplace";
 
 #[derive(Debug, Error)]
 pub enum SelfUpdateError {
