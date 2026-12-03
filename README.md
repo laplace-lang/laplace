@@ -1431,6 +1431,28 @@ documentation is available for it.
 
 ## Troubleshooting
 
+**"`stats` is a registered package (…), but this build also takes a different
+package with the same name from git+…".** A git dependency named like a
+registered package comes from a different repository, and something in the
+build (listed in the message) asks for that name by version range, which
+means the registered package. One build holds one `stats`. Either switch to
+the registered one (`laplace add stats@<version>`), or, if you need the
+fork, give it a name of its own in its `laplace.toml`. A fork used alone is
+fine and only warns.
+
+**"`stats@1.2.0` is yanked in the package index".** Its author withdrew that
+version (usually a bug). It is never chosen for a new dependency; take
+another with `laplace add stats` (the newest that is not yanked). A project
+whose lock already pins it keeps installing it, so nothing breaks under you;
+`laplace info stats` shows which versions are yanked.
+
+**"… does not match it: the index records checksum …".** The source fetched
+from the package's repository at the recorded commit is not what was
+published. Nothing was installed. Either the repository's history was
+rewritten, or the index entry is wrong; neither is something to work around
+locally. Report it on the index repository, and pin another version
+meanwhile.
+
 **"`pkg::func` is private to package `pkg`" — but the source says `pub`.**
 The build and `laplace doc` use the *installed* copy, and the message names
 its version (`the installed stats@1.0.0 defines mean_ without pub`). Usually:

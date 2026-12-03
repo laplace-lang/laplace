@@ -172,6 +172,11 @@ enum Command {
         #[arg(long)]
         undo: bool,
     },
+    /// Maintainer tools for the package index repository (run by its CI)
+    Registry {
+        #[command(subcommand)]
+        command: RegistryCommand,
+    },
     /// Run a library's tests (tests/*.laplacetest) with CmdStan. All tests
     /// compile into one program, written to build/tests/<pkg>.stan; each
     /// test runs once in its own scope, and a failing assertion reports its
@@ -245,6 +250,62 @@ enum Command {
     External(Vec<OsString>),
 }
 
+#[derive(Subcommand)]
+enum RegistryCommand {
+    /// Check a pull request on the index: classify the change between two
+    /// revisions and validate it. Exit 0: may merge; 3: valid, but a
+    /// maintainer must approve; 1: rejected
+    Check {
+        /// The pull request's base revision
+        #[arg(long)]
+        base: String,
+        /// The pull request's head revision
+        #[arg(long)]
+        head: String,
+        /// The GitHub login that opened the pull request
+        #[arg(long)]
+        actor: String,
+        /// The index checkout (default: the current directory)
+        #[arg(long)]
+        index: Option<PathBuf>,
+        /// Also write the Markdown report to this file
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
+    /// Write a new entry with no versions, in canonical form (the approve
+    /// workflow turns a registration issue into one)
+    NewEntry {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        subdir: Option<String>,
+        /// A GitHub login allowed to publish (repeatable)
+        #[arg(long = "owner", required = true)]
+        owners: Vec<String>,
+        /// The registration issue's number
+        #[arg(long)]
+        issue: u64,
+        /// The registration date, YYYY-MM-DD
+        #[arg(long)]
+        date: String,
+        #[arg(long)]
+        license: Option<String>,
+        /// Repeatable
+        #[arg(long = "author")]
+        authors: Vec<String>,
+        #[arg(long)]
+        description: Option<String>,
+        /// Repeatable
+        #[arg(long = "credit")]
+        credits: Vec<String>,
+        /// The index checkout (default: the current directory)
+        #[arg(long)]
+        index: Option<PathBuf>,
+    },
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -274,6 +335,19 @@ fn run() -> Result<ExitCode, CliError> {
             }
             return dispatch_to_sampler(vec!["sampler".into(), "doc".into(), spec.into()]);
         }
+    }
+    if let Command::Registry {
+        command:
+            RegistryCommand::Check {
+                base,
+                head,
+                actor,
+                index,
+                report,
+            },
+    } = &command
+    {
+        return cmd_registry_check(base, head, actor, index.clone(), report.clone());
     }
     if let Command::SelfUpdate {
         check,
@@ -345,6 +419,45 @@ fn run_command(command: Command) -> Result<(), CliError> {
             skip_tests,
         } => cmd_publish(path, dry_run, skip_tests),
         Command::Yank { spec, undo } => cmd_yank(&spec, undo),
+        Command::Registry {
+            command:
+                RegistryCommand::NewEntry {
+                    name,
+                    repo,
+                    subdir,
+                    owners,
+                    issue,
+                    date,
+                    license,
+                    authors,
+                    description,
+                    credits,
+                    index,
+                },
+        } => {
+            let mut entry = laplace::registry::index::IndexEntry::new(
+                &name,
+                &repo,
+                owners,
+                laplace::registry::index::Registration { issue, date },
+            );
+            entry.subdir = subdir;
+            entry.license = license;
+            entry.authors = authors;
+            entry.description = description;
+            entry.credits = credits;
+            let root = match index {
+                Some(dir) => dir,
+                None => env::current_dir()?,
+            };
+            let path =
+                laplace::registry::check::new_entry(&root, &entry).map_err(CliError::Message)?;
+            println!("wrote {}", path.display());
+            Ok(())
+        }
+        Command::Registry {
+            command: RegistryCommand::Check { .. },
+        } => unreachable!("handled in run()"),
         Command::Info { package, offline } => cmd_info(&package, offline),
         Command::Version { verbose } => {
             cmd_version(verbose);
@@ -1604,97 +1717,124 @@ fn publish_tests(
     plan: &laplace::registry::publish::Publish,
     skip: bool,
 ) -> Result<laplace::registry::publish::TestsRun, CliError> {
-    use laplace::registry::publish::TestsRun;
-    let refuse = |why: String| {
-        CliError::Message(format!(
-            "not published: {why}\n  help: the index requires tests that pass and call every \
-             public function"
-        ))
+    let gate = PackageGate {
+        name: &plan.name,
+        version: plan.version.to_string(),
+        checkout: &plan.checkout,
+        kind: plan.kind,
+        verb: "published",
     };
-    if plan.kind.is_kernels() {
-        if skip {
-            eprintln!("warning: --skip-tests: the kernels were not tested locally");
-            return Ok(TestsRun::Skipped);
-        }
-        let kernels: Vec<PathBuf> = package::kernel_names(&plan.checkout)?
-            .into_iter()
-            .map(|k| {
-                plan.checkout
-                    .join(package::KERNELS_DIR)
-                    .join(format!("{k}.{}", package::LAPKERNEL_EXTENSION))
-            })
-            .collect();
-        let binary = find_on_path(SAMPLER_BINARY).ok_or_else(|| {
+    gate.run(skip)
+}
+
+/// The registry's test requirement on one package checkout: full coverage
+/// and passing tests for a function library, the must-pass sampler tests
+/// for a kernel package. Shared by `publish` and `registry check`.
+struct PackageGate<'a> {
+    name: &'a str,
+    version: String,
+    checkout: &'a Path,
+    kind: manifest::PackageKind,
+    /// "published", "accepted": what the refusal says did not happen.
+    verb: &'static str,
+}
+
+impl PackageGate<'_> {
+    fn run(&self, skip: bool) -> Result<laplace::registry::publish::TestsRun, CliError> {
+        use laplace::registry::publish::TestsRun;
+        let verb = self.verb;
+        let refuse = |why: String| {
             CliError::Message(format!(
-                "`{}` is a kernel package: publishing it runs each kernel through `laplace \
+                "not {verb}: {why}\n  help: the index requires tests that pass and call every \
+             public function"
+            ))
+        };
+        if self.kind.is_kernels() {
+            if skip {
+                eprintln!("warning: --skip-tests: the kernels were not tested locally");
+                return Ok(TestsRun::Skipped);
+            }
+            let kernels: Vec<PathBuf> = package::kernel_names(self.checkout)?
+                .into_iter()
+                .map(|k| {
+                    self.checkout
+                        .join(package::KERNELS_DIR)
+                        .join(format!("{k}.{}", package::LAPKERNEL_EXTENSION))
+                })
+                .collect();
+            let binary = find_on_path(SAMPLER_BINARY).ok_or_else(|| {
+                CliError::Message(format!(
+                    "`{}` is a kernel package: publishing it runs each kernel through `laplace \
                  sampler test --tier must-pass`, which needs the `laplace-sample` binary on \
                  PATH\n  help: install it, or pass --skip-tests",
-                plan.name
-            ))
-        })?;
-        for kernel in &kernels {
-            let status = std::process::Command::new(&binary)
-                .args(["sampler", "test"])
-                .arg(kernel)
-                .args(["--tier", "must-pass"])
-                .status()?;
-            if !status.success() {
-                return Err(refuse(format!(
-                    "{} did not pass the must-pass sampler tests",
-                    kernel.display()
-                )));
+                    self.name
+                ))
+            })?;
+            for kernel in &kernels {
+                let status = std::process::Command::new(&binary)
+                    .args(["sampler", "test"])
+                    .arg(kernel)
+                    .args(["--tier", "must-pass"])
+                    .status()?;
+                if !status.success() {
+                    return Err(refuse(format!(
+                        "{} did not pass the must-pass sampler tests",
+                        kernel.display()
+                    )));
+                }
             }
+            return Ok(TestsRun::KernelsPassed {
+                kernels: kernels.len(),
+            });
         }
-        return Ok(TestsRun::KernelsPassed {
-            kernels: kernels.len(),
-        });
-    }
 
-    if !plan.checkout.join(testing::TESTS_DIR).is_dir() {
-        return Err(refuse(format!(
-            "`{}` {} has no tests/ directory",
-            plan.name, plan.version
-        )));
-    }
-    let prepared = testing::prepare(&plan.checkout, None, &default_cache_root())?;
-    print_notes(&prepared.notes);
-    let program = &prepared.program;
-    if !report_coverage(&program.package, &prepared.coverage, true) {
-        return Err(refuse(
-            "not every public function is called by a test".to_string(),
-        ));
-    }
-    if program.tests.is_empty() {
-        return Err(refuse(format!("`{}` has no tests", plan.name)));
-    }
-    if skip {
-        eprintln!(
-            "warning: --skip-tests: the {} tests were not run locally; the index runs them",
-            program.tests.len()
-        );
-        return Ok(TestsRun::Skipped);
-    }
-    let root = testing::cmdstan::find_cmdstan(None, home_dir().as_deref()).ok_or_else(|| {
-        CliError::Message(
+        if !self.checkout.join(testing::TESTS_DIR).is_dir() {
+            return Err(refuse(format!(
+                "`{}` {} has no tests/ directory",
+                self.name, self.version
+            )));
+        }
+        let prepared = testing::prepare(self.checkout, None, &default_cache_root())?;
+        print_notes(&prepared.notes);
+        let program = &prepared.program;
+        if !report_coverage(&program.package, &prepared.coverage, true) {
+            return Err(refuse(
+                "not every public function is called by a test".to_string(),
+            ));
+        }
+        if program.tests.is_empty() {
+            return Err(refuse(format!("`{}` has no tests", self.name)));
+        }
+        if skip {
+            eprintln!(
+                "warning: --skip-tests: the {} tests were not run locally; the index runs them",
+                program.tests.len()
+            );
+            return Ok(TestsRun::Skipped);
+        }
+        let root =
+            testing::cmdstan::find_cmdstan(None, home_dir().as_deref()).ok_or_else(|| {
+                CliError::Message(
             "`laplace publish` runs the tests with CmdStan, which was not found\n  help: set \
              CMDSTAN, or pass --skip-tests to leave them to the index"
                 .to_string(),
         )
-    })?;
-    let work_dir = testing::cmdstan::work_dir(&laplace_home(), &plan.checkout, &program.package);
-    fs::create_dir_all(&work_dir)?;
-    let file = work_dir.join(format!("{}.stan", program.package));
-    fs::write(&file, &program.generated.source)?;
-    println!("publish gate: laplace test");
-    if !run_tests(&plan.checkout, &file, program, root)? {
-        return Err(refuse(format!(
-            "the tests of `{}` failed (the report above says which and where)",
-            plan.name
-        )));
+            })?;
+        let work_dir = testing::cmdstan::work_dir(&laplace_home(), self.checkout, &program.package);
+        fs::create_dir_all(&work_dir)?;
+        let file = work_dir.join(format!("{}.stan", program.package));
+        fs::write(&file, &program.generated.source)?;
+        println!("publish gate: laplace test");
+        if !run_tests(self.checkout, &file, program, root)? {
+            return Err(refuse(format!(
+                "the tests of `{}` failed (the report above says which and where)",
+                self.name
+            )));
+        }
+        Ok(TestsRun::Passed {
+            tests: program.tests.len(),
+        })
     }
-    Ok(TestsRun::Passed {
-        tests: program.tests.len(),
-    })
 }
 
 fn not_registered(
@@ -1771,6 +1911,83 @@ fn submit_or_print(
         .map_err(publish_error)?;
     println!("opened pull request `{}`: {url}", submission.title);
     Ok(())
+}
+
+fn cmd_registry_check(
+    base: &str,
+    head: &str,
+    actor: &str,
+    index: Option<PathBuf>,
+    report_file: Option<PathBuf>,
+) -> Result<ExitCode, CliError> {
+    use laplace::registry::check::{self, Snapshot};
+    let root = match index {
+        Some(dir) => dir,
+        None => env::current_dir()?,
+    };
+    let base = Snapshot::from_git(&root, base).map_err(CliError::Message)?;
+    let head = Snapshot::from_git(&root, head).map_err(CliError::Message)?;
+    let scratch = laplace_home().join("cache").join("registry-check");
+    let verifier = RealVerifier { scratch };
+    let report = check::check(&base, &head, actor, &verifier);
+    let text = report.render();
+    print!("{text}");
+    if let Some(path) = report_file {
+        fs::write(&path, &text)?;
+    }
+    Ok(ExitCode::from(report.exit_code()))
+}
+
+/// The real world for `registry check`: git for tags and checkouts, the
+/// publish gate for the tests.
+struct RealVerifier {
+    scratch: PathBuf,
+}
+
+impl laplace::registry::check::Verifier for RealVerifier {
+    fn tag_commit(&self, repo: &str, tag: &str) -> Result<Option<String>, String> {
+        laplace::registry::check::ls_remote_tag(repo, tag)
+    }
+
+    fn default_branch_commit(&self, repo: &str) -> Result<String, String> {
+        laplace::registry::check::ls_remote_head(repo)
+    }
+
+    fn checkout(&self, repo: &str, commit: &str) -> Result<PathBuf, String> {
+        let dest = self.scratch.join(commit);
+        if dest.exists() {
+            fs::remove_dir_all(&dest).map_err(|e| e.to_string())?;
+        }
+        fs::create_dir_all(&self.scratch).map_err(|e| e.to_string())?;
+        resolve::fetch_commit(repo, commit, &dest).map_err(|e| e.to_string())?;
+        Ok(dest)
+    }
+
+    fn test(&self, package_root: &Path, kind: manifest::PackageKind) -> Result<String, String> {
+        use laplace::registry::publish::TestsRun;
+        let m = manifest::read_package_manifest(&package_root.join("laplace.toml"))
+            .map_err(|e| e.to_string())?;
+        let gate = PackageGate {
+            name: &m.name,
+            version: m.version.clone(),
+            checkout: package_root,
+            kind,
+            verb: "accepted",
+        };
+        // The test report is printed as it runs; `--report <file>` holds
+        // the check's report alone, for a pull request comment.
+        match gate.run(false) {
+            Ok(TestsRun::Passed { tests }) => Ok(format!(
+                "built, compiled by stanc and tested: {tests} test(s) pass, every public \
+                 function covered"
+            )),
+            Ok(TestsRun::KernelsPassed { kernels }) => Ok(format!(
+                "{kernels} kernel(s) pass the must-pass sampler tests"
+            )),
+            Ok(TestsRun::Skipped) => Err("the tests were not run".into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
 }
 
 fn publish_error(err: laplace::registry::publish::PublishError) -> CliError {

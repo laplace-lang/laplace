@@ -1,0 +1,5 @@
+# GitHub logins allowed to approve registrations, ownership transfers and
+# policy changes. One per line; `#` starts a comment. The workflows read this
+# file, so adding a maintainer is a pull request here (which itself needs a
+# maintainer, through CODEOWNERS).
+mlatinov

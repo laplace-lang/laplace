@@ -7,7 +7,7 @@ project uses [Semantic Versioning](https://semver.org/).
 This file tracks *compiler* releases (the `laplace` binary). A Stan library's
 own versions are its business, tagged with `laplace release`.
 
-## [Unreleased] - 0.4.0, the package registry (in progress)
+## [Unreleased] - 0.4.0, the package registry
 
 Work towards the laplace-lang package registry
 (`github.com/laplace-lang/laplace-registry`). Lands after 0.3.0.
@@ -74,6 +74,17 @@ Work towards the laplace-lang package registry
   and the steps; for an unregistered name, a pre-filled registration form.
 - `laplace yank <pkg>@<version>` (and `--undo`) opens a pull request flipping
   a version's yanked flag.
+- `laplace registry check --base <rev> --head <rev> --actor <login>`, for the
+  index's CI: classifies a pull request (registration, version, yank,
+  unyank, metadata, ownership, policy), rejects deletions, edits to
+  published versions and mixed changes, and for a version re-checks the tag,
+  checksum, manifest, dependencies, license and tests on a fresh checkout.
+  Exit 0 to merge, 3 for maintainer approval, 1 to reject; `--report`
+  writes the Markdown report. `laplace registry new-entry` writes a
+  registration in canonical form.
+- `registry-template/`: the files of the index repository (policy, reserved
+  names, accepted licenses, issue forms, the check and approve workflows,
+  maintainers).
 
 ### Changed
 

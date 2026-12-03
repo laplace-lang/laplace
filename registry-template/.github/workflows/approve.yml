@@ -1,0 +1,128 @@
+# `/approve` on a registration issue, by a login listed in MAINTAINERS,
+# turns the issue's form into packages/<name>.toml (no versions) and opens
+# the pull request. The issue's author becomes the owner. The first version
+# is then an ordinary `laplace publish` by the owner.
+#
+# GitHub does not run workflows on a pull request opened with the default
+# GITHUB_TOKEN, so `check` would not run on the registration pull request.
+# Give the job a GitHub App token (or a fine-grained token) as the secret
+# REGISTRY_BOT_TOKEN; without it, the workflow falls back to GITHUB_TOKEN
+# and a maintainer re-runs `check` by closing and reopening the pull request.
+#
+# The form's answers are user-controlled text: they reach the shell only
+# through environment variables, always quoted, and `laplace registry
+# new-entry` validates every field before writing anything.
+name: approve
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+env:
+  LAPLACE_VERSION: v0.4.0
+  LAPLACE_TARGET: x86_64-unknown-linux-gnu
+
+jobs:
+  approve:
+    if: >-
+      !github.event.issue.pull_request &&
+      contains(github.event.issue.labels.*.name, 'registration') &&
+      startsWith(github.event.comment.body, '/approve')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.REGISTRY_BOT_TOKEN || github.token }}
+      GH_REPO: ${{ github.repository }}
+      ISSUE: ${{ github.event.issue.number }}
+      COMMENTER: ${{ github.event.comment.user.login }}
+      AUTHOR: ${{ github.event.issue.user.login }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.REGISTRY_BOT_TOKEN || github.token }}
+
+      - name: Only a maintainer may approve
+        run: |
+          if ! grep -v '^#' MAINTAINERS | grep -qixF -- "$COMMENTER"; then
+            gh issue comment "$ISSUE" --body "Only a maintainer (MAINTAINERS) can approve a registration."
+            exit 1
+          fi
+
+      - name: Read the form
+        id: form
+        uses: actions/github-script@v7
+        with:
+          script: |
+            // Issue forms render as "### <label>\n\n<answer>" sections.
+            const body = context.payload.issue.body || "";
+            const answers = {};
+            for (const section of body.split(/^### /m).slice(1)) {
+              const [label, ...rest] = section.split("\n");
+              let value = rest.join("\n").trim();
+              if (value === "_No response_") value = "";
+              answers[label.trim()] = value;
+            }
+            const field = (label) => answers[label] || "";
+            core.setOutput("name", field("Package name"));
+            core.setOutput("repo", field("Repository"));
+            core.setOutput("subdir", field("Subdirectory"));
+            core.setOutput("license", field("License"));
+            core.setOutput("authors", field("Authors"));
+            core.setOutput("description", field("Description"));
+            core.setOutput("credits", field("Credits"));
+
+      - name: Install laplace ${{ env.LAPLACE_VERSION }}
+        run: |
+          base="https://github.com/laplace-lang/laplace/releases/download/${LAPLACE_VERSION}"
+          asset="laplace-${LAPLACE_TARGET}.tar.gz"
+          curl -fsSLO "${base}/${asset}"
+          curl -fsSLO "${base}/${asset}.sha256"
+          sha256sum -c "${asset}.sha256"
+          tar -xzf "${asset}"
+          install "laplace-${LAPLACE_TARGET}/laplace" /usr/local/bin/laplace
+          rm -rf "${asset}" "${asset}.sha256" "laplace-${LAPLACE_TARGET}"
+
+      - name: Write the entry and open the pull request
+        env:
+          NAME: ${{ steps.form.outputs.name }}
+          REPO: ${{ steps.form.outputs.repo }}
+          SUBDIR: ${{ steps.form.outputs.subdir }}
+          LICENSE: ${{ steps.form.outputs.license }}
+          AUTHORS: ${{ steps.form.outputs.authors }}
+          DESCRIPTION: ${{ steps.form.outputs.description }}
+          CREDITS: ${{ steps.form.outputs.credits }}
+        run: |
+          args=(registry new-entry --name "$NAME" --repo "$REPO" --owner "$AUTHOR"
+                --issue "$ISSUE" --date "$(date -u +%F)")
+          [ -n "$SUBDIR" ] && args+=(--subdir "$SUBDIR")
+          [ -n "$LICENSE" ] && args+=(--license "$LICENSE")
+          [ -n "$DESCRIPTION" ] && args+=(--description "$DESCRIPTION")
+          IFS=',' read -ra authors <<< "$AUTHORS"
+          for a in "${authors[@]}"; do
+            a="$(echo "$a" | xargs)"
+            [ -n "$a" ] && args+=(--author "$a")
+          done
+          while IFS= read -r c; do
+            [ -n "$c" ] && args+=(--credit "$c")
+          done <<< "$CREDITS"
+          if ! laplace "${args[@]}" 2> error.txt; then
+            gh issue comment "$ISSUE" --body-file error.txt
+            exit 1
+          fi
+          branch="register-${NAME}"
+          git config user.name "laplace-registry[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add "packages/${NAME}.toml"
+          git commit -m "register ${NAME}"
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" \
+            --title "register ${NAME}" \
+            --body "Registers \`${NAME}\` from #${ISSUE}, approved by @${COMMENTER}. Owner: @${AUTHOR}.
+
+          Closes #${ISSUE}"

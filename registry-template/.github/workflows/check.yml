@@ -1,0 +1,151 @@
+# Runs `laplace registry check` on every pull request, then acts on the
+# verdict: exit 0 merges (a version or a yank by an owner), 3 labels
+# `needs-maintainer` (registration, ownership, policy), 1 fails.
+#
+# Security: this uses pull_request_target so it can comment and merge on
+# pull requests from forks. The `check` job therefore runs with a read-only
+# token and never executes anything from the pull request: it checks out
+# the *base* branch, fetches the pull request's head only as data for
+# `git show`, and runs a pinned laplace release. The package code it tests
+# comes from the package's own repository at the commit the entry records.
+# The `act` job holds the write token and runs no package or PR code.
+name: check
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+concurrency:
+  group: check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  # Pin the compiler: bump deliberately, in a reviewed pull request.
+  LAPLACE_VERSION: v0.4.0
+  LAPLACE_TARGET: x86_64-unknown-linux-gnu
+  CMDSTAN_VERSION: "2.36.0"
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      verdict: ${{ steps.check.outputs.verdict }}
+    steps:
+      - name: Check out the base branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the pull request as data
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: git fetch --no-tags origin "+refs/pull/${PR}/head:refs/remotes/pr/head"
+
+      - name: Install laplace ${{ env.LAPLACE_VERSION }}
+        run: |
+          base="https://github.com/laplace-lang/laplace/releases/download/${LAPLACE_VERSION}"
+          asset="laplace-${LAPLACE_TARGET}.tar.gz"
+          curl -fsSLO "${base}/${asset}"
+          curl -fsSLO "${base}/${asset}.sha256"
+          sha256sum -c "${asset}.sha256"
+          tar -xzf "${asset}"
+          mkdir -p "$HOME/.local/bin"
+          install "laplace-${LAPLACE_TARGET}/laplace" "$HOME/.local/bin/laplace"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      # Kernel packages are tested by `laplace sampler test`, which is in the
+      # optional laplace-sample binary (not in the release tarball).
+      - name: Cache laplace-sample
+        id: sampler-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo-sampler
+          key: laplace-sample-${{ env.LAPLACE_VERSION }}
+      - name: Build laplace-sample
+        if: steps.sampler-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked --root "$HOME/.cargo-sampler" \
+            --git https://github.com/laplace-lang/laplace --tag "${LAPLACE_VERSION}" laplace-sample
+      - run: echo "$HOME/.cargo-sampler/bin" >> "$GITHUB_PATH"
+
+      - name: Cache CmdStan
+        id: cmdstan-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cmdstan
+          key: cmdstan-${{ env.CMDSTAN_VERSION }}-ubuntu-24.04
+      - name: Install CmdStan
+        if: steps.cmdstan-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.cmdstan
+          cd ~/.cmdstan
+          curl -fsSL "https://github.com/stan-dev/cmdstan/releases/download/v${CMDSTAN_VERSION}/cmdstan-${CMDSTAN_VERSION}.tar.gz" | tar -xz
+          make -C "cmdstan-${CMDSTAN_VERSION}" -j"$(nproc)" build
+
+      - name: laplace registry check
+        id: check
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          # Passed through the environment, never interpolated into the
+          # script: a login is user-controlled text.
+          ACTOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          export CMDSTAN="$HOME/.cmdstan/cmdstan-${CMDSTAN_VERSION}"
+          set +e
+          laplace registry check --base "$BASE" --head pr/head --actor "$ACTOR" --report report.md
+          code=$?
+          set -e
+          case "$code" in
+            0) verdict=pass ;;
+            3) verdict=maintainer ;;
+            *) verdict=reject ;;
+          esac
+          echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+          [ -s report.md ] || echo "laplace registry check failed to run (exit $code); see the job log." > report.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report
+          path: report.md
+
+  act:
+    needs: check
+    if: always() && needs.check.result != 'cancelled'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      VERDICT: ${{ needs.check.outputs.verdict }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: report
+      - name: Comment the report
+        run: gh pr comment "$PR" --body-file report.md
+      - name: Act on the verdict
+        run: |
+          case "$VERDICT" in
+            pass)
+              # Merge exactly the commit that was checked.
+              gh pr merge "$PR" --squash --match-head-commit "$HEAD_SHA"
+              ;;
+            maintainer)
+              gh pr edit "$PR" --add-label needs-maintainer
+              ;;
+            *)
+              echo "rejected: see the report on the pull request"
+              exit 1
+              ;;
+          esac

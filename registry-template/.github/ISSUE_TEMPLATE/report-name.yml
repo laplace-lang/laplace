@@ -1,0 +1,29 @@
+name: Report a name
+description: Report squatting, typo-squatting, abandonment or a policy violation
+title: "Report: "
+labels: [report]
+body:
+  - type: input
+    id: name
+    attributes:
+      label: Package name
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What is wrong
+      options:
+        - Squatting (registered with no real package)
+        - Typo-squatting (imitates another name)
+        - Abandoned
+        - Missing credits or license problem
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+    validations:
+      required: true
