@@ -234,6 +234,18 @@ and `@math` are all recognized. These are plain `//` Stan comments — `stanc`
 ignores them completely, so the file stays valid, usable Stan on its own even
 if you never run it through laplace.
 
+The same documentation can be written as a `/** ... */` block, Stan's own
+style for documenting functions; the two forms are equivalent:
+
+```stan
+/**
+ * @laplace
+ * @brief Squared exponential (RBF) covariance matrix.
+ * @param x Vector of input locations.
+ */
+matrix rbf_cov(vector x, real alpha, real rho) {
+```
+
 A few details of the format:
 
 - The marker may be written `// @laplace` or `//@laplace`. Ordinary comment
@@ -415,7 +427,7 @@ assertion reports its file and line and the test goes on:
 ```
 $ laplace test
 wrote build/tests/stats.stan
-building the test program with CmdStan (/home/me/.cmdstan/cmdstan-2.39.0) (the first build of a program takes a while)
+building the test program with CmdStan (/home/me/.cmdstan/cmdstan-2.39.0) (a new or changed program takes a while to compile)
 
 running 2 tests of stats 1.0.0
 test "std_normal_lpdf at 0 matches R: dnorm(0, log = TRUE)" ... ok
@@ -567,8 +579,11 @@ registered yet, `publish` prints a pre-filled registration form instead.
 new resolutions; projects that already lock it keep it, and nothing is ever
 deleted. `laplace yank --undo stats@1.2.0` restores it.
 
-The index is not open yet. Until it is, use git dependencies or the local
-registry below.
+The index opens with the 0.4.0 release (its checks run that release). Until
+then, use git dependencies or the local registry below, and prepare your
+libraries: tests with full coverage (`laplace test --no-run
+--require-coverage`), `license` and `authors`, and a rehearsal against a
+private index (`LAPLACE_INDEX`). Publish libraries without dependencies first.
 
 **Local filesystem registry** — set `LAPLACE_REGISTRY` to a directory and
 ranges resolve against it instead of the index. Place each package directory

@@ -319,7 +319,7 @@ fn split_header_and_comment(text: &str) -> HeaderSplit {
     let mut header_lines = Vec::new();
     while idx > 0 {
         let t = lines[idx - 1].trim();
-        if t.is_empty() || t.starts_with("//") {
+        if t.is_empty() || t.starts_with("//") || ends_block_comment(t) {
             break;
         }
         header_lines.push(lines[idx - 1].to_string());
@@ -339,6 +339,24 @@ fn split_header_and_comment(text: &str) -> HeaderSplit {
             idx -= 1;
         }
         comment_lines.reverse();
+    } else if idx > 0 && ends_block_comment(lines[idx - 1].trim()) {
+        // A `/* ... */` (or `/** ... */`) block directly above the header:
+        // walk back to the line that opens it. Without an opener in reach
+        // it is not a block comment we understand; leave it alone.
+        let end = idx;
+        let mut open = None;
+        let mut at = idx;
+        while at > 0 {
+            at -= 1;
+            if lines[at].trim_start().starts_with("/*") {
+                open = Some(at);
+                break;
+            }
+        }
+        if let Some(open) = open {
+            comment_lines = lines[open..end].iter().map(|l| l.to_string()).collect();
+            idx = open;
+        }
     }
 
     HeaderSplit {
@@ -389,9 +407,31 @@ fn parse_doc_block(comment_lines: &[String]) -> Option<Doc> {
     Some(parse_doc_tags(&stripped[marker + 1..]))
 }
 
+/// Whether a (trimmed) line ends a `/* ... */` comment. A header line
+/// never starts with `*` or `/`, so requiring that keeps a trailing
+/// `/* note */` on a real header line from being mistaken for one.
+fn ends_block_comment(trimmed: &str) -> bool {
+    trimmed.ends_with("*/") && (trimmed.starts_with('*') || trimmed.starts_with("/*"))
+}
+
+/// One doc-comment line without its comment syntax: `// x`, and the lines
+/// of a `/** ... */` block (`/**`, ` * x`, ` */`), all become `x`. One
+/// space after the marker is dropped; further indentation is kept, so
+/// `@example` and `@math` keep their layout.
 fn strip_comment_prefix(line: &str) -> String {
-    let rest = line.trim_start().strip_prefix("//").unwrap_or(line);
-    rest.strip_prefix(' ').unwrap_or(rest).to_string()
+    let t = line.trim_start();
+    if let Some(rest) = t.strip_prefix("//") {
+        return rest.strip_prefix(' ').unwrap_or(rest).to_string();
+    }
+    let rest = t
+        .strip_prefix("/**")
+        .or_else(|| t.strip_prefix("/*"))
+        .unwrap_or(t);
+    let rest = rest.trim_end();
+    let rest = rest.strip_suffix("*/").unwrap_or(rest);
+    let rest = rest.strip_prefix('*').unwrap_or(rest);
+    let rest = rest.strip_prefix(' ').unwrap_or(rest);
+    rest.trim_end().to_string()
 }
 
 enum ActiveField {
@@ -480,6 +520,48 @@ fn append_str(field: &mut String, extra: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_doc_comment_documents_like_line_comments() {
+        let line = "// @laplace\n// @brief Half-normal log density.\n// @param x A value.\n\
+                    // @example\n//   f(1.0)\nreal f(real x) {\n  return x;\n}\n";
+        let block = "/**\n * @laplace\n * @brief Half-normal log density.\n * @param x A value.\n\
+                     * @example\n *   f(1.0)\n */\nreal f(real x) {\n  return x;\n}\n";
+        let a = extract_signatures(line);
+        let b = extract_signatures(block);
+        assert_eq!(b.len(), 1);
+        assert_eq!(
+            b[0].return_type, "real",
+            "the comment is not part of the header"
+        );
+        assert_eq!(b[0].doc, a[0].doc);
+        assert_eq!(&block[b[0].header_offset..b[0].header_offset + 4], "real");
+        assert_eq!(b[0].item_offset, 0, "the doc block belongs to the item");
+    }
+
+    #[test]
+    fn a_one_line_block_doc_and_a_plain_block_comment() {
+        let src = "/** @laplace @brief x */\nreal f() {\n  return 1;\n}\n";
+        // `@laplace` must be alone on its line to be the marker, as with `//`.
+        let sigs = extract_signatures(src);
+        assert_eq!(sigs[0].return_type, "real");
+
+        let src = "/* not documentation */\nreal f() {\n  return 1;\n}\n";
+        let sigs = extract_signatures(src);
+        assert_eq!(sigs[0].return_type, "real");
+        assert!(sigs[0].doc.is_none());
+
+        let src = "/**\n * @laplace\n * @brief Doubles.\n */\nreal f() {\n  return 1;\n}\n";
+        assert_eq!(
+            extract_signatures(src)[0]
+                .doc
+                .as_ref()
+                .unwrap()
+                .brief
+                .as_deref(),
+            Some("Doubles.")
+        );
+    }
 
     /// The `gps::rbf_cov` example referenced throughout laplace-project-plan.md.
     const RBF_COV_PACKAGE: &str = r#"

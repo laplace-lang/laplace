@@ -320,6 +320,23 @@ mod tests {
     }
 
     #[test]
+    fn a_block_doc_comment_above_pub_still_attaches_to_the_function() {
+        let source =
+            "/**\n * @laplace\n * @brief Mean.\n */\npub real mean_(vector x) {\n  return 1;\n}\n";
+        let markers = find_pub_markers(source, &whole(source)).unwrap();
+        let cuts: Vec<Range<usize>> = markers.iter().map(|m| m.cut.clone()).collect();
+        let starts: Vec<usize> = markers.iter().map(|m| m.item_start).collect();
+        let cut = apply_cuts(source, &cuts, &starts);
+        let sigs = extract_signatures(&cut.text);
+        let items = resolve_items(&sigs, &cut.markers).unwrap();
+        assert_eq!(items[0].visibility, Visibility::Public);
+        assert_eq!(
+            sigs[0].doc.as_ref().unwrap().brief.as_deref(),
+            Some("Mean.")
+        );
+    }
+
+    #[test]
     fn the_word_pub_inside_a_function_body_is_not_a_marker() {
         let source = "real f() {\n  real pub = 1;\n  return pub;\n}\n";
         assert!(find_pub_markers(source, &whole(source)).unwrap().is_empty());

@@ -35,6 +35,7 @@ const POLICY_FILES: &[&str] = &[
     "MAINTAINERS",
     "CODEOWNERS",
     "README.md",
+    "LICENSE",
 ];
 
 /// The shortest name that may be registered.
@@ -1277,6 +1278,7 @@ mod tests {
             ".github/workflows/check.yml".into(),
             "on: pull_request\n".into(),
         );
+        head.files.insert("LICENSE".into(), "MIT License\n".into());
         let report = check(&base, &head, "anyone", &fake);
         assert_eq!(
             (report.kind, report.verdict()),

@@ -100,15 +100,46 @@ pub struct CmdStan {
     pub work_dir: PathBuf,
 }
 
+/// Write `text` to `path` unless it already holds exactly that, so a
+/// timestamp-driven `make` does not rebuild an unchanged program.
+pub fn write_if_changed(path: &Path, text: &str) -> std::io::Result<()> {
+    if fs::read(path).ok().as_deref() == Some(text.as_bytes()) {
+        return Ok(());
+    }
+    fs::write(path, text)
+}
+
+fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
 impl CmdStan {
+    fn staged_path(&self, program: &Path) -> PathBuf {
+        self.work_dir
+            .join(program.file_name().unwrap_or("tests.stan".as_ref()))
+    }
+
+    /// Whether [`TestBackend::run`] will have to compile `program` (the
+    /// slow part), judged the way `make` judges it: a staged copy that
+    /// differs, no executable, or an executable older than its source.
+    pub fn needs_build(&self, program: &Path) -> bool {
+        let staged = self.staged_path(program);
+        let exe = staged.with_extension("");
+        if fs::read(&staged).ok() != fs::read(program).ok() {
+            return true;
+        }
+        match (modified(&staged), modified(&exe)) {
+            (Some(source), Some(built)) => source > built,
+            _ => true,
+        }
+    }
+
     /// Copy `program` into the work directory, rewriting it only when its
     /// content changed, so `make` (which goes by timestamps) does not
     /// rebuild an unchanged program.
     fn stage(&self, program: &Path) -> Result<PathBuf, BackendError> {
         fs::create_dir_all(&self.work_dir)?;
-        let staged = self
-            .work_dir
-            .join(program.file_name().unwrap_or("tests.stan".as_ref()));
+        let staged = self.staged_path(program);
         let text = fs::read(program)?;
         if fs::read(&staged).ok().as_deref() != Some(text.as_slice()) {
             fs::write(&staged, text)?;
@@ -218,6 +249,31 @@ mod tests {
             detect_cmdstan(None, Some(&tmp.path().join("nowhere"))),
             None
         );
+    }
+
+    #[test]
+    fn a_build_is_needed_only_for_a_new_or_changed_program() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = CmdStan {
+            root: tmp.path().join("cmdstan"),
+            work_dir: tmp.path().join("work"),
+        };
+        let program = tmp.path().join("p.stan");
+        fs::write(&program, "model {}\n").unwrap();
+        assert!(backend.needs_build(&program), "never built");
+
+        let staged = backend.stage(&program).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(staged.with_extension(""), "binary").unwrap();
+        assert!(!backend.needs_build(&program), "built from the same text");
+
+        // Rewriting identical text keeps it built...
+        write_if_changed(&program, "model {}\n").unwrap();
+        backend.stage(&program).unwrap();
+        assert!(!backend.needs_build(&program));
+        // ...a change does not.
+        write_if_changed(&program, "model { }\n").unwrap();
+        assert!(backend.needs_build(&program));
     }
 
     #[test]

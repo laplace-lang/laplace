@@ -11,6 +11,7 @@
 \usepackage{array}
 \usepackage{enumitem}
 \usepackage{amsmath}
+\usepackage{amssymb}
 \usepackage[hidelinks]{hyperref}
 
 \definecolor{kw}{HTML}{1F4E9A}
@@ -57,6 +58,7 @@
   aboveskip=8pt,
   belowskip=8pt,
   upquote=true,
+  literate={✓}{{\checkmark}}1,
 }
 \lstdefinestyle{shell}{
   style=code,
@@ -77,11 +79,11 @@
 \definecolor{pre}{HTML}{FFF4E0}
 \newcommand{\prenote}[1]{\par\smallskip\noindent
   \colorbox{pre}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
-    \textbf{Experimental in 0.3.} #1}}\par\smallskip}
+    \textbf{Experimental (since 0.3).} #1}}\par\smallskip}
 
 \title{\textbf{The Laplace Language}\\[4pt]
   \large A guide for Stan users\\[2pt]
-  \normalsize compiler version 0.3 \textemdash{} \textbf{pre-release}}
+  \normalsize compiler version 0.4 \textemdash{} \textbf{pre-release}}
 \author{}
 \date{}
 
@@ -99,27 +101,84 @@ The additions are the things Stan lacks: a package manager, namespaced imports,
 public and private library functions, functions passed as arguments, templates
 that span several blocks, and statement macros. Version 0.3 adds an optional
 second way to \emph{run} a model: \code{laplace sample}, with samplers you can
-pick, compose over blocks of parameters, or write yourself. This guide assumes
-you already write Stan. It explains each addition, shows the Stan it compiles
-to, and says why it works the way it does. Every example was compiled or run
-with the 0.3 pre-release (\code{laplace} \code{main} at \code{3051d20}), and
-compiled Stan output checked with \code{stanc}.
+pick, compose over blocks of parameters, or write yourself. Version 0.4 adds
+library tests (\code{laplace test}) and a curated package registry:
+\code{laplace search}, \code{laplace add stats}, and \code{laplace publish}
+for library authors. This guide assumes you already write Stan. It explains
+each addition, shows the Stan it compiles to, and says why it works the way it
+does. Every example was compiled or run with the 0.4 pre-release
+(\code{laplace} at \code{b08033f}), compiled Stan output checked with
+\code{stanc}, and library tests run with CmdStan 2.39.
 \end{abstract}
 
 \medskip\noindent
 \colorbox{pre}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
-\textbf{Pre-release guide, 26 November 2026.} This is the guide for laplace
-0.3.0 \emph{before} it is released. It announces what 0.3 will contain so you
-can try it, plan for it and report problems while it can still change.
-Everything from 0.2 (sections~\ref{sec:model}--\ref{sec:building}) is stable
-and unchanged in meaning. The custom samplers
+\textbf{Pre-release guide, 3 December 2026.} This is the guide for laplace
+0.4.0 \emph{before} it is released; it replaces the 0.3 pre-release guide of
+26 November and covers everything 0.3 brings as well. 0.3.0 is released first,
+then 0.4.0. Everything from 0.2 (sections~\ref{sec:model}--\ref{sec:building})
+is stable and unchanged in meaning. The custom samplers
 (sections~\ref{sec:samplers}--\ref{sec:kernelpkgs}) are \textbf{experimental}:
-file formats, commands and CSV columns may still change before or after 0.3.0.
-Changes after this date will be listed in the final 0.3 guide. Until then, the
-released compiler is 0.2.0 and \code{laplace self-update} installs that.}}
+file formats, commands and CSV columns may still change. The package index
+(section~\ref{sec:registry}) \textbf{opens with the 0.4.0 release}; until
+then, use git dependencies, and prepare your own libraries for it. Until 0.3.0 is out, the released compiler is 0.2.0 and
+\code{laplace self-update} installs that.}}
 
 \tableofcontents
 \newpage
+
+%=====================================================================
+\section*{What is new in 0.4}
+\addcontentsline{toc}{section}{What is new in 0.4}
+%=====================================================================
+
+\begin{itemize}[leftmargin=*]
+\item \textbf{Library tests}: \code{tests/*.laplacetest} files of
+  \code{test "<name>" \{ ... \}} blocks with \code{expect\_near} and friends,
+  run by \code{laplace test} with CmdStan. A failure names its file, line and
+  column; coverage says which public functions no test calls
+  (section~\ref{sec:libtests}). \code{laplace release} runs them first.
+\item \textbf{The package registry}: a curated index of library names at
+  \code{github.com/laplace-lang/laplace-registry}. \code{laplace add stats}
+  resolves against it, \code{laplace search} and \code{laplace info} browse
+  it, and \code{laplace publish} and \code{laplace yank} are for authors.
+  Every registered package ships tests that pass and call every public
+  function (section~\ref{sec:registry}).
+\item \textbf{Package metadata}: \code{description}, \code{authors},
+  \code{license}, \code{repository} and \code{credits} in a library's
+  \code{laplace.toml}, scaffolded by \code{laplace init} and shown by
+  \code{laplace doc <pkg>}.
+\item \textbf{\code{/** ... */} documentation comments} work like
+  \code{// @laplace} lines.
+\item \textbf{Behaviour change}: a version range (\code{stats = "\^{}1.0"})
+  now resolves against the package index. The local filesystem registry of
+  0.2--0.3 is used only when \code{LAPLACE\_REGISTRY} is set. Existing locks
+  install exactly as before.
+\item \textbf{A lock with index packages needs laplace 0.4}: the first
+  \code{laplace add} of one sets \code{laplace = ">=0.4"} in your
+  \code{laplace.toml} and says so, because older compilers would misread
+  the lock.
+\item \textbf{Still nothing changes in \code{laplace build}'s output.} A 0.2
+  or 0.3 project builds to the same bytes.
+\end{itemize}
+
+\subsection*{What changed in this guide since the 0.3 pre-release}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+Where & Change \\
+\midrule
+Getting libraries & The package index is the default for version ranges; \code{search}, \code{info}, \code{add pkg@1.2}, \code{--offline}; registered names and git packages \\
+Layout and manifest & Metadata keys: \code{description}, \code{authors}, \code{license}, \code{repository}, \code{credits} \\
+Documentation comments & The \code{/** ... */} form \\
+Scaffolding and releasing & The release gate runs the library's tests \\
+New sections & \ref{sec:libtests} (testing a library), \ref{sec:registry} (publishing to the registry) \\
+Kernel packages & Publishing a kernel package \\
+Habits, errors, appendices & New rows for testing and the registry; new commands; package environment variables \\
+\bottomrule
+\end{tabularx}
+\end{center}
 
 %=====================================================================
 \section*{What is new in 0.3}
@@ -434,13 +493,51 @@ Dependencies live in two files, the same split Cargo and npm use:
 \end{itemize}
 
 \begin{lstlisting}[style=shell]
-laplace add stats                     # from the local registry (~/.laplace/registry)
-laplace add survival --git https://github.com/mlatinov/laplace-survival \
+laplace search spline                 # registered packages (0.4)
+laplace info splines                  # repository, license, every version (0.4)
+laplace add stats                     # newest version from the package index
+laplace add stats@1.2                 # the range ^1.2, newest match
+laplace add survival --git https://github.com/someone/laplace-survival \
             --tag 0.2.0 --subdir laplace
 laplace add mylib --path ../mylib     # a library you are developing alongside
 laplace update stats                  # newest version allowed by the range
 laplace install                       # restore exactly what the lock says
 \end{lstlisting}
+
+\textbf{The package index} (0.4) is the default source for a version range. It
+is a curated list of names, each pointing at the package's own git
+repository, with the exact commit and checksum of every published version.
+\code{add} and \code{update} keep a copy under \code{\textasciitilde/.laplace/index/}
+and refresh it once per command; \code{--offline} uses the copy as it is. A
+package from the index is fetched from its repository \emph{by commit} and
+checked against the index's checksum before anything is cached. The lock
+records both where it was resolved and where it is fetched from:
+
+\begin{lstlisting}[style=shell]
+[[package]]
+name = "halfnormal"
+version = "0.2.0"
+checksum = "sha256:222c5e4a..."
+source = "registry+https://github.com/laplace-lang/laplace-registry"
+fetch = "git+https://github.com/someone/halfnormal@06b3dcf2..."
+\end{lstlisting}
+
+Compilers before 0.4 cannot read such a lock, so the first \code{add} of an
+index package also writes \code{laplace = ">=0.4"} into your
+\code{laplace.toml}, and says so. A version an author has \emph{yanked}
+(withdrawn) is never chosen for a new dependency, but a lock that already pins
+it keeps it. The local filesystem registry of earlier versions
+(\code{\textasciitilde/.laplace/registry}) is still used, but for resolving only
+when \code{LAPLACE\_REGISTRY} is set.
+
+\textbf{Registered names and git packages.} A registered name belongs to one
+repository. A git dependency on \emph{that} repository is the registered
+package (at an unreleased commit, say) and can satisfy version ranges on it. A
+git dependency from another repository that uses the same name is a different
+package: alone it works, with a warning; if anything in the build also asks
+for the name by range, \code{add} stops and names both repositories, since
+one build holds one package of a name. A path dependency may always stand in
+for a registered package, with a warning: that is how you edit one.
 
 The same commands install \emph{kernel packages} (section~\ref{sec:kernelpkgs}),
 which hold sampler kernels instead of functions.
@@ -489,6 +586,23 @@ that range refuses the package with a clear message (``requires laplace
 >=0.2, but this is laplace 0.1.9'') rather than a parse error. Any library
 that uses \code{pub}, templates, macros or function arguments should say
 \code{laplace = ">=0.2"}.
+
+A library's manifest also describes it (0.4). None of these keys changes a
+build, and older compilers ignore them; the package registry requires
+\code{license} and \code{authors}:
+
+\begin{lstlisting}[style=shell]
+description = "Half-normal log density and helpers"   # one line
+authors = ["A. Person <a@example.com>"]
+license = "MIT"                                       # an SPDX expression
+repository = "https://github.com/someone/halfnormal"
+credits = ["hn_lcdf follows R's extraDistr::phnorm (GPL-2)"]
+\end{lstlisting}
+
+\code{laplace init} fills them in where it can tell without guessing: authors
+from git, \code{license} from a \code{LICENSE} file it recognises with
+certainty, \code{repository} from the \code{origin} remote. \code{laplace doc
+<pkg>} shows them with the package's public functions.
 
 A manifest may also say what the package \emph{is}. Without a \code{kind}
 key, or with \code{kind = "functions"}, it is a function library, exactly as
@@ -562,6 +676,19 @@ Tag & Content \\
 \end{tabularx}
 \end{center}
 
+The same block can be written in Stan's own documentation style (0.4):
+
+\begin{lstlisting}
+/**
+ * @laplace
+ * @brief Log density of the half-normal distribution.
+ * @param sigma Scale.
+ */
+pub real hn_lpdf(real x, real sigma) {
+  return log(2) + normal_lpdf(x | 0, sigma);
+}
+\end{lstlisting}
+
 Users read them with \code{laplace doc}:
 
 \begin{lstlisting}[style=shell]
@@ -597,10 +724,275 @@ laplace release patch          # bump version, commit, tag, push
 \code{laplace release} checks before it changes anything: a clean working
 tree, a branch that is not behind its remote, a tag that does not exist yet,
 a package that loads, and (for a \code{.laplacelib} package) at least one
-\code{pub} item. For a kernel package (0.3) it also runs every kernel
-through the reference suite's must-pass tier, and releases nothing if one
-fails (section~\ref{sec:testing}). Users then install that tag with
-\code{laplace add <pkg> --git <url> --tag <tag>}.
+\code{pub} item. For a library with a \code{tests/} directory (0.4) it runs
+\code{laplace test} first and releases nothing if a test fails
+(section~\ref{sec:libtests}); \code{--skip-tests} opts out, and without
+CmdStan the tests are skipped with a warning. For a kernel package (0.3) it
+runs every kernel through the reference suite's must-pass tier
+(section~\ref{sec:testing}). Users then install that tag with
+\code{laplace add <pkg> --git <url> --tag <tag>}, or, once it is published,
+with \code{laplace add <pkg>} (section~\ref{sec:registry}).
+
+%=====================================================================
+\section{Testing a library}\label{sec:libtests}
+%=====================================================================
+
+New in 0.4. A library's tests live in \code{tests/*.laplacetest} files next to
+its \code{laplace.toml}. Each file holds \code{test "<name>" \{ ... \}}
+blocks; a body is ordinary Stan statements that call the library through its
+public name, exactly as a model would:
+
+\begin{lstlisting}
+// tests/density.laplacetest
+// Reference values from an independent implementation (Python):
+//   log(2) - log(s) - 0.5*log(2*pi) - 0.5*(x/s)^2
+
+test "matches the closed form" {
+  expect_near(halfnormal::hn_lpdf(1.5 | 2.0), -1.2001885332046727, 1e-12);
+}
+
+test "edge: the mode at zero" {
+  expect_near(halfnormal::hn_lpdf(0.0 | 1.0), -0.22579135264472738, 1e-12);
+}
+
+test "edge: far tail, relative tolerance" {
+  expect_rel_near(halfnormal::hn_lpdf(10.0 | 0.5), -199.5326441720848, 1e-12);
+}
+
+test "scale multiplies every element" {
+  vector[3] v = [1, 2, 3]';
+  expect_near(halfnormal::scale(v, 2), [2, 4, 6]', 1e-12);
+}
+\end{lstlisting}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+Assertion & Passes when \\
+\midrule
+\code{expect\_true(c)} & \code{c} is non-zero \\
+\code{expect\_eq(a, b)} & the integers \code{a} and \code{b} are equal \\
+\code{expect\_near(a, b, tol)} & $a = b$ (so $+\infty$ equals $+\infty$), or both are finite and $|a - b| \le$ \code{tol} \\
+\code{expect\_rel\_near(a, b, tol)} & the same, with $|a - b| \le$ \code{tol}$\cdot\max(|a|, |b|)$ \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The two \code{near} forms also take vectors, row vectors, matrices and real
+arrays, element by element, and fail on a size or shape mismatch. NaN never
+passes, not even against NaN. These meanings are defined independently of
+Stan, so a future backend runs the same tests.
+
+\code{laplace test} compiles every test into \emph{one} Stan program, through
+the normal compiler (so imports, \code{pub} and mangling are exactly what a
+user gets), and runs it once with CmdStan. Each test is its own scope; a
+failing assertion is reported and the test goes on:
+
+\begin{lstlisting}[style=shell]
+$ laplace test
+building the test program with CmdStan (~/.cmdstan/cmdstan-2.39.0) (a new or changed program takes a while to compile)
+
+running 4 tests of halfnormal 0.1.0
+test "matches the closed form" ... ok
+test "edge: the mode at zero" ... ok
+test "edge: far tail, relative tolerance" ... ok
+test "scale multiplies every element" ... FAILED
+
+failures:
+
+---- "scale multiplies every element" (tests/density.laplacetest:17) ----
+  tests/density.laplacetest:19:3: expect_near: element [3]: got 6, expected 7 (|difference| 1 > tolerance 1e-12)
+
+test result: FAILED. 3 passed; 1 failed
+\end{lstlisting}
+
+A Stan exception stops the program: that test is \code{ERROR}, the later ones
+\code{not run}. A \code{stanc} error is reported at the test file's line, so
+a mistake such as \code{hn\_lpdf(1.5, 2.0)} (Stan requires the bar) reads
+\code{--> tests/density.laplacetest:5 (in test "matches the closed form")}.
+
+\textbf{Coverage.} \code{laplace test} warns about every public function no
+test calls; \code{--require-coverage} makes that an error. The registry
+requires full coverage (section~\ref{sec:registry}).
+
+\textbf{Dependencies.} If the library imports other libraries, run
+\code{laplace add} in the library's directory: it writes a
+\code{laplace.lock} there, which the tests use.
+
+\subsection{Using it efficiently}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l r X@{}}
+\toprule
+Command & Time & Use it for \\
+\midrule
+\code{laplace test --no-run} & $< 1$\,s & While editing: \code{stanc} only, no C++ build \\
+\code{laplace test}, new or changed program & seconds$^*$ & After a change to the library or a test \\
+\code{laplace test}, unchanged & $< 1$\,s & Re-running: nothing is rebuilt \\
+\code{laplace test --filter edge} & seconds$^*$ & Rarely: a filtered run is a \emph{different} program, so it rebuilds \\
+\bottomrule
+\end{tabularx}
+
+\smallskip
+{\small $^*$6--9\,s for the small library above with CmdStan 2.39; it grows
+with the library.}
+\end{center}
+
+\begin{itemize}[leftmargin=*]
+\item Iterate with \code{--no-run}; it catches every compile error at once,
+  with test file lines.
+\item Run the whole suite rather than \code{--filter}: an unchanged full run
+  is the fastest thing there is.
+\item Before \code{laplace release}: \code{laplace test --no-run
+  --require-coverage}. It is exactly what \code{release}, \code{publish} and
+  the registry's CI will demand, in under a second.
+\item Programs are built in \code{\textasciitilde/.laplace/cache/tests/}, never in
+  the package (its checksum covers every file in it). A readable copy is
+  written to \code{build/tests/<pkg>.stan}; keep \code{build/} out of git.
+\item CmdStan is found from \code{--cmdstan DIR}, then \code{CMDSTAN}, then
+  the newest \code{\textasciitilde/.cmdstan/cmdstan-*} (where cmdstanr's
+  \code{install\_cmdstan()} puts it).
+\end{itemize}
+
+\subsection{What a good test looks like}
+
+The registry's review reads a library's tests, not every function, so the
+tests are what show a function is right:
+
+\begin{itemize}[leftmargin=*]
+\item Reference values from an \textbf{independent implementation} (R,
+  SciPy, a published table), with the source in a comment.
+\item \textbf{Edge cases}: zero, the boundary of the support, very large and
+  very small arguments, a one-element vector.
+\item \textbf{Justified tolerances}: \code{expect\_near} near zero,
+  \code{expect\_rel\_near} where values span magnitudes.
+\item Not good enough: a function checked against itself, or only that it
+  does not crash.
+\end{itemize}
+
+\stannote{There is no Stan equivalent: a Stan function file is usually
+checked by eye inside one model. Here the tests ship with the library, run in
+seconds, and travel with every release.}
+
+%=====================================================================
+\section{Publishing to the registry}\label{sec:registry}
+%=====================================================================
+
+New in 0.4. The index (\code{github.com/laplace-lang/laplace-registry}) is a
+list of names; the code stays in the author's repository. A name is registered
+once, by a maintainer; after that its owners publish versions themselves, and
+a version that passes every check is merged without a human.
+
+\par\smallskip\noindent
+\colorbox{pre}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+\textbf{Opens with the 0.4.0 release.} The official index starts accepting
+packages when compiler 0.4.0 is released, since its checks run that release.
+Until then, prepare your libraries: write their tests, run
+\code{laplace test --no-run --require-coverage}, and rehearse the whole flow
+below against a private index (\code{LAPLACE\_INDEX}). Publish libraries
+without dependencies first: a registered package may depend only on
+registered packages.}}\par\smallskip
+
+\subsection{Before the first release}
+
+\begin{itemize}[leftmargin=*]
+\item \code{license} and \code{authors} in \code{laplace.toml}. The license
+  must be an OSI-approved SPDX identifier on the index's list.
+\item Tests that pass and call every public function
+  (\code{laplace test --no-run --require-coverage}).
+\item Dependencies only on other registered packages, by version range: no
+  \code{--git} or \code{--path} dependencies in a published package.
+\item Credits for any code ported from elsewhere.
+\item A name that is lower case, at least three characters, and not
+  reserved (\code{stan}, \code{test}, Python keywords and core Python/JAX
+  names such as \code{numpy} or \code{jax}: a package name may one day be a
+  Python module name).
+\end{itemize}
+
+\subsection{The workflow}
+
+\begin{lstlisting}[style=shell]
+laplace test --no-run --require-coverage   # every check, in under a second
+laplace release minor                      # runs the tests, tags 0.2.0, pushes
+laplace publish --dry-run                  # what the index will check
+laplace publish                            # opens the pull request
+\end{lstlisting}
+
+\textbf{Registering.} The first \code{laplace publish} of an unregistered name
+stops, and prints a link to the index's registration form with every field
+filled in from your manifest. It never opens the issue itself. A maintainer
+reviews the package and its tests and comments \code{/approve}; the name then
+exists with no versions, and you publish the first one like any other.
+
+\textbf{Publishing.} \code{laplace publish} records a release that already
+exists, so \code{laplace release} comes first. It finds the version's tag on
+your remote (an unpushed tag is refused), checks out that commit fresh from
+the registered repository, and checks it the way the index's CI will: the
+repository is the registered one, the version is new, the dependencies are
+registered and satisfiable, the license and authors are present. It runs the
+tests on that checkout, computes the checksum consumers will verify, and opens
+a pull request on the index with \code{gh}, the GitHub CLI (to your fork if
+you cannot push to the index). Without \code{gh} it prints the entry and the
+steps. Every problem is listed at once:
+
+\begin{lstlisting}[style=shell]
+$ laplace publish
+publishing halfnormal 0.2.0 (tag `0.2.0`, commit 06b3dcf264e381e765eea100638703113a9295c5)
+publish gate: laplace test
+...
+test result: ok. 5 passed; 0 failed
+opened pull request `publish halfnormal 0.2.0`: https://github.com/laplace-lang/laplace-registry/pull/2
+\end{lstlisting}
+
+\textbf{What the index's CI checks.} Every pull request on the index runs
+\code{laplace registry check}, pinned to a compiler release, and comments its
+report. It re-checks everything above from scratch, and that the person
+opening the pull request is an owner of the name:
+
+\begin{lstlisting}[style=shell]
+### laplace registry check: version of `halfnormal`
+
+**passed**
+
+Checks:
+
+- ✓ `someone` is an owner of `halfnormal`
+- ✓ tag `0.2.0` points at 06b3dcf264e381e765eea100638703113a9295c5
+- ✓ checksum matches
+- ✓ the package's laplace.toml agrees with the index
+- ✓ every dependency is a registered package with a matching version
+- ✓ license `MIT` is accepted
+- ✓ built, compiled by stanc and tested: 5 test(s) pass, every public function covered
+\end{lstlisting}
+
+A version or yank that passes is merged automatically. A registration, an
+ownership change or a change to the index's rules passes the same checks and
+then waits for a maintainer. Nothing is ever deleted from the index, and a
+published version never changes.
+
+\textbf{Yanking.} \code{laplace yank halfnormal@0.2.0} opens a pull request
+that withdraws a version from new resolutions; projects that already lock it
+keep it. \code{laplace yank --undo halfnormal@0.2.0} restores it.
+
+\subsection{What changes for a library author}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.3\linewidth} X X@{}}
+\toprule
+ & Before 0.4 & With the registry \\
+\midrule
+Users install with & \code{laplace add pkg --git <url> --tag <t>} & \code{laplace add pkg} \\
+A release is & a pushed tag & a pushed tag, then \code{laplace publish} \\
+Tests & optional & required, with full coverage; run on every release and every publish \\
+Metadata & optional & \code{license} and \code{authors} required \\
+Dependencies & ranges, git or paths & registered packages by range only \\
+A broken release & delete the tag (and break users) & \code{laplace yank}; nothing breaks \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Git dependencies stay open and unreviewed: anyone can still depend on any
+repository by tag. The registry adds a reviewed name, nothing more.
 
 %=====================================================================
 \section{Functions as arguments}
@@ -1399,6 +1791,16 @@ kernel ending in \code{move()} (the default, \code{--kind proposal}, ends in
   so.
 \item \textbf{Listing}: \code{laplace sampler list} shows the built-in
   kernels and those of the project's kernel packages, with their settings.
+\item \textbf{Publishing} (0.4): a kernel package is registered and published
+  exactly like a function library (section~\ref{sec:registry}), with one
+  difference in the test requirement: instead of \code{.laplacetest}
+  coverage, every kernel must pass \code{laplace sampler test --tier
+  must-pass}, with the settings in its \code{tests/<kernel>.test.toml}.
+  \code{laplace publish} therefore needs \code{laplace-sample} on
+  \code{PATH} (or \code{--skip-tests}, which leaves the suite to the index's
+  CI). \code{laplace new kernel} scaffolds \code{license} and
+  \code{authors} like \code{laplace init}. Kernels are documented with
+  \code{//@laplace} lines (section~\ref{sec:testing}).
 \end{itemize}
 
 %=====================================================================
@@ -1426,6 +1828,15 @@ write \code{a \textasciitilde{} normal(0, 1); b \textasciitilde{} normal(0, 1); 
   \code{@expand pkg::priors([a, b, \ldots], normal(0, 1));} \\
 read a library's source to learn its API &
   \code{laplace doc pkg::name} \\
+\midrule
+\multicolumn{2}{@{}l}{\emph{New in 0.4}} \\
+\midrule
+check a helper function by eye inside one model &
+  \code{tests/*.laplacetest} with reference values; \code{laplace test} \\
+find someone's library on GitHub and copy it &
+  \code{laplace search}, \code{laplace info}, \code{laplace add pkg} \\
+share a function file by e-mail or a gist &
+  \code{laplace release}, then \code{laplace publish} \\
 \midrule
 \multicolumn{2}{@{}l}{\emph{New in 0.3 (experimental)}} \\
 \midrule
@@ -1483,6 +1894,49 @@ Your lock pins an older tag, from before the function was made public. Move
 to a newer tag (\code{laplace add pkg --git <url> --tag <new>}) or
 \code{laplace update pkg}.
 
+\subsection{Package index errors (0.4)}
+
+These are real messages from the 0.4 pre-release.
+
+\begin{lstlisting}[style=shell]
+error: package `statz` is not in the package index https://github.com/laplace-lang/laplace-registry
+  help: `laplace search statz` lists registered packages with similar names; a package
+  that is not registered can still be used straight from its repository:
+  `laplace add statz --git <url> --tag <tag>`
+\end{lstlisting}
+
+\begin{lstlisting}[style=shell]
+error: `dist` is a registered package (https://github.com/someone/dist), but this build
+also takes a different package with the same name from git+https://github.com/other/dist@v1.0.0:
+  `stats@1.1.0` requires `^1`
+  this project requires `git+https://github.com/other/dist@v1.0.0`
+  a build can only contain one `dist`, and these are two different packages
+  help: depend on the registered package (`laplace add dist`), or give the fork a name of its own
+\end{lstlisting}
+A fork with a registered name, while something asks for the registered one.
+Switch to the registered package (\code{laplace add dist@<version>}), or
+give the fork its own name.
+
+\begin{lstlisting}[style=shell]
+error: `stats@1.2.0` is yanked in the package index ...: its author withdrew it,
+so it is not chosen for new dependencies
+\end{lstlisting}
+Pick another version; \code{laplace add stats} takes the newest one that is
+not yanked. A lock that already pins it keeps working.
+
+\begin{lstlisting}[style=shell]
+error: `stats@1.2.0` from the package index ... does not match it: the index records
+checksum sha256:..., but the source at git+...@... hashes to sha256:...
+\end{lstlisting}
+The repository's history was rewritten, or the index entry is wrong. Nothing
+was installed; report it on the index repository.
+
+\begin{lstlisting}[style=shell]
+error: no tag for halfnormal 0.1.0 on `origin` (looked for `v0.1.0` and `0.1.0`)
+  help: `laplace release` tags and pushes a package release; `laplace publish` records one that already exists
+\end{lstlisting}
+Release first, then publish.
+
 \subsection{Sampling errors (0.3)}
 
 These are real messages from the 0.3 pre-release.
@@ -1535,14 +1989,20 @@ block or end with `rest : <kernel>`
 \begin{tabularx}{\linewidth}{@{}l X@{}}
 \toprule
 \code{laplace build <file>} & Compile a \code{.laplace} file (\code{-o}, \code{--validate}, \code{--check}, \code{--split-functions}) \\
-\code{laplace add <pkg>[@ver]} & Add a dependency (\code{--git URL --tag T|--rev R [--subdir D]}, or \code{--path DIR}) \\
-\code{laplace update <pkg>} & Move one dependency to the newest version its range allows \\
+\code{laplace add <pkg>[@ver]} & Add a dependency: from the package index, \code{@1.2} for a range, \code{@1.2.3} exact (\code{--offline}); or \code{--git URL --tag T|--rev R [--subdir D]}, or \code{--path DIR} \\
+\code{laplace update <pkg>} & Move one dependency to the newest version its range allows (\code{--offline}) \\
+\code{laplace search [text]} & Registered packages whose name or description matches (0.4) \\
+\code{laplace info <pkg>} & A registered package: repository, owners, license, every version (0.4) \\
 \code{laplace install} & Install exactly what \code{laplace.lock} pins (\code{--locked} for CI) \\
 \code{laplace doc <pkg>::<name>} & Show documentation (\code{--html -o FILE}) \\
 \code{laplace init} & Write a starter \code{laplace.toml} for a library (\code{--update}, \code{--prune}) \\
-\code{laplace release <ver|patch|minor|major>} & Tag a library release (\code{--dry-run}, \code{--path}, \code{--skip-sampler-tests} for a kernel package) \\
+\code{laplace test} & Run a library's tests (\code{--no-run}, \code{--filter TEXT}, \code{--require-coverage}, \code{--cmdstan DIR}, \code{--path}) (0.4) \\
+\code{laplace release <ver|patch|minor|major>} & Tag a library release (\code{--dry-run}, \code{--path}, \code{--skip-tests}, \code{--skip-sampler-tests} for a kernel package) \\
+\code{laplace publish} & Record a release in the package index through a pull request (\code{--dry-run}, \code{--skip-tests}, \code{--path}) (0.4) \\
+\code{laplace yank <pkg>@<ver>} & Withdraw a version from new resolutions (\code{--undo}) (0.4) \\
 \code{laplace self-update} & Update the compiler (\code{--check}, \code{--version X}) \\
-\code{laplace version -v} & Version, commit, build date, cache and registry directories \\
+\code{laplace version -v} & Version, commit, build date, cache and registry directories, the package index and its local copy \\
+\code{laplace registry check} & For the index's CI: check a pull request (\code{--base}, \code{--head}, \code{--actor}, \code{--report}) (0.4) \\
 \midrule
 \multicolumn{2}{@{}l}{\emph{Run by \code{laplace-sample} (0.3, experimental)}} \\
 \midrule
@@ -1574,7 +2034,9 @@ Syntax & Meaning \\
 \code{@use pkg::t(x, N);} & Expand a template (top level) \\
 \code{pub @macro m(each \$p: ident, \$d: expr) : stmt in model \{ ... \}} & Statement macro \\
 \code{@expand pkg::m([a, b], normal(0, 1));} & Expand a macro (inside an allowed block) \\
-\code{// @laplace}, \code{@brief}, \code{@param}, \code{@return}, \code{@example}, \code{@math} & Documentation \\
+\code{// @laplace} or \code{/** @laplace ... */}, \code{@brief}, \code{@param}, \code{@return}, \code{@example}, \code{@math} & Documentation \\
+\code{test "name" \{ ... \}} (in \code{tests/*.laplacetest}) & A library test (0.4) \\
+\code{expect\_true}, \code{expect\_eq}, \code{expect\_near}, \code{expect\_rel\_near} & Test assertions (0.4) \\
 \midrule
 \multicolumn{2}{@{}l}{\emph{\code{.lapsampler} (0.3)}} \\
 \midrule
@@ -1592,6 +2054,21 @@ Syntax & Meaning \\
 \code{propose(q\_new, c);}, \code{move(q\_new);} & End a step \\
 \code{q}, \code{lp}, \code{grad}, \code{dim}, \code{metric} & Provided by the chain \\
 \code{//@laplace}, \code{//@brief}, \code{//@param} & Kernel documentation \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Package environment variables (0.4)}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+Variable & Effect \\
+\midrule
+\code{LAPLACE\_INDEX} & Use another package index (a mirror, a private fork) \\
+\code{LAPLACE\_REGISTRY} & Resolve version ranges against this local filesystem registry instead of the index \\
+\code{CMDSTAN} & The CmdStan that \code{laplace test} uses \\
+\code{LAPLACE\_STANC} & The \code{stanc} that \code{laplace test --no-run} uses \\
 \bottomrule
 \end{tabularx}
 \end{center}

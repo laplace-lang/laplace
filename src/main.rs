@@ -1393,10 +1393,13 @@ fn run_tests(
         root: cmdstan_root,
     };
     use testing::cmdstan::TestBackend;
-    println!(
-        "building the test program with {} (the first build of a program takes a while)",
-        backend.describe()
-    );
+    if backend.needs_build(file) {
+        println!(
+            "building the test program with {} (a new or changed program takes a while to \
+             compile)",
+            backend.describe()
+        );
+    }
     let report = testing::run(&backend, file, program)
         .map_err(|e| CliError::Message(with_test_location(e.to_string(), program)))?;
     print!("{}", report.render());
@@ -1484,7 +1487,7 @@ fn test_release_gate(
     let work_dir = testing::cmdstan::work_dir(&laplace_home(), package_dir, &program.package);
     fs::create_dir_all(&work_dir)?;
     let file = work_dir.join(format!("{}.stan", program.package));
-    fs::write(&file, &program.generated.source)?;
+    testing::cmdstan::write_if_changed(&file, &program.generated.source)?;
     println!("release gate: laplace test");
     if run_tests(package_dir, &file, program, root)? {
         return Ok(());
@@ -1823,7 +1826,7 @@ impl PackageGate<'_> {
         let work_dir = testing::cmdstan::work_dir(&laplace_home(), self.checkout, &program.package);
         fs::create_dir_all(&work_dir)?;
         let file = work_dir.join(format!("{}.stan", program.package));
-        fs::write(&file, &program.generated.source)?;
+        testing::cmdstan::write_if_changed(&file, &program.generated.source)?;
         println!("publish gate: laplace test");
         if !run_tests(self.checkout, &file, program, root)? {
             return Err(refuse(format!(

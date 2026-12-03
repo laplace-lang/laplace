@@ -562,18 +562,17 @@ fn unattached_doc_blocks(dir: &Path) -> Vec<(String, usize)> {
         let lines: Vec<&str> = text.split_inclusive('\n').collect();
         let mut offset = 0;
         for (index, line) in lines.iter().enumerate() {
-            let is_marker = line
-                .trim()
-                .strip_prefix("//")
-                .is_some_and(|rest| rest.trim() == "@laplace");
+            let is_marker = is_doc_marker(line);
             if is_marker {
                 let attached_to_function = documented
                     .iter()
                     .any(|&(start, header)| (start..header).contains(&offset));
-                let next_code = lines[index + 1..]
-                    .iter()
-                    .map(|l| l.trim())
-                    .find(|l| !l.is_empty() && !l.starts_with("//"));
+                let next_code = lines[index + 1..].iter().map(|l| l.trim()).find(|l| {
+                    !l.is_empty()
+                        && !l.starts_with("//")
+                        && !l.starts_with('*')
+                        && !l.starts_with("/*")
+                });
                 let attached_to_construct = next_code.is_some_and(|l| {
                     let l = l.strip_prefix("pub ").unwrap_or(l).trim_start();
                     l.starts_with("@template") || l.starts_with("@macro")
@@ -586,6 +585,19 @@ fn unattached_doc_blocks(dir: &Path) -> Vec<(String, usize)> {
         }
     }
     found
+}
+
+/// A `@laplace` marker line, in either doc-comment form: `// @laplace`,
+/// or `/** @laplace`, ` * @laplace` inside a `/** ... */` block.
+fn is_doc_marker(line: &str) -> bool {
+    let t = line.trim();
+    let rest = t
+        .strip_prefix("//")
+        .or_else(|| t.strip_prefix("/**"))
+        .or_else(|| t.strip_prefix("/*"))
+        .or_else(|| t.strip_prefix('*'))
+        .unwrap_or(t);
+    rest.trim() == "@laplace"
 }
 
 /// Run git in `cwd`, returning trimmed stdout.
@@ -687,6 +699,21 @@ mod tests {
         assert_eq!(
             unattached_doc_blocks(tmp.path()),
             vec![("a.laplacelib".to_string(), 7)]
+        );
+    }
+
+    #[test]
+    fn block_doc_comments_are_attached_or_reported_like_line_comments() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("a.laplacelib"),
+            "/**\n * @laplace\n * @brief Fine.\n */\npub real f() {\n  return 1;\n}\n\n\
+             /**\n * @laplace\n * @brief Orphan.\n */\n\nreal g() {\n  return 1;\n}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            unattached_doc_blocks(tmp.path()),
+            vec![("a.laplacelib".to_string(), 10)]
         );
     }
 }
