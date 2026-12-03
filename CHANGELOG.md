@@ -7,11 +7,10 @@ project uses [Semantic Versioning](https://semver.org/).
 This file tracks *compiler* releases (the `laplace` binary). A Stan library's
 own versions are its business, tagged with `laplace release`.
 
-## [Unreleased] - 0.3.0, announced in advance
+## [0.3.0] - 2026-12-03
 
-Not released yet. What 0.3.0 will contain is described in the pre-release
-guide, `docs/laplace-for-stan-users-0.3-prerelease.tex`. Report problems
-before the release, while they can still change.
+Custom samplers. The guide for this version is
+`docs/laplace-for-stan-users-0.3-prerelease.tex`.
 
 ### Read this first
 
@@ -152,6 +151,7 @@ published as a release; 0.2.0 is the first.
   and statement macros (`@macro`/`@expand`).
 - `laplace build --validate` (type-check with `stanc`) and `laplace init`.
 
-[Unreleased]: https://github.com/laplace-lang/laplace/compare/v0.2.0...main
+[Unreleased]: https://github.com/laplace-lang/laplace/compare/v0.3.0...main
+[0.3.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.3.0
 [0.2.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.2.0
 [0.1.0]: https://github.com/laplace-lang/laplace/tree/d603268
