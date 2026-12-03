@@ -45,6 +45,13 @@ before the release, while they can still change.
 
 ### Changed
 
+- An `@` word laplace does not recognise (anything but `@use`, `@expand`,
+  `@template`, `@macro` and `@wait`) is now an error in `.laplace` and
+  `.laplacelib` files, with its location. It used to be copied into the
+  `.stan` output, where only stanc rejected it. Comments and strings are not
+  checked, so doc-comment tags such as `/** @param x */` are unaffected, and
+  plain `.stan` package files are exempt. The `@` namespace is reserved for
+  future constructs.
 - `laplace build` of a model that imports a kernel package is an error that
   says where kernel packages are used.
 

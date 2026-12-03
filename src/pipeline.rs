@@ -33,6 +33,7 @@
 use thiserror::Error;
 
 use crate::codegen::{self, CodegenError, CodegenOptions, GeneratedStan, InstalledPackage};
+use crate::parser::directives::{check_directives, UnknownDirective};
 use crate::parser::identifiers::{check_identifiers, ReservedIdentifier};
 use crate::parser::library_block::{parse_library_block, LibraryBlock, LibraryBlockError};
 use crate::parser::origin::line_col;
@@ -100,6 +101,16 @@ pub enum PipelineError {
         error: ReservedIdentifier,
     },
 
+    #[error("{error}\n  --> {name}:{line}:{column}\n  help: {help}")]
+    UnknownDirective {
+        name: String,
+        line: usize,
+        column: usize,
+        help: String,
+        #[source]
+        error: UnknownDirective,
+    },
+
     #[error(transparent)]
     LibraryBlock(#[from] LibraryBlockError),
 
@@ -126,6 +137,18 @@ pub fn compile(request: CompileRequest<'_>) -> Result<GeneratedStan, PipelineErr
     for pass in PASSES {
         match pass {
             Pass::Parse => {
+                // `@` words are laplace's own syntax. One it does not know
+                // would otherwise reach the `.stan` output untouched.
+                if let Err(error) = check_directives(source) {
+                    let (line, column) = line_col(source, error.offset);
+                    return Err(PipelineError::UnknownDirective {
+                        name: source_name.clone(),
+                        line,
+                        column,
+                        help: error.help(),
+                        error,
+                    });
+                }
                 library_block = parse_library_block(source)?;
             }
 
@@ -250,6 +273,20 @@ mod tests {
         );
         assert!(rendered.contains("model.laplace:2:8"), "{rendered}");
         assert!(rendered.contains("my__theta"), "{rendered}");
+        assert!(rendered.contains("help:"), "{rendered}");
+    }
+
+    #[test]
+    fn an_unknown_directive_is_rejected_with_the_entry_file_name() {
+        let source = "functions {\n  @portable real f(real x) {\n    return x;\n  }\n}\n";
+        let err = compile(request(source, &[])).unwrap_err();
+        let rendered = err.to_string();
+        assert!(
+            matches!(err, PipelineError::UnknownDirective { .. }),
+            "{err:?}"
+        );
+        assert!(rendered.contains("`@portable`"), "{rendered}");
+        assert!(rendered.contains("model.laplace:2:3"), "{rendered}");
         assert!(rendered.contains("help:"), "{rendered}");
     }
 
