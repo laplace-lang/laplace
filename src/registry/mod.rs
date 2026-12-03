@@ -65,9 +65,99 @@ pub fn parse_registry_source(source: &str) -> Option<&str> {
         .filter(|url| !url.is_empty())
 }
 
+/// A repository URL in the form two spellings of the same repository share:
+/// `git@github.com:x/y.git`, `ssh://git@GitHub.com/x/y` and
+/// `https://github.com/x/y/` all become `https://github.com/x/y`
+/// (credentials dropped, host lower-cased, no trailing `.git` or `/`). A
+/// local path is kept as it is, minus a trailing `/` and `.git`.
+pub fn normalize_repo_url(url: &str) -> String {
+    match crate::metadata::public_repository_url(url) {
+        Some(public) => {
+            let rest = &public["https://".len()..];
+            let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+            format!("https://{}/{path}", host.to_ascii_lowercase())
+        }
+        None => {
+            let url = url.trim().trim_end_matches('/');
+            url.strip_suffix(".git")
+                .unwrap_or(url)
+                .trim_end_matches('/')
+                .to_string()
+        }
+    }
+}
+
+/// Whether a git source (`url`, `subdir`) is the repository (and
+/// directory) a package is registered with.
+pub fn same_repo(
+    url: &str,
+    subdir: Option<&str>,
+    registered_url: &str,
+    registered_subdir: Option<&str>,
+) -> bool {
+    let dir = |s: Option<&str>| {
+        s.map(|s| s.trim_matches('/').to_string())
+            .filter(|s| !s.is_empty() && s != ".")
+    };
+    normalize_repo_url(url) == normalize_repo_url(registered_url)
+        && dir(subdir) == dir(registered_subdir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spellings_of_one_repository_are_the_same_repo() {
+        let canonical = "https://github.com/someone/laplace-stats";
+        for spelling in [
+            "https://github.com/someone/laplace-stats",
+            "https://github.com/someone/laplace-stats/",
+            "https://github.com/someone/laplace-stats.git",
+            "https://GitHub.com/someone/laplace-stats",
+            "http://github.com/someone/laplace-stats",
+            "git@github.com:someone/laplace-stats.git",
+            "ssh://git@github.com/someone/laplace-stats",
+            "https://user:token@github.com/someone/laplace-stats",
+        ] {
+            assert_eq!(normalize_repo_url(spelling), canonical, "{spelling}");
+            assert!(same_repo(spelling, None, canonical, None), "{spelling}");
+        }
+        // The path is case-sensitive on most hosts; only the host is folded.
+        assert!(!same_repo(
+            "https://github.com/Someone/laplace-stats",
+            None,
+            canonical,
+            None
+        ));
+        assert!(!same_repo(
+            "https://github.com/other/laplace-stats",
+            None,
+            canonical,
+            None
+        ));
+        assert!(!same_repo(
+            "https://gitlab.com/someone/laplace-stats",
+            None,
+            canonical,
+            None
+        ));
+    }
+
+    #[test]
+    fn the_subdirectory_is_part_of_the_identity() {
+        let url = "https://github.com/someone/mono";
+        assert!(same_repo(url, Some("stats/"), url, Some("stats")));
+        assert!(same_repo(url, Some(""), url, None));
+        assert!(!same_repo(url, Some("stats"), url, None));
+        assert!(!same_repo(url, Some("stats"), url, Some("dist")));
+    }
+
+    #[test]
+    fn local_paths_compare_as_written() {
+        assert!(same_repo("/tmp/x/stats.git", None, "/tmp/x/stats", None));
+        assert!(!same_repo("/tmp/x/stats", None, "/tmp/y/stats", None));
+    }
 
     #[test]
     fn registry_sources_round_trip_and_are_distinct_from_the_local_registry() {

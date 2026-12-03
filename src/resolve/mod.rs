@@ -31,7 +31,7 @@ use crate::manifest::{
 };
 use crate::registry::index::{IndexEntry, IndexVersion};
 use crate::registry::sync::{Index, RegistryError};
-use graph::{DepRequirement, GraphError, PackageProvider};
+use graph::{DepRequirement, GraphError, PackageProvider, RegisteredSource};
 use lockfile::{LockedPackage, Lockfile, LockfileError};
 
 /// The `source` value recorded in `laplace.lock` for packages resolved from
@@ -256,6 +256,23 @@ pub enum Note {
     },
     /// A locked path dependency, which another machine will not have.
     PathDependency { name: String, source: String },
+    /// A git package uses a registered name but comes from a different
+    /// repository: a different package that shares the name. Allowed while
+    /// nothing asks for the registered one.
+    ShadowsRegisteredName {
+        name: String,
+        registered: String,
+        git: String,
+        /// `Some(version)`: the project declared it, and `laplace add
+        /// <name>@<version>` would switch to the registered package.
+        switch_to: Option<String>,
+    },
+    /// A path package stands in for a registered name.
+    PathForRegisteredName {
+        name: String,
+        registered: String,
+        source: String,
+    },
     /// The project's `laplace = "..."` requirement was raised so that
     /// compilers older than the registry refuse the project instead of
     /// misreading its lock.
@@ -268,7 +285,10 @@ impl Note {
     pub fn is_warning(&self) -> bool {
         matches!(
             self,
-            Note::TagVersionMismatch { .. } | Note::PathDependency { .. }
+            Note::TagVersionMismatch { .. }
+                | Note::PathDependency { .. }
+                | Note::ShadowsRegisteredName { .. }
+                | Note::PathForRegisteredName { .. }
         )
     }
 }
@@ -292,6 +312,40 @@ impl std::fmt::Display for Note {
                     .map(|f| format!(" (was \"{f}\")"))
                     .unwrap_or_default(),
                 crate::registry::REGISTRY_SINCE
+            ),
+            Note::ShadowsRegisteredName {
+                name,
+                registered,
+                git,
+                switch_to,
+            } => {
+                write!(
+                    f,
+                    "`{name}` is a registered package ({registered}); this git dependency comes \
+                     from {git}, which is a different package that uses the same name"
+                )?;
+                match switch_to {
+                    Some(version) => write!(
+                        f,
+                        "\n  help: if you meant the registered one, `laplace add \
+                         {name}@{version}`"
+                    ),
+                    None => write!(
+                        f,
+                        "\n  note: another package declares it; only that package can switch \
+                         to the registered one"
+                    ),
+                }
+            }
+            Note::PathForRegisteredName {
+                name,
+                registered,
+                source,
+            } => write!(
+                f,
+                "`{name}` is a registered package ({registered}); the path dependency \
+                 ({source}) stands in for it in this build -- fine for editing and testing, \
+                 but `laplace release` refuses path dependencies"
             ),
             Note::PathDependency { name, source } => write!(
                 f,
@@ -861,6 +915,19 @@ impl PackageProvider for RegistryProvider<'_> {
             .collect()
     }
 
+    fn registration(&self, name: &str) -> Result<Option<RegisteredSource>, GraphError> {
+        let Some(index) = self.registry.index() else {
+            return Ok(None);
+        };
+        Ok(index
+            .entry(name)
+            .map_err(|e| self.fail(e.into()))?
+            .map(|entry| RegisteredSource {
+                repo: entry.repo,
+                subdir: entry.subdir,
+            }))
+    }
+
     fn path_version(&self, name: &str, root: &Path) -> Result<Version, GraphError> {
         let manifest_path = root.join("laplace.toml");
         let pkg_manifest =
@@ -933,6 +1000,7 @@ fn resolve_install_and_lock(
         })?;
 
     let mut notes = provider.notes.borrow().clone();
+    notes.extend(registered_name_notes(registry, &provider, &roots));
     let mut packages = Vec::with_capacity(graph.packages.len());
     for resolved in graph.packages.values() {
         if let Some(index) = provider.index_for(&resolved.name) {
@@ -1017,6 +1085,58 @@ fn resolve_install_and_lock(
     };
     lockfile::write_lockfile(lockfile_path, &lock)?;
     Ok((lock, notes))
+}
+
+/// Warnings for git and path packages that use a registered name. A fork
+/// that something also asks for by range never gets here: the resolver
+/// refuses it (`GraphError::RegisteredNameShadowed`).
+///
+/// Best effort: when the index cannot be read (offline, unreachable), the
+/// warnings are skipped rather than failing an `add` that needs no index.
+fn registered_name_notes(
+    registry: &Registry,
+    provider: &RegistryProvider<'_>,
+    roots: &[(String, DepRequirement)],
+) -> Vec<Note> {
+    let Some(index) = registry.index() else {
+        return Vec::new();
+    };
+    let mut notes = Vec::new();
+    for (name, checkout) in provider.git.borrow().iter() {
+        let Ok(Some(entry)) = index.entry(name) else {
+            continue;
+        };
+        let Some((url, _, subdir)) = git::parse_git_source(&checkout.source) else {
+            continue;
+        };
+        if crate::registry::same_repo(url, subdir, &entry.repo, entry.subdir.as_deref()) {
+            continue;
+        }
+        let declared_by_project = roots
+            .iter()
+            .any(|(n, req)| n == name && matches!(req, DepRequirement::Git { .. }));
+        notes.push(Note::ShadowsRegisteredName {
+            name: name.clone(),
+            registered: graph::describe_registered(&RegisteredSource {
+                repo: entry.repo.clone(),
+                subdir: entry.subdir.clone(),
+            }),
+            git: url.to_string(),
+            switch_to: declared_by_project
+                .then(|| entry.latest(false).map(|v| v.version.to_string()))
+                .flatten(),
+        });
+    }
+    for (name, checkout) in provider.paths.borrow().iter() {
+        if let Ok(Some(entry)) = index.entry(name) {
+            notes.push(Note::PathForRegisteredName {
+                name: name.clone(),
+                registered: entry.repo.clone(),
+                source: checkout.source.clone(),
+            });
+        }
+    }
+    notes
 }
 
 /// The lock entry of a package resolved from the index: its checksum and

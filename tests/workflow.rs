@@ -1449,7 +1449,7 @@ fn the_compiler_gate_keeps_an_existing_upper_bound() {
 }
 
 #[test]
-fn a_git_dependency_does_not_touch_the_index() {
+fn a_git_dependency_does_not_need_the_index() {
     let mut env = setup();
     let (repo, _) = package_repo(&env, "solo", &[("1.0.0", &[])]);
     env.extra_env.push((
@@ -1460,13 +1460,160 @@ fn a_git_dependency_does_not_touch_the_index() {
             .into_owned(),
     ));
     let project = env.dir("project");
+    // The index is unreachable. Looking the name up for the
+    // registered-name warning is best effort, so the add still works.
     let out = env.run_in(
         &project,
         &["add", "solo", "--git", &repo, "--tag", "v1.0.0"],
     );
     assert!(out.status.success(), "{}", all_output(&out));
-    assert!(!env.home.join(".laplace/index").exists());
+    let clones = env.home.join(".laplace/index");
+    assert!(!clones.exists() || fs::read_dir(&clones).unwrap().next().is_none());
     assert!(!read(&project.join("laplace.toml")).contains("laplace ="));
+}
+
+// -- registry phase 5: registered names vs git and path packages ---------------
+
+/// A fork of `dist`: a different repository whose package uses the name.
+fn dist_fork(env: &Env) -> String {
+    let (_, bare) = git_repo(
+        env,
+        "dist-fork",
+        &[
+            ("laplace.toml", "name = \"dist\"\nversion = \"1.0.0\"\n"),
+            (
+                "dist.laplacelib",
+                "pub real dist_f(real x) {\n  return 2 * x;\n}\n",
+            ),
+        ],
+    );
+    git(&env.root.join("dist-fork-work"), &["tag", "v1.0.0"]);
+    git(
+        &env.root.join("dist-fork-work"),
+        &["push", "--quiet", "--tags"],
+    );
+    bare.to_string_lossy().into_owned()
+}
+
+#[test]
+fn a_fork_with_a_registered_name_alone_is_allowed_with_a_warning() {
+    let mut env = setup();
+    let (_, _, dist) = stats_and_dist(&mut env);
+    let fork = dist_fork(&env);
+    let project = env.dir("project");
+    let out = env.run_in(
+        &project,
+        &["add", "dist", "--git", &fork, "--tag", "v1.0.0"],
+    );
+    assert!(out.status.success(), "{}", all_output(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!(
+            "warning: `dist` is a registered package ({}); this git dependency comes from \
+             {fork}, which is a different package that uses the same name\n  help: if you meant \
+             the registered one, `laplace add dist@1.0.0`",
+            dist.repo
+        )),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_fork_cannot_stand_in_for_a_registered_package_something_asks_for() {
+    let mut env = setup();
+    let (_, _, dist) = stats_and_dist(&mut env);
+    let fork = dist_fork(&env);
+    let project = env.dir("project");
+    assert!(env
+        .run_in(
+            &project,
+            &["add", "dist", "--git", &fork, "--tag", "v1.0.0"]
+        )
+        .status
+        .success());
+    let lock_before = read(&project.join("laplace.lock"));
+
+    // stats 1.1.0 depends on the registered `dist ^1`, which the fork's
+    // 1.0.0 would satisfy by version alone.
+    let out = env.run_in(&project, &["add", "stats"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!(
+            "`dist` is a registered package ({}), but this build also takes a different package \
+             with the same name from git+{fork}@v1.0.0",
+            dist.repo
+        )),
+        "{err}"
+    );
+    assert!(err.contains("`stats@1.1.0` requires `^1`"), "{err}");
+    assert!(
+        err.contains("help: depend on the registered package"),
+        "{err}"
+    );
+    assert_eq!(read(&project.join("laplace.lock")), lock_before);
+
+    // Switching to the registered package, as the warning said, fixes it.
+    assert!(env
+        .run_in(&project, &["add", "dist@1.0.0"])
+        .status
+        .success());
+    let out = env.run_in(&project, &["add", "stats"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+}
+
+#[test]
+fn a_git_pin_of_the_registered_repo_is_the_registered_package() {
+    let mut env = setup();
+    let (_, _, dist) = stats_and_dist(&mut env);
+    let project = env.dir("project");
+    let out = env.run_in(
+        &project,
+        &[
+            "add",
+            "dist",
+            "--git",
+            &format!("{}/", dist.repo),
+            "--tag",
+            "v1.0.0",
+        ],
+    );
+    assert!(out.status.success(), "{}", all_output(&out));
+    assert!(
+        !stderr(&out).contains("registered package"),
+        "{}",
+        stderr(&out)
+    );
+    let out = env.run_in(&project, &["add", "stats"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+    assert!(read(&project.join("laplace.lock")).contains("source = \"git+"));
+}
+
+#[test]
+fn a_path_package_stands_in_for_a_registered_name_with_a_warning() {
+    let mut env = setup();
+    stats_and_dist(&mut env);
+    let local = env.dir("dist-local");
+    write(
+        &local.join("laplace.toml"),
+        "name = \"dist\"\nversion = \"1.0.0\"\n",
+    );
+    write(
+        &local.join("dist.laplacelib"),
+        "pub real dist_f(real x) {\n  return x;\n}\n",
+    );
+    let project = env.dir("project");
+    assert!(env
+        .run_in(&project, &["add", "dist", "--path", "../dist-local"])
+        .status
+        .success());
+    let out = env.run_in(&project, &["add", "stats"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+    assert!(
+        stderr(&out).contains("the path dependency (path+../dist-local) stands in for it"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 // -- Phase 7: `laplace self-update` -------------------------------------------

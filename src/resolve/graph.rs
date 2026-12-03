@@ -66,6 +66,14 @@ impl DepRequirement {
     }
 }
 
+/// A registered repository, with its subdirectory when it has one.
+pub fn describe_registered(registered: &RegisteredSource) -> String {
+    match &registered.subdir {
+        Some(subdir) => format!("{} in `{subdir}`", registered.repo),
+        None => registered.repo.clone(),
+    }
+}
+
 fn describe_git(url: &str, git_ref: &str, subdir: Option<&str>) -> String {
     match subdir {
         Some(subdir) => format!("git+{url}@{git_ref}#{subdir}"),
@@ -76,6 +84,13 @@ fn describe_git(url: &str, git_ref: &str, subdir: Option<&str>) -> String {
 /// The name used for the top-level project in conflict messages, so a user
 /// can tell "your own laplace.toml wants this" from "some library wants it".
 pub const ROOT_REQUIRER: &str = "this project";
+
+/// Where a registered package lives, as the package index records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredSource {
+    pub repo: String,
+    pub subdir: Option<String>,
+}
 
 /// Everything the resolver needs to know about the world outside itself.
 /// The real implementation reads the filesystem registry and git; the tests
@@ -111,6 +126,14 @@ pub trait PackageProvider {
         name: &str,
         version: &Version,
     ) -> Result<Vec<(String, DepRequirement)>, GraphError>;
+
+    /// Where `name` is registered in the package index, if it is. A
+    /// provider without an index (the local registry, the synthetic test
+    /// providers) has no registered names.
+    fn registration(&self, name: &str) -> Result<Option<RegisteredSource>, GraphError> {
+        let _ = name;
+        Ok(None)
+    }
 }
 
 /// One node of a successfully resolved graph.
@@ -209,6 +232,23 @@ pub enum GraphError {
         package: String,
         first: String,
         second: String,
+    },
+
+    #[error(
+        "`{package}` is a registered package ({registered}), but this build also takes a \
+         different package with the same name from {git}:{}\n  a build can only contain one \
+         `{package}`, and these are two different packages\n  help: depend on the registered \
+         package (`laplace add {package}`), or give the fork a name of its own",
+        format_requirers(.requirers)
+    )]
+    RegisteredNameShadowed {
+        package: String,
+        /// The registered repository.
+        registered: String,
+        /// The git source using the name.
+        git: String,
+        /// `(requirer, requirement)` pairs, sorted.
+        requirers: Vec<(String, String)>,
     },
 
     #[error("dependency cycle: {}", .path.join(" -> "))]
@@ -383,6 +423,36 @@ fn pick_version(
         }
     }
 
+    // A git source using a registered name, while something in the graph
+    // asks for that name by range -- that is, asks for the registered
+    // package. Only the registered repository itself may answer a range;
+    // anything else is a different package that happens to share the name.
+    // (Alone, with no range on it, a git package may use any name: the
+    // caller warns about that. A path package may always stand in.)
+    if let (Some(DepRequirement::Git { url, subdir, .. }), false) = (pinned, ranges.is_empty()) {
+        if let Some(registered) = provider.registration(name)? {
+            if !crate::registry::same_repo(
+                url,
+                subdir.as_deref(),
+                &registered.repo,
+                registered.subdir.as_deref(),
+            ) {
+                let mut requirers: Vec<(String, String)> = constraints
+                    .iter()
+                    .map(|c| (c.requirer.clone(), c.requirement.describe()))
+                    .collect();
+                requirers.sort();
+                requirers.dedup();
+                return Err(GraphError::RegisteredNameShadowed {
+                    package: name.to_string(),
+                    registered: describe_registered(&registered),
+                    git: pinned.expect("matched above").describe(),
+                    requirers,
+                });
+            }
+        }
+    }
+
     let candidates: Vec<Version> = match pinned {
         // A git or path source is its own registry-of-one: the checked-out
         // ref or the directory decides the version, and every range
@@ -533,13 +603,40 @@ mod tests {
     /// In-memory provider: `(name, version) -> dependencies`, no I/O.
     struct TestProvider {
         packages: BTreeMap<(String, Version), Vec<(String, DepRequirement)>>,
+        registered: BTreeMap<String, RegisteredSource>,
     }
 
     impl TestProvider {
         fn new() -> Self {
             TestProvider {
                 packages: BTreeMap::new(),
+                registered: BTreeMap::new(),
             }
+        }
+
+        /// `name` is registered in the index, from `repo`.
+        fn register(mut self, name: &str, repo: &str) -> Self {
+            self.registered.insert(
+                name.to_string(),
+                RegisteredSource {
+                    repo: repo.to_string(),
+                    subdir: None,
+                },
+            );
+            self
+        }
+
+        /// A package whose dependencies are arbitrary requirements.
+        fn add_with(
+            mut self,
+            name: &str,
+            version: &str,
+            deps: Vec<(&str, DepRequirement)>,
+        ) -> Self {
+            let deps = deps.into_iter().map(|(d, r)| (d.to_string(), r)).collect();
+            self.packages
+                .insert((name.to_string(), Version::parse(version).unwrap()), deps);
+            self
         }
 
         /// `add("regression", "1.0.0", &[("stats", "^1.0")])`
@@ -591,6 +688,165 @@ mod tests {
                 .cloned()
                 .unwrap_or_default())
         }
+
+        /// The version is the directory's last component.
+        fn path_version(&self, _name: &str, root: &std::path::Path) -> Result<Version, GraphError> {
+            let last = root.file_name().unwrap().to_string_lossy();
+            Version::parse(&last).map_err(|e| GraphError::Provider(e.to_string()))
+        }
+
+        fn registration(&self, name: &str) -> Result<Option<RegisteredSource>, GraphError> {
+            Ok(self.registered.get(name).cloned())
+        }
+    }
+
+    const REGISTERED: &str = "https://github.com/someone/laplace-stats";
+    const FORK: &str = "https://github.com/other/stats";
+
+    fn git(url: &str, git_ref: &str) -> DepRequirement {
+        DepRequirement::Git {
+            url: url.to_string(),
+            git_ref: git_ref.to_string(),
+            subdir: None,
+        }
+    }
+
+    #[test]
+    fn a_git_pin_of_the_registered_repo_answers_ranges_in_any_spelling() {
+        let provider = TestProvider::new().register("stats", REGISTERED).add(
+            "app",
+            "1.0.0",
+            &[("stats", "^1.0")],
+        );
+        for spelling in [REGISTERED, "git@github.com:someone/laplace-stats.git"] {
+            let roots = vec![
+                root("app", "^1.0"),
+                ("stats".to_string(), git(spelling, "1.3.0")),
+            ];
+            let graph = resolve_graph(&roots, &provider).unwrap();
+            assert_eq!(version_of(&graph, "stats"), "1.3.0");
+        }
+    }
+
+    #[test]
+    fn a_fork_using_a_registered_name_alone_resolves() {
+        // Nothing asks for `stats` by range: the fork is just a package.
+        let provider = TestProvider::new().register("stats", REGISTERED);
+        let roots = vec![("stats".to_string(), git(FORK, "1.3.0"))];
+        let graph = resolve_graph(&roots, &provider).unwrap();
+        assert_eq!(version_of(&graph, "stats"), "1.3.0");
+    }
+
+    #[test]
+    fn a_fork_cannot_answer_a_range_on_a_registered_name() {
+        // `app` wants the registered `stats`; the project pins a fork whose
+        // version would satisfy the range. Before the index this silently
+        // unified.
+        let provider = TestProvider::new().register("stats", REGISTERED).add(
+            "app",
+            "1.0.0",
+            &[("stats", "^1.0")],
+        );
+        let roots = vec![
+            root("app", "^1.0"),
+            ("stats".to_string(), git(FORK, "1.3.0")),
+        ];
+        let err = resolve_graph(&roots, &provider).unwrap_err();
+        assert_eq!(
+            err,
+            GraphError::RegisteredNameShadowed {
+                package: "stats".into(),
+                registered: REGISTERED.into(),
+                git: format!("git+{FORK}@1.3.0"),
+                requirers: vec![
+                    ("`app@1.0.0`".into(), "^1.0".into()),
+                    ("this project".into(), format!("git+{FORK}@1.3.0")),
+                ],
+            }
+        );
+        let text = err.to_string();
+        assert!(text.contains("`app@1.0.0` requires `^1.0`"), "{text}");
+        assert!(
+            text.contains("help: depend on the registered package"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_shadowing_check_applies_however_deep_the_fork_is() {
+        // The fork comes from a library, the range from the project.
+        let provider = TestProvider::new()
+            .register("stats", REGISTERED)
+            .add("stats", "1.0.0", &[])
+            .add_with("lib", "1.0.0", vec![("stats", git(FORK, "1.3.0"))]);
+        let roots = vec![root("lib", "^1"), root("stats", "^1")];
+        let err = resolve_graph(&roots, &provider).unwrap_err();
+        assert!(
+            matches!(err, GraphError::RegisteredNameShadowed { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_path_package_may_always_stand_in_for_a_registered_name() {
+        let provider = TestProvider::new().register("stats", REGISTERED).add(
+            "app",
+            "1.0.0",
+            &[("stats", "^1.0")],
+        );
+        let roots = vec![
+            root("app", "^1.0"),
+            (
+                "stats".to_string(),
+                DepRequirement::Path {
+                    root: "/work/stats/1.4.0".into(),
+                },
+            ),
+        ];
+        let graph = resolve_graph(&roots, &provider).unwrap();
+        assert_eq!(version_of(&graph, "stats"), "1.4.0");
+    }
+
+    #[test]
+    fn an_unregistered_name_unifies_as_before() {
+        let provider = TestProvider::new().add("app", "1.0.0", &[("stats", "^1.0")]);
+        let roots = vec![
+            root("app", "^1.0"),
+            ("stats".to_string(), git(FORK, "1.3.0")),
+        ];
+        assert_eq!(
+            version_of(&resolve_graph(&roots, &provider).unwrap(), "stats"),
+            "1.3.0"
+        );
+    }
+
+    #[test]
+    fn a_diamond_of_a_registered_range_and_a_same_repo_git_pin_unifies() {
+        // project -> a -> stats ^1 (the registered package, by range)
+        // project -> b -> stats from the registered repo at 1.2.0
+        let provider = TestProvider::new()
+            .register("stats", REGISTERED)
+            .add("a", "1.0.0", &[("stats", "^1")])
+            .add_with(
+                "b",
+                "1.0.0",
+                vec![("stats", git(&format!("{REGISTERED}.git"), "1.2.0"))],
+            )
+            .add("stats", "1.5.0", &[]);
+        let roots = vec![root("a", "^1"), root("b", "^1")];
+        let graph = resolve_graph(&roots, &provider).unwrap();
+        // The pin decides the version (1.5.0 is in the index but the git
+        // source is the one copy), and the range accepts it.
+        assert_eq!(version_of(&graph, "stats"), "1.2.0");
+
+        // The same diamond with a range the pin does not satisfy is an
+        // ordinary version conflict, not a shadowing error.
+        let provider = TestProvider::new()
+            .register("stats", REGISTERED)
+            .add("a", "1.0.0", &[("stats", "^2")])
+            .add_with("b", "1.0.0", vec![("stats", git(REGISTERED, "1.2.0"))]);
+        let err = resolve_graph(&roots, &provider).unwrap_err();
+        assert!(matches!(err, GraphError::VersionConflict { .. }), "{err:?}");
     }
 
     fn root(name: &str, range: &str) -> (String, DepRequirement) {
