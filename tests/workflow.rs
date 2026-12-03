@@ -1616,6 +1616,131 @@ fn a_path_package_stands_in_for_a_registered_name_with_a_warning() {
     );
 }
 
+// -- registry phase 6: CLI for consumers ----------------------------------------
+
+#[test]
+fn search_matches_names_and_descriptions_sorted_by_name() {
+    let mut env = setup();
+    let (index, mut stats, mut dist) = stats_and_dist(&mut env);
+    stats.description = Some("Statistical helpers".into());
+    stats.license = Some("MIT".into());
+    dist.description = Some("Distributions built on STATISTICAL ideas".into());
+    index.publish(&stats);
+    index.publish(&dist);
+    let project = env.dir("project");
+
+    let out = env.run_in(&project, &["search", "statistical"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+    assert_eq!(
+        stdout(&out),
+        "dist   1.0.0  Distributions built on STATISTICAL ideas\n\
+         stats  1.1.0  Statistical helpers  (MIT)\n"
+    );
+
+    let out = env.run_in(&project, &["search", "nothing-like-it"]);
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "");
+    assert!(
+        stderr(&out).contains("no registered package matches"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).contains("--git <url>"), "{}", stderr(&out));
+}
+
+#[test]
+fn info_shows_the_index_record_and_unknown_names_fail() {
+    let mut env = setup();
+    let (index, mut stats, _) = stats_and_dist(&mut env);
+    stats.get_mut(&"1.0.0".parse().unwrap()).unwrap().yanked = true;
+    index.publish(&stats);
+    let project = env.dir("project");
+
+    let out = env.run_in(&project, &["info", "stats"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+    let text = stdout(&out);
+    assert!(text.starts_with("stats\n"), "{text}");
+    assert!(
+        text.contains(&format!("  repository  {}\n", stats.repo)),
+        "{text}"
+    );
+    assert!(text.contains("  owners      someone\n"), "{text}");
+    assert!(
+        text.contains("  registered  2027-01-15, issue #1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    1.1.0  tag v1.1.0\n    1.0.0  tag v1.0.0  YANKED\n"),
+        "{text}"
+    );
+
+    let out = env.run_in(&project, &["info", "nope"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("`laplace search nope`"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn add_with_a_partial_version_writes_a_range_and_takes_its_newest_match() {
+    let mut env = setup();
+    stats_and_dist(&mut env);
+    let project = env.dir("project");
+    let out = env.run_in(&project, &["add", "stats@1.0"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+    assert!(read(&project.join("laplace.toml")).contains("stats = \"^1.0\""));
+    // ^1.0 accepts 1.1.0, the newest.
+    assert!(
+        stdout(&out).contains("added stats@1.1.0"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn an_unregistered_name_points_at_search_and_at_git() {
+    let mut env = setup();
+    stats_and_dist(&mut env);
+    let project = env.dir("project");
+    let out = env.run_in(&project, &["add", "statz"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("package `statz` is not in the package index"),
+        "{err}"
+    );
+    assert!(err.contains("`laplace search statz`"), "{err}");
+    assert!(
+        err.contains("`laplace add statz --git <url> --tag <tag>`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn version_verbose_names_the_index_and_its_local_copy() {
+    let mut env = setup();
+    let index = stats_and_dist(&mut env).0;
+    let project = env.dir("project");
+    let out = env.run_in(&project, &["version", "--verbose"]);
+    let text = stdout(&out);
+    let url = index.url(&env);
+    assert!(
+        text.contains(&format!("index:      {url} (from LAPLACE_INDEX)\n")),
+        "{text}"
+    );
+    assert!(text.contains("index copy: "), "{text}");
+    assert!(text.contains("(not downloaded yet)"), "{text}");
+    assert!(env.run_in(&project, &["search"]).status.success());
+    let text = stdout(&env.run_in(&project, &["version", "--verbose"]));
+    assert!(!text.contains("(not downloaded yet)"), "{text}");
+    assert!(
+        text.contains(&env.home.join(".laplace/index").display().to_string()),
+        "{text}"
+    );
+}
+
 // -- Phase 7: `laplace self-update` -------------------------------------------
 
 /// A tiny HTTP/1.1 server on 127.0.0.1 serving fixed bodies by path, so

@@ -56,6 +56,15 @@ Work towards the laplace-lang package registry
     whenever the versions matched). A git dependency on the registered
     repository itself is the registered package. A path dependency may
     stand in for a registered name, with a warning.
+- `laplace search <query>` (registered names and descriptions, any case,
+  sorted by name) and `laplace info <pkg>` (repository, owners, license,
+  authors, credits, registration issue, every version with its `laplace`
+  requirement and yanked flag). Both take `--offline`.
+- `laplace add <pkg>@1.2` writes the range `^1.2` and takes its newest
+  match; a full `@1.2.3` still pins that version.
+- `laplace version --verbose` prints the index URL and its local copy.
+- An unregistered name in `laplace add` or `laplace info` points at
+  `laplace search` and at `laplace add <name> --git <url>`.
 
 ### Changed
 

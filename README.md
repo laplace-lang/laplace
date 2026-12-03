@@ -501,6 +501,21 @@ source = "registry+https://github.com/laplace-lang/laplace-registry"
 fetch = "git+https://github.com/someone/laplace-stats@0123...4567"
 ```
 
+Finding a package and adding it:
+
+```console
+$ laplace search spline          # names and descriptions, any case
+splines  0.2.0  B-spline bases  (MIT)
+$ laplace info splines           # repository, owners, license, every version
+$ laplace add splines            # newest version, written as "^0.2.0"
+$ laplace add splines@0.1        # the range "^0.1", newest match
+$ laplace add splines@0.1.3      # exactly that version, as "^0.1.3"
+```
+
+`laplace version --verbose` prints the index URL and where its local copy is.
+A name that is not registered is not a dead end: the error points at
+`laplace search` and at `laplace add <name> --git <url> --tag <tag>`.
+
 `laplace install` reads only the lock, so a project still installs when the
 index is unreachable or has since withdrawn (yanked) the version. A yanked
 version is never chosen for a new dependency, but a lock that already pins it
