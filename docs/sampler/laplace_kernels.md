@@ -26,7 +26,7 @@ The feature has three levels for users:
 
 ### Locations
 
-- Compiler and sampler: `/home/metodi/Data_Science_Projects/laplace`, on GitHub as `mlatinov/laplace`. All work in this plan goes here, and the repo becomes a Cargo workspace with members `.` and `laplace-sample`.
+- Compiler and sampler: `/home/metodi/Data_Science_Projects/laplace`, on GitHub as `laplace-lang/laplace`. All work in this plan goes here, and the repo becomes a Cargo workspace with members `.` and `laplace-sample`.
 - Editor support: `/home/metodi/Data_Science_Projects/laplace_tools`, on GitHub as `mlatinov/laplace_tools`. It holds the LSP and the VS Code extension and is not touched by this plan.
 - R wrapper: `mlatinov/cmdlaplacer`, a separate repo.
 - The CLI install pattern is `cargo install --path . --root ~/.local --force`.

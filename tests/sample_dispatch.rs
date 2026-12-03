@@ -162,7 +162,7 @@ fn a_laplace_sample_of_another_version_is_warned_about() {
     );
     assert!(err.contains(" is 0.1.0;"), "{err}");
     assert!(
-        err.contains(&format!("cargo install --locked --git https://github.com/mlatinov/laplace --tag v{ours} laplace-sample")),
+        err.contains(&format!("cargo install --locked --git https://github.com/laplace-lang/laplace --tag v{ours} laplace-sample")),
         "{err}"
     );
 

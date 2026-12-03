@@ -303,7 +303,7 @@ fn sampler_version_mismatch(binary: &Path) -> Option<String> {
     Some(format!(
         "warning: this is laplace {ours}, but laplace-sample at {} is {theirs}; the two are released \
          together and should be the same version\n  help: install laplace-sample {ours}: `cargo install \
-         --locked --git https://github.com/mlatinov/laplace --tag v{ours} laplace-sample` (from a laplace \
+         --locked --git https://github.com/laplace-lang/laplace --tag v{ours} laplace-sample` (from a laplace \
          checkout: `cargo install --locked --path laplace-sample --root ~/.local --force`)",
         binary.display()
     ))

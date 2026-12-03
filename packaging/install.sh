@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install the laplace compiler from its GitHub Releases.
 #
-#   curl -fsSL https://github.com/mlatinov/laplace/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/laplace-lang/laplace/releases/latest/download/install.sh | sh
 #
 # Environment:
 #   LAPLACE_VERSION      release to install, e.g. 0.2.0 (default: latest)
@@ -14,7 +14,7 @@
 # and a failed download or checksum leaves any existing laplace in place.
 set -eu
 
-REPO="https://github.com/mlatinov/laplace"
+REPO="https://github.com/laplace-lang/laplace"
 
 say() { printf 'laplace-install: %s\n' "$1"; }
 die() { printf 'laplace-install: error: %s\n' "$1" >&2; exit 1; }

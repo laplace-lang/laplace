@@ -66,7 +66,7 @@ Then try it from the outside:
 
 ```sh
 # Fresh install through the installer
-curl -fsSL https://github.com/mlatinov/laplace/releases/latest/download/install.sh \
+curl -fsSL https://github.com/laplace-lang/laplace/releases/latest/download/install.sh \
   | LAPLACE_INSTALL_DIR=/tmp/laplace-check sh
 /tmp/laplace-check/laplace --version          # laplace X.Y.Z (<commit>)
 
@@ -122,4 +122,4 @@ publishing there would need another *package* name, e.g. `laplace-stan`,
 with `[[bin]] name = "laplace"` and `[lib] name = "laplace"` in `Cargo.toml`
 so the binary and the `laplace::` library path stay the same. Nothing is
 published to crates.io today; installs go through GitHub Releases, the AUR,
-or `cargo install --locked --git https://github.com/mlatinov/laplace`.
+or `cargo install --locked --git https://github.com/laplace-lang/laplace`.

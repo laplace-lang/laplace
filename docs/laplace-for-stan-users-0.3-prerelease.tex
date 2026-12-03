@@ -251,9 +251,9 @@ File & What it is & What it may contain \\
 
 \begin{lstlisting}[style=shell]
 # prebuilt binary (Linux, macOS, Windows), into ~/.local/bin
-curl -fsSL https://github.com/mlatinov/laplace/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/laplace-lang/laplace/releases/latest/download/install.sh | sh
 # or Arch Linux:  yay -S laplace-bin
-# or from source: cargo install --locked --git https://github.com/mlatinov/laplace
+# or from source: cargo install --locked --git https://github.com/laplace-lang/laplace
 
 laplace --version          # laplace 0.3.0 (...)
 laplace self-update        # later, to upgrade
@@ -272,7 +272,7 @@ kernel} are run by a second binary, \code{laplace-sample}, which
 \code{laplace-sample} binaries are not published yet; build it from source:
 
 \begin{lstlisting}[style=shell]
-cargo install --locked --git https://github.com/mlatinov/laplace laplace-sample
+cargo install --locked --git https://github.com/laplace-lang/laplace laplace-sample
 # or, from a laplace checkout:
 cargo install --locked --path laplace-sample --root ~/.local --force
 laplace-sample --version   # laplace-sample 0.3.0
