@@ -27,6 +27,24 @@ Work towards the laplace-lang package registry
     that spans several lines.
 - `laplace doc <pkg>`: a package overview with its metadata and its public
   functions with their one-line briefs (also with `--html`).
+- Library tests: `tests/*.laplacetest` files of `test "<name>" { ... }`
+  blocks, run by `laplace test` with CmdStan. Assertions `expect_true`,
+  `expect_eq`, `expect_near` and `expect_rel_near` (the last two also on
+  vectors, row vectors, matrices and real arrays). A failure names its file
+  and line, and the test goes on; an exception is reported at its line.
+  `--filter`, `--no-run`, `--cmdstan`, and `--require-coverage` (every
+  public function must be called by some test; a warning otherwise).
+  - `laplace release` runs the tests of a library that has a `tests/`
+    directory and refuses to release when one fails (`--skip-tests` to opt
+    out; without CmdStan they are skipped with a warning).
+  - `laplace init` scaffolds `tests/example.laplacetest`.
+
+### Fixed
+
+- `laplace add`, `update` and `add --path` rewrote `laplace.toml` from
+  scratch, dropping comments and every key they did not know. Run inside a
+  library, that deleted the package's `name` and `version`. They now edit
+  only the `[dependencies]` entries that change.
 
 ## [Unreleased] - 0.3.0, announced in advance
 

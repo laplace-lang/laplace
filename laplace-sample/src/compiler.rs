@@ -19,7 +19,7 @@
 //!
 //! The choice is printed on every run and is part of the build cache key.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -83,32 +83,9 @@ pub fn make_local_cxx(text: &str) -> Option<String> {
     found
 }
 
-/// `(major, minor, patch)` of a `cmdstan-X.Y.Z` directory name.
-fn cmdstan_version(name: &str) -> Option<(u64, u64, u64)> {
-    let v = name.strip_prefix("cmdstan-")?;
-    let mut it = v.split('.').map(|p| p.parse::<u64>().ok());
-    Some((it.next()??, it.next()??, it.next().flatten().unwrap_or(0)))
-}
-
 /// The CmdStan installation cmdstanr would use: `CMDSTAN`, else the newest
-/// `<home>/.cmdstan/cmdstan-<version>`.
-pub fn detect_cmdstan(cmdstan_env: Option<String>, home: Option<&Path>) -> Option<PathBuf> {
-    if let Some(p) = cmdstan_env.filter(|p| !p.is_empty()) {
-        let p = PathBuf::from(p);
-        return p.is_dir().then_some(p);
-    }
-    let root = home?.join(".cmdstan");
-    std::fs::read_dir(root)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| {
-            let v = cmdstan_version(&e.file_name().to_string_lossy())?;
-            Some((v, e.path()))
-        })
-        .max_by_key(|(v, _)| *v)
-        .map(|(_, p)| p)
-}
+/// `<home>/.cmdstan/cmdstan-<version>`. Shared with `laplace test`.
+pub use laplace::testing::cmdstan::detect_cmdstan;
 
 /// The selection rule with its inputs injected (for tests).
 pub fn select_with(env: impl Fn(&str) -> Option<String>, cmdstan: Option<PathBuf>) -> Compiler {

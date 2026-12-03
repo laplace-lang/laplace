@@ -53,6 +53,7 @@ impl Env {
             .env("HOME", &self.home)
             .env_remove("LAPLACE_REGISTRY")
             .env_remove("LAPLACE_RELEASES_URL")
+            .env_remove("CMDSTAN")
             // Keep git from reading the developer's own config (signing,
             // hooks, default branch) inside `laplace release` tests.
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1006,6 +1007,113 @@ fn release_refuses_a_malformed_license_and_accepts_complete_metadata() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(
         !stderr(&out).contains("warning: laplace.toml"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+// -- registry phase 2: the release runs the library's tests ------------------
+
+const GPS_TESTS: &str = "test \"one\" {\n  expect_true(1);\n}\n";
+
+/// A fake CmdStan whose "built" test program prints `stdout`.
+fn fake_cmdstan(env: &mut Env, stdout: &str) {
+    let root = env.dir("fake-cmdstan");
+    let model = root.join("fake-model");
+    write(&model, &format!("#!/bin/sh\ncat <<'EOF'\n{stdout}\nEOF\n"));
+    let mut perms = fs::metadata(&model).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    fs::set_permissions(&model, perms).unwrap();
+    write(
+        &root.join("makefile"),
+        "%: %.stan\n\tcp $(CURDIR)/fake-model $@\n",
+    );
+    env.extra_env
+        .push(("CMDSTAN".into(), root.to_string_lossy().into_owned()));
+}
+
+fn tested_gps_repo(env: &Env) -> (PathBuf, PathBuf) {
+    git_repo(
+        env,
+        "gps",
+        &[
+            ("laplace.toml", "name = \"gps\"\nversion = \"0.1.0\"\n"),
+            ("gps.laplacelib", GPS_LAPLACELIB),
+            ("tests/basic.laplacetest", GPS_TESTS),
+        ],
+    )
+}
+
+#[test]
+fn release_refuses_when_the_tests_fail_unless_skipped() {
+    let mut env = setup();
+    let (work, bare) = tested_gps_repo(&env);
+    fake_cmdstan(
+        &mut env,
+        "LAPLACE_TEST BEGIN 1\nLAPLACE_TEST FAIL 1 false\nLAPLACE_TEST END 1",
+    );
+
+    let out = env.run_in(&work, &["release", "patch", "--dry-run"]);
+    assert!(!out.status.success());
+    assert!(
+        stdout(&out).contains("release gate: laplace test"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stdout(&out).contains("tests/basic.laplacetest:2:3: expect_true: condition is false"),
+        "{}",
+        stdout(&out)
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("not released: the tests of `gps` failed"),
+        "{err}"
+    );
+    assert!(err.contains("--skip-tests"), "{err}");
+    // The gate never writes into the package.
+    assert!(!work.join("build").exists());
+
+    let out = env.run_in(&work, &["release", "patch", "--dry-run", "--skip-tests"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("warning: --skip-tests"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(remote_tags(&bare), "");
+}
+
+#[test]
+fn release_runs_passing_tests_and_goes_ahead() {
+    let mut env = setup();
+    let (work, bare) = tested_gps_repo(&env);
+    fake_cmdstan(&mut env, "LAPLACE_TEST BEGIN 1\nLAPLACE_TEST END 1");
+    let out = env.run_in(&work, &["release", "patch"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("test result: ok. 1 passed; 0 failed"));
+    assert_eq!(remote_tags(&bare), "0.1.1");
+    assert_eq!(git(&work, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn release_warns_when_tests_cannot_run_or_do_not_exist() {
+    let env = setup();
+    let (work, _) = tested_gps_repo(&env);
+    let out = env.run_in(&work, &["release", "patch", "--dry-run"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("warning: the tests of `gps` were not run: CmdStan was not found"),
+        "{}",
+        stderr(&out)
+    );
+
+    let env = setup();
+    let (work, _) = release_repo(&env);
+    let out = env.run_in(&work, &["release", "patch", "--dry-run"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("warning: `gps` has no tests/ directory"),
         "{}",
         stderr(&out)
     );

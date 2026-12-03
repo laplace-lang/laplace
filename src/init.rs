@@ -155,6 +155,9 @@ pub struct InitSummary {
     pub wrote_exports: bool,
     /// Metadata keys the user still has to fill in by hand.
     pub gaps: MetadataGaps,
+    /// Whether `tests/example.laplacetest` was written (only when the
+    /// package had no `tests/` directory yet).
+    pub wrote_example_test: bool,
     pub scan: SourceScan,
 }
 
@@ -248,13 +251,52 @@ pub fn init_with(dir: &Path, detected: &Detected) -> Result<InitSummary, InitErr
     }
     fs::write(&manifest_path, doc.to_string())?;
 
+    let tests_dir = dir.join(crate::testing::TESTS_DIR);
+    let wrote_example_test = !tests_dir.exists();
+    if wrote_example_test {
+        fs::create_dir_all(&tests_dir)?;
+        fs::write(
+            tests_dir.join("example.laplacetest"),
+            example_test(&name, &scan),
+        )?;
+    }
+
     Ok(InitSummary {
         name,
         renamed_from,
         wrote_exports,
         gaps: metadata_gaps(&doc, detected),
+        wrote_example_test,
         scan,
     })
+}
+
+/// The `tests/example.laplacetest` that `init` scaffolds: it passes as
+/// written, and shows how to call the package's first public function.
+pub fn example_test(package: &str, scan: &SourceScan) -> String {
+    let function = scan
+        .already_pub
+        .iter()
+        .chain(&scan.included)
+        .next()
+        .map_or("<function>", String::as_str);
+    format!(
+        "// Tests for `{package}`, run with `laplace test` (needs CmdStan).\n\
+         //\n\
+         // Each test is a block of Stan statements. Call the package through its\n\
+         // public API, as a model would (`{package}::{function}(...)`), and check:\n\
+         //   expect_true(condition)            expect_eq(int, int)\n\
+         //   expect_near(got, expected, tol)   expect_rel_near(got, expected, rel_tol)\n\
+         // expect_near and expect_rel_near also take vectors, row vectors, matrices\n\
+         // and real arrays. Take expected values from an independent source (R,\n\
+         // SciPy, a closed form) and say which one in the test's name or a comment.\n\
+         \n\
+         test \"example: replace me\" {{\n\
+         \x20 // real got = {package}::{function}(...);\n\
+         \x20 // expect_near(got, 0.0, 1e-8);\n\
+         \x20 expect_true(1);\n\
+         }}\n"
+    )
 }
 
 /// Why an `exports` entry no longer belongs there.
