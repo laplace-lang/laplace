@@ -12,6 +12,10 @@ own versions are its business, tagged with `laplace release`.
 Work towards the laplace-lang package registry
 (`github.com/laplace-lang/laplace-registry`). Lands after 0.3.0.
 
+The guide for this version is `docs/laplace-for-stan-users-0.4-prerelease.tex`
+(it replaces the 0.3 pre-release guide and covers 0.3 as well): new sections
+on testing a library and publishing to the registry.
+
 ### Added
 
 - Package metadata in a package's `laplace.toml`: `description`, `authors`,
@@ -104,7 +108,6 @@ Work towards the laplace-lang package registry
   needed building; it now says so only for a new or changed program. The
   `release` and `publish` gates no longer rewrite an unchanged program,
   which made CmdStan rebuild it on every run.
-
 - `laplace add`, `update` and `add --path` rewrote `laplace.toml` from
   scratch, dropping comments and every key they did not know. Run inside a
   library, that deleted the package's `name` and `version`. They now edit
@@ -113,7 +116,8 @@ Work towards the laplace-lang package registry
 ## [Unreleased] - 0.3.0, announced in advance
 
 Not released yet. What 0.3.0 will contain is described in the pre-release
-guide, `docs/laplace-for-stan-users-0.3-prerelease.tex`. Report problems
+guide, `docs/laplace-for-stan-users-0.3-prerelease.tex` (in the 0.3.0 tag;
+on `main` it became the 0.4 guide). Report problems
 before the release, while they can still change.
 
 ### Read this first
