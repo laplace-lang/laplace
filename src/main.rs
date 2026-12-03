@@ -97,10 +97,20 @@ enum Command {
         /// holding the package's laplace.toml (default: its root)
         #[arg(long)]
         subdir: Option<String>,
+        /// Use the local copy of the package index as it is, without
+        /// updating it
+        #[arg(long)]
+        offline: bool,
     },
     /// Re-resolve a dependency to the latest version matching its existing
     /// range in laplace.toml
-    Update { package: String },
+    Update {
+        package: String,
+        /// Use the local copy of the package index as it is, without
+        /// updating it
+        #[arg(long)]
+        offline: bool,
+    },
     /// Print a package function's signature and doc comment, or a
     /// package's overview (license, authors, functions)
     Doc {
@@ -251,6 +261,7 @@ fn run_command(command: Command) -> Result<(), CliError> {
             tag,
             rev,
             subdir,
+            offline,
         } => cmd_add(
             &package,
             git.as_deref(),
@@ -258,8 +269,9 @@ fn run_command(command: Command) -> Result<(), CliError> {
             tag.as_deref(),
             rev.as_deref(),
             subdir.as_deref(),
+            offline,
         ),
-        Command::Update { package } => cmd_update(&package),
+        Command::Update { package, offline } => cmd_update(&package, offline),
         Command::Doc { spec, html, output } => cmd_doc(&spec, html, output),
         Command::Release {
             version,
@@ -898,6 +910,7 @@ fn cmd_add(
     tag: Option<&str>,
     rev: Option<&str>,
     subdir: Option<&str>,
+    offline: bool,
 ) -> Result<(), CliError> {
     let project_manifest_path = PathBuf::from("laplace.toml");
     let lockfile_path = PathBuf::from("laplace.lock");
@@ -912,7 +925,7 @@ fn cmd_add(
     }
 
     if let Some(url) = git {
-        let registry = Registry::new(registry_root());
+        let registry = resolving_registry(offline);
         let resolved = resolve::add_git(
             &project_manifest_path,
             &lockfile_path,
@@ -936,7 +949,7 @@ fn cmd_add(
                 "--tag/--rev only apply together with --git".to_string(),
             ));
         }
-        let registry = Registry::new(registry_root());
+        let registry = resolving_registry(offline);
         let resolved = resolve::add_path(
             &project_manifest_path,
             &lockfile_path,
@@ -963,7 +976,7 @@ fn cmd_add(
     }
 
     let (name, version) = parse_package_spec(spec);
-    let registry = Registry::new(registry_root());
+    let registry = resolving_registry(offline);
     let resolved = resolve::add(
         &project_manifest_path,
         &lockfile_path,
@@ -978,10 +991,10 @@ fn cmd_add(
     Ok(())
 }
 
-fn cmd_update(package: &str) -> Result<(), CliError> {
+fn cmd_update(package: &str, offline: bool) -> Result<(), CliError> {
     let project_manifest_path = PathBuf::from("laplace.toml");
     let lockfile_path = PathBuf::from("laplace.lock");
-    let registry = Registry::new(registry_root());
+    let registry = resolving_registry(offline);
     let cache_root = default_cache_root();
 
     let resolved = resolve::update(
@@ -1460,10 +1473,25 @@ fn default_cache_root() -> PathBuf {
     resolve::default_cache_root()
 }
 
-/// The local filesystem "registry" packages are resolved from (real
-/// git/http fetching is a later task). Defaults to `~/.laplace/registry`,
-/// overridable with `LAPLACE_REGISTRY` -- mainly so tests don't have to
-/// touch the real home directory.
+/// What `add` and `update` resolve ranges against: the package index
+/// (`LAPLACE_INDEX`, else the official one), unless `LAPLACE_REGISTRY`
+/// names a local filesystem registry, which then replaces it. The index is
+/// only synced if the resolution actually looks something up in it.
+fn resolving_registry(offline: bool) -> Registry {
+    if env::var_os("LAPLACE_REGISTRY").is_some() {
+        return Registry::new(registry_root());
+    }
+    let index = laplace::registry::sync::Index::new(
+        &laplace_home(),
+        &laplace::registry::index_url(),
+        offline,
+    );
+    Registry::with_index(registry_root(), index)
+}
+
+/// The local filesystem registry: where `source = "registry"` lock entries
+/// install from, and what ranges resolve against when `LAPLACE_REGISTRY`
+/// is set. Defaults to `~/.laplace/registry`.
 fn registry_root() -> PathBuf {
     env::var_os("LAPLACE_REGISTRY")
         .map(PathBuf::from)

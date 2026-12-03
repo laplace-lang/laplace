@@ -51,7 +51,8 @@ impl Env {
         cmd.args(args)
             .current_dir(cwd)
             .env("HOME", &self.home)
-            .env_remove("LAPLACE_REGISTRY")
+            .env("LAPLACE_REGISTRY", self.registry())
+            .env_remove("LAPLACE_INDEX")
             .env_remove("LAPLACE_RELEASES_URL")
             .env_remove("CMDSTAN")
             // Keep git from reading the developer's own config (signing,
@@ -64,6 +65,11 @@ impl Env {
             .env("GIT_COMMITTER_EMAIL", "test@example.com");
         for (key, value) in &self.extra_env {
             cmd.env(key, value);
+        }
+        // A test that sets up a package index resolves against it, not
+        // against the local registry.
+        if self.extra_env.iter().any(|(k, _)| k == "LAPLACE_INDEX") {
+            cmd.env_remove("LAPLACE_REGISTRY");
         }
         cmd.output().expect("failed to run laplace binary")
     }
@@ -1117,6 +1123,350 @@ fn release_warns_when_tests_cannot_run_or_do_not_exist() {
         "{}",
         stderr(&out)
     );
+}
+
+// -- registry phase 4: resolving from the package index -------------------------
+
+use laplace::registry::index::{IndexEntry, IndexVersion, Registration};
+
+/// A package repository with one commit (and tag `v<version>`) per entry of
+/// `versions`, each `(version, [(dependency, range)])`. Returns the bare
+/// repository's path, used as its URL, and the index records of every
+/// version: commit and checksum computed exactly as the index would.
+fn package_repo(
+    env: &Env,
+    name: &str,
+    versions: &[(&str, &[(&str, &str)])],
+) -> (String, Vec<IndexVersion>) {
+    let bare = env.root.join(format!("{name}-pkg.git"));
+    let work = env.root.join(format!("{name}-pkg"));
+    git(
+        &env.root,
+        &[
+            "init",
+            "--quiet",
+            "--bare",
+            "-b",
+            "main",
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(
+        &env.root,
+        &["init", "--quiet", "-b", "main", work.to_str().unwrap()],
+    );
+    git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    let mut records = Vec::new();
+    for (version, deps) in versions {
+        let mut manifest = format!("name = \"{name}\"\nversion = \"{version}\"\n");
+        let mut imports = String::new();
+        if !deps.is_empty() {
+            manifest.push_str("\n[dependencies]\n");
+            imports.push_str("library {\n");
+            for (dep, range) in *deps {
+                manifest.push_str(&format!("{dep} = \"{range}\"\n"));
+                imports.push_str(&format!("  import {dep}\n"));
+            }
+            imports.push_str("}\n");
+        }
+        let source = format!("{imports}pub real {name}_f(real x) {{\n  return x;\n}}\n");
+        // The same files in a plain directory, for the checksum (a clone
+        // that `laplace` fetches has no .git either).
+        let plain = env.dir(&format!("{name}-{version}-plain"));
+        for dir in [&work, &plain] {
+            write(&dir.join("laplace.toml"), &manifest);
+            write(&dir.join(format!("{name}.laplacelib")), &source);
+        }
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "--quiet", "-m", version]);
+        git(&work, &["tag", &format!("v{version}")]);
+        records.push(IndexVersion {
+            version: version.parse().unwrap(),
+            tag: format!("v{version}"),
+            commit: git(&work, &["rev-parse", "HEAD"]),
+            checksum: laplace::resolve::checksum_dir(&plain).unwrap(),
+            laplace: None,
+            kind: Default::default(),
+            yanked: false,
+            dependencies: deps
+                .iter()
+                .map(|(d, r)| (d.to_string(), r.to_string()))
+                .collect(),
+        });
+    }
+    git(
+        &work,
+        &["push", "--quiet", "--tags", "-u", "origin", "main"],
+    );
+    (bare.to_string_lossy().into_owned(), records)
+}
+
+fn index_entry(name: &str, repo: &str, versions: Vec<IndexVersion>) -> IndexEntry {
+    let mut entry = IndexEntry::new(
+        name,
+        repo,
+        vec!["someone".into()],
+        Registration {
+            issue: 1,
+            date: "2027-01-15".into(),
+        },
+    );
+    for v in versions {
+        entry.add_version(v).unwrap();
+    }
+    entry
+}
+
+/// The index repository, as a bare repo plus a work tree to change it
+/// from. `LAPLACE_INDEX` points at it for every later command.
+struct TestIndex {
+    work: PathBuf,
+}
+
+impl TestIndex {
+    fn new(env: &mut Env, entries: &[IndexEntry]) -> TestIndex {
+        let files: Vec<(String, String)> = entries
+            .iter()
+            .map(|e| (format!("packages/{}.toml", e.name), e.to_toml()))
+            .collect();
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let (work, bare) = git_repo(env, "index", &refs);
+        env.extra_env
+            .push(("LAPLACE_INDEX".into(), bare.to_string_lossy().into_owned()));
+        TestIndex { work }
+    }
+
+    fn url(&self, env: &Env) -> String {
+        env.extra_env
+            .iter()
+            .find(|(k, _)| k == "LAPLACE_INDEX")
+            .unwrap()
+            .1
+            .clone()
+    }
+
+    fn publish(&self, entry: &IndexEntry) {
+        write(
+            &self.work.join(format!("packages/{}.toml", entry.name)),
+            &entry.to_toml(),
+        );
+        git(&self.work, &["add", "."]);
+        git(&self.work, &["commit", "--quiet", "-m", "update"]);
+        git(&self.work, &["push", "--quiet"]);
+    }
+}
+
+/// `stats` 1.0.0 and 1.1.0 (which depends on `dist ^1`), `dist` 1.0.0.
+fn stats_and_dist(env: &mut Env) -> (TestIndex, IndexEntry, IndexEntry) {
+    let (stats_repo, stats_versions) = package_repo(
+        env,
+        "stats",
+        &[("1.0.0", &[]), ("1.1.0", &[("dist", "^1")])],
+    );
+    let (dist_repo, dist_versions) = package_repo(env, "dist", &[("1.0.0", &[])]);
+    let stats = index_entry("stats", &stats_repo, stats_versions);
+    let dist = index_entry("dist", &dist_repo, dist_versions);
+    let index = TestIndex::new(env, &[stats.clone(), dist.clone()]);
+    (index, stats, dist)
+}
+
+#[test]
+fn add_resolves_from_the_index_and_locks_identity_and_location() {
+    let mut env = setup();
+    let (index, stats, dist) = stats_and_dist(&mut env);
+    let project = env.dir("project");
+
+    let out = env.run_in(&project, &["add", "stats"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+    let text = stdout(&out);
+    assert!(text.contains("added stats@1.1.0"), "{text}");
+    assert!(
+        text.contains("laplace.toml now requires `laplace = \">=0.4\"`"),
+        "{text}"
+    );
+
+    let lock = read(&project.join("laplace.lock"));
+    let url = index.url(&env);
+    let v = stats.get(&"1.1.0".parse().unwrap()).unwrap();
+    assert!(
+        lock.contains(&format!(
+            "name = \"stats\"\nversion = \"1.1.0\"\nchecksum = \"{}\"\nsource = \"registry+{url}\"\n\
+             fetch = \"git+{}@{}\"\ndependencies = [\"dist\"]\n",
+            v.checksum, stats.repo, v.commit
+        )),
+        "{lock}"
+    );
+    // The transitive dependency came from the index's metadata too.
+    let d = dist.latest(false).unwrap();
+    assert!(
+        lock.contains(&format!("fetch = \"git+{}@{}\"", dist.repo, d.commit)),
+        "{lock}"
+    );
+
+    let manifest = read(&project.join("laplace.toml"));
+    assert!(manifest.contains("laplace = \">=0.4\""), "{manifest}");
+    assert!(manifest.contains("stats = \"^1.1.0\""), "{manifest}");
+    assert!(env.cache().join("stats/1.1.0/stats.laplacelib").is_file());
+
+    write(
+        &project.join("model.laplace"),
+        "library {\n  import stats\n}\nmodel {\n  real y = stats::stats_f(1);\n}\n",
+    );
+    let out = env.run_in(&project, &["build", "model.laplace"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+    assert!(read(&project.join("build/model.stan")).contains("stats__stats_f(1)"));
+}
+
+#[test]
+fn install_reads_only_the_lock_and_never_the_index() {
+    let mut env = setup();
+    stats_and_dist(&mut env);
+    let project = env.dir("project");
+    assert!(env.run_in(&project, &["add", "stats"]).status.success());
+    let lock_before = read(&project.join("laplace.lock"));
+
+    // A fresh machine: no cache, no index clone, and the index unreachable.
+    fs::remove_dir_all(env.cache()).unwrap();
+    fs::remove_dir_all(env.home.join(".laplace/index")).unwrap();
+    env.extra_env.retain(|(k, _)| k != "LAPLACE_INDEX");
+    env.extra_env.push((
+        "LAPLACE_INDEX".into(),
+        env.root.join("gone.git").to_string_lossy().into_owned(),
+    ));
+    let out = env.run_in(&project, &["install"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+    assert!(env.cache().join("stats/1.1.0/stats.laplacelib").is_file());
+    assert!(env.cache().join("dist/1.0.0/dist.laplacelib").is_file());
+    assert!(!env.home.join(".laplace/index").exists());
+    assert_eq!(read(&project.join("laplace.lock")), lock_before);
+}
+
+#[test]
+fn yanked_versions_are_skipped_but_an_existing_pin_survives_a_yank() {
+    let mut env = setup();
+    let (index, mut stats, _) = stats_and_dist(&mut env);
+    let project = env.dir("project");
+    assert!(env.run_in(&project, &["add", "stats"]).status.success());
+
+    // 1.1.0 is yanked after the project locked it.
+    stats.get_mut(&"1.1.0".parse().unwrap()).unwrap().yanked = true;
+    index.publish(&stats);
+    // Re-resolving the graph keeps the pin...
+    let out = env.run_in(&project, &["add", "dist"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+    assert!(read(&project.join("laplace.lock")).contains("version = \"1.1.0\""));
+
+    // ...a new project does not get it...
+    let fresh = env.dir("fresh");
+    let out = env.run_in(&fresh, &["add", "stats"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+    assert!(
+        stdout(&out).contains("added stats@1.0.0"),
+        "{}",
+        stdout(&out)
+    );
+
+    // ...and asking for it by version says why not.
+    let other = env.dir("other");
+    let out = env.run_in(&other, &["add", "stats@1.1.0"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("`stats@1.1.0` is yanked in the package index"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn a_source_that_does_not_match_the_index_checksum_is_refused_before_caching() {
+    let mut env = setup();
+    let (repo, mut versions) = package_repo(&env, "stats", &[("1.0.0", &[])]);
+    versions[0].checksum = format!("sha256:{}", "0".repeat(64));
+    TestIndex::new(&mut env, &[index_entry("stats", &repo, versions)]);
+    let project = env.dir("project");
+    let out = env.run_in(&project, &["add", "stats"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("`stats@1.0.0` from the package index"),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("checksum sha256:{}", "0".repeat(64))),
+        "{err}"
+    );
+    assert!(!env.cache().join("stats").exists());
+    assert!(!project.join("laplace.lock").exists());
+}
+
+#[test]
+fn unknown_names_and_offline_without_a_copy_are_clear_errors() {
+    let mut env = setup();
+    stats_and_dist(&mut env);
+    let project = env.dir("project");
+
+    let out = env.run_in(&project, &["add", "stats", "--offline"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("--offline: there is no local copy of the package index"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = env.run_in(&project, &["add", "nope"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("package `nope` is not in the package index"),
+        "{}",
+        stderr(&out)
+    );
+
+    // The previous command left a copy: offline works now.
+    let out = env.run_in(&project, &["add", "stats", "--offline"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+}
+
+#[test]
+fn the_compiler_gate_keeps_an_existing_upper_bound() {
+    let mut env = setup();
+    stats_and_dist(&mut env);
+    let project = env.dir("project");
+    write(&project.join("laplace.toml"), "laplace = \">=0.2, <0.9\"\n");
+    let out = env.run_in(&project, &["add", "stats"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+    assert!(
+        stdout(&out).contains("(was \">=0.2, <0.9\")"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(read(&project.join("laplace.toml")).contains("laplace = \">=0.2, <0.9, >=0.4\""));
+    // Already high enough: left alone.
+    let out = env.run_in(&project, &["update", "stats"]);
+    assert!(!stdout(&out).contains("now requires"), "{}", stdout(&out));
+}
+
+#[test]
+fn a_git_dependency_does_not_touch_the_index() {
+    let mut env = setup();
+    let (repo, _) = package_repo(&env, "solo", &[("1.0.0", &[])]);
+    env.extra_env.push((
+        "LAPLACE_INDEX".into(),
+        env.root
+            .join("unreachable.git")
+            .to_string_lossy()
+            .into_owned(),
+    ));
+    let project = env.dir("project");
+    let out = env.run_in(
+        &project,
+        &["add", "solo", "--git", &repo, "--tag", "v1.0.0"],
+    );
+    assert!(out.status.success(), "{}", all_output(&out));
+    assert!(!env.home.join(".laplace/index").exists());
+    assert!(!read(&project.join("laplace.toml")).contains("laplace ="));
 }
 
 // -- Phase 7: `laplace self-update` -------------------------------------------

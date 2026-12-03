@@ -106,7 +106,10 @@ impl Project {
         cmd.args(args)
             .current_dir(&self.dir)
             .env("HOME", &self.home)
-            .env_remove("LAPLACE_REGISTRY");
+            // Ranges resolve against this test's own local registry; the
+            // package index is never reached.
+            .env("LAPLACE_REGISTRY", self.registry_dir())
+            .env_remove("LAPLACE_INDEX");
         for (key, value) in &self.extra_env {
             cmd.env(key, value);
         }

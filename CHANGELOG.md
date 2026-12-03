@@ -38,6 +38,24 @@ Work towards the laplace-lang package registry
     directory and refuses to release when one fails (`--skip-tests` to opt
     out; without CmdStan they are skipped with a warning).
   - `laplace init` scaffolds `tests/example.laplacetest`.
+- The package index. `laplace add <pkg>` and `laplace update` resolve version
+  ranges against the laplace-lang index
+  (`https://github.com/laplace-lang/laplace-registry`, or `LAPLACE_INDEX`),
+  kept as a local clone under `~/.laplace/index/` and refreshed once per
+  command; `--offline` uses the clone as it is. Packages are fetched from
+  their own repositories by commit and checked against the index checksum
+  before they are cached. The lock records `source = "registry+<index>"` and
+  `fetch = "git+<repo>@<commit>"`; `install` never reads the index. Yanked
+  versions are skipped for new dependencies and kept for existing pins.
+  - A project whose lock uses the index gets `laplace = ">=0.4"`, because
+    older compilers would misread the lock.
+
+### Changed
+
+- **Version ranges resolve against the package index by default.** The local
+  filesystem registry (`~/.laplace/registry`) is used for resolving only when
+  `LAPLACE_REGISTRY` is set. Locks with `source = "registry"` still install
+  from it as before.
 
 ### Fixed
 

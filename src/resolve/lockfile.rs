@@ -41,6 +41,13 @@ pub struct LockedPackage {
     /// written before this field existed.
     #[serde(default = "default_source")]
     pub source: String,
+    /// For a package resolved from the registry index (`source =
+    /// "registry+<index url>"`): where to fetch it, as
+    /// `git+<repo>@<commit>[#<subdir>]` -- always a commit, never a tag.
+    /// Absent, and never written, for every other source, so their entries
+    /// read and rewrite byte for byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch: Option<String>,
     /// Names of the packages this one depends on, sorted. Each is itself a
     /// `[[package]]` entry in this same lockfile.
     #[serde(default)]
@@ -67,6 +74,7 @@ impl LockedPackage {
             version: version.to_string(),
             checksum: checksum.to_string(),
             source: source.to_string(),
+            fetch: None,
             dependencies: Vec::new(),
             kind: PackageKind::Functions,
         }
@@ -383,5 +391,54 @@ mod tests {
             read_lockfile(&path),
             Err(LockfileError::Parse { .. })
         ));
+    }
+
+    #[test]
+    fn fetch_is_written_only_for_index_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("laplace.lock");
+        let mut stats = leaf("stats", "1.0.0");
+        stats.source = "registry+https://github.com/laplace-lang/laplace-registry".into();
+        stats.fetch = Some(
+            "git+https://example.com/stats@0123456789abcdef0123456789abcdef01234567#stats".into(),
+        );
+        let lock = Lockfile {
+            root: vec!["gps".into(), "stats".into()],
+            packages: vec![leaf("gps", "1.0.0"), stats.clone()],
+        };
+        write_lockfile(&path, &lock).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("fetch = ").count(), 1, "{text}");
+        assert!(text.contains(
+            "source = \"registry+https://github.com/laplace-lang/laplace-registry\"\n\
+             fetch = \"git+https://example.com/stats@0123456789abcdef0123456789abcdef01234567#stats\"\n"
+        ), "{text}");
+        assert_eq!(read_lockfile(&path).unwrap(), lock);
+    }
+
+    /// What a compiler from before the registry makes of such a lock: it
+    /// reads it without complaint, `fetch` silently dropped, so it would
+    /// re-resolve the package against its own local registry. That is why
+    /// `laplace add` raises the project's `laplace = "..."` requirement
+    /// (`registry::REGISTRY_REQUIREMENT`) once the lock uses the index.
+    #[test]
+    fn a_pre_registry_reader_silently_drops_fetch() {
+        #[derive(serde::Deserialize, Debug)]
+        #[allow(dead_code)]
+        struct OldLockedPackage {
+            name: String,
+            version: String,
+            checksum: String,
+            source: String,
+        }
+        #[derive(serde::Deserialize, Debug)]
+        struct OldLockfile {
+            package: Vec<OldLockedPackage>,
+        }
+        let text = "[[package]]\nname = \"stats\"\nversion = \"1.0.0\"\n\
+                    checksum = \"sha256:aa\"\nsource = \"registry+https://x/index\"\n\
+                    fetch = \"git+https://x/stats@0123\"\n";
+        let old: OldLockfile = toml::from_str(text).unwrap();
+        assert_eq!(old.package[0].source, "registry+https://x/index");
     }
 }
