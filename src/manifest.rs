@@ -288,15 +288,17 @@ pub const KERNEL_PACKAGES_SINCE: semver::Version = semver::Version::new(0, 3, 0)
 pub const KERNEL_PACKAGES_REQUIREMENT: &str = ">=0.3";
 
 /// Does `req` admit only versions at or above [`KERNEL_PACKAGES_SINCE`]?
-/// True when one of its comparators (they all must hold) has a lower bound
-/// there.
 fn excludes_pre_kernel_compilers(req: &semver::VersionReq) -> bool {
+    excludes_compilers_before(req, &KERNEL_PACKAGES_SINCE)
+}
+
+/// Does `req` admit only versions at or above `since`? True when one of
+/// its comparators (they all must hold) has a lower bound there. Shared by
+/// every "older compilers would misread this" gate: kernel packages, and
+/// projects that use the registry.
+pub fn excludes_compilers_before(req: &semver::VersionReq, since: &semver::Version) -> bool {
     use semver::Op;
-    let since = (
-        KERNEL_PACKAGES_SINCE.major,
-        KERNEL_PACKAGES_SINCE.minor,
-        KERNEL_PACKAGES_SINCE.patch,
-    );
+    let since = (since.major, since.minor, since.patch);
     req.comparators.iter().any(|c| {
         let (major, minor, patch) = (c.major, c.minor, c.patch);
         let lower = match c.op {

@@ -10,7 +10,7 @@ exclude = ["spikes"]
 # workflows read the first `version = "..."` line of this file, which is
 # this one.
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 
 # laplace-sample's nuts-rs = "=0.19.1" is the vendored, patched copy (Q2,
 # laplace-sample/vendor/VENDORED.md). A [patch] source is not a workspace

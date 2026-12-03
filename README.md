@@ -123,7 +123,9 @@ exports = ["double"]
 
 (How to make a package like this installable is covered in full in [Creating
 a library](#creating-a-library) — for this walkthrough, assume `mathutils` is
-already sitting in your local registry at `~/.laplace/registry/mathutils/1.0.0/`.)
+already sitting in your local registry at `~/.laplace/registry/mathutils/1.0.0/`
+and that `LAPLACE_REGISTRY=~/.laplace/registry` is set, so `laplace add`
+resolves against it rather than the package index.)
 
 Now, in a project directory, write a model that imports it:
 
@@ -475,11 +477,44 @@ parse error. Without the key, any compiler is accepted. If your library uses
 
 ### Making the library available to install
 
-laplace resolves dependencies from two kinds of source, and you can mix both
-in the same project:
+laplace resolves dependencies from these kinds of source, and you can mix
+them in the same project:
 
-**Local filesystem registry** — the default. Place the package directory
-under the registry root, named `<registry>/<pkg-name>/<version>/`:
+**The package index** — the default for a plain `laplace add stats` or a
+version range in `laplace.toml`. The laplace-lang index
+(`https://github.com/laplace-lang/laplace-registry`, override with
+`LAPLACE_INDEX`) is a curated list of package names, each pointing at the
+package's own git repository; every published version records its tag, the
+exact commit and a checksum. `add` and `update` keep a local copy of the
+index under `~/.laplace/index/` and refresh it once per command (`--offline`
+uses the copy as it is). A package from the index is fetched from its
+repository **by commit** and checked against the index's checksum before
+anything is cached. Its lock entry records both where it was resolved and
+where to fetch it:
+
+```toml
+[[package]]
+name = "stats"
+version = "1.1.0"
+checksum = "sha256:..."
+source = "registry+https://github.com/laplace-lang/laplace-registry"
+fetch = "git+https://github.com/someone/laplace-stats@0123...4567"
+```
+
+`laplace install` reads only the lock, so a project still installs when the
+index is unreachable or has since withdrawn (yanked) the version. A yanked
+version is never chosen for a new dependency, but a lock that already pins it
+keeps it. Because compilers before 0.4 cannot read such a lock, the first
+`add` that brings in an index package also sets `laplace = ">=0.4"` in the
+project's `laplace.toml` (appended to an existing range, which keeps any upper
+bound), and says so.
+
+The index is not open yet. Until it is, use git dependencies or the local
+registry below.
+
+**Local filesystem registry** — set `LAPLACE_REGISTRY` to a directory and
+ranges resolve against it instead of the index. Place each package directory
+under it, named `<registry>/<pkg-name>/<version>/`:
 
 ```
 ~/.laplace/registry/gps/1.0.0/
@@ -487,9 +522,9 @@ under the registry root, named `<registry>/<pkg-name>/<version>/`:
   gps.stan
 ```
 
-The registry root defaults to `~/.laplace/registry`, overridable with the
-`LAPLACE_REGISTRY` environment variable. Once it's there, `laplace add gps`
-resolves against it directly.
+With `LAPLACE_REGISTRY=~/.laplace/registry` set, `laplace add gps` resolves
+against it directly. Lock entries from it say `source = "registry"`, and
+`install` finds them in `LAPLACE_REGISTRY`, else `~/.laplace/registry`.
 
 **Git repositories** — pin a dependency straight to a git repo instead of a
 registry entry, either by hand-editing `laplace.toml`:

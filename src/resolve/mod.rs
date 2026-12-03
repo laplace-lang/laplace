@@ -29,6 +29,8 @@ use thiserror::Error;
 use crate::manifest::{
     self, Dependency, GitDependency, ManifestError, PackageManifest, PathDependency,
 };
+use crate::registry::index::{IndexEntry, IndexVersion};
+use crate::registry::sync::{Index, RegistryError};
 use graph::{DepRequirement, GraphError, PackageProvider};
 use lockfile::{LockedPackage, Lockfile, LockfileError};
 
@@ -195,6 +197,46 @@ pub enum ResolveError {
 
     #[error(transparent)]
     Graph(Box<GraphError>),
+
+    #[error(transparent)]
+    Registry(Box<RegistryError>),
+
+    #[error(
+        "package `{package}` is not in the package index {index}\n  help: check the spelling, \
+         or depend on it straight from its repository with `laplace add {package} --git <url> \
+         --tag <tag>`"
+    )]
+    PackageNotInIndex { package: String, index: String },
+
+    #[error(
+        "`{package}@{version}` is yanked in the package index {index}: its author withdrew it, \
+         so it is not chosen for new dependencies\n  help: pick another version (`laplace add \
+         {package}` takes the newest one that is not yanked)"
+    )]
+    VersionYanked {
+        package: String,
+        version: String,
+        index: String,
+    },
+
+    #[error(transparent)]
+    IndexChecksumMismatch(Box<IndexChecksumMismatch>),
+
+    #[error(
+        "laplace.lock records `{name}@{version}` from the package index ({pkg_source}) without \
+         a valid `fetch` location\n  help: run `laplace update {name}` to re-pin it"
+    )]
+    RegistryLockWithoutFetch {
+        name: String,
+        version: String,
+        pkg_source: String,
+    },
+}
+
+impl From<RegistryError> for ResolveError {
+    fn from(err: RegistryError) -> Self {
+        ResolveError::Registry(Box::new(err))
+    }
 }
 
 /// Something worth telling the user that is not an error, collected while
@@ -214,6 +256,10 @@ pub enum Note {
     },
     /// A locked path dependency, which another machine will not have.
     PathDependency { name: String, source: String },
+    /// The project's `laplace = "..."` requirement was raised so that
+    /// compilers older than the registry refuse the project instead of
+    /// misreading its lock.
+    CompilerRequirementRaised { from: Option<String>, to: String },
 }
 
 impl Note {
@@ -237,6 +283,15 @@ impl std::fmt::Display for Note {
                 f,
                 "tag {tag} of `{name}` contains version {version} in laplace.toml -- the \
                  package was probably tagged before its version was bumped"
+            ),
+            Note::CompilerRequirementRaised { from, to } => write!(
+                f,
+                "laplace.toml now requires `laplace = \"{to}\"`{} -- laplace.lock records \
+                 packages from the package index, which compilers before {} cannot read",
+                from.as_ref()
+                    .map(|f| format!(" (was \"{f}\")"))
+                    .unwrap_or_default(),
+                crate::registry::REGISTRY_SINCE
             ),
             Note::PathDependency { name, source } => write!(
                 f,
@@ -273,6 +328,24 @@ enum CacheOutcome {
     Refreshed,
 }
 
+/// A version fetched from its repository does not hash to the checksum the
+/// package index records for it.
+#[derive(Debug, Error)]
+#[error(
+    "`{name}@{version}` from the package index {index} does not match it: the index records \
+     checksum {expected}, but the source at {fetch} hashes to {actual}\n  nothing was \
+     installed; the index entry or the package repository is wrong -- report it at the \
+     index repository"
+)]
+pub struct IndexChecksumMismatch {
+    pub name: String,
+    pub version: String,
+    pub index: String,
+    pub fetch: String,
+    pub expected: String,
+    pub actual: String,
+}
+
 /// A locked package whose source no longer hashes to the checksum
 /// `laplace.lock` recorded for it.
 #[derive(Debug, Error)]
@@ -293,25 +366,78 @@ pub struct ChecksumMismatch {
     pub moved: &'static str,
 }
 
-/// A local filesystem package registry: `<root>/<name>/<version>/` folders,
-/// each holding a package `laplace.toml` plus its `.stan` file(s).
+/// Where version ranges are resolved, and where `source = "registry"`
+/// lock entries are installed from.
+///
+/// - The **local filesystem registry**, `<root>/<name>/<version>/` folders
+///   each holding a package `laplace.toml` plus its sources. It predates the
+///   index and stays: `source = "registry"` in a lock keeps meaning it, so
+///   every existing lock still installs. Ranges resolve against it when
+///   there is no index ([`Registry::new`]; the CLI does that when
+///   `LAPLACE_REGISTRY` is set).
+/// - The **package index** ([`Registry::with_index`]): ranges resolve
+///   against it, and packages are fetched from their own repositories by
+///   commit, recorded as `source = "registry+<index url>"`.
 pub struct Registry {
     root: PathBuf,
+    index: Option<Index>,
 }
 
 impl Registry {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Registry { root: root.into() }
+        Registry {
+            root: root.into(),
+            index: None,
+        }
+    }
+
+    /// Resolve ranges against `index`; `root` is still where
+    /// `source = "registry"` lock entries install from.
+    pub fn with_index(root: impl Into<PathBuf>, index: Index) -> Self {
+        Registry {
+            root: root.into(),
+            index: Some(index),
+        }
+    }
+
+    pub fn index(&self) -> Option<&Index> {
+        self.index.as_ref()
+    }
+
+    /// "`package` does not exist", worded for where it was looked for.
+    fn not_found(&self, package: &str) -> ResolveError {
+        match &self.index {
+            Some(index) => ResolveError::PackageNotInIndex {
+                package: package.to_string(),
+                index: index.url().to_string(),
+            },
+            None => ResolveError::PackageNotInRegistry {
+                package: package.to_string(),
+                registry_root: self.root.clone(),
+            },
+        }
+    }
+
+    /// The index entry of `package`, which must be registered.
+    fn index_entry(&self, index: &Index, package: &str) -> Result<IndexEntry, ResolveError> {
+        index.entry(package)?.ok_or_else(|| self.not_found(package))
     }
 
     pub fn package_dir(&self, name: &str, version: &Version) -> PathBuf {
         self.root.join(name).join(version.to_string())
     }
 
-    /// Every version of `name` available in the registry, unsorted. Entries
-    /// that aren't valid semver versions are ignored, and a package with no
-    /// directory at all yields an empty list rather than an error.
+    /// Every version of `name` a new resolution may choose, unsorted: the
+    /// index's versions that are not yanked, or the local registry's
+    /// directories (entries that aren't valid semver versions are
+    /// ignored). An unknown package yields an empty list, not an error.
     pub fn available_versions(&self, name: &str) -> Result<Vec<Version>, ResolveError> {
+        if let Some(index) = &self.index {
+            return Ok(index
+                .entry(name)?
+                .map(|e| e.versions(false).map(|v| v.version.clone()).collect())
+                .unwrap_or_default());
+        }
         let package_root = self.root.join(name);
         let entries = match fs::read_dir(&package_root) {
             Ok(entries) => entries,
@@ -528,6 +654,10 @@ struct PathCheckout {
 /// filesystem registry, plus on-demand git checkouts and local directories.
 struct RegistryProvider<'a> {
     registry: &'a Registry,
+    /// The versions the lock already pins. A pinned version that has since
+    /// been yanked stays available, so re-resolving an existing lock does
+    /// not fail on a yank.
+    preferred: BTreeMap<String, Version>,
     /// What `path+` lock sources are written relative to.
     project_dir: PathBuf,
     git: RefCell<BTreeMap<String, GitCheckout>>,
@@ -544,9 +674,14 @@ struct RegistryProvider<'a> {
 }
 
 impl<'a> RegistryProvider<'a> {
-    fn new(registry: &'a Registry, project_dir: PathBuf) -> Self {
+    fn new(
+        registry: &'a Registry,
+        project_dir: PathBuf,
+        preferred: BTreeMap<String, Version>,
+    ) -> Self {
         RegistryProvider {
             registry,
+            preferred,
             project_dir,
             git: RefCell::new(BTreeMap::new()),
             paths: RefCell::new(BTreeMap::new()),
@@ -581,6 +716,15 @@ impl<'a> RegistryProvider<'a> {
         ))
     }
 
+    /// Whether `name` resolved from the index: a range dependency while an
+    /// index is in use (git and path packages are never from the index).
+    fn index_for(&self, name: &str) -> Option<&'a Index> {
+        if self.git.borrow().contains_key(name) || self.paths.borrow().contains_key(name) {
+            return None;
+        }
+        self.registry.index()
+    }
+
     fn manifest_of(&self, name: &str, version: &Version) -> Result<PackageManifest, ResolveError> {
         let (dir, _) = self.locate(name, version)?;
         manifest::read_package_manifest(&dir.join("laplace.toml")).map_err(ResolveError::from)
@@ -589,9 +733,21 @@ impl<'a> RegistryProvider<'a> {
 
 impl PackageProvider for RegistryProvider<'_> {
     fn available_versions(&self, name: &str) -> Result<Vec<Version>, GraphError> {
-        self.registry
-            .available_versions(name)
-            .map_err(|e| self.fail(e))
+        let Some(index) = self.registry.index() else {
+            return self
+                .registry
+                .available_versions(name)
+                .map_err(|e| self.fail(e));
+        };
+        let Some(entry) = index.entry(name).map_err(|e| self.fail(e.into()))? else {
+            return Ok(Vec::new());
+        };
+        let preferred = self.preferred.get(name);
+        Ok(entry
+            .versions(true)
+            .filter(|v| !v.yanked || Some(&v.version) == preferred)
+            .map(|v| v.version.clone())
+            .collect())
     }
 
     fn git_version(
@@ -654,6 +810,30 @@ impl PackageProvider for RegistryProvider<'_> {
         name: &str,
         version: &Version,
     ) -> Result<Vec<(String, DepRequirement)>, GraphError> {
+        // From the index: its metadata, nothing fetched. Ranges only (the
+        // index refuses anything else).
+        if let Some(index) = self.index_for(name) {
+            let entry = self
+                .registry
+                .index_entry(index, name)
+                .map_err(|e| self.fail(e))?;
+            let v = entry
+                .get(version)
+                .ok_or_else(|| self.fail(self.registry.not_found(name)))?;
+            return v
+                .dependencies
+                .iter()
+                .map(|(dep, range)| {
+                    let req = VersionReq::parse(range).map_err(|source| {
+                        self.fail(ResolveError::InvalidVersionReq {
+                            value: range.clone(),
+                            source,
+                        })
+                    })?;
+                    Ok((dep.clone(), DepRequirement::Range(req)))
+                })
+                .collect();
+        }
         let pkg_manifest = self.manifest_of(name, version).map_err(|e| self.fail(e))?;
         // A path package's own path dependencies are relative to its
         // directory. Anything else has no stable directory to be relative
@@ -741,7 +921,7 @@ fn resolve_install_and_lock(
     }
     preferred.extend(pinned.iter().map(|(k, v)| (k.clone(), v.clone())));
 
-    let provider = RegistryProvider::new(registry, project_dir);
+    let provider = RegistryProvider::new(registry, project_dir, preferred.clone());
     let graph =
         graph::resolve_graph_with_preferences(&roots, &provider, &preferred).map_err(|err| {
             match provider.take_error() {
@@ -755,6 +935,25 @@ fn resolve_install_and_lock(
     let mut notes = provider.notes.borrow().clone();
     let mut packages = Vec::with_capacity(graph.packages.len());
     for resolved in graph.packages.values() {
+        if let Some(index) = provider.index_for(&resolved.name) {
+            let entry = registry.index_entry(index, &resolved.name)?;
+            let version = entry
+                .get(&resolved.version)
+                .ok_or_else(|| registry.not_found(&resolved.name))?;
+            let locked = index_lock_entry(index, &entry, version, &resolved.dependencies);
+            let repinned = previous.get(&locked.name).is_some_and(|old| {
+                old.version == locked.version && old.checksum != locked.checksum
+            });
+            let outcome = install_from_index(index, &entry, version, cache_root, &locked)?;
+            if outcome == CacheOutcome::Refreshed || repinned {
+                notes.push(Note::Refreshed {
+                    name: locked.name.clone(),
+                    version: locked.version.clone(),
+                });
+            }
+            packages.push(locked);
+            continue;
+        }
         let (package_dir, source) = provider.locate(&resolved.name, &resolved.version)?;
         let pkg_manifest = manifest::read_package_manifest(&package_dir.join("laplace.toml"))?;
         if pkg_manifest.name != resolved.name {
@@ -770,6 +969,7 @@ fn resolve_install_and_lock(
             version: resolved.version.to_string(),
             checksum: checksum_dir(&package_dir)?,
             source,
+            fetch: None,
             dependencies: resolved.dependencies.clone(),
             kind: pkg_manifest.kind,
         };
@@ -819,6 +1019,111 @@ fn resolve_install_and_lock(
     Ok((lock, notes))
 }
 
+/// The lock entry of a package resolved from the index: its checksum and
+/// location come from the index, never from a fetch.
+fn index_lock_entry(
+    index: &Index,
+    entry: &IndexEntry,
+    version: &IndexVersion,
+    dependencies: &[String],
+) -> LockedPackage {
+    LockedPackage {
+        name: entry.name.clone(),
+        version: version.version.to_string(),
+        checksum: version.checksum.clone(),
+        source: crate::registry::registry_source(index.url()),
+        fetch: Some(git::git_source(
+            &entry.repo,
+            &version.commit,
+            entry.subdir.as_deref(),
+        )),
+        dependencies: dependencies.to_vec(),
+        kind: version.kind,
+    }
+}
+
+/// Fetch a version recorded in the index from its repository, by commit,
+/// verify it against the index checksum *before* caching it, and install
+/// it. A cache entry already holding exactly that checksum is used as it
+/// is, without fetching.
+fn install_from_index(
+    index: &Index,
+    entry: &IndexEntry,
+    version: &IndexVersion,
+    cache_root: &Path,
+    locked: &LockedPackage,
+) -> Result<CacheOutcome, ResolveError> {
+    if is_cached(cache_root, locked)? {
+        return Ok(CacheOutcome::Unchanged);
+    }
+    let fetch = locked
+        .fetch
+        .clone()
+        .expect("an index lock entry has a fetch");
+    let subdir = entry.subdir.as_deref();
+    let tmp = tempfile::tempdir().map_err(ResolveError::TempDir)?;
+    fetch_git(&entry.repo, &version.commit, tmp.path())?;
+    let root = package_root(tmp.path(), subdir);
+    read_git_package_manifest(&root, &fetch, subdir)?;
+    let actual = checksum_dir(&root)?;
+    if actual != version.checksum {
+        return Err(ResolveError::IndexChecksumMismatch(Box::new(
+            IndexChecksumMismatch {
+                name: entry.name.clone(),
+                version: version.version.to_string(),
+                index: index.url().to_string(),
+                fetch,
+                expected: version.checksum.clone(),
+                actual,
+            },
+        )));
+    }
+    install_one(&root, cache_root, locked)
+}
+
+/// Whether the versioned cache entry of `locked` already holds exactly the
+/// source its checksum names, docs included.
+fn is_cached(cache_root: &Path, locked: &LockedPackage) -> Result<bool, ResolveError> {
+    let dest = cache_root.join(&locked.name).join(&locked.version);
+    Ok(dest.join("docs.json").is_file()
+        && cached_checksum(&dest)?.as_deref() == Some(locked.checksum.as_str()))
+}
+
+/// When the lock holds packages from the index, make sure the project
+/// requires a compiler that can read it: raise `laplace = "..."` in the
+/// project manifest if it still admits a pre-registry compiler. Appending a
+/// comparator (rather than replacing the range) keeps any upper bound the
+/// project set. Returns the note to print, or `None` when nothing changed.
+fn registry_compiler_gate(
+    project_manifest: &mut manifest::ProjectManifest,
+    lock: &Lockfile,
+) -> Option<Note> {
+    use crate::registry::{parse_registry_source, REGISTRY_REQUIREMENT, REGISTRY_SINCE};
+    if !lock
+        .packages
+        .iter()
+        .any(|p| parse_registry_source(&p.source).is_some())
+    {
+        return None;
+    }
+    let current = project_manifest.laplace.clone();
+    let already = current
+        .as_deref()
+        .and_then(|r| VersionReq::parse(r).ok())
+        .is_some_and(|r| manifest::excludes_compilers_before(&r, &REGISTRY_SINCE));
+    if already {
+        return None;
+    }
+    let to = match &current {
+        Some(range) if VersionReq::parse(range).is_ok() => {
+            format!("{range}, {REGISTRY_REQUIREMENT}")
+        }
+        _ => REGISTRY_REQUIREMENT.to_string(),
+    };
+    project_manifest.laplace = Some(to.clone());
+    Some(Note::CompilerRequirementRaised { from: current, to })
+}
+
 /// `~/.laplace`. In the library (not only the binary) so `laplace-sample`
 /// finds installed kernel packages exactly where the compiler put them.
 pub fn laplace_home() -> PathBuf {
@@ -840,10 +1145,7 @@ fn map_graph_error(err: GraphError, registry: &Registry) -> ResolveError {
         // A package nothing can supply. This is usually a *transitive*
         // dependency, so name the registry it was looked for in -- the user
         // never wrote this name down anywhere and needs the hint.
-        GraphError::PackageUnavailable { package } => ResolveError::PackageNotInRegistry {
-            package,
-            registry_root: registry.root.clone(),
-        },
+        GraphError::PackageUnavailable { package } => registry.not_found(&package),
         other => ResolveError::Graph(Box::new(other)),
     }
 }
@@ -887,11 +1189,18 @@ pub fn add(
                 source,
             })?;
             let available = registry.available_versions(package)?;
+            if let Some(index) = registry.index() {
+                let entry = registry.index_entry(index, package)?;
+                if entry.get(&version).is_some_and(|v| v.yanked) {
+                    return Err(ResolveError::VersionYanked {
+                        package: package.to_string(),
+                        version: version.to_string(),
+                        index: index.url().to_string(),
+                    });
+                }
+            }
             if available.is_empty() {
-                return Err(ResolveError::PackageNotInRegistry {
-                    package: package.to_string(),
-                    registry_root: registry.root.clone(),
-                });
+                return Err(registry.not_found(package));
             }
             if !available.contains(&version) {
                 return Err(ResolveError::PinnedVersionNotAvailable {
@@ -920,10 +1229,7 @@ pub fn add(
                         .available_versions(package)?
                         .into_iter()
                         .max()
-                        .ok_or_else(|| ResolveError::PackageNotInRegistry {
-                            package: package.to_string(),
-                            registry_root: registry.root.clone(),
-                        })?;
+                        .ok_or_else(|| registry.not_found(package))?;
                     project_manifest
                         .dependencies
                         .insert(package.to_string(), Dependency::Range(format!("^{latest}")));
@@ -932,7 +1238,7 @@ pub fn add(
         }
     }
 
-    let (lock, notes) = resolve_install_and_lock(
+    let (lock, mut notes) = resolve_install_and_lock(
         &project_manifest,
         lockfile_path,
         registry,
@@ -940,6 +1246,7 @@ pub fn add(
         Some(package),
         &pinned,
     )?;
+    notes.extend(registry_compiler_gate(&mut project_manifest, &lock));
     manifest::write_project_manifest(project_manifest_path, &project_manifest)?;
 
     Ok(Resolved {
@@ -964,14 +1271,14 @@ pub fn update(
     cache_root: &Path,
     package: &str,
 ) -> Result<Resolved, ResolveError> {
-    let project_manifest = manifest::read_project_manifest(project_manifest_path)?;
+    let mut project_manifest = manifest::read_project_manifest(project_manifest_path)?;
     if !project_manifest.dependencies.contains_key(package) {
         return Err(ResolveError::NotADependency {
             package: package.to_string(),
         });
     }
 
-    let (lock, notes) = resolve_install_and_lock(
+    let (lock, mut notes) = resolve_install_and_lock(
         &project_manifest,
         lockfile_path,
         registry,
@@ -979,6 +1286,10 @@ pub fn update(
         Some(package),
         &BTreeMap::new(),
     )?;
+    if let Some(note) = registry_compiler_gate(&mut project_manifest, &lock) {
+        manifest::write_project_manifest(project_manifest_path, &project_manifest)?;
+        notes.push(note);
+    }
     Ok(Resolved {
         locked: locked_for(&lock, package)?.clone(),
         notes,
@@ -1018,7 +1329,7 @@ pub fn add_git(
         .dependencies
         .insert(package.to_string(), Dependency::Git(git_dep));
 
-    let (lock, notes) = resolve_install_and_lock(
+    let (lock, mut notes) = resolve_install_and_lock(
         &project_manifest,
         lockfile_path,
         registry,
@@ -1026,6 +1337,7 @@ pub fn add_git(
         Some(package),
         &BTreeMap::new(),
     )?;
+    notes.extend(registry_compiler_gate(&mut project_manifest, &lock));
     manifest::write_project_manifest(project_manifest_path, &project_manifest)?;
 
     Ok(Resolved {
@@ -1059,7 +1371,7 @@ pub fn add_path(
         .dependencies
         .insert(package.to_string(), Dependency::Path(path_dep));
 
-    let (lock, notes) = resolve_install_and_lock(
+    let (lock, mut notes) = resolve_install_and_lock(
         &project_manifest,
         lockfile_path,
         registry,
@@ -1067,6 +1379,7 @@ pub fn add_path(
         Some(package),
         &BTreeMap::new(),
     )?;
+    notes.extend(registry_compiler_gate(&mut project_manifest, &lock));
     manifest::write_project_manifest(project_manifest_path, &project_manifest)?;
 
     Ok(Resolved {
@@ -1170,8 +1483,38 @@ pub fn install(
 
     let mut path_notes = Vec::new();
     for pkg in &lock.packages {
+        if crate::registry::parse_registry_source(&pkg.source).is_some() {
+            // Everything needed is in the lock; the index is never read.
+            let location = pkg.fetch.as_deref().and_then(git::parse_git_source);
+            let Some((url, commit, subdir)) = location else {
+                return Err(ResolveError::RegistryLockWithoutFetch {
+                    name: pkg.name.clone(),
+                    version: pkg.version.clone(),
+                    pkg_source: pkg.source.clone(),
+                });
+            };
+            if is_cached(cache_root, pkg)? {
+                note_refresh(CacheOutcome::Unchanged, pkg);
+                continue;
+            }
+            note_refresh(
+                install_git_one(url, commit, subdir, cache_root, pkg, "")?,
+                pkg,
+            );
+            continue;
+        }
         if let Some((url, git_ref, subdir)) = git::parse_git_source(&pkg.source) {
-            note_refresh(install_git_one(url, git_ref, subdir, cache_root, pkg)?, pkg);
+            note_refresh(
+                install_git_one(
+                    url,
+                    git_ref,
+                    subdir,
+                    cache_root,
+                    pkg,
+                    " (or its tag was moved)",
+                )?,
+                pkg,
+            );
             continue;
         }
         if let Some(relative) = path::parse_path_source(&pkg.source) {
@@ -1237,6 +1580,7 @@ fn install_git_one(
     subdir: Option<&str>,
     cache_root: &Path,
     pkg: &LockedPackage,
+    moved: &'static str,
 ) -> Result<CacheOutcome, ResolveError> {
     let source = git::git_source(url, git_ref, subdir);
     if let Some(subdir) = subdir {
@@ -1267,7 +1611,7 @@ fn install_git_one(
             expected: pkg.checksum.clone(),
             actual,
             pkg_source: source,
-            moved: " (or its tag was moved)",
+            moved,
         })));
     }
 
@@ -1424,8 +1768,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
 
 /// Deterministic sha256 over a package directory's full contents: every
 /// regular file, sorted by its path relative to `dir`, so directory-walk
-/// order never affects the result.
-fn checksum_dir(dir: &Path) -> Result<String, ResolveError> {
+/// order never affects the result. This is the checksum a lock records and
+/// the package index records, byte for byte the same.
+pub fn checksum_dir(dir: &Path) -> Result<String, ResolveError> {
     checksum_dir_skipping(dir, &[])
 }
 
