@@ -6,6 +6,7 @@
 //! - [`index`]: the index file format, its validation and its canonical
 //!   serialization. Pure.
 //! - [`catalog`]: what `laplace search` and `laplace info` print.
+//! - [`publish`]: `laplace publish` and `laplace yank`.
 //! - [`sync`]: the local clone of the index, fetched at most once per
 //!   command and only by commands that resolve.
 //!
@@ -23,6 +24,7 @@
 
 pub mod catalog;
 pub mod index;
+pub mod publish;
 pub mod sync;
 
 use semver::Version;

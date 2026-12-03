@@ -65,6 +65,15 @@ Work towards the laplace-lang package registry
 - `laplace version --verbose` prints the index URL and its local copy.
 - An unregistered name in `laplace add` or `laplace info` points at
   `laplace search` and at `laplace add <name> --git <url>`.
+- `laplace publish` records an existing package release (its pushed tag) in
+  the index through a pull request opened with `gh`. It checks a fresh
+  checkout of the commit the way the index's CI does (registered repository,
+  new version, registered dependencies by satisfiable range, license and
+  authors, the checksum) and runs its tests, which must cover every public
+  function. `--dry-run`, `--skip-tests`; without `gh` it prints the entry
+  and the steps; for an unregistered name, a pre-filled registration form.
+- `laplace yank <pkg>@<version>` (and `--undo`) opens a pull request flipping
+  a version's yanked flag.
 
 ### Changed
 
