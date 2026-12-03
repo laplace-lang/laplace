@@ -579,8 +579,11 @@ registered yet, `publish` prints a pre-filled registration form instead.
 new resolutions; projects that already lock it keep it, and nothing is ever
 deleted. `laplace yank --undo stats@1.2.0` restores it.
 
-The index is not open yet. Until it is, use git dependencies or the local
-registry below.
+The index opens with the 0.4.0 release (its checks run that release). Until
+then, use git dependencies or the local registry below, and prepare your
+libraries: tests with full coverage (`laplace test --no-run
+--require-coverage`), `license` and `authors`, and a rehearsal against a
+private index (`LAPLACE_INDEX`). Publish libraries without dependencies first.
 
 **Local filesystem registry** — set `LAPLACE_REGISTRY` to a directory and
 ranges resolve against it instead of the index. Place each package directory

@@ -3,7 +3,9 @@
 The package index of [laplace](https://github.com/laplace-lang/laplace). A
 list of names: each `packages/<name>.toml` points at a package's own git
 repository and records every published version (tag, commit, checksum). No
-source code lives here. Rules: [POLICY.md](POLICY.md).
+source code lives here. Rules: [POLICY.md](POLICY.md). The index's
+metadata is MIT-licensed ([LICENSE](LICENSE)), so it can be mirrored freely;
+each package keeps its own license, recorded in its entry.
 
 ## Using packages
 

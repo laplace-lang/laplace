@@ -129,6 +129,7 @@ fn maintainers_and_codeowners_agree() {
         "spdx-ids.txt",
         "MAINTAINERS",
         ".github/",
+        "LICENSE",
     ] {
         assert!(
             codeowners.contains(&format!("/{file}")),
