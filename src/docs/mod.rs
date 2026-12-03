@@ -168,34 +168,8 @@ pub fn lookup(
     package: &str,
     func: &str,
 ) -> Result<Vec<FunctionSig>, DocsError> {
-    let lock = lockfile::read_lockfile(lockfile_path)?;
-    let Some(locked) = lock.packages.iter().find(|p| p.name == package) else {
-        return Err(DocsError::PackageNotInLockfile {
-            package: package.to_string(),
-        });
-    };
-
-    // A path dependency is re-synced from its directory first, so the docs
-    // shown are the ones in the source being edited.
-    let (package_dir, _) = crate::resolve::installed_package_dir(lockfile_path, cache_root, locked)
-        .map_err(|e| DocsError::Resolve(Box::new(e)))?;
-    let docs_path = package_dir.join("docs.json");
-    if !docs_path.is_file() {
-        return Err(DocsError::PackageNotInstalled {
-            package: package.to_string(),
-            path: package_dir,
-        });
-    }
-
-    let manifest_path = package_dir.join("laplace.toml");
-    if manifest_path.is_file() {
-        crate::manifest::read_package_manifest(&manifest_path)?;
-    }
-
-    let mut docs = read_docs_json(&docs_path)?;
-    if docs.format < DOCS_FORMAT {
-        docs = write_sidecar(&package_dir, &locked.name, &locked.version)?;
-    }
+    let installed = installed_docs(lockfile_path, cache_root, package)?;
+    let (locked, docs) = (installed.locked, installed.docs);
     if docs.private.iter().any(|name| name == func) {
         return Err(DocsError::ItemIsPrivate {
             package: package.to_string(),
@@ -216,6 +190,223 @@ pub fn lookup(
         });
     }
     Ok(overloads)
+}
+
+/// An installed package as `laplace doc` sees it: its lock entry, its
+/// manifest and its (current-format) sidecar.
+struct InstalledDocs {
+    locked: lockfile::LockedPackage,
+    manifest: Option<crate::manifest::PackageManifest>,
+    docs: PackageDocs,
+}
+
+fn installed_docs(
+    lockfile_path: &Path,
+    cache_root: &Path,
+    package: &str,
+) -> Result<InstalledDocs, DocsError> {
+    let lock = lockfile::read_lockfile(lockfile_path)?;
+    let Some(locked) = lock.packages.iter().find(|p| p.name == package) else {
+        return Err(DocsError::PackageNotInLockfile {
+            package: package.to_string(),
+        });
+    };
+
+    // A path dependency is re-synced from its directory first, so the docs
+    // shown are the ones in the source being edited.
+    let (package_dir, _) = crate::resolve::installed_package_dir(lockfile_path, cache_root, locked)
+        .map_err(|e| DocsError::Resolve(Box::new(e)))?;
+    let docs_path = package_dir.join("docs.json");
+    if !docs_path.is_file() {
+        return Err(DocsError::PackageNotInstalled {
+            package: package.to_string(),
+            path: package_dir,
+        });
+    }
+
+    let manifest_path = package_dir.join("laplace.toml");
+    let manifest = if manifest_path.is_file() {
+        Some(crate::manifest::read_package_manifest(&manifest_path)?)
+    } else {
+        None
+    };
+
+    let mut docs = read_docs_json(&docs_path)?;
+    if docs.format < DOCS_FORMAT {
+        docs = write_sidecar(&package_dir, &locked.name, &locked.version)?;
+    }
+    Ok(InstalledDocs {
+        locked: locked.clone(),
+        manifest,
+        docs,
+    })
+}
+
+/// `laplace doc <pkg>`: what the package is, who wrote it, under what
+/// license, and its public functions with their one-line briefs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageOverview {
+    pub name: String,
+    pub version: String,
+    pub description: Option<String>,
+    pub authors: Vec<String>,
+    pub license: Option<String>,
+    pub repository: Option<String>,
+    pub credits: Vec<String>,
+    /// Public functions, one entry per name (overloads collapsed), sorted,
+    /// with the first brief any overload documents.
+    pub functions: Vec<(String, Option<String>)>,
+}
+
+pub fn package_overview(
+    lockfile_path: &Path,
+    cache_root: &Path,
+    package: &str,
+) -> Result<PackageOverview, DocsError> {
+    let installed = installed_docs(lockfile_path, cache_root, package)?;
+    let manifest = installed.manifest.unwrap_or_else(|| {
+        crate::manifest::PackageManifest::new(
+            installed.locked.name.clone(),
+            installed.locked.version.clone(),
+            Vec::new(),
+        )
+    });
+
+    let mut functions: Vec<(String, Option<String>)> = Vec::new();
+    for sig in &installed.docs.functions {
+        if installed.docs.private.contains(&sig.name) {
+            continue;
+        }
+        let brief = sig.doc.as_ref().and_then(|d| d.brief.clone());
+        match functions.iter_mut().find(|(name, _)| *name == sig.name) {
+            Some((_, existing)) => {
+                if existing.is_none() {
+                    *existing = brief;
+                }
+            }
+            None => functions.push((sig.name.clone(), brief)),
+        }
+    }
+    functions.sort_by(|a, b| a.0.cmp(&b.0));
+
+    Ok(PackageOverview {
+        name: installed.locked.name,
+        version: installed.locked.version,
+        description: manifest.description.filter(|d| !d.trim().is_empty()),
+        authors: manifest.authors,
+        license: manifest.license,
+        repository: manifest.repository,
+        credits: manifest.credits,
+        functions,
+    })
+}
+
+/// The overview as terminal text.
+pub fn render_overview(o: &PackageOverview) -> String {
+    const NOT_DECLARED: &str = "(not declared)";
+    let mut out = format!("{} {}\n", o.name, o.version);
+    if let Some(description) = &o.description {
+        out.push_str(&format!("{description}\n"));
+    }
+    out.push('\n');
+    let field = |out: &mut String, label: &str, value: &str| {
+        out.push_str(&format!("{label:<11} {value}\n"));
+    };
+    field(
+        &mut out,
+        "license",
+        o.license.as_deref().unwrap_or(NOT_DECLARED),
+    );
+    let authors = o.authors.join(", ");
+    field(
+        &mut out,
+        "authors",
+        if authors.trim().is_empty() {
+            NOT_DECLARED
+        } else {
+            &authors
+        },
+    );
+    if let Some(repository) = &o.repository {
+        field(&mut out, "repository", repository);
+    }
+    for (i, credit) in o.credits.iter().enumerate() {
+        field(&mut out, if i == 0 { "credits" } else { "" }, credit);
+    }
+
+    out.push_str("\nfunctions\n");
+    if o.functions.is_empty() {
+        out.push_str("  (none)\n");
+    }
+    let width = o
+        .functions
+        .iter()
+        .map(|(name, _)| o.name.len() + 2 + name.len())
+        .max()
+        .unwrap_or(0);
+    for (name, brief) in &o.functions {
+        let qualified = format!("{}::{name}", o.name);
+        match brief {
+            Some(brief) => out.push_str(&format!("  {qualified:<width$}  {brief}\n")),
+            None => out.push_str(&format!("  {qualified}\n")),
+        }
+    }
+    out
+}
+
+/// The overview as a standalone HTML file, like `laplace doc --html` for a
+/// function.
+pub fn render_html_overview(o: &PackageOverview) -> String {
+    let mut body = format!(
+        "<h1>{} {}</h1>\n",
+        html_escape(&o.name),
+        html_escape(&o.version)
+    );
+    if let Some(description) = &o.description {
+        body.push_str(&format!("<p>{}</p>\n", html_escape(description)));
+    }
+    body.push_str("<dl>\n");
+    let mut field = |label: &str, value: String| {
+        body.push_str(&format!("<dt>{label}</dt><dd>{value}</dd>\n"));
+    };
+    field(
+        "License",
+        html_escape(o.license.as_deref().unwrap_or("not declared")),
+    );
+    field(
+        "Authors",
+        if o.authors.is_empty() {
+            "not declared".to_string()
+        } else {
+            html_escape(&o.authors.join(", "))
+        },
+    );
+    if let Some(repository) = &o.repository {
+        let url = html_escape(repository);
+        let link = if repository.starts_with("https://") || repository.starts_with("http://") {
+            format!("<a href=\"{url}\">{url}</a>")
+        } else {
+            url
+        };
+        field("Repository", link);
+    }
+    for credit in &o.credits {
+        field("Credits", html_escape(credit));
+    }
+    body.push_str("</dl>\n<h2>Functions</h2>\n<ul>\n");
+    for (name, brief) in &o.functions {
+        body.push_str(&format!(
+            "<li><code>{}::{}</code>{}</li>\n",
+            html_escape(&o.name),
+            html_escape(name),
+            brief
+                .as_ref()
+                .map(|b| format!(" — {}", html_escape(b)))
+                .unwrap_or_default()
+        ));
+    }
+    body.push_str("</ul>\n");
+    wrap_html(&format!("{} {}", o.name, o.version), &body)
 }
 
 /// Overloads that share one doc comment, for rendering: consecutive
@@ -847,5 +1038,101 @@ real jitter(real epsilon) {
             "<pre><code>{}</code></pre>",
             html_escape(expected_example)
         )));
+    }
+
+    // ---- `laplace doc <pkg>`: the package overview --------------------
+
+    fn install_with_manifest(
+        manifest: &str,
+        sources: &[(&str, &str)],
+    ) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (tmp, lockfile_path, cache_root) = fixture();
+        let pkg_dir = cache_root.join("gps").join("1.0.0");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(pkg_dir.join("laplace.toml"), manifest).unwrap();
+        for (file, text) in sources {
+            fs::write(pkg_dir.join(file), text).unwrap();
+        }
+        write_sidecar(&pkg_dir, "gps", "1.0.0").unwrap();
+        lockfile::write_lockfile(
+            &lockfile_path,
+            &Lockfile {
+                root: vec!["gps".to_string()],
+                packages: vec![LockedPackage::leaf("gps", "1.0.0", "sha256:x", "registry")],
+            },
+        )
+        .unwrap();
+        (tmp, lockfile_path, cache_root)
+    }
+
+    #[test]
+    fn the_overview_shows_metadata_and_public_functions_only() {
+        let (_tmp, lockfile_path, cache_root) = install_with_manifest(
+            "name = \"gps\"\nversion = \"1.0.0\"\ndescription = \"Gaussian processes\"\n\
+             authors = [\"A. Person\", \"B. Person\"]\nlicense = \"MIT\"\n\
+             repository = \"https://github.com/someone/gps\"\n\
+             credits = [\"rbf adapted from X, BSD-3-Clause\", \"matern from Y, MIT\"]\n",
+            &[(
+                "gps.laplacelib",
+                "// @laplace\n// @brief Squared exponential.\npub real rbf(real x) {\n  return x;\n}\n\
+                 pub real rbf(vector x) {\n  return 1;\n}\n\
+                 pub real bare() {\n  return 2;\n}\n\
+                 real hidden() {\n  return 3;\n}\n",
+            )],
+        );
+        let o = package_overview(&lockfile_path, &cache_root, "gps").unwrap();
+        assert_eq!(
+            o.functions,
+            vec![
+                ("bare".to_string(), None),
+                ("rbf".to_string(), Some("Squared exponential.".to_string())),
+            ]
+        );
+        assert_eq!(
+            render_overview(&o),
+            "gps 1.0.0\nGaussian processes\n\n\
+             license     MIT\n\
+             authors     A. Person, B. Person\n\
+             repository  https://github.com/someone/gps\n\
+             credits     rbf adapted from X, BSD-3-Clause\n\
+             \x20           matern from Y, MIT\n\
+             \nfunctions\n\
+             \x20 gps::bare\n\
+             \x20 gps::rbf   Squared exponential.\n"
+        );
+        let html = render_html_overview(&o);
+        assert!(
+            html.contains("<a href=\"https://github.com/someone/gps\">"),
+            "{html}"
+        );
+        assert!(!html.contains("hidden"), "{html}");
+    }
+
+    #[test]
+    fn the_overview_says_when_license_and_authors_are_not_declared() {
+        let (_tmp, lockfile_path, cache_root) = install_with_manifest(
+            "name = \"gps\"\nversion = \"1.0.0\"\ndescription = \"\"\nexports = [\"rbf_cov\"]\n",
+            &[("gps.stan", RBF_COV_SOURCE)],
+        );
+        let text = render_overview(&package_overview(&lockfile_path, &cache_root, "gps").unwrap());
+        assert!(
+            text.starts_with("gps 1.0.0\n\n"),
+            "an empty description is not shown:\n{text}"
+        );
+        assert!(text.contains("license     (not declared)"), "{text}");
+        assert!(text.contains("authors     (not declared)"), "{text}");
+        assert!(!text.contains("repository"), "{text}");
+    }
+
+    #[test]
+    fn the_overview_of_an_unknown_package_is_the_lookup_error() {
+        let (_tmp, lockfile_path, cache_root) = install_with_manifest(
+            "name = \"gps\"\nversion = \"1.0.0\"\n",
+            &[("gps.stan", RBF_COV_SOURCE)],
+        );
+        assert!(matches!(
+            package_overview(&lockfile_path, &cache_root, "stats"),
+            Err(DocsError::PackageNotInLockfile { .. })
+        ));
     }
 }

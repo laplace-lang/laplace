@@ -7,6 +7,27 @@ project uses [Semantic Versioning](https://semver.org/).
 This file tracks *compiler* releases (the `laplace` binary). A Stan library's
 own versions are its business, tagged with `laplace release`.
 
+## [Unreleased] - 0.4.0, the package registry (in progress)
+
+Work towards the laplace-lang package registry
+(`github.com/laplace-lang/laplace-registry`). Lands after 0.3.0.
+
+### Added
+
+- Package metadata in a package's `laplace.toml`: `description`, `authors`,
+  `license` (an SPDX expression), `repository` and `credits`. All optional,
+  and none of them changes a build; older compilers ignore them.
+  - `laplace init` scaffolds them: `authors` from git, `license` from a
+    `LICENSE` file it recognises without doubt, `repository` from the
+    `origin` remote (as an `https://` URL, credentials removed).
+    `laplace new kernel` does the same for a new kernel package.
+    `init --update` adds missing keys and never touches present ones.
+  - `laplace release` warns when `license` or `authors` is missing, and
+    refuses a `license` that is not an SPDX expression or a `description`
+    that spans several lines.
+- `laplace doc <pkg>`: a package overview with its metadata and its public
+  functions with their one-line briefs (also with `--html`).
+
 ## [Unreleased] - 0.3.0, announced in advance
 
 Not released yet. What 0.3.0 will contain is described in the pre-release

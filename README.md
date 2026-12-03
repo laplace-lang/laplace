@@ -290,6 +290,36 @@ public ones call them — and every function, public or private, gets the
 `pkg__` prefix. Private is an access rule, not hiding, and two packages can
 safely define a private helper of the same name.
 
+### Package metadata: license, authors, credits
+
+A package can also say what it is, who wrote it, and under what license:
+
+```toml
+name = "gps"
+version = "1.0.0"
+description = "Gaussian process covariance functions"
+authors = ["A. Person <a.person@example.org>", "B. Person"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/someone/gps"
+credits = ["matern_cov adapted from <project> by <author>, BSD-3-Clause"]
+```
+
+| Key | Holds |
+| --- | --- |
+| `description` | One line saying what the package is for. |
+| `authors` | `"Name"` or `"Name <email>"`, one per author. |
+| `license` | An [SPDX license expression](https://spdx.org/licenses/): an identifier such as `MIT` or `BSD-3-Clause`, or several joined with `AND`/`OR` (upper case), optionally `WITH` an exception. Write `MIT OR Apache-2.0`, not `MIT/Apache-2.0`. |
+| `repository` | Where the source lives, as a web URL. |
+| `credits` | Code you ported or adapted from elsewhere, one line each, with where it came from and its license. |
+
+All of them are optional, and none of them changes a build: the lock, the
+cache and the compiled `.stan` are identical with or without them. A compiler
+older than these keys simply ignores them. `laplace release` warns when
+`license` or `authors` is missing, because the laplace-lang package registry
+will require both, and refuses a `license` that isn't an SPDX expression.
+`laplace doc <pkg>` shows them (see
+[Looking up documentation](#looking-up-documentation)).
+
 ### Scaffolding the manifest with `laplace init`
 
 Rather than hand-writing `laplace.toml`, run `laplace init` inside a
@@ -321,10 +351,21 @@ public (`pub`) but undocumented -- `laplace doc` will have nothing to show until
 private (no `pub`; ...): helper
 ```
 
+`init` also scaffolds the [metadata](#package-metadata-license-authors-credits):
+an empty `description` for you to fill in, `authors` from `git config
+user.name`, `license` when a `LICENSE` file is one it recognises without doubt
+(MIT, Apache-2.0, BSD-2/3-Clause, MPL-2.0, ISC), and `repository` from the
+`origin` remote, converted to an `https://` URL with any credentials removed.
+What it can't fill in, it tells you. A GNU license file gets a note listing
+the two SPDX ids to choose from (`GPL-3.0-only` or `GPL-3.0-or-later`),
+since the license text alone doesn't say which.
+
 `init` never overwrites an existing `laplace.toml`. To bring one up to date
 with the sources later, run **`laplace init --update`**: it appends newly
-documented `.stan` functions to `exports` and fills in a missing `name` or
-`version`, and leaves everything else alone — your name, version, comments,
+documented `.stan` functions to `exports`, fills in a missing `name` or
+`version` and any missing metadata key the same way `init` would (a key
+that's present is never touched, even if it's empty), and leaves everything
+else alone — your name, version, comments,
 key order, `[dependencies]` and any other keys. An `exports` entry whose
 function no longer exists is warned about, not deleted; add `--prune` to
 delete it. Running it twice in a row changes nothing.
@@ -1150,8 +1191,27 @@ fully understand it without laplace installed at all.
 ## Looking up documentation
 
 ```sh
-laplace doc <pkg>::<func>
+laplace doc <pkg>::<func>     # one function
+laplace doc <pkg>             # the package: metadata and its public functions
 ```
+
+```
+$ laplace doc gps
+gps 1.0.0
+Gaussian process covariance functions
+
+license     MIT OR Apache-2.0
+authors     A. Person <a.person@example.org>, B. Person
+repository  https://github.com/someone/gps
+credits     matern_cov adapted from <project> by <author>, BSD-3-Clause
+
+functions
+  gps::matern_cov  Matern 3/2 covariance matrix.
+  gps::rbf_cov     Squared exponential (RBF) covariance matrix.
+```
+
+A package that doesn't declare a `license` or `authors` shows
+`(not declared)` there. `--html -o <file>` works for the package overview too.
 
 ```
 $ laplace doc mathutils::double

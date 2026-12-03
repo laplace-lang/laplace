@@ -11,6 +11,7 @@ pub mod docs;
 pub mod expand;
 pub mod init;
 pub mod manifest;
+pub mod metadata;
 pub mod monomorphize;
 pub mod package;
 pub mod parser;

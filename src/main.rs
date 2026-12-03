@@ -101,9 +101,10 @@ enum Command {
     /// Re-resolve a dependency to the latest version matching its existing
     /// range in laplace.toml
     Update { package: String },
-    /// Print a package function's signature and doc comment
+    /// Print a package function's signature and doc comment, or a
+    /// package's overview (license, authors, functions)
     Doc {
-        /// `<package>::<function>`
+        /// `<package>::<function>`, or `<package>` for its overview
         spec: String,
         /// Render as a standalone HTML file instead of printing to the
         /// terminal: brief/params/return as plain text, the example in a
@@ -471,7 +472,36 @@ fn cmd_init(update: bool, prune: bool) -> Result<(), CliError> {
     }
     report_laplacelib_visibility(scan);
     report_undeclared_imports(scan, &[]);
+    report_metadata_gaps(&summary.gaps);
     Ok(())
+}
+
+/// What `init` could not fill in for the package metadata, and how to.
+fn report_metadata_gaps(gaps: &init::MetadataGaps) {
+    use laplace::metadata::LicenseGuess;
+    const REQUIRED: &str = "the laplace-lang registry will require one";
+    match &gaps.license {
+        None => {}
+        Some(LicenseGuess::Choose(options)) => println!(
+            "note: the license file is a GNU license, whose SPDX id depends on \"only\" vs \"or \
+             later\" -- set `license` to one of {} ({REQUIRED})",
+            options
+                .iter()
+                .map(|o| format!("\"{o}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Some(_) => println!(
+            "note: no `license` set -- add an SPDX expression such as `license = \"MIT\"` \
+             ({REQUIRED})"
+        ),
+    }
+    if gaps.authors {
+        println!(
+            "note: `authors` is empty -- add `authors = [\"Your Name\"]` (the laplace-lang \
+             registry will require at least one author)"
+        );
+    }
 }
 
 fn cmd_init_update(dir: &Path, prune: bool) -> Result<(), CliError> {
@@ -514,6 +544,7 @@ fn cmd_init_update(dir: &Path, prune: bool) -> Result<(), CliError> {
         .map(|m| m.dependencies.into_keys().collect::<Vec<_>>())
         .unwrap_or_default();
     report_undeclared_imports(&summary.scan, &declared);
+    report_metadata_gaps(&summary.gaps);
     Ok(())
 }
 
@@ -909,24 +940,38 @@ fn cmd_update(package: &str) -> Result<(), CliError> {
 
 fn cmd_doc(spec: &str, html: bool, output: Option<PathBuf>) -> Result<(), CliError> {
     manifest::check_project_compiler_requirement(Path::new("laplace.toml"))?;
-    let Some((package, func)) = spec.split_once("::") else {
-        return Err(CliError::Message(format!(
-            "expected `<package>::<function>`, got `{spec}`"
-        )));
-    };
-
     let lockfile_path = PathBuf::from("laplace.lock");
     let cache_root = default_cache_root();
 
-    let overloads = docs::lookup(&lockfile_path, &cache_root, package, func)?;
+    let (text, page) = match spec.split_once("::") {
+        Some((package, func)) => {
+            let overloads = docs::lookup(&lockfile_path, &cache_root, package, func)?;
+            (
+                docs::render_overloads(package, &overloads),
+                docs::render_html_overloads(package, &overloads),
+            )
+        }
+        None if manifest::is_valid_package_name(spec) => {
+            let overview = docs::package_overview(&lockfile_path, &cache_root, spec)?;
+            (
+                docs::render_overview(&overview),
+                docs::render_html_overview(&overview),
+            )
+        }
+        None => {
+            return Err(CliError::Message(format!(
+                "expected `<package>::<function>` or `<package>`, got `{spec}`"
+            )))
+        }
+    };
 
     if html {
         let output = output
             .ok_or_else(|| CliError::Message("--html requires -o/--output <path>".to_string()))?;
-        fs::write(&output, docs::render_html_overloads(package, &overloads))?;
+        fs::write(&output, page)?;
         println!("wrote {}", output.display());
     } else {
-        print!("{}", docs::render_overloads(package, &overloads));
+        print!("{text}");
     }
     Ok(())
 }

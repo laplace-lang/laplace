@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use toml_edit::{Array, DocumentMut, Item, Value};
 
+use crate::metadata::{self, Detected, LicenseGuess};
 use crate::package::{self, PackageError};
 use crate::parser::signatures::extract_signatures;
 
@@ -152,16 +153,80 @@ pub struct InitSummary {
     /// Whether the written manifest has an `exports` key. `false` for a
     /// package whose sources are all `.laplacelib`.
     pub wrote_exports: bool,
+    /// Metadata keys the user still has to fill in by hand.
+    pub gaps: MetadataGaps,
     pub scan: SourceScan,
+}
+
+/// Metadata the manifest still lacks after `init` or `init --update`, so
+/// the CLI can say what to fill in. Empty when nothing is missing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MetadataGaps {
+    /// `license` is missing: what the license file said (never
+    /// [`LicenseGuess::Exact`], which would have been written).
+    pub license: Option<LicenseGuess>,
+    /// `authors` is missing or empty.
+    pub authors: bool,
+}
+
+/// Add every metadata key `doc` lacks, from `detected`, and return the
+/// names added. Never overwrites a key that is present, whatever its value.
+///
+/// - `description`: an empty string, to be filled in.
+/// - `authors`: `git config user.name`, or an empty list.
+/// - `license`: only a license file recognised without doubt; otherwise
+///   left out rather than guessed.
+/// - `repository`: the `origin` remote as a public URL, if there is one.
+fn add_missing_metadata(doc: &mut DocumentMut, detected: &Detected) -> Vec<&'static str> {
+    let mut added = Vec::new();
+    if !doc.contains_key("description") {
+        doc["description"] = toml_edit::value("");
+        added.push("description");
+    }
+    if !doc.contains_key("authors") {
+        doc["authors"] = Item::Value(Value::Array(string_array(&detected.authors)));
+        added.push("authors");
+    }
+    if !doc.contains_key("license") {
+        if let Some(id) = detected.license.exact() {
+            doc["license"] = toml_edit::value(id);
+            added.push("license");
+        }
+    }
+    if !doc.contains_key("repository") {
+        if let Some(url) = &detected.repository {
+            doc["repository"] = toml_edit::value(url.as_str());
+            added.push("repository");
+        }
+    }
+    added
+}
+
+fn metadata_gaps(doc: &DocumentMut, detected: &Detected) -> MetadataGaps {
+    let authors_empty = match doc.get("authors").and_then(Item::as_array) {
+        Some(array) => array.is_empty(),
+        None => true,
+    };
+    MetadataGaps {
+        license: (!doc.contains_key("license")).then(|| detected.license.clone()),
+        authors: authors_empty,
+    }
 }
 
 /// Scan every `.stan` and `.laplacelib` file directly inside `dir` and write
 /// a starter `laplace.toml` there: `name` guessed from `dir`'s name,
 /// `version = "0.1.0"`, and -- unless every source is `.laplacelib` --
 /// `exports` pre-filled with every `// @laplace`-documented `.stan`
-/// function. Errors rather than overwriting if `dir/laplace.toml` already
-/// exists.
+/// function. The metadata keys are scaffolded from git and a license file
+/// (see [`MetadataGaps`] for what is left to the user). Errors rather than
+/// overwriting if `dir/laplace.toml` already exists.
 pub fn init(dir: &Path) -> Result<InitSummary, InitError> {
+    init_with(dir, &metadata::detect(dir))
+}
+
+/// [`init`] with the metadata already detected (tests pass a fixed one, so
+/// they never depend on the developer's git identity).
+pub fn init_with(dir: &Path, detected: &Detected) -> Result<InitSummary, InitError> {
     let manifest_path = dir.join("laplace.toml");
     if manifest_path.exists() {
         return Err(InitError::AlreadyExists(manifest_path));
@@ -176,6 +241,7 @@ pub fn init(dir: &Path) -> Result<InitSummary, InitError> {
     let mut doc = DocumentMut::new();
     doc["name"] = toml_edit::value(name.clone());
     doc["version"] = toml_edit::value("0.1.0");
+    add_missing_metadata(&mut doc, detected);
     let wrote_exports = scan.uses_exports();
     if wrote_exports {
         doc["exports"] = Item::Value(Value::Array(string_array(&scan.included)));
@@ -186,6 +252,7 @@ pub fn init(dir: &Path) -> Result<InitSummary, InitError> {
         name,
         renamed_from,
         wrote_exports,
+        gaps: metadata_gaps(&doc, detected),
         scan,
     })
 }
@@ -204,8 +271,10 @@ pub enum StaleReason {
 pub struct UpdateSummary {
     pub name: String,
     /// Top-level keys that were missing and got a default (`name`,
-    /// `version`).
+    /// `version`, and the metadata keys -- see [`MetadataGaps`]).
     pub added_keys: Vec<&'static str>,
+    /// Metadata keys still to fill in by hand.
+    pub gaps: MetadataGaps,
     /// Documented `.stan` functions newly appended to `exports`.
     pub added_exports: Vec<String>,
     /// `exports` entries that do not name a `.stan` function, with why.
@@ -220,13 +289,25 @@ pub struct UpdateSummary {
 /// `laplace init --update`: bring an existing `laplace.toml` in line with
 /// the sources without disturbing it.
 ///
-/// Only ever adds: a missing `name`/`version`, and documented `.stan`
-/// functions not yet in `exports` (appended, in source order). Nothing is
+/// Only ever adds: a missing `name`/`version`, missing metadata keys
+/// (`description`, `authors`, and `license`/`repository` when they can be
+/// detected -- a present key is never touched, even an empty one), and
+/// documented `.stan` functions not yet in `exports` (appended, in source
+/// order). Nothing is
 /// reordered, comments and unknown keys survive, and an `exports` entry for
 /// a function that no longer exists is reported, not removed -- unless
 /// `prune` is set. Running it twice in a row changes nothing the second
 /// time; the file is not even rewritten.
 pub fn update(dir: &Path, prune: bool) -> Result<UpdateSummary, InitError> {
+    update_with(dir, prune, &metadata::detect(dir))
+}
+
+/// [`update`] with the metadata already detected.
+pub fn update_with(
+    dir: &Path,
+    prune: bool,
+    detected: &Detected,
+) -> Result<UpdateSummary, InitError> {
     let manifest_path = dir.join("laplace.toml");
     let original = match fs::read_to_string(&manifest_path) {
         Ok(text) => text,
@@ -254,6 +335,7 @@ pub fn update(dir: &Path, prune: bool) -> Result<UpdateSummary, InitError> {
         doc["version"] = toml_edit::value("0.1.0");
         added_keys.push("version");
     }
+    added_keys.extend(add_missing_metadata(&mut doc, detected));
     let name = doc["name"]
         .as_str()
         .ok_or_else(|| InitError::WrongShape {
@@ -327,6 +409,7 @@ pub fn update(dir: &Path, prune: bool) -> Result<UpdateSummary, InitError> {
     Ok(UpdateSummary {
         name,
         added_keys,
+        gaps: metadata_gaps(&doc, detected),
         added_exports,
         stale_exports,
         pruned: prune,
@@ -404,7 +487,7 @@ real jitter(real epsilon) {
         fs::create_dir_all(&dir).unwrap();
         write_stan(&dir, "gps.stan", DOCUMENTED_AND_UNDOCUMENTED);
 
-        let summary = init(&dir).unwrap();
+        let summary = init_with(&dir, &Detected::default()).unwrap();
         assert_eq!(summary.name, "gps");
         assert_eq!(summary.scan.included, vec!["rbf_cov".to_string()]);
         assert_eq!(summary.scan.excluded, vec!["jitter".to_string()]);
@@ -426,7 +509,7 @@ real jitter(real epsilon) {
             "functions {\n// @laplace\n// @brief Knots.\nvector knots(int k) {\n  return rep_vector(0, k);\n}\n}\n",
         );
 
-        let summary = init(&dir).unwrap();
+        let summary = init_with(&dir, &Detected::default()).unwrap();
         assert_eq!(summary.scan.source_files, 1);
         // `exports` never names a `.laplacelib` item: `pub` does that, and
         // `knots` has no `pub`, so it is reported as private instead.
@@ -462,7 +545,7 @@ real helper() {
 ",
         );
 
-        let summary = init(&dir).unwrap();
+        let summary = init_with(&dir, &Detected::default()).unwrap();
         assert_eq!(summary.scan.already_pub, vec!["knots".to_string()]);
         assert_eq!(summary.scan.needs_pub, vec!["helper".to_string()]);
         assert!(summary.scan.included.is_empty());
@@ -500,7 +583,7 @@ pub real fancy() {
 ",
         );
 
-        let summary = init(&dir).unwrap();
+        let summary = init_with(&dir, &Detected::default()).unwrap();
         assert_eq!(summary.scan.included, vec!["plain".to_string()]);
         assert_eq!(summary.scan.already_pub, vec!["fancy".to_string()]);
     }
@@ -527,7 +610,7 @@ pub real fancy() {
              real helper(real x) {\n  return x;\n}\nvector helper(vector x) {\n  return x;\n}\n",
         );
 
-        let summary = init(&dir).unwrap();
+        let summary = init_with(&dir, &Detected::default()).unwrap();
         assert_eq!(summary.scan.included, vec!["hill".to_string()]);
         assert_eq!(summary.scan.excluded, vec!["helper".to_string()]);
         let manifest = manifest::read_package_manifest(&dir.join("laplace.toml")).unwrap();
@@ -540,7 +623,7 @@ pub real fancy() {
         let dir = tmp.path().join("laplace-splines");
         fs::create_dir_all(&dir).unwrap();
 
-        let summary = init(&dir).unwrap();
+        let summary = init_with(&dir, &Detected::default()).unwrap();
         assert_eq!(summary.name, "laplace_splines");
         assert_eq!(summary.renamed_from.as_deref(), Some("laplace-splines"));
         assert!(manifest::is_valid_package_name(&summary.name));
@@ -558,7 +641,7 @@ pub real fancy() {
         )
         .unwrap();
 
-        let err = init(&dir).unwrap_err();
+        let err = init_with(&dir, &Detected::default()).unwrap_err();
         assert!(matches!(err, InitError::AlreadyExists(_)));
         // The existing file must be untouched.
         assert!(fs::read_to_string(dir.join("laplace.toml"))
@@ -572,7 +655,7 @@ pub real fancy() {
         let dir = tmp.path().join("empty-pkg");
         fs::create_dir_all(&dir).unwrap();
 
-        let summary = init(&dir).unwrap();
+        let summary = init_with(&dir, &Detected::default()).unwrap();
         assert_eq!(summary.scan.source_files, 0);
         assert!(summary.scan.included.is_empty());
         assert!(summary.scan.excluded.is_empty());
@@ -597,7 +680,7 @@ pub real fancy() {
             "// @laplace\n// @brief Second.\nreal second_fn(real x) {\n  return x;\n}\n",
         );
 
-        let summary = init(&dir).unwrap();
+        let summary = init_with(&dir, &Detected::default()).unwrap();
         assert_eq!(
             summary.scan.included,
             vec!["first_fn".to_string(), "second_fn".to_string()]
@@ -626,7 +709,7 @@ pub real fancy() {
             "gps.laplacelib",
             "// @laplace\n// @brief K.\npub real k() {\n  return 1;\n}\n",
         );
-        let summary = init(&dir).unwrap();
+        let summary = init_with(&dir, &Detected::default()).unwrap();
         assert!(!summary.wrote_exports);
         let text = fs::read_to_string(dir.join("laplace.toml")).unwrap();
         assert!(!text.contains("exports"), "{text}");
@@ -660,9 +743,11 @@ pub real fancy() {
                         [dependencies]\nstats = \"^1.0\"\n";
         fs::write(dir.join("laplace.toml"), original).unwrap();
 
-        let summary = update(&dir, false).unwrap();
+        let summary = update_with(&dir, false, &Detected::default()).unwrap();
         assert_eq!(summary.added_exports, vec!["matern_cov".to_string()]);
-        assert!(summary.added_keys.is_empty());
+        // The custom name and version are kept, not re-defaulted; only the
+        // metadata keys it lacked are added.
+        assert_eq!(summary.added_keys, vec!["description", "authors"]);
         let text = fs::read_to_string(dir.join("laplace.toml")).unwrap();
         for kept in [
             "# my package",
@@ -683,15 +768,15 @@ pub real fancy() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = package_dir(&tmp);
         write_stan(&dir, "gps.stan", ONE_DOCUMENTED);
-        init(&dir).unwrap();
+        init_with(&dir, &Detected::default()).unwrap();
         write_stan(&dir, "gps.stan", TWO_DOCUMENTED);
 
-        let first = update(&dir, false).unwrap();
+        let first = update_with(&dir, false, &Detected::default()).unwrap();
         assert_eq!(first.added_exports, vec!["matern_cov".to_string()]);
         assert!(first.changed);
         let after_first = fs::read_to_string(dir.join("laplace.toml")).unwrap();
 
-        let second = update(&dir, false).unwrap();
+        let second = update_with(&dir, false, &Detected::default()).unwrap();
         assert!(second.added_exports.is_empty());
         assert!(!second.changed);
         assert_eq!(
@@ -712,11 +797,13 @@ pub real fancy() {
             "extra.laplacelib",
             "pub real fancy() {\n  return 1;\n}\n",
         );
-        let original = "name = \"gps\"\nversion = \"1.0.0\"\n\
+        // Complete metadata, so the only thing `--update` could change is
+        // `exports`.
+        let original = "name = \"gps\"\nversion = \"1.0.0\"\ndescription = \"\"\nauthors = []\n\
                         exports = [\"gone\", \"rbf_cov\", \"fancy\"]\n";
         fs::write(dir.join("laplace.toml"), original).unwrap();
 
-        let summary = update(&dir, false).unwrap();
+        let summary = update_with(&dir, false, &Detected::default()).unwrap();
         assert_eq!(
             summary.stale_exports,
             vec![
@@ -730,7 +817,7 @@ pub real fancy() {
             original
         );
 
-        let pruned = update(&dir, true).unwrap();
+        let pruned = update_with(&dir, true, &Detected::default()).unwrap();
         assert!(pruned.changed);
         let text = fs::read_to_string(dir.join("laplace.toml")).unwrap();
         let written: PackageManifestExports = toml::from_str(&text).unwrap();
@@ -748,8 +835,11 @@ pub real fancy() {
         let dir = package_dir(&tmp);
         write_stan(&dir, "gps.stan", ONE_DOCUMENTED);
         fs::write(dir.join("laplace.toml"), "exports = []\n").unwrap();
-        let summary = update(&dir, false).unwrap();
-        assert_eq!(summary.added_keys, vec!["name", "version"]);
+        let summary = update_with(&dir, false, &Detected::default()).unwrap();
+        assert_eq!(
+            summary.added_keys,
+            vec!["name", "version", "description", "authors"]
+        );
         let written = manifest::read_package_manifest(&dir.join("laplace.toml")).unwrap();
         assert_eq!(written.name, "gps");
         assert_eq!(written.version, "0.1.0");
@@ -761,8 +851,126 @@ pub real fancy() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = package_dir(&tmp);
         assert!(matches!(
-            update(&dir, false),
+            update_with(&dir, false, &Detected::default()),
             Err(InitError::NothingToUpdate(_))
         ));
+    }
+
+    // ---- metadata (registry patch, phase 1) ---------------------------
+
+    fn detected() -> Detected {
+        Detected {
+            authors: vec!["A. Person".to_string()],
+            repository: Some("https://github.com/someone/gps".to_string()),
+            license: LicenseGuess::Exact("MIT"),
+        }
+    }
+
+    #[test]
+    fn init_scaffolds_the_metadata_it_can_detect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("gps");
+        fs::create_dir_all(&dir).unwrap();
+        write_stan(&dir, "gps.stan", DOCUMENTED_AND_UNDOCUMENTED);
+
+        let summary = init_with(&dir, &detected()).unwrap();
+        assert_eq!(summary.gaps, MetadataGaps::default());
+
+        let text = fs::read_to_string(dir.join("laplace.toml")).unwrap();
+        assert_eq!(
+            text,
+            "name = \"gps\"\nversion = \"0.1.0\"\ndescription = \"\"\nauthors = [\"A. Person\"]\n\
+             license = \"MIT\"\nrepository = \"https://github.com/someone/gps\"\n\
+             exports = [\"rbf_cov\"]\n"
+        );
+        let m = manifest::read_package_manifest(&dir.join("laplace.toml")).unwrap();
+        assert_eq!(m.license.as_deref(), Some("MIT"));
+        assert_eq!(m.authors, vec!["A. Person".to_string()]);
+    }
+
+    #[test]
+    fn init_leaves_out_what_it_cannot_detect_and_reports_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("gps");
+        fs::create_dir_all(&dir).unwrap();
+        write_stan(&dir, "gps.stan", DOCUMENTED_AND_UNDOCUMENTED);
+
+        let gpl = Detected {
+            license: LicenseGuess::Choose(&["GPL-3.0-only", "GPL-3.0-or-later"]),
+            ..Detected::default()
+        };
+        let summary = init_with(&dir, &gpl).unwrap();
+        assert_eq!(
+            summary.gaps,
+            MetadataGaps {
+                license: Some(gpl.license.clone()),
+                authors: true,
+            }
+        );
+        let text = fs::read_to_string(dir.join("laplace.toml")).unwrap();
+        assert!(text.contains("authors = []"), "{text}");
+        assert!(!text.contains("license"), "{text}");
+        assert!(!text.contains("repository"), "{text}");
+    }
+
+    #[test]
+    fn update_adds_missing_metadata_above_the_dependency_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("gps");
+        fs::create_dir_all(&dir).unwrap();
+        write_stan(&dir, "gps.stan", DOCUMENTED_AND_UNDOCUMENTED);
+        fs::write(
+            dir.join("laplace.toml"),
+            "# hand-written\nname = \"gps\"\nversion = \"1.2.0\"\nexports = [\"rbf_cov\"]\n\n\
+             [dependencies]\nstats = \"^1.0\"\n",
+        )
+        .unwrap();
+
+        let summary = update_with(&dir, false, &detected()).unwrap();
+        assert_eq!(
+            summary.added_keys,
+            vec!["description", "authors", "license", "repository"]
+        );
+        assert!(summary.changed);
+
+        let m = manifest::read_package_manifest(&dir.join("laplace.toml")).unwrap();
+        assert_eq!(m.license.as_deref(), Some("MIT"));
+        assert_eq!(
+            m.dependencies.len(),
+            1,
+            "metadata must not land inside [dependencies]"
+        );
+        assert!(!m.dependencies.contains_key("license"));
+        let text = fs::read_to_string(dir.join("laplace.toml")).unwrap();
+        assert!(text.starts_with("# hand-written\n"), "{text}");
+
+        // Running it again changes nothing.
+        let again = update_with(&dir, false, &detected()).unwrap();
+        assert!(again.added_keys.is_empty());
+        assert!(!again.changed);
+    }
+
+    #[test]
+    fn update_never_overwrites_present_metadata_even_when_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("gps");
+        fs::create_dir_all(&dir).unwrap();
+        write_stan(&dir, "gps.stan", DOCUMENTED_AND_UNDOCUMENTED);
+        let original =
+            "name = \"gps\"\nversion = \"1.2.0\"\ndescription = \"Kept\"\nauthors = []\n\
+                        license = \"Apache-2.0\"\nrepository = \"https://example.org/gps\"\n\
+                        exports = [\"rbf_cov\"]\n";
+        fs::write(dir.join("laplace.toml"), original).unwrap();
+
+        let summary = update_with(&dir, false, &detected()).unwrap();
+        assert!(summary.added_keys.is_empty(), "{:?}", summary.added_keys);
+        assert!(!summary.changed);
+        assert_eq!(
+            fs::read_to_string(dir.join("laplace.toml")).unwrap(),
+            original
+        );
+        // An explicitly empty `authors` is still reported as a gap.
+        assert!(summary.gaps.authors);
+        assert_eq!(summary.gaps.license, None);
     }
 }
