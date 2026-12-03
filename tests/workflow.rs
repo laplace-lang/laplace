@@ -1741,6 +1741,390 @@ fn version_verbose_names_the_index_and_its_local_copy() {
     );
 }
 
+// -- registry phase 7: `laplace publish` and `laplace yank` --------------------
+
+/// A library ready to publish: `stats` with license, authors and a test
+/// covering its one public function, tagged `v<version>` and pushed.
+/// Returns its work tree.
+fn publishable(env: &Env, version: &str, extra_manifest: &str) -> PathBuf {
+    let (work, _) = git_repo(
+        env,
+        "stats",
+        &[
+            (
+                "laplace.toml",
+                &format!(
+                    "name = \"stats\"\nversion = \"{version}\"\nlicense = \"MIT\"\n\
+                     authors = [\"A. Person\"]\ndescription = \"Stats helpers\"\n{extra_manifest}"
+                ),
+            ),
+            (
+                "stats.laplacelib",
+                "pub real twice(real x) {\n  return 2 * x;\n}\n",
+            ),
+            (
+                "tests/basic.laplacetest",
+                "test \"twice\" {\n  expect_near(stats::twice(1), 2, 1e-12);\n}\n",
+            ),
+        ],
+    );
+    git(&work, &["tag", &format!("v{version}")]);
+    git(
+        &work,
+        &["push", "--quiet", "origin", &format!("v{version}")],
+    );
+    work
+}
+
+/// PATH with git and, when `gh` is true, a fake `gh` that logs every
+/// argument (one per line, calls separated by `--`) and answers `pr create`
+/// with a URL. Returns the log's path.
+fn fake_gh(env: &mut Env, gh: bool) -> PathBuf {
+    let bin = env.dir("bin");
+    let log = env.root.join("gh.log");
+    if gh {
+        let script = bin.join("gh");
+        write(
+            &script,
+            &format!(
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {log}; done\n\
+                 echo -- >> {log}\n\
+                 if [ \"$1\" = pr ]; then echo https://example.com/index/pull/7; fi\n",
+                log = log.display()
+            ),
+        );
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        fs::set_permissions(&script, perms).unwrap();
+    }
+    let git_dir = git(&env.root, &["--exec-path"]);
+    env.extra_env
+        .push(("PATH".into(), format!("{}:{git_dir}", bin.display())));
+    log
+}
+
+/// An index where `stats` is registered from `repo`, with no versions yet.
+fn index_with_stats(env: &mut Env, repo: &str) -> TestIndex {
+    let repo = env.root.join(repo);
+    let (dist_repo, dist_versions) = package_repo(env, "dist", &[("1.0.0", &[])]);
+    TestIndex::new(
+        env,
+        &[
+            index_entry("stats", &repo.to_string_lossy(), vec![]),
+            index_entry("dist", &dist_repo, dist_versions),
+        ],
+    )
+}
+
+#[test]
+fn publish_opens_a_pull_request_with_the_new_version() {
+    let mut env = setup();
+    let work = publishable(&env, "1.0.0", "");
+    let index = index_with_stats(&mut env, "stats.git");
+    let log = fake_gh(&mut env, true);
+
+    let out = env.run_in(&work, &["publish", "--skip-tests"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+    assert!(
+        stdout(&out).contains(
+            "opened pull request `publish stats 1.0.0`: https://example.com/index/pull/7"
+        ),
+        "{}",
+        stdout(&out)
+    );
+
+    // The branch on the index holds exactly one new [[version]], with the
+    // checksum `install` will verify.
+    let commit = git(&work, &["rev-parse", "HEAD"]);
+    let shown = git(
+        &env.root,
+        &[
+            "--git-dir",
+            &index.url(&env),
+            "show",
+            "publish-stats-1.0.0:packages/stats.toml",
+        ],
+    );
+    let entry = laplace::registry::index::parse(Path::new("packages/stats.toml"), &shown).unwrap();
+    let v = entry.get(&"1.0.0".parse().unwrap()).unwrap();
+    assert_eq!(v.commit, commit);
+    assert_eq!(v.tag, "v1.0.0");
+    let plain = env.dir("stats-plain");
+    for f in [
+        "laplace.toml",
+        "stats.laplacelib",
+        "tests/basic.laplacetest",
+    ] {
+        write(&plain.join(f), &read(&work.join(f)));
+    }
+    assert_eq!(v.checksum, laplace::resolve::checksum_dir(&plain).unwrap());
+
+    let calls = read(&log);
+    assert!(calls.starts_with("pr\ncreate\n--repo\n"), "{calls}");
+    assert!(calls.contains("--head\npublish-stats-1.0.0\n--title\npublish stats 1.0.0\n--body\nPublish `stats` 1.0.0."), "{calls}");
+    assert!(calls.contains(&format!("- commit: `{commit}`")), "{calls}");
+    assert!(
+        calls.contains("Tests: not run locally (--skip-tests)"),
+        "{calls}"
+    );
+
+    // And a consumer can now add it from that branch's index.
+    git(
+        &env.root,
+        &[
+            "--git-dir",
+            &index.url(&env),
+            "update-ref",
+            "refs/heads/main",
+            "publish-stats-1.0.0",
+        ],
+    );
+    let project = env.dir("project");
+    let out = env.run_in(&project, &["add", "stats"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+}
+
+#[test]
+fn publish_dry_run_checks_and_prints_the_entry_without_a_pull_request() {
+    let mut env = setup();
+    let work = publishable(&env, "1.0.0", "\n[dependencies]\ndist = \"^1\"\n");
+    index_with_stats(&mut env, "stats.git");
+    let log = fake_gh(&mut env, true);
+    let out = env.run_in(&work, &["publish", "--dry-run", "--skip-tests"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("[[version]]\nversion = \"1.0.0\"\ntag = \"v1.0.0\""),
+        "{text}"
+    );
+    assert!(text.contains("dist = \"^1\""), "{text}");
+    assert!(text.contains("dry run: every check passed"), "{text}");
+    assert!(!log.exists());
+}
+
+#[test]
+fn publish_refuses_an_unpushed_or_missing_tag() {
+    let mut env = setup();
+    let (work, _) = git_repo(
+        &env,
+        "stats",
+        &[("laplace.toml", "name = \"stats\"\nversion = \"1.0.0\"\n")],
+    );
+    index_with_stats(&mut env, "stats.git");
+    fake_gh(&mut env, true);
+    let out = env.run_in(&work, &["publish"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("no tag for stats 1.0.0"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("`laplace release`"),
+        "{}",
+        stderr(&out)
+    );
+
+    git(&work, &["tag", "v1.0.0"]);
+    let out = env.run_in(&work, &["publish"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("tag `v1.0.0` exists here but not on `origin`"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("help: git push origin v1.0.0"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn publish_of_an_unregistered_name_points_at_registration() {
+    let mut env = setup();
+    let work = publishable(&env, "1.0.0", "");
+    let (dist_repo, dist_versions) = package_repo(&env, "dist", &[("1.0.0", &[])]);
+    TestIndex::new(&mut env, &[index_entry("dist", &dist_repo, dist_versions)]);
+    let log = fake_gh(&mut env, true);
+    let out = env.run_in(&work, &["publish"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("`stats` is not registered in the package index"),
+        "{err}"
+    );
+    assert!(
+        err.contains("registering a name is a reviewed issue"),
+        "{err}"
+    );
+    assert!(err.contains("    license: MIT"), "{err}");
+    assert!(!log.exists(), "publish never opens the issue itself");
+}
+
+#[test]
+fn publish_lists_every_problem_at_once() {
+    let mut env = setup();
+    let (work, _) = git_repo(
+        &env,
+        "stats",
+        &[
+            (
+                "laplace.toml",
+                "name = \"stats\"\nversion = \"1.0.0\"\n\n[dependencies]\nnope = \"^1\"\n\
+                 dist = \"^2\"\nlocal = { path = \"../x\" }\n",
+            ),
+            (
+                "stats.laplacelib",
+                "pub real twice(real x) {\n  return 2 * x;\n}\n",
+            ),
+        ],
+    );
+    git(&work, &["tag", "v1.0.0"]);
+    git(&work, &["push", "--quiet", "origin", "v1.0.0"]);
+    // Registered from a different repository.
+    index_with_stats(&mut env, "elsewhere.git");
+    fake_gh(&mut env, true);
+    let out = env.run_in(&work, &["publish"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    for expected in [
+        "stats 1.0.0 is not ready to publish:",
+        "is not the one `stats` is registered with",
+        "dependency `dist = \"^2\"`: no published version of `dist` matches it",
+        "dependency `local` is a path dependency",
+        "dependency `nope` is not registered",
+        "has no `license`",
+        "has no `authors`",
+    ] {
+        assert!(err.contains(expected), "missing {expected:?} in\n{err}");
+    }
+}
+
+#[test]
+fn publish_refuses_a_version_already_in_the_index_and_uncovered_functions() {
+    let mut env = setup();
+    let work = publishable(&env, "1.0.0", "");
+    let index = index_with_stats(&mut env, "stats.git");
+    fake_gh(&mut env, true);
+    let mut stats = index_entry(
+        "stats",
+        &env.root.join("stats.git").to_string_lossy(),
+        vec![],
+    );
+    let mut v = package_repo(&env, "other", &[("1.0.0", &[])]).1.remove(0);
+    v.yanked = true;
+    stats.add_version(v).unwrap();
+    index.publish(&stats);
+    let out = env.run_in(&work, &["publish", "--skip-tests"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains(
+            "stats 1.0.0 is already in the index (yanked) -- a published version is never replaced"
+        ),
+        "{}",
+        stderr(&out)
+    );
+
+    // A new version adding a public function no test calls.
+    write(
+        &work.join("laplace.toml"),
+        &read(&work.join("laplace.toml")).replace("1.0.0", "1.1.0"),
+    );
+    write(
+        &work.join("more.laplacelib"),
+        "pub real thrice(real x) {\n  return 3 * x;\n}\n",
+    );
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "--quiet", "-m", "1.1.0"]);
+    git(&work, &["tag", "v1.1.0"]);
+    git(&work, &["push", "--quiet", "origin", "main", "v1.1.0"]);
+    let out = env.run_in(&work, &["publish", "--skip-tests"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("not every public function is called by a test"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).contains("thrice"), "{}", stderr(&out));
+}
+
+#[test]
+fn without_gh_publish_prints_the_entry_and_the_steps() {
+    let mut env = setup();
+    let work = publishable(&env, "1.0.0", "");
+    let index = index_with_stats(&mut env, "stats.git");
+    fake_gh(&mut env, false);
+    let out = env.run_in(&work, &["publish", "--skip-tests"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("`gh` (the GitHub CLI) is not on PATH"),
+        "{text}"
+    );
+    assert!(
+        text.contains("append this to packages/stats.toml"),
+        "{text}"
+    );
+    assert!(text.contains("[[version]]\nversion = \"1.0.0\""), "{text}");
+    assert!(text.contains("title: publish stats 1.0.0"), "{text}");
+    // Nothing was pushed.
+    let branches = git(
+        &env.root,
+        &["--git-dir", &index.url(&env), "branch", "--list"],
+    );
+    assert!(!branches.contains("publish-"), "{branches}");
+}
+
+#[test]
+fn yank_and_undo_open_pull_requests_flipping_the_flag() {
+    let mut env = setup();
+    let index = stats_and_dist(&mut env).0;
+    let project = env.dir("project");
+    let log = fake_gh(&mut env, true);
+
+    let out = env.run_in(&project, &["yank", "stats@1.0.0"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+    assert!(
+        stdout(&out).contains("opened pull request `yank stats 1.0.0`"),
+        "{}",
+        stdout(&out)
+    );
+    let shown = git(
+        &env.root,
+        &[
+            "--git-dir",
+            &index.url(&env),
+            "show",
+            "yank-stats-1.0.0:packages/stats.toml",
+        ],
+    );
+    let entry = laplace::registry::index::parse(Path::new("packages/stats.toml"), &shown).unwrap();
+    assert!(entry.get(&"1.0.0".parse().unwrap()).unwrap().yanked);
+    assert!(!entry.get(&"1.1.0".parse().unwrap()).unwrap().yanked);
+    assert!(read(&log).contains("Projects whose lock already pins it keep it"));
+
+    let out = env.run_in(&project, &["yank", "--undo", "stats@1.0.0"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("stats 1.0.0 is not yanked"),
+        "{}",
+        stderr(&out)
+    );
+    let out = env.run_in(&project, &["yank", "stats@9.0.0"]);
+    assert!(
+        stderr(&out).contains("stats 9.0.0 is not in the package index"),
+        "{}",
+        stderr(&out)
+    );
+    let out = env.run_in(&project, &["yank", "stats"]);
+    assert!(
+        stderr(&out).contains("name the exact version"),
+        "{}",
+        stderr(&out)
+    );
+}
+
 // -- Phase 7: `laplace self-update` -------------------------------------------
 
 /// A tiny HTTP/1.1 server on 127.0.0.1 serving fixed bodies by path, so

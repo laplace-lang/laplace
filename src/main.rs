@@ -149,6 +149,29 @@ enum Command {
         #[arg(long)]
         skip_tests: bool,
     },
+    /// Record an existing package release (its tag) in the package index,
+    /// through a pull request. Run after `laplace release`
+    Publish {
+        /// The package directory (default: the current directory, or its
+        /// only subdirectory holding a laplace.toml)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Check everything and run the tests, but open no pull request
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not run the tests locally (the index runs them anyway)
+        #[arg(long)]
+        skip_tests: bool,
+    },
+    /// Withdraw a published version from new resolutions (`--undo` to
+    /// restore it), through a pull request. Nothing is deleted: locks that
+    /// pin it keep it
+    Yank {
+        /// `<package>@<version>`
+        spec: String,
+        #[arg(long)]
+        undo: bool,
+    },
     /// Run a library's tests (tests/*.laplacetest) with CmdStan. All tests
     /// compile into one program, written to build/tests/<pkg>.stan; each
     /// test runs once in its own scope, and a failing assertion reports its
@@ -316,6 +339,12 @@ fn run_command(command: Command) -> Result<(), CliError> {
             },
         ),
         Command::Search { query, offline } => cmd_search(&query, offline),
+        Command::Publish {
+            path,
+            dry_run,
+            skip_tests,
+        } => cmd_publish(path, dry_run, skip_tests),
+        Command::Yank { spec, undo } => cmd_yank(&spec, undo),
         Command::Info { package, offline } => cmd_info(&package, offline),
         Command::Version { verbose } => {
             cmd_version(verbose);
@@ -1530,6 +1559,222 @@ fn cmd_info(package: &str, offline: bool) -> Result<(), CliError> {
             },
         ))),
     }
+}
+
+fn publish_scratch() -> PathBuf {
+    laplace_home().join("cache").join("publish")
+}
+
+fn cmd_publish(path: Option<PathBuf>, dry_run: bool, skip_tests: bool) -> Result<(), CliError> {
+    use laplace::registry::publish::{self, Plan};
+    let start = match path {
+        Some(path) => path,
+        None => env::current_dir()?,
+    };
+    let package_dir = release::find_package_dir(&start)?;
+    let index = package_index(false);
+    let scratch = publish_scratch();
+    let plan = match publish::plan(&package_dir, &index, &scratch).map_err(publish_error)? {
+        Plan::NotRegistered(request) => return Err(not_registered(&request, index.url())),
+        Plan::Ready(plan) => plan,
+    };
+    println!(
+        "publishing {} {} (tag `{}`, commit {})",
+        plan.name, plan.version, plan.record.tag, plan.record.commit
+    );
+    let tests = publish_tests(&plan, skip_tests)?;
+    let submission = publish::publish_submission(&plan, &tests);
+    if dry_run {
+        println!(
+            "\n{}",
+            submission
+                .manual
+                .split_once("\n\n")
+                .map_or("", |(_, b)| b)
+                .trim_end()
+        );
+        println!("\ndry run: every check passed; no pull request was opened");
+        return Ok(());
+    }
+    submit_or_print(index.url(), &submission, &scratch)
+}
+
+/// The tests, on the fresh checkout of the released commit.
+fn publish_tests(
+    plan: &laplace::registry::publish::Publish,
+    skip: bool,
+) -> Result<laplace::registry::publish::TestsRun, CliError> {
+    use laplace::registry::publish::TestsRun;
+    let refuse = |why: String| {
+        CliError::Message(format!(
+            "not published: {why}\n  help: the index requires tests that pass and call every \
+             public function"
+        ))
+    };
+    if plan.kind.is_kernels() {
+        if skip {
+            eprintln!("warning: --skip-tests: the kernels were not tested locally");
+            return Ok(TestsRun::Skipped);
+        }
+        let kernels: Vec<PathBuf> = package::kernel_names(&plan.checkout)?
+            .into_iter()
+            .map(|k| {
+                plan.checkout
+                    .join(package::KERNELS_DIR)
+                    .join(format!("{k}.{}", package::LAPKERNEL_EXTENSION))
+            })
+            .collect();
+        let binary = find_on_path(SAMPLER_BINARY).ok_or_else(|| {
+            CliError::Message(format!(
+                "`{}` is a kernel package: publishing it runs each kernel through `laplace \
+                 sampler test --tier must-pass`, which needs the `laplace-sample` binary on \
+                 PATH\n  help: install it, or pass --skip-tests",
+                plan.name
+            ))
+        })?;
+        for kernel in &kernels {
+            let status = std::process::Command::new(&binary)
+                .args(["sampler", "test"])
+                .arg(kernel)
+                .args(["--tier", "must-pass"])
+                .status()?;
+            if !status.success() {
+                return Err(refuse(format!(
+                    "{} did not pass the must-pass sampler tests",
+                    kernel.display()
+                )));
+            }
+        }
+        return Ok(TestsRun::KernelsPassed {
+            kernels: kernels.len(),
+        });
+    }
+
+    if !plan.checkout.join(testing::TESTS_DIR).is_dir() {
+        return Err(refuse(format!(
+            "`{}` {} has no tests/ directory",
+            plan.name, plan.version
+        )));
+    }
+    let prepared = testing::prepare(&plan.checkout, None, &default_cache_root())?;
+    print_notes(&prepared.notes);
+    let program = &prepared.program;
+    if !report_coverage(&program.package, &prepared.coverage, true) {
+        return Err(refuse(
+            "not every public function is called by a test".to_string(),
+        ));
+    }
+    if program.tests.is_empty() {
+        return Err(refuse(format!("`{}` has no tests", plan.name)));
+    }
+    if skip {
+        eprintln!(
+            "warning: --skip-tests: the {} tests were not run locally; the index runs them",
+            program.tests.len()
+        );
+        return Ok(TestsRun::Skipped);
+    }
+    let root = testing::cmdstan::find_cmdstan(None, home_dir().as_deref()).ok_or_else(|| {
+        CliError::Message(
+            "`laplace publish` runs the tests with CmdStan, which was not found\n  help: set \
+             CMDSTAN, or pass --skip-tests to leave them to the index"
+                .to_string(),
+        )
+    })?;
+    let work_dir = testing::cmdstan::work_dir(&laplace_home(), &plan.checkout, &program.package);
+    fs::create_dir_all(&work_dir)?;
+    let file = work_dir.join(format!("{}.stan", program.package));
+    fs::write(&file, &program.generated.source)?;
+    println!("publish gate: laplace test");
+    if !run_tests(&plan.checkout, &file, program, root)? {
+        return Err(refuse(format!(
+            "the tests of `{}` failed (the report above says which and where)",
+            plan.name
+        )));
+    }
+    Ok(TestsRun::Passed {
+        tests: program.tests.len(),
+    })
+}
+
+fn not_registered(
+    request: &laplace::registry::publish::RegistrationRequest,
+    index_url: &str,
+) -> CliError {
+    let mut text = format!(
+        "`{}` is not registered in the package index {index_url}\n  registering a name is a \
+         reviewed issue, not something `laplace publish` does.",
+        request.name
+    );
+    match &request.issue_url {
+        Some(url) => text.push_str(&format!(
+            " Open this pre-filled form:\n    {url}\n  then run `laplace publish` again once \
+             a maintainer has approved it"
+        )),
+        None => {
+            text.push_str(" Ask the index's maintainers to register it with:");
+            text.push_str(&format!(
+                "\n    name: {}\n    repo: {}",
+                request.name, request.repo
+            ));
+            if let Some(subdir) = &request.subdir {
+                text.push_str(&format!("\n    subdir: {subdir}"));
+            }
+            if let Some(license) = &request.license {
+                text.push_str(&format!("\n    license: {license}"));
+            }
+            if !request.authors.is_empty() {
+                text.push_str(&format!("\n    authors: {}", request.authors.join(", ")));
+            }
+            if let Some(description) = &request.description {
+                text.push_str(&format!("\n    description: {description}"));
+            }
+        }
+    }
+    CliError::Message(text)
+}
+
+fn cmd_yank(spec: &str, undo: bool) -> Result<(), CliError> {
+    let (name, version) = parse_package_spec(spec);
+    let version = version
+        .and_then(|v| semver::Version::parse(v).ok())
+        .ok_or_else(|| {
+            CliError::Message(format!(
+                "`{spec}`: name the exact version to yank, as `<package>@<version>` (for \
+                 example `stats@1.2.0`)"
+            ))
+        })?;
+    let index = package_index(false);
+    let submission = laplace::registry::publish::yank_submission(&index, name, &version, undo)
+        .map_err(publish_error)?;
+    submit_or_print(index.url(), &submission, &publish_scratch())
+}
+
+/// Open the pull request with `gh`, or, without it, print what to do by
+/// hand.
+fn submit_or_print(
+    index_url: &str,
+    submission: &laplace::registry::publish::Submission,
+    scratch: &Path,
+) -> Result<(), CliError> {
+    let Some(gh) = find_on_path("gh") else {
+        println!(
+            "`gh` (the GitHub CLI) is not on PATH, so no pull request was opened. To open it by \
+             hand, {}\n\ntitle: {}\n\n{}",
+            submission.manual.trim_end(),
+            submission.title,
+            submission.body
+        );
+        return Ok(());
+    };
+    let url = laplace::registry::publish::submit(index_url, submission, scratch, &gh)
+        .map_err(publish_error)?;
+    println!("opened pull request `{}`: {url}", submission.title);
+    Ok(())
+}
+
+fn publish_error(err: laplace::registry::publish::PublishError) -> CliError {
+    CliError::Message(err.to_string())
 }
 
 fn registry_error(err: laplace::registry::sync::RegistryError) -> CliError {

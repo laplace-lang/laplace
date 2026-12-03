@@ -541,6 +541,32 @@ A path dependency may always stand in for a registered package (that is how
 you edit and test one), with a warning; `laplace release` refuses path
 dependencies, so it cannot leak into a published package.
 
+**Publishing to the index.** A name is registered once, through a reviewed
+issue on the index repository; after that the owners publish versions
+themselves:
+
+```console
+$ laplace release minor          # tag v1.3.0 and push it (as before)
+$ laplace publish                # record v1.3.0 in the index
+```
+
+`laplace publish` finds the version's tag *on the remote* (an unpushed tag is
+refused), checks out that commit fresh and checks it the way the index's CI
+will: the repository is the registered one, the version is new (a published
+version is never replaced, even when yanked), every dependency is a
+registered package given by a range some published version satisfies, and
+`license` and `authors` are set. It runs the tests on that checkout, which
+must call every public function. Then it records the new `[[version]]` with
+the commit and checksum and opens a pull request on the index with `gh` (to
+your fork when you cannot push to the index). Without `gh` it prints the
+entry and the steps. `--dry-run` runs every check and prints the entry;
+`--skip-tests` leaves the tests to the index's CI. For a name that is not
+registered yet, `publish` prints a pre-filled registration form instead.
+
+`laplace yank stats@1.2.0` opens a pull request that withdraws a version from
+new resolutions; projects that already lock it keep it, and nothing is ever
+deleted. `laplace yank --undo stats@1.2.0` restores it.
+
 The index is not open yet. Until it is, use git dependencies or the local
 registry below.
 

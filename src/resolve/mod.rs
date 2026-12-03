@@ -1766,6 +1766,12 @@ fn install_git_one(
 /// [`git::fetch`], but a ref the remote does not have is reported with the
 /// tags it *does* have and the newest of them suggested, instead of git's
 /// raw "Remote branch not found" text.
+/// Clone `url` at `commit` into `dest`, without its `.git` directory: the
+/// same files `install` fetches and checksums.
+pub fn fetch_commit(url: &str, commit: &str, dest: &Path) -> Result<(), ResolveError> {
+    fetch_git(url, commit, dest)
+}
+
 fn fetch_git(url: &str, git_ref: &str, dest: &Path) -> Result<(), ResolveError> {
     let Err(err) = git::fetch(url, git_ref, dest) else {
         return Ok(());
