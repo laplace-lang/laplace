@@ -2125,6 +2125,172 @@ fn yank_and_undo_open_pull_requests_flipping_the_flag() {
     );
 }
 
+// -- registry phase 8: `laplace registry check` and `new-entry` --------------
+
+/// The index's own list files, committed and pushed.
+fn add_policy_files(index: &TestIndex) {
+    write(&index.work.join("spdx-ids.txt"), "MIT\nApache-2.0\n");
+    write(&index.work.join("reserved-names.txt"), "laplace\nstan\n");
+    git(&index.work, &["add", "."]);
+    git(&index.work, &["commit", "--quiet", "-m", "policy files"]);
+    git(&index.work, &["push", "--quiet"]);
+}
+
+#[test]
+fn registry_check_runs_every_check_on_a_published_version() {
+    let mut env = setup();
+    let work = publishable(&env, "1.0.0", "");
+    let index = index_with_stats(&mut env, "stats.git");
+    add_policy_files(&index);
+    fake_gh(&mut env, true);
+    let out = env.run_in(&work, &["publish", "--skip-tests"]);
+    assert!(out.status.success(), "{}", all_output(&out));
+    git(&index.work, &["fetch", "--quiet", "origin"]);
+
+    let report = env.root.join("report.md");
+    let args = [
+        "registry",
+        "check",
+        "--base",
+        "main",
+        "--head",
+        "origin/publish-stats-1.0.0",
+        "--report",
+        report.to_str().unwrap(),
+    ];
+    // By an owner. Everything passes but the tests, which need CmdStan
+    // (index CI installs it).
+    let mut owner = args.to_vec();
+    owner.extend(["--actor", "someone"]);
+    let out = env.run_in(&index.work, &owner);
+    assert_eq!(out.status.code(), Some(1), "{}", all_output(&out));
+    let text = read(&report);
+    assert!(
+        text.starts_with("### laplace registry check: version of `stats`\n\n**rejected**\n"),
+        "{text}"
+    );
+    for passed in [
+        "- ✓ `someone` is an owner of `stats`",
+        "- ✓ tag `v1.0.0` points at",
+        "- ✓ checksum matches",
+        "- ✓ the package's laplace.toml agrees with the index",
+        "- ✓ license `MIT` is accepted",
+    ] {
+        assert!(text.contains(passed), "missing {passed:?} in\n{text}");
+    }
+    let problems: Vec<&str> = text.lines().filter(|l| l.starts_with("- ✗")).collect();
+    assert_eq!(problems.len(), 1, "{text}");
+    assert!(problems[0].contains("CmdStan"), "{text}");
+
+    // By someone else.
+    let mut other = args.to_vec();
+    other.extend(["--actor", "mallory"]);
+    let out = env.run_in(&index.work, &other);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(read(&report).contains("`mallory` is not an owner of `stats`"));
+}
+
+#[test]
+fn registry_check_sends_policy_changes_to_a_maintainer() {
+    let mut env = setup();
+    let index = index_with_stats(&mut env, "stats.git");
+    add_policy_files(&index);
+    git(&index.work, &["checkout", "--quiet", "-b", "policy"]);
+    write(
+        &index.work.join("reserved-names.txt"),
+        "laplace\nstan\nnumpy\n",
+    );
+    git(&index.work, &["commit", "--quiet", "-am", "reserve numpy"]);
+    let out = env.run_in(
+        &index.work,
+        &[
+            "registry", "check", "--base", "main", "--head", "policy", "--actor", "anyone",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", all_output(&out));
+    assert!(
+        stdout(&out).contains("**passed; requires maintainer approval**"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Deleting a package is never allowed.
+    git(
+        &index.work,
+        &["checkout", "--quiet", "-b", "delete", "main"],
+    );
+    git(&index.work, &["rm", "--quiet", "packages/dist.toml"]);
+    git(&index.work, &["commit", "--quiet", "-m", "delete"]);
+    let out = env.run_in(
+        &index.work,
+        &[
+            "registry", "check", "--base", "main", "--head", "delete", "--actor", "someone",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).contains("deletes `packages/dist.toml`"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn registry_new_entry_writes_what_check_accepts_as_canonical() {
+    let mut env = setup();
+    let index = index_with_stats(&mut env, "stats.git");
+    add_policy_files(&index);
+    let out = env.run_in(
+        &index.work,
+        &[
+            "registry",
+            "new-entry",
+            "--name",
+            "gaussian",
+            "--repo",
+            "https://github.com/someone/gaussian",
+            "--owner",
+            "someone",
+            "--issue",
+            "4",
+            "--date",
+            "2027-02-01",
+            "--license",
+            "MIT",
+            "--author",
+            "A. Person",
+            "--description",
+            "Gaussian helpers",
+        ],
+    );
+    assert!(out.status.success(), "{}", all_output(&out));
+    let text = read(&index.work.join("packages/gaussian.toml"));
+    let entry =
+        laplace::registry::index::parse(Path::new("packages/gaussian.toml"), &text).unwrap();
+    assert_eq!(entry.to_toml(), text);
+    assert_eq!(entry.owners, ["someone"]);
+
+    let out = env.run_in(
+        &index.work,
+        &[
+            "registry",
+            "new-entry",
+            "--name",
+            "stan",
+            "--repo",
+            "https://x/y",
+            "--owner",
+            "a",
+            "--issue",
+            "5",
+            "--date",
+            "2027-02-01",
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("reserved"), "{}", stderr(&out));
+}
+
 // -- Phase 7: `laplace self-update` -------------------------------------------
 
 /// A tiny HTTP/1.1 server on 127.0.0.1 serving fixed bodies by path, so

@@ -1,0 +1,66 @@
+# The field ids are part of a contract: `laplace publish` links here with
+# ?template=register.yml&name=...&repo=...&subdir=...&license=...&authors=...&description=...
+# and the approve workflow reads the answers by their labels. Change neither
+# without changing both.
+name: Register a package
+description: Register a package name in the laplace-lang index
+title: "Register: "
+labels: [registration]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Registering adds the **name**; the first version is then published by
+        an owner with `laplace publish`. Read [POLICY.md](../blob/main/POLICY.md)
+        first: the package must ship tests that pass and call every public
+        function, checked against independent reference values.
+  - type: input
+    id: name
+    attributes:
+      label: Package name
+      description: Lower case, at least 3 characters, as in the package's laplace.toml.
+    validations:
+      required: true
+  - type: input
+    id: repo
+    attributes:
+      label: Repository
+      description: The public git URL people fetch from, e.g. https://github.com/you/laplace-stats
+    validations:
+      required: true
+  - type: input
+    id: subdir
+    attributes:
+      label: Subdirectory
+      description: Where laplace.toml sits inside the repository, if not at its root.
+  - type: input
+    id: license
+    attributes:
+      label: License
+      description: The SPDX expression from laplace.toml, e.g. MIT or Apache-2.0.
+    validations:
+      required: true
+  - type: input
+    id: authors
+    attributes:
+      label: Authors
+      description: Comma-separated.
+    validations:
+      required: true
+  - type: input
+    id: description
+    attributes:
+      label: Description
+      description: One line.
+  - type: textarea
+    id: credits
+    attributes:
+      label: Credits
+      description: Code ported or adapted from elsewhere (project, authors, license), one per line.
+  - type: checkboxes
+    id: ownership
+    attributes:
+      label: Ownership
+      options:
+        - label: I own or maintain this repository, and I will be an owner of the name.
+          required: true

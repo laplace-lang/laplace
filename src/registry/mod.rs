@@ -5,6 +5,7 @@
 //!
 //! - [`index`]: the index file format, its validation and its canonical
 //!   serialization. Pure.
+//! - [`check`]: `laplace registry check`, run by the index's CI.
 //! - [`catalog`]: what `laplace search` and `laplace info` print.
 //! - [`publish`]: `laplace publish` and `laplace yank`.
 //! - [`sync`]: the local clone of the index, fetched at most once per
@@ -23,6 +24,7 @@
 //! consults the index.
 
 pub mod catalog;
+pub mod check;
 pub mod index;
 pub mod publish;
 pub mod sync;

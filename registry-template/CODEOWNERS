@@ -1,0 +1,8 @@
+# Changes to the rules and the machinery need a maintainer's review.
+# Keep in step with MAINTAINERS.
+/POLICY.md           @mlatinov
+/reserved-names.txt  @mlatinov
+/spdx-ids.txt        @mlatinov
+/MAINTAINERS         @mlatinov
+/CODEOWNERS          @mlatinov
+/.github/            @mlatinov
