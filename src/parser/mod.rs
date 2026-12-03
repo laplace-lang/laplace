@@ -2,6 +2,7 @@ pub mod blocks;
 pub mod body;
 pub mod brace_match;
 pub mod declarations;
+pub mod directives;
 pub mod functional;
 pub mod identifiers;
 pub mod laplacelib;

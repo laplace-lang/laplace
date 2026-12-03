@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::parser::blocks::{find_top_level_blocks, BlockKind};
+use crate::parser::directives::{check_directives, UnknownDirective};
 use crate::parser::identifiers::{check_identifiers, ReservedIdentifier};
 use crate::parser::library_block::{parse_import_statements, ImportStatement, LibraryBlockError};
 use crate::parser::macros::{find_macros, LocatedMacro, MacroDef, MacroError};
@@ -181,6 +182,16 @@ pub enum LaplaceLibError {
         #[source]
         error: ReservedIdentifier,
     },
+
+    #[error("{error}\n  --> {path}:{line}:{column}\n  help: {help}")]
+    UnknownDirective {
+        path: PathBuf,
+        line: usize,
+        column: usize,
+        help: String,
+        #[source]
+        error: UnknownDirective,
+    },
 }
 
 /// Parse a `.laplacelib` file's text. `path` is used only to make errors
@@ -192,6 +203,19 @@ pub fn parse(path: &Path, source: &str) -> Result<LaplaceLibFile, LaplaceLibErro
     if let Err(error) = check_identifiers(source) {
         let (line, column) = line_col(source, error.offset);
         return Err(LaplaceLibError::ReservedIdentifier {
+            path: path.to_path_buf(),
+            line,
+            column,
+            help: error.help(),
+            error,
+        });
+    }
+
+    // `@` words are laplace's own syntax: reject any it does not know
+    // before a template or macro parser reads one as something else.
+    if let Err(error) = check_directives(source) {
+        let (line, column) = line_col(source, error.offset);
+        return Err(LaplaceLibError::UnknownDirective {
             path: path.to_path_buf(),
             line,
             column,
@@ -780,6 +804,21 @@ pub real helper(real x) {{
         let rendered = err.to_string();
         assert!(rendered.contains("my__helper"), "{rendered}");
         assert!(rendered.contains("stats.laplacelib:1:6"), "{rendered}");
+        assert!(rendered.contains("help:"), "{rendered}");
+    }
+
+    #[test]
+    fn an_unknown_directive_is_rejected_with_a_location() {
+        let source =
+            "pub real a() {\n  return 1;\n}\n\n@portable real b(real x) {\n  return x;\n}\n";
+        let err = parse_str(source).unwrap_err();
+        assert!(
+            matches!(err, LaplaceLibError::UnknownDirective { .. }),
+            "{err:?}"
+        );
+        let rendered = err.to_string();
+        assert!(rendered.contains("`@portable`"), "{rendered}");
+        assert!(rendered.contains("stats.laplacelib:5:1"), "{rendered}");
         assert!(rendered.contains("help:"), "{rendered}");
     }
 
