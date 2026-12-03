@@ -202,9 +202,10 @@ pub enum ResolveError {
     Registry(Box<RegistryError>),
 
     #[error(
-        "package `{package}` is not in the package index {index}\n  help: check the spelling, \
-         or depend on it straight from its repository with `laplace add {package} --git <url> \
-         --tag <tag>`"
+        "package `{package}` is not in the package index {index}\n  help: `laplace search \
+         {package}` lists registered packages with similar names; a package that is not \
+         registered can still be used straight from its repository: `laplace add {package} \
+         --git <url> --tag <tag>`"
     )]
     PackageNotInIndex { package: String, index: String },
 
@@ -1277,11 +1278,22 @@ fn locked_for<'a>(lock: &'a Lockfile, package: &str) -> Result<&'a LockedPackage
         })
 }
 
+/// `1` or `1.2`: a version with its trailing parts left out.
+fn is_partial_version(raw: &str) -> bool {
+    let parts: Vec<&str> = raw.split('.').collect();
+    parts.len() <= 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// `laplace add <pkg>[@version]`.
 ///
 /// - With an explicit `@version`: that exact version must exist in the
 ///   registry, and `laplace.toml`'s range for `pkg` is (re)written to
 ///   `^<version>`.
+/// - With a partial `@1` or `@1.2`: the range `^1.2` is written and
+///   resolved to its newest (non-yanked) match.
 /// - Without a version: reuses `pkg`'s existing range in `laplace.toml` if
 ///   there is one, resolving to the latest version satisfying it; if `pkg`
 ///   is new to the manifest, picks the latest available version and writes
@@ -1302,7 +1314,19 @@ pub fn add(
     let mut project_manifest = manifest::read_project_manifest(project_manifest_path)?;
     let mut pinned: BTreeMap<String, Version> = BTreeMap::new();
 
-    match pinned_version {
+    // `stats@1` / `stats@1.2`: a range, `^1.2`, resolved to its newest
+    // match. Only a full `stats@1.2.3` pins an exact version.
+    let partial = pinned_version.filter(|raw| is_partial_version(raw));
+    if let Some(raw) = partial {
+        if registry.available_versions(package)?.is_empty() {
+            return Err(registry.not_found(package));
+        }
+        project_manifest
+            .dependencies
+            .insert(package.to_string(), Dependency::Range(format!("^{raw}")));
+    }
+
+    match pinned_version.filter(|_| partial.is_none()) {
         Some(raw) => {
             let version = Version::parse(raw).map_err(|source| ResolveError::InvalidVersion {
                 value: raw.to_string(),
@@ -1334,6 +1358,7 @@ pub fn add(
             );
             pinned.insert(package.to_string(), version);
         }
+        None if partial.is_some() => {}
         None => {
             match project_manifest.dependencies.get(package) {
                 Some(Dependency::Git(_)) | Some(Dependency::Path(_)) => {

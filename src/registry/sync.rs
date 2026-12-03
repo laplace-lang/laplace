@@ -90,6 +90,18 @@ impl Index {
         Ok(entry)
     }
 
+    /// Every registered package, sorted by name (`laplace search`).
+    pub fn entries(&self) -> Result<Vec<IndexEntry>, RegistryError> {
+        self.ensure_synced()?;
+        let mut out = Vec::new();
+        for name in index::list_names(&self.dir).map_err(Box::new)? {
+            if let Some(entry) = self.entry(&name)? {
+                out.push(entry);
+            }
+        }
+        Ok(out)
+    }
+
     fn ensure_synced(&self) -> Result<(), RegistryError> {
         let result = self.synced.get_or_init(|| {
             if self.offline {
@@ -312,6 +324,14 @@ mod tests {
         .unwrap();
         let index = Index::at("https://example.com/index", tmp.path());
         assert_eq!(index.entry("stats").unwrap(), Some(entry("stats")));
+        std::fs::write(index::entry_path(tmp.path(), "gps"), entry("gps").to_toml()).unwrap();
+        let names: Vec<String> = index
+            .entries()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, ["gps", "stats"]);
         assert_eq!(index.url(), "https://example.com/index");
     }
 }

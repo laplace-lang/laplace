@@ -5,6 +5,7 @@
 //!
 //! - [`index`]: the index file format, its validation and its canonical
 //!   serialization. Pure.
+//! - [`catalog`]: what `laplace search` and `laplace info` print.
 //! - [`sync`]: the local clone of the index, fetched at most once per
 //!   command and only by commands that resolve.
 //!
@@ -20,6 +21,7 @@
 //! dependency's source. `install` reads both from the lock and never
 //! consults the index.
 
+pub mod catalog;
 pub mod index;
 pub mod sync;
 

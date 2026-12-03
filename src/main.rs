@@ -190,6 +190,26 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Search the package index: a case-insensitive match on package names
+    /// and descriptions, sorted by name
+    Search {
+        /// Text to look for (empty lists every registered package)
+        #[arg(default_value = "")]
+        query: String,
+        /// Use the local copy of the package index as it is, without
+        /// updating it
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Show what the package index records about a registered package:
+    /// repository, owners, license, authors, every version
+    Info {
+        package: String,
+        /// Use the local copy of the package index as it is, without
+        /// updating it
+        #[arg(long)]
+        offline: bool,
+    },
     /// Print the compiler version (`--verbose` adds the commit, build date,
     /// target and the directories laplace reads and writes)
     Version {
@@ -295,6 +315,8 @@ fn run_command(command: Command) -> Result<(), CliError> {
                 require_coverage,
             },
         ),
+        Command::Search { query, offline } => cmd_search(&query, offline),
+        Command::Info { package, offline } => cmd_info(&package, offline),
         Command::Version { verbose } => {
             cmd_version(verbose);
             Ok(())
@@ -1453,6 +1475,65 @@ fn cmd_version(verbose: bool) {
         ""
     };
     println!("registry:   {}{from_env}", registry.display());
+    let url = laplace::registry::index_url();
+    let from_env = if env::var_os(laplace::registry::INDEX_URL_ENV).is_some() {
+        " (from LAPLACE_INDEX)"
+    } else {
+        ""
+    };
+    println!("index:      {url}{from_env}");
+    let clone = laplace::registry::sync::clone_dir(&laplace_home(), &url);
+    let state = if clone.join(".git").is_dir() {
+        ""
+    } else {
+        " (not downloaded yet)"
+    };
+    println!("index copy: {}{state}", clone.display());
+}
+
+/// The package index for a read-only command (`search`, `info`).
+fn package_index(offline: bool) -> laplace::registry::sync::Index {
+    laplace::registry::sync::Index::new(&laplace_home(), &laplace::registry::index_url(), offline)
+}
+
+fn cmd_search(query: &str, offline: bool) -> Result<(), CliError> {
+    use laplace::registry::catalog;
+    let index = package_index(offline);
+    let entries = index.entries().map_err(registry_error)?;
+    let hits = catalog::search(&entries, query);
+    if hits.is_empty() {
+        eprintln!(
+            "no registered package matches `{query}`\n  help: a package that is not \
+             registered can still be used straight from its repository: `laplace add <name> \
+             --git <url> --tag <tag>`"
+        );
+        return Ok(());
+    }
+    print!("{}", catalog::render_search(&hits));
+    Ok(())
+}
+
+fn cmd_info(package: &str, offline: bool) -> Result<(), CliError> {
+    let index = package_index(offline);
+    match index.entry(package).map_err(registry_error)? {
+        Some(entry) => {
+            print!(
+                "{}",
+                laplace::registry::catalog::render_info(&entry, index.url())
+            );
+            Ok(())
+        }
+        None => Err(CliError::Resolve(Box::new(
+            resolve::ResolveError::PackageNotInIndex {
+                package: package.to_string(),
+                index: index.url().to_string(),
+            },
+        ))),
+    }
+}
+
+fn registry_error(err: laplace::registry::sync::RegistryError) -> CliError {
+    CliError::Resolve(Box::new(err.into()))
 }
 
 /// Split `<pkg>` or `<pkg>@<version>` into its parts.
