@@ -266,7 +266,11 @@ pub trait Kernel {
 /// Returns `(accepted, accept_prob)` with `accept_prob = min(1, exp(log_alpha))`
 /// (0 for NaN).
 pub fn mh_accept(log_alpha: f64, rng: &mut ChainRng) -> (bool, f64) {
-    let u: f64 = rng.random();
+    mh_decide(log_alpha, rng.random())
+}
+
+/// [`mh_accept`] with its uniform `u` given.
+pub fn mh_decide(log_alpha: f64, u: f64) -> (bool, f64) {
     if log_alpha.is_nan() {
         return (false, 0.0);
     }

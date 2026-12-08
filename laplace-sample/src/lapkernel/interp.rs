@@ -61,6 +61,10 @@ pub struct Interp {
     /// The file of each user function being run, innermost last: `Some`
     /// for a shared function from another file (A5).
     fn_files: std::cell::RefCell<Vec<Option<String>>>,
+    /// JAX step 4's conformance harness: when `Some`, every value a random
+    /// built-in (`*_rng`) returns, in call order (see
+    /// [`Interp::record_draws`]).
+    draws: std::cell::RefCell<Option<Vec<Value>>>,
 }
 
 impl Interp {
@@ -80,7 +84,32 @@ impl Interp {
             stats: Default::default(),
             fn_depth: Default::default(),
             fn_files: Default::default(),
+            draws: Default::default(),
         }
+    }
+
+    /// Start (`true`, an empty tape) or stop recording what the random
+    /// built-ins return. The JAX backend's conformance test replays a
+    /// step's tape in the compiled step: the documented draw order makes
+    /// the two sequences the same, call for call.
+    pub fn record_draws(&self, on: bool) {
+        *self.draws.borrow_mut() = on.then(Vec::new);
+    }
+
+    /// Add a value to the tape, if recording (the step's accept uniform).
+    pub fn record(&self, v: Value) {
+        if let Some(t) = self.draws.borrow_mut().as_mut() {
+            t.push(v);
+        }
+    }
+
+    /// The tape so far, emptied (recording goes on).
+    pub fn take_draws(&self) -> Vec<Value> {
+        self.draws
+            .borrow_mut()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     fn err(&self, span: Span, msg: impl Into<String>) -> LapError {
@@ -1114,8 +1143,13 @@ impl Interp {
                 }
                 match self.natives.get(name) {
                     Some(Native::Function(call)) => {
-                        crate::profile::time(|| format!("native {name}"), || call(ctx, &vals))
-                            .map_err(|m| self.err(e.span, format!("{name}: {m}")))
+                        let v =
+                            crate::profile::time(|| format!("native {name}"), || call(ctx, &vals))
+                                .map_err(|m| self.err(e.span, format!("{name}: {m}")))?;
+                        if name.ends_with("_rng") {
+                            self.record(v.clone());
+                        }
+                        Ok(v)
                     }
                     _ => Err(self.err(e.span, format!("`{name}` cannot be called here"))),
                 }

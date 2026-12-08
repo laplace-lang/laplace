@@ -80,6 +80,11 @@ class Runner:
     `fold_in(chain_key, i)`, so how the run is cut into stretches never
     changes a draw. Same seed, same device type and same JAX version give
     the same draws.
+
+    A target marked `per_chain` (`laplace_jax.per_chain`) is called as
+    `logdensity_fn(x, chain)`, chain 0..chains-1: each chain can then have
+    its own target (SBC runs one replicate per chain, each with its own
+    data). Kernels still see a function of `x` only.
     """
 
     def __init__(
@@ -106,6 +111,7 @@ class Runner:
                 "help: laplace_jax.use_precision(\"float64\")"
             )
         self.kernel, self.logdensity_fn = kernel, logdensity_fn
+        self.per_chain = bool(getattr(logdensity_fn, "laplace_per_chain", False))
         self.chains, self.dim = chains, dim
         self.seed, self.num_warmup, self.num_draws = seed, num_warmup, num_draws
         self.tun = tuning_for(kernel, dim, tuning)
@@ -117,21 +123,29 @@ class Runner:
         self.flags = _adapt.schedule_flags(
             _adapt.stan_schedule(num_warmup - self.stage), num_warmup + num_draws, self.stage
         )
-        self._init = jax.jit(jax.vmap(self._init_one))
+        self._init = jax.jit(jax.vmap(self._init_one))  # key, position, chain
         self._advance = jax.jit(jax.vmap(self._advance_one, in_axes=(0, None, None, None)),
                                 static_argnums=(2, 3))
 
     # ---- one chain ----
 
-    def _init_one(self, key, position):
+    def _target(self, chain):
+        """The chain's log density, a function of `x` only."""
+        if not self.per_chain:
+            return self.logdensity_fn
+        fn = self.logdensity_fn
+        return lambda x: fn(x, chain)
+
+    def _init_one(self, key, position, chain):
         k_init, k_run = jax.random.split(key)
-        state, error = self.kernel.init(k_init, position, self.logdensity_fn, self.tun)
+        state, error = self.kernel.init(k_init, position, self._target(chain), self.tun)
         a_state = _adapt.start(self.adapter, self.tun, self.dim, self.stage)
-        return (state, a_state, k_run), error
+        return (state, a_state, k_run, chain), error
 
     def _advance_one(self, carry, start, length: int, record: bool):
-        state, a_state, k_run = carry
+        state, a_state, k_run, chain = carry
         tun, num_warmup = self.tun, self.num_warmup
+        target = self._target(chain)
 
         def body(c, it):
             state, a_state = c
@@ -139,7 +153,7 @@ class Runner:
             is_warmup = (it < num_warmup).astype(int)
             current = {**tun, **a_state.values}
             k = jax.random.fold_in(k_run, it)
-            state, info = self.kernel.step(k, state, self.logdensity_fn, current, is_warmup)
+            state, info = self.kernel.step(k, state, target, current, is_warmup)
             a_state, a_error = _adapt.update(self.adapter, a_state, fl, state.q, info)
             error = jnp.where(info.error != 0, info.error, a_error)
             if record:
@@ -149,14 +163,15 @@ class Runner:
 
         its = start + jnp.arange(length)
         (state, a_state), out = lax.scan(body, (state, a_state), its)
-        return (state, a_state, k_run), out
+        return (state, a_state, k_run, chain), out
 
     # ---- all chains ----
 
     def start(self, initial_positions):
         """The chains' first states, at `initial_positions` `(chains, dim)`."""
         keys = jax.random.split(jax.random.key(self.seed), self.chains)
-        carry, errors = self._init(keys, jnp.asarray(initial_positions, float))
+        carry, errors = self._init(keys, jnp.asarray(initial_positions, float),
+                                   jnp.arange(self.chains))
         _raise_init_errors(self.kernel, errors)
         return carry
 

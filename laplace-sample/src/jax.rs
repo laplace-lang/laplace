@@ -8,9 +8,14 @@
 //! same CSV writer as the CPU backend, so the files have the same columns,
 //! header and provenance lines; they add `# laplace_backend = jax ...`.
 //!
-//! Version 1 runs a Python target, `--target file.py:fn`: a JAX log density
-//! on an unconstrained vector. A `.lapsampler` `target { }` and Stan models
-//! come later (the JAX backend spec, sections 4 and 5).
+//! The target is a Python function, `--target file.py:fn` (a JAX log
+//! density on an unconstrained vector), or a Stan model (JAX step 4). A
+//! Stan model runs through BridgeStan, on the CPU, for conformance testing
+//! only (the JAX backend spec, section 5): laplace compiles it as for the
+//! CPU backend, `laplace_jax.stan` loads the library, and the draws come
+//! back unconstrained, so this side constrains them (generated quantities
+//! included) with the CPU backend's own model and gq streams.
+//! A `.lapsampler` `target { }` comes later (section 4).
 //!
 //! `n_grad__` / `n_logp__` / `n_hess__` count the evaluations JAX really
 //! made. The CPU backend's cache makes a repeated evaluation at the same
@@ -20,6 +25,9 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use bridgestan::{Model, StanLibrary};
 
 use laplace_sampler_syntax::lapkernel::builtins::Registry;
 use laplace_sampler_syntax::lapkernel::jax_emit;
@@ -27,8 +35,32 @@ use laplace_sampler_syntax::lapkernel::jax_emit;
 use crate::csv::{adaptation_lines, num, Header, KernelLine, Writer};
 use crate::kernel::{InvMetric, Kernel, Tuning};
 use crate::lapkernel::kernel::InterpretedKernel;
-use crate::runner::Sampler;
-use crate::sample::{resolve_run, SampleArgs, DEFAULT_CHAINS};
+use crate::runner::{gq_seed, Sampler};
+use crate::sample::{data_arg, names, resolve_run, SampleArgs, DEFAULT_CHAINS};
+
+/// What `--backend jax` samples.
+#[derive(Clone, Copy, Debug)]
+pub enum JaxTarget<'a> {
+    /// `--target file.py:function`.
+    Python(&'a str),
+    /// The model argument, a `.stan` or `.laplace` file, through BridgeStan.
+    Stan,
+}
+
+/// The warning a Stan model on the JAX backend gets (spec, section 5).
+pub const STAN_WARNING: &str = "warning: a Stan model on the JAX backend runs through BridgeStan, \
+on the CPU: every evaluation leaves JAX, so there is no speedup and the CPU backend (drop \
+--backend jax) is faster. This path is for conformance testing. help: for the GPU, write \
+the log density in JAX (--target file.py:function)";
+
+/// A Stan target's host side: the CPU backend's model, for the CSV
+/// columns and to constrain each draw, and one gq stream per chain.
+struct StanSide {
+    model: Model<Arc<StanLibrary>>,
+    rngs: Vec<bridgestan::Rng<Arc<StanLibrary>>>,
+    names: Vec<String>,
+    out: Vec<f64>,
+}
 
 /// The built-in kernels that have a `.lapkernel` twin, marked `: jax`.
 const BUILTIN_KERNELS: [(&str, &str); 2] = [
@@ -130,7 +162,15 @@ enum Frame {
         values: Vec<f64>,
     },
     Error(String),
-    Done,
+    /// The end; the evaluations after the last saved row, summed over
+    /// chains (gradients, densities, Hessians), if the runtime sent them.
+    Done([u64; 3]),
+}
+
+#[derive(serde::Deserialize)]
+struct Finished {
+    #[serde(default)]
+    unsaved: Option<[f64; 3]>,
 }
 
 fn read_frame(r: &mut impl Read) -> anyhow::Result<Option<Frame>> {
@@ -147,7 +187,14 @@ fn read_frame(r: &mut impl Read) -> anyhow::Result<Option<Frame>> {
         b'H' => Frame::Hello(serde_json::from_slice(&payload)?),
         b'A' => Frame::Adapted(serde_json::from_slice(&payload)?),
         b'E' => Frame::Error(serde_json::from_slice::<Failure>(&payload)?.message),
-        b'Z' => Frame::Done,
+        b'Z' => {
+            let unsaved = if payload.is_empty() {
+                None
+            } else {
+                serde_json::from_slice::<Finished>(&payload)?.unsaved
+            };
+            Frame::Done(unsaved.map_or([0; 3], |u| u.map(|x| x as u64)))
+        }
         b'D' => {
             anyhow::ensure!(payload.len() >= 12, "a short draws frame");
             let u = |i: usize| u32::from_le_bytes(payload[i..i + 4].try_into().unwrap()) as usize;
@@ -199,19 +246,25 @@ fn tuning_of(a: &Adapted, chain: usize) -> anyhow::Result<Tuning> {
 
 /// Run `--backend jax`; returns the CSV paths, in chain order.
 /// `precision`: "float64" or "float32" (the kernel must declare it).
-pub fn sample(args: &SampleArgs, target: &str, precision: &str) -> anyhow::Result<Vec<PathBuf>> {
-    anyhow::ensure!(
-        args.data.is_none(),
-        "--data does not apply to a Python target: it loads its own data"
-    );
+pub fn sample(
+    args: &SampleArgs,
+    target: JaxTarget<'_>,
+    precision: &str,
+) -> anyhow::Result<Vec<PathBuf>> {
+    if let JaxTarget::Python(_) = target {
+        anyhow::ensure!(
+            args.data.is_none(),
+            "--data does not apply to a Python target: it loads its own data"
+        );
+        anyhow::ensure!(
+            args.hessian.is_none(),
+            "--hessian does not apply to a Python target: its Hessians are exact (autodiff)"
+        );
+    }
     anyhow::ensure!(
         args.parallel_chains.is_none(),
         "--parallel-chains means nothing on the JAX backend: every chain runs at once, in \
          one program"
-    );
-    anyhow::ensure!(
-        args.hessian.is_none(),
-        "--hessian does not apply to the JAX backend: Hessians are exact (autodiff)"
     );
     let init_radius = match &args.init[..] {
         [] => 2.0,
@@ -224,25 +277,191 @@ pub fn sample(args: &SampleArgs, target: &str, precision: &str) -> anyhow::Resul
             })?,
         _ => anyhow::bail!("--init on the JAX backend is one radius"),
     };
-    let (path, fn_name) = target
-        .rsplit_once(':')
-        .ok_or_else(|| anyhow::anyhow!("--target expects file.py:function, got `{target}`"))?;
-    let target_path = PathBuf::from(path);
-    anyhow::ensure!(
-        target_path.is_file(),
-        "--target: {} does not exist",
-        target_path.display()
-    );
-    anyhow::ensure!(
-        !fn_name.is_empty(),
-        "--target expects file.py:function, got `{target}`"
-    );
+    if let JaxTarget::Python(target) = target {
+        let (path, fn_name) = target
+            .rsplit_once(':')
+            .ok_or_else(|| anyhow::anyhow!("--target expects file.py:function, got `{target}`"))?;
+        let target_path = PathBuf::from(path);
+        anyhow::ensure!(
+            target_path.is_file(),
+            "--target: {} does not exist",
+            target_path.display()
+        );
+        anyhow::ensure!(
+            !fn_name.is_empty(),
+            "--target expects file.py:function, got `{target}`"
+        );
+    }
 
     // The kernel: checked, marked, compiled.
-    let kpath = kernel_path(&args.sampler)?;
-    let spec = Sampler::from_arg(&kpath, &args.set)?;
+    let label = if args.sampler.ends_with(".lapkernel") {
+        None
+    } else {
+        Some(format!("{} (built-in)", args.sampler))
+    };
+    let kernel = compile(
+        Sampler::from_arg(&kernel_path(&args.sampler)?, &args.set)?,
+        label,
+    )?;
+    let (spec, checked) = (&kernel.spec, &kernel.checked);
+    let fs = kernel.file();
+    anyhow::ensure!(
+        precision == "float64" || checked.jax_float32,
+        "kernel `{k}` runs in float64 only: it does not declare that it tolerates float32. \
+         help: drop --precision, or, if the kernel does tolerate it, write \
+         `kernel {k} : jax(float32) {{` (not for HMC-style kernels)",
+        k = checked.kernel.name
+    );
+
+    let run = resolve_run(args, spec)?;
+    let chains = args.chains.unwrap_or(DEFAULT_CHAINS);
+    anyhow::ensure!(chains >= 1, "--chains must be at least 1");
+    let seed = args.seed.unwrap_or_else(|| rand::random::<u32>() as u64);
+    // The target: a Python function, or a compiled Stan model.
+    let (stem, model_name, stan, target_cfg) = match target {
+        JaxTarget::Python(t) => {
+            let stem = Path::new(t.rsplit_once(':').map_or(t, |(p, _)| p))
+                .file_stem()
+                .map_or("target".into(), |s| s.to_string_lossy().into_owned());
+            let model_name = format!("{stem}_model");
+            (stem, model_name, None, ("target", serde_json::json!(t)))
+        }
+        JaxTarget::Stan => {
+            if let Some(d) = &args.data {
+                anyhow::ensure!(d.is_file(), "--data {} does not exist", d.display());
+            }
+            let stan_file = crate::model::stan_file_for(&args.model)?;
+            let prepared = crate::model::prepare_for(&stan_file, args.hessian.unwrap_or_default())?;
+            eprintln!("{STAN_WARNING}");
+            if prepared.cache_hit {
+                eprintln!("Using cached model build {}", prepared.library.display());
+            }
+            let lib = Arc::new(bridgestan::open_library(&prepared.library)?);
+            let model = Model::new(lib.clone(), data_arg(&args.data)?, seed as u32)?;
+            let model_name = model.name()?.to_string();
+            let names = names(model.param_names(true, true));
+            let rngs = (1..=chains)
+                .map(|c| bridgestan::Rng::new(lib.clone(), gq_seed(seed, c)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let data = args
+                .data
+                .as_ref()
+                .map(|d| std::path::absolute(d).map(|p| p.to_string_lossy().into_owned()))
+                .transpose()?;
+            let cfg = serde_json::json!({
+                "library": prepared.library,
+                "data": data,
+                "seed": seed as u32,
+            });
+            let out = vec![0.0; names.len()];
+            let side = StanSide {
+                model,
+                rngs,
+                names,
+                out,
+            };
+            (prepared.stem, model_name, Some(side), ("stan", cfg))
+        }
+    };
+    let cfg = kernel.config(
+        target_cfg,
+        &RunCounts {
+            chains,
+            warmup: run.warmup,
+            draws: run.draws,
+            thin: run.thin,
+            seed,
+        },
+        init_radius,
+        precision,
+    );
+    drive(&cfg, |out| {
+        consume(
+            out,
+            args,
+            spec,
+            fs,
+            checked,
+            run,
+            chains,
+            seed,
+            Names {
+                stem: &stem,
+                model: &model_name,
+            },
+            stan,
+        )
+    })
+}
+
+/// A kernel compiled for the JAX runtime: checked, marked, emitted into the
+/// cache.
+pub struct JaxKernel {
+    /// A `Sampler::File`: the kernel and its settings.
+    pub spec: Sampler,
+    pub checked: laplace_sampler_syntax::lapkernel::check::Checked,
+    /// The emitted module.
+    pub module: PathBuf,
+}
+
+/// How long and how many chains a run is.
+pub struct RunCounts {
+    pub chains: u64,
+    pub warmup: u64,
+    pub draws: u64,
+    pub thin: u64,
+    pub seed: u64,
+}
+
+impl JaxKernel {
+    pub fn file(&self) -> &crate::runner::FileSampler {
+        match &self.spec {
+            Sampler::File(fs) => fs,
+            _ => unreachable!("compile takes a Sampler::File"),
+        }
+    }
+
+    /// The child's run configuration; `target` is `("target", "file.py:fn")`
+    /// or `("stan", {library, data, seed})`.
+    pub fn config(
+        &self,
+        target: (&str, serde_json::Value),
+        n: &RunCounts,
+        init_radius: f64,
+        precision: &str,
+    ) -> serde_json::Value {
+        let fs = self.file();
+        let tuning: serde_json::Map<String, serde_json::Value> = fs
+            .sets
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::json!(v)))
+            .collect();
+        let mut cfg = serde_json::json!({
+            "kernel": self.module,
+            "chains": n.chains,
+            "warmup": n.warmup,
+            "draws": n.draws,
+            "thin": n.thin,
+            "seed": n.seed,
+            "init_radius": init_radius,
+            "tuning": tuning,
+            "adapt": fs.adapt,
+            "target_accept": fs.target_accept,
+            "precision": precision,
+        });
+        cfg[target.0] = target.1;
+        cfg
+    }
+}
+
+/// Check, mark and emit a `.lapkernel` sampler. `label`: what the module
+/// says it came from (default: the file).
+pub fn compile(spec: Sampler, label: Option<String>) -> anyhow::Result<JaxKernel> {
     let Sampler::File(fs) = &spec else {
-        unreachable!("kernel_path gives a .lapkernel")
+        anyhow::bail!(
+            "only a single .lapkernel kernel runs on the JAX backend (not `{}`)",
+            spec.name()
+        )
     };
     let checked = fs.file.check(None)?;
     anyhow::ensure!(
@@ -253,18 +472,7 @@ pub fn sample(args: &SampleArgs, target: &str, precision: &str) -> anyhow::Resul
         checked.kernel.name,
         checked.kernel.name
     );
-    anyhow::ensure!(
-        precision == "float64" || checked.jax_float32,
-        "kernel `{k}` runs in float64 only: it does not declare that it tolerates float32. \
-         help: drop --precision, or, if the kernel does tolerate it, write \
-         `kernel {k} : jax(float32) {{` (not for HMC-style kernels)",
-        k = checked.kernel.name
-    );
-    let label = if args.sampler.ends_with(".lapkernel") {
-        fs.file.path.clone()
-    } else {
-        format!("{} (built-in)", args.sampler)
-    };
+    let label = label.unwrap_or_else(|| fs.file.path.clone());
     let module = jax_emit::emit(&checked, &Registry::standard(), &label).map_err(|es| {
         anyhow::anyhow!(
             "{}",
@@ -280,31 +488,41 @@ pub fn sample(args: &SampleArgs, target: &str, precision: &str) -> anyhow::Resul
         .join(key)
         .join(format!("{}.py", checked.kernel.name));
     write_if_changed(&module_path, &module)?;
+    Ok(JaxKernel {
+        spec,
+        checked,
+        module: module_path,
+    })
+}
 
-    let run = resolve_run(args, &spec)?;
-    let chains = args.chains.unwrap_or(DEFAULT_CHAINS);
-    anyhow::ensure!(chains >= 1, "--chains must be at least 1");
-    let seed = args.seed.unwrap_or_else(|| rand::random::<u32>() as u64);
-    let tuning: serde_json::Map<String, serde_json::Value> = fs
-        .sets
-        .iter()
-        .map(|(k, v)| (k.clone(), serde_json::json!(v)))
-        .collect();
-    let cfg = serde_json::json!({
-        "kernel": module_path,
-        "target": target,
-        "chains": chains,
-        "warmup": run.warmup,
-        "draws": run.draws,
-        "thin": run.thin,
-        "seed": seed,
-        "init_radius": init_radius,
-        "tuning": tuning,
-        "adapt": fs.adapt,
-        "target_accept": fs.target_accept,
-        "precision": precision,
-    });
+/// The JAX twin of a sampler the reference suite or SBC was asked to
+/// test: a `.lapkernel` as it is, a built-in through its marked twin with
+/// `sets` (the test file's and `--set`).
+pub fn for_test(sampler: &Sampler, sets: &[String]) -> anyhow::Result<JaxKernel> {
+    match sampler {
+        Sampler::File(_) => compile(sampler.clone(), None),
+        Sampler::BuiltIn(b) => {
+            let name = b.kind.name();
+            compile(
+                Sampler::from_arg(&kernel_path(name)?, sets)?,
+                Some(format!("{name} (built-in)")),
+            )
+        }
+        other => anyhow::bail!(
+            "`{}` does not run on the JAX backend: it takes a kernel (rwm, mala, or a \
+             .lapkernel marked `: jax`), not a .lapsampler",
+            other.name()
+        ),
+    }
+}
 
+/// Run `python -m laplace_jax.cli` on `cfg` and hand its frames to
+/// `consume`, which returns `Ok(None)` if the child said nothing at all
+/// (it could not start). The child is always waited for.
+fn drive<T>(
+    cfg: &serde_json::Value,
+    consume: impl FnOnce(&mut BufReader<std::process::ChildStdout>) -> anyhow::Result<Option<T>>,
+) -> anyhow::Result<T> {
     let py = python();
     let mut child = Command::new(&py)
         .args(["-m", "laplace_jax.cli"])
@@ -318,20 +536,88 @@ pub fn sample(args: &SampleArgs, target: &str, precision: &str) -> anyhow::Resul
         writeln!(stdin, "{cfg}")?;
     }
     let mut out = BufReader::with_capacity(1 << 20, child.stdout.take().expect("piped"));
-    let result = consume(
-        &mut out, args, &spec, fs, &checked, run, chains, seed, target,
-    );
+    let result = consume(&mut out);
     // Whatever happened, do not leave the child running.
     drop(out);
     let status = child.wait()?;
     match result {
-        Ok(Some(paths)) => Ok(paths),
+        Ok(Some(v)) => Ok(v),
         Ok(None) => anyhow::bail!(
             "the JAX backend stopped before it started (Python: {status}). help: {}",
             install_help()
         ),
         Err(e) => Err(e),
     }
+}
+
+/// A run's draws, kept in memory (the suite, SBC).
+pub struct Collected {
+    pub dim: usize,
+    /// `draws[c][i]`: chain c's i-th saved draw, unconstrained.
+    pub draws: Vec<Vec<Vec<f64>>>,
+    pub grads: u64,
+    pub logps: u64,
+    pub hess: u64,
+    /// Wall time from the end of warmup to the end of the run.
+    pub secs: f64,
+}
+
+/// Run `cfg` and keep every saved draw in memory.
+pub fn collect(cfg: &serde_json::Value) -> anyhow::Result<Collected> {
+    drive(cfg, |out| {
+        let mut c = Collected {
+            dim: 0,
+            draws: vec![],
+            grads: 0,
+            logps: 0,
+            hess: 0,
+            secs: 0.0,
+        };
+        let mut started = false;
+        let mut since = None;
+        loop {
+            let Some(frame) = read_frame(out)? else {
+                if !started {
+                    return Ok(None);
+                }
+                anyhow::bail!("the JAX backend stopped in the middle of the run (see above)");
+            };
+            started = true;
+            match frame {
+                Frame::Hello(h) => c.dim = h.dim,
+                Frame::Adapted(_) => since = Some(std::time::Instant::now()),
+                Frame::Draws {
+                    chains,
+                    rows,
+                    cols,
+                    values,
+                } => {
+                    anyhow::ensure!(cols == 5 + c.dim, "laplace-jax sent {cols} columns");
+                    if c.draws.is_empty() {
+                        c.draws = vec![vec![]; chains];
+                    }
+                    for (k, chain) in c.draws.iter_mut().enumerate() {
+                        for r in 0..rows {
+                            let row = &values[(k * rows + r) * cols..(k * rows + r + 1) * cols];
+                            c.grads += row[2] as u64;
+                            c.logps += row[3] as u64;
+                            c.hess += row[4] as u64;
+                            chain.push(row[5..].to_vec());
+                        }
+                    }
+                }
+                Frame::Error(m) => anyhow::bail!("{m}"),
+                Frame::Done([g, l, h]) => {
+                    c.grads += g;
+                    c.logps += l;
+                    c.hess += h;
+                    break;
+                }
+            }
+        }
+        c.secs = since.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        Ok(Some(c))
+    })
 }
 
 fn install_help() -> String {
@@ -341,6 +627,12 @@ fn install_help() -> String {
          \"jax[cuda12]\" for an NVIDIA GPU)",
         v = crate::VERSION
     )
+}
+
+/// The CSV files' stem and the header's model name.
+struct Names<'a> {
+    stem: &'a str,
+    model: &'a str,
 }
 
 /// Reads the child's frames and writes the CSVs. `Ok(None)`: it said
@@ -355,11 +647,10 @@ fn consume(
     run: crate::sample::Run,
     chains: u64,
     seed: u64,
-    target: &str,
+    names: Names<'_>,
+    mut stan: Option<StanSide>,
 ) -> anyhow::Result<Option<Vec<PathBuf>>> {
-    let stem = Path::new(target.rsplit_once(':').map_or(target, |(p, _)| p))
-        .file_stem()
-        .map_or("target".into(), |s| s.to_string_lossy().into_owned());
+    let stem = names.stem;
     let paths: Vec<PathBuf> = (1..=chains)
         .map(|c| args.output_dir.join(format!("{stem}-{c}.csv")))
         .collect();
@@ -387,6 +678,15 @@ fn consume(
                     h.dim
                 );
                 dim = h.dim;
+                if let Some(s) = &stan {
+                    anyhow::ensure!(
+                        h.dim == s.model.param_unc_num(),
+                        "laplace-jax sees {} parameters, the Stan model {}",
+                        h.dim,
+                        s.model.param_unc_num()
+                    );
+                }
+                let columns = stan.as_ref().map_or(&h.param_names, |s| &s.names);
                 single = h.precision == "float32";
                 // The Rust kernel's own view: its name, version and source
                 // for the provenance lines, and the --set values checked.
@@ -394,7 +694,7 @@ fn consume(
                 std::fs::create_dir_all(&args.output_dir)?;
                 for (i, p) in paths.iter().enumerate() {
                     let header = Header {
-                        model: format!("{stem}_model"),
+                        model: names.model.to_string(),
                         chain_id: i as u64 + 1,
                         seed,
                         warmup: run.warmup,
@@ -435,7 +735,7 @@ fn consume(
                         file,
                         &header,
                         &block_cols,
-                        &h.param_names,
+                        columns,
                     )?);
                 }
                 eprintln!(
@@ -511,12 +811,26 @@ fn consume(
                         if hess {
                             sampler.push(count(row[4]));
                         }
-                        w.row(&sampler, &row[5..])?;
+                        match &mut stan {
+                            None => w.row(&sampler, &row[5..])?,
+                            Some(s) => {
+                                s.model.param_constrain(
+                                    &row[5..],
+                                    true,
+                                    true,
+                                    &mut s.out,
+                                    Some(&mut s.rngs[c]),
+                                )?;
+                                w.row(&sampler, &s.out)?;
+                            }
+                        }
                     }
                 }
             }
             Frame::Error(m) => anyhow::bail!("{m}"),
-            Frame::Done => break,
+            // A CSV row carries the iterations up to it, as on the CPU
+            // backend: the ones after the last saved row are not written.
+            Frame::Done(_) => break,
         }
     }
     for w in writers {
@@ -549,6 +863,8 @@ mod tests {
         }
         bytes.extend(frame(b'D', &d));
         bytes.extend(frame(b'E', br#"{"message": "chain 1: no"}"#));
+        bytes.extend(frame(b'Z', br#"{"unsaved": [3.0, 1.0, 0.0]}"#));
+        // An older runtime's done frame was empty.
         bytes.extend(frame(b'Z', b""));
         let mut r = &bytes[..];
         assert!(matches!(read_frame(&mut r).unwrap(), Some(Frame::Hello(h)) if h.dim == 2));
@@ -565,7 +881,14 @@ mod tests {
             _ => panic!("draws"),
         }
         assert!(matches!(read_frame(&mut r).unwrap(), Some(Frame::Error(m)) if m == "chain 1: no"));
-        assert!(matches!(read_frame(&mut r).unwrap(), Some(Frame::Done)));
+        assert!(matches!(
+            read_frame(&mut r).unwrap(),
+            Some(Frame::Done([3, 1, 0]))
+        ));
+        assert!(matches!(
+            read_frame(&mut r).unwrap(),
+            Some(Frame::Done([0, 0, 0]))
+        ));
         assert!(read_frame(&mut r).unwrap().is_none());
         // A draws frame that does not add up is refused.
         let bad = frame(b'D', &[1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]);

@@ -77,6 +77,7 @@ fn demcz_passes_the_must_pass_suite() {
         seed: 20261123,
         compare: false,
         hessian: None,
+        jax: None,
     };
     let rows = suite::run_suite(&req, |_| {}).unwrap();
     println!("{}", suite::render(&path, &rows));

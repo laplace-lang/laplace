@@ -343,6 +343,21 @@ pub fn uniformity(
 /// A replicate's index and its ranks.
 type Ranked = (usize, Vec<usize>);
 
+/// The built-in model, compiled (cached).
+fn compile_model(
+    hessian: crate::model::HessianMode,
+) -> anyhow::Result<(crate::model::Prepared, Arc<StanLibrary>)> {
+    let dir = crate::model::cache_root()?.join("suite");
+    std::fs::create_dir_all(&dir)?;
+    let stan = dir.join("sbc_hierarchical_normal.stan");
+    if std::fs::read_to_string(&stan).ok().as_deref() != Some(SBC_MODEL) {
+        std::fs::write(&stan, SBC_MODEL)?;
+    }
+    let prepared = crate::model::prepare_for(&stan, hessian)?;
+    let lib = Arc::new(bridgestan::open_library(&prepared.library)?);
+    Ok((prepared, lib))
+}
+
 /// Run SBC: compile the built-in model (cached), then `replicates`
 /// replicates on all cores.
 pub fn run_sbc(
@@ -350,15 +365,7 @@ pub fn run_sbc(
     s: SbcSettings,
     progress: impl Fn(usize) + Sync,
 ) -> anyhow::Result<SbcResult> {
-    let dir = crate::model::cache_root()?.join("suite");
-    std::fs::create_dir_all(&dir)?;
-    let stan = dir.join("sbc_hierarchical_normal.stan");
-    if std::fs::read_to_string(&stan).ok().as_deref() != Some(SBC_MODEL) {
-        std::fs::write(&stan, SBC_MODEL)?;
-    }
-    let hessian = sampler.resolve_hessian(s.hessian)?;
-    let prepared = crate::model::prepare_for(&stan, hessian)?;
-    let lib = Arc::new(bridgestan::open_library(&prepared.library)?);
+    let (_, lib) = compile_model(sampler.resolve_hessian(s.hessian)?)?;
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results: Vec<anyhow::Result<Vec<Ranked>>> = std::thread::scope(|sc| {
@@ -389,6 +396,68 @@ pub fn run_sbc(
     let names = quantities();
     let by_quantity: Vec<Vec<usize>> = (0..names.len())
         .map(|k| all.iter().map(|(_, ranks)| ranks[k]).collect())
+        .collect();
+    Ok(SbcResult {
+        settings: s,
+        quantities: uniformity(&names, &by_quantity, s.alpha, s.seed),
+    })
+}
+
+/// [`run_sbc`] on the JAX backend (JAX step 4): one run in laplace-jax
+/// where chain r is replicate r, with its own data (a per-chain BridgeStan
+/// model there). Priors, data, inits (radius 2), counts and the ranking
+/// are those of [`run_sbc`]; the kernel is the sampler's JAX twin. The
+/// kept draws are every `thin`-th after warmup, as the JAX backend thins
+/// (the CPU backend keeps the last of each `thin`; either is a thinned
+/// stationary chain).
+pub fn run_sbc_jax(kernel: &crate::jax::JaxKernel, s: SbcSettings) -> anyhow::Result<SbcResult> {
+    let (prepared, lib) = compile_model(s.hessian.unwrap_or_default())?;
+    let replicates: Vec<Draw> = (0..s.replicates).map(|r| prior_draw(s.seed, r)).collect();
+    let data: Vec<String> = replicates.iter().map(|d| data_json(&d.y)).collect();
+    let cfg = kernel.config(
+        (
+            "stan",
+            serde_json::json!({
+                "library": prepared.library,
+                "data": data,
+                "seed": s.seed as u32,
+            }),
+        ),
+        &crate::jax::RunCounts {
+            chains: s.replicates as u64,
+            warmup: s.warmup,
+            draws: L as u64 * s.thin,
+            thin: s.thin,
+            seed: s.seed,
+        },
+        2.0,
+        "float64",
+    );
+    let c = crate::jax::collect(&cfg)?;
+    anyhow::ensure!(
+        c.draws.len() == s.replicates && c.draws.iter().all(|d| d.len() == L),
+        "laplace-jax kept the wrong number of draws for SBC"
+    );
+    let mut all = vec![];
+    for ((d, json), chain) in replicates.iter().zip(&data).zip(&c.draws) {
+        let model = Model::new(
+            lib.clone(),
+            Some(CString::new(json.as_str())?),
+            s.seed as u32,
+        )?;
+        let mut out = vec![0.0; 2 + J];
+        let mut below = vec![0usize; 2 + J];
+        for q in chain {
+            model.param_constrain::<&StanLibrary>(q, true, false, &mut out, None)?;
+            for (k, v) in out.iter().enumerate() {
+                below[k] += usize::from(*v < d.truth[k]);
+            }
+        }
+        all.push(below);
+    }
+    let names = quantities();
+    let by_quantity: Vec<Vec<usize>> = (0..names.len())
+        .map(|k| all.iter().map(|ranks| ranks[k]).collect())
         .collect();
     Ok(SbcResult {
         settings: s,

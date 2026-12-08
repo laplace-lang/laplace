@@ -443,6 +443,8 @@ pub struct Draws {
 pub struct Compiled {
     pub lib: Arc<StanLibrary>,
     pub data: Option<PathBuf>,
+    /// The library's file, for the JAX backend's child process.
+    pub library: PathBuf,
 }
 
 /// Write a shipped target to the cache and compile it (cached by content).
@@ -473,6 +475,68 @@ pub fn compile_for(
     Ok(Compiled {
         lib: Arc::new(bridgestan::open_library(&prepared.library)?),
         data,
+        library: prepared.library,
+    })
+}
+
+/// [`run`] on the JAX backend (JAX step 4): every chain at once in
+/// laplace-jax, the model through BridgeStan there; the draws come back
+/// unconstrained and are constrained here, as [`run`] does. Starts are the
+/// same radius-2 random inits. `secs` is the time after warmup.
+pub fn run_jax(
+    m: &Compiled,
+    kernel: &crate::jax::JaxKernel,
+    n: Counts,
+    seed: u64,
+) -> anyhow::Result<Draws> {
+    let data = m
+        .data
+        .as_ref()
+        .map(|p| std::path::absolute(p).map(|p| p.to_string_lossy().into_owned()))
+        .transpose()?;
+    let cfg = kernel.config(
+        (
+            "stan",
+            serde_json::json!({ "library": m.library, "data": data, "seed": seed as u32 }),
+        ),
+        &crate::jax::RunCounts {
+            chains: n.chains,
+            warmup: n.warmup,
+            draws: n.draws,
+            thin: n.thin,
+            seed,
+        },
+        2.0,
+        "float64",
+    );
+    let c = crate::jax::collect(&cfg)?;
+    let data = crate::sample::data_arg(&m.data)?;
+    let model = Model::new(m.lib.clone(), data, seed as u32)?;
+    let names: Vec<String> = model
+        .param_names(true, false)
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    let mut out = vec![0.0; names.len()];
+    let mut draws = vec![];
+    for chain in &c.draws {
+        let mut kept = vec![];
+        for q in chain {
+            model.param_constrain::<&StanLibrary>(q, true, false, &mut out, None)?;
+            kept.push(out.clone());
+        }
+        draws.push(kept);
+    }
+    Ok(Draws {
+        names,
+        draws,
+        cost: Cost {
+            grads: c.grads,
+            logps: c.logps,
+            hess: c.hess,
+            secs: c.secs,
+        },
+        members: None,
     })
 }
 
@@ -759,6 +823,9 @@ pub struct Request<'a> {
     /// `--hessian` (E2); `None`: the sampler file's, else finite
     /// differences (Q29).
     pub hessian: Option<crate::model::HessianMode>,
+    /// `--backend jax` (JAX step 4): the sampler's JAX twin, run on every
+    /// target through BridgeStan. NUTS, for `compare`, stays on the CPU.
+    pub jax: Option<&'a crate::jax::JaxKernel>,
 }
 
 /// Run the suite. `progress` hears about each target as it starts.
@@ -776,7 +843,11 @@ pub fn run_suite(req: &Request, mut progress: impl FnMut(&str)) -> anyhow::Resul
             .config
             .counts_for(t.name, req.sampler.population().is_some());
         let m = compile_for(&t, hessian)?;
-        let outcome = match run(&m, req.sampler, counts, req.seed) {
+        let result = match req.jax {
+            Some(k) => run_jax(&m, k, counts, req.seed),
+            None => run(&m, req.sampler, counts, req.seed),
+        };
+        let outcome = match result {
             // A .lapsampler written for one model names parameters the other
             // targets lack: not applicable there (first reason, one line).
             Err(e) if matches!(req.sampler, Sampler::Composite(_)) => {

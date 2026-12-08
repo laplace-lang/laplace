@@ -34,6 +34,12 @@ backend (`cmdstanr::as_cmdstan_fit()` reads them). `--sampler` is `rwm`,
 `mala`, or a `.lapkernel` marked `: jax`. laplace runs this package with
 `$LAPLACE_PYTHON`, else `python3`.
 
+A Stan model also runs on the JAX backend, `laplace sample model.stan
+--backend jax --sampler mala`, through BridgeStan on the CPU: every
+evaluation leaves JAX, so there is no speedup (the CPU backend is faster).
+It is there to test kernels, as is `laplace sampler test <kernel>
+--backend jax` (the reference suite, and `--sbc N`).
+
 ## Running a compiled kernel
 
 ```sh
@@ -77,6 +83,12 @@ kernel language's `real` is a double.
 - `laplace_jax.adapt`: warmup adaptation.
 - `laplace_jax.run`: `sample`, the chain runner (`vmap` over chains,
   `lax.scan` over iterations, one compiled program).
+- `laplace_jax.stan`: a compiled Stan model (a BridgeStan library) as a JAX
+  log density, for conformance testing.
+- `laplace_jax.replay`: runs a compiled kernel on random numbers recorded
+  by the CPU backend, the JAX backend's step-by-step conformance test.
+- `laplace_jax.per_chain(fn)`: marks `fn(x, chain)` as a target that
+  differs by chain (SBC runs one replicate per chain).
 
 ## Precision
 
@@ -88,8 +100,7 @@ arrays then become float32 as well). Consumer GPUs run float64 at 1/32 to
 1/64 of their float32 rate, so this is where they pay off. HMC-style
 kernels stay float64.
 
-Not yet: Stan models, and targets from a
-`.lapsampler`. See the laplace
+Not yet: targets from a `.lapsampler` (`target { }`). See the laplace
 CHANGELOG.
 
 ## Tests

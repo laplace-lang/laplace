@@ -19,7 +19,7 @@ jax.config.update("jax_enable_x64", True)
 
 from ._version import __version__, require  # noqa: E402
 
-__all__ = ["__version__", "precision", "require", "use_precision"]
+__all__ = ["__version__", "per_chain", "precision", "require", "use_precision"]
 
 PRECISIONS = ("float64", "float32")
 
@@ -39,3 +39,12 @@ def use_precision(name: str) -> None:
 def precision() -> str:
     """The precision runs use now."""
     return "float64" if jax.config.jax_enable_x64 else "float32"
+
+
+def per_chain(fn):
+    """Mark `fn(x, chain)` as a per-chain target: `laplace_jax.run`'s
+    runner calls it with the chain's index (0-based), so each chain can
+    have its own target, such as SBC's one replicate (and data set) per
+    chain. Returns `fn`."""
+    fn.laplace_per_chain = True
+    return fn

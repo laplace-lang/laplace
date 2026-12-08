@@ -187,10 +187,14 @@ pub(super) fn push(entries: &mut Vec<Entry>) {
         ("eigenvalues_sym", &["vector eigenvalues_sym(matrix m)"],
             "eigenvalues of a symmetric matrix, ascending (as Stan)", NONE, eigenvalues_sig),
         ("eigenvectors_sym", &["matrix eigenvectors_sym(matrix m)"],
-            "eigenvectors of a symmetric matrix as columns, in the order of eigenvalues_sym", NONE, square_sig),
+            "eigenvectors of a symmetric matrix as columns, in the order of eigenvalues_sym; each is \
+             signed so that its largest-magnitude component (the first, on a tie) is positive, so the \
+             result depends on the matrix alone, not on the backend (with a repeated eigenvalue the \
+             vectors are still not unique)", NONE, square_sig),
         ("eigendecompose_sym", &["tuple(matrix, vector) eigendecompose_sym(matrix m)"],
             "eigenvectors (as columns) and eigenvalues (ascending) of a symmetric matrix in one call, \
-             as Stan: the same values as eigenvectors_sym and eigenvalues_sym", NONE, eigendecompose_sig),
+             as Stan: the same values as eigenvectors_sym (signs included) and eigenvalues_sym", NONE,
+            eigendecompose_sig),
         ("crossprod", &["matrix crossprod(matrix m)"], "m' * m", NONE, crossprod_sig),
         ("tcrossprod", &["matrix tcrossprod(matrix m)"], "m * m'", NONE, tcrossprod_sig),
         ("multiply_lower_tri_self_transpose", &["matrix multiply_lower_tri_self_transpose(matrix L)"],

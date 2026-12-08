@@ -912,14 +912,24 @@ def eigenvalues_sym(m):
     return jnp.linalg.eigh(m)[0]
 
 
+def _signed(v):
+    """Each column signed so that its largest-magnitude component (the
+    first, on a tie) is positive: the kernel language's convention, so the
+    result does not depend on the linear-algebra library."""
+    k = jnp.argmax(jnp.abs(v), axis=0)
+    s = jnp.where(v[k, jnp.arange(v.shape[1])] < 0, -1.0, 1.0)
+    return v * s
+
+
 def eigenvectors_sym(m):
-    return jnp.linalg.eigh(m)[1]
+    return _signed(jnp.linalg.eigh(m)[1])
 
 
 def eigendecompose_sym(m):
-    """(eigenvectors, eigenvalues), eigenvalues ascending."""
+    """(eigenvectors, eigenvalues), eigenvalues ascending, eigenvectors
+    signed as `eigenvectors_sym`."""
     w, v = jnp.linalg.eigh(m)
-    return v, w
+    return _signed(v), w
 
 
 def crossprod(m):

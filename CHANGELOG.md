@@ -94,6 +94,40 @@ own versions are its business, tagged with `laplace release`.
   come from JAX's generators and agree in distribution (20,000-draw CDF
   comparisons). As documented for the JAX backend, an invalid parameter,
   an error on the CPU backend, gives NaN.
+- JAX backend, conformance (step 4). **Stan models** run on `laplace
+  sample model.stan --backend jax`, through BridgeStan on the CPU, with a
+  warning that there is no speedup: the path exists to test kernels.
+  `laplace_jax.stan` loads the library laplace compiled (`ctypes`, no
+  Python package needed) and evaluates exactly what the CPU backend does
+  (bit for bit); a gradient is one BridgeStan call. The draws come back
+  unconstrained and laplace constrains them, transformed parameters and
+  generated quantities included, with the CPU backend's gq streams. A
+  model's `print` can no longer corrupt the frame stream: the runtime
+  moves its frames off file descriptor 1.
+- `laplace sampler test <kernel> --backend jax`: the reference suite on the
+  kernel's JAX twin (rwm, mala, or a `.lapkernel` marked `: jax`), every
+  chain at once, the models through BridgeStan; with `--sbc N`, one run
+  where chain *r* is replicate *r* (`laplace_jax.per_chain`: a target can
+  take the chain's index). Both pass and fail exactly where the CPU backend
+  does: mala passes both; rwm's SBC needs `--sbc-thin 40` on either
+  backend; a kernel without its Metropolis-Hastings correction fails both.
+  Evaluation counts equal the CPU backend's.
+- Injected-randomness conformance test: the CPU backend's interpreter
+  records every random number a step draws, and `laplace_jax.replay` runs
+  the compiled step on the same numbers. All 16 kernels the repository
+  tests on JAX reach the same state after each of 40 steps (to 1e-9),
+  with the same draw counts, acceptance probabilities and statistics; a
+  compiled step with a 0.5 changed to 0.45 is caught at its second step.
+
+### Changed
+
+- `eigenvectors_sym` and `eigendecompose_sym` sign each eigenvector so
+  that its largest-magnitude component (the first, on a tie) is positive.
+  The sign used to be the linear-algebra library's choice, so a kernel
+  drawing along eigenvectors (an SMMALA with SoftAbs) gave different, but
+  equally valid, draws on the two backends. On the CPU backend such a
+  kernel now gives different draws for the same seed than 0.4.0 did; its
+  distribution is unchanged.
 
 ## [0.4.0] - 2026-12-03
 

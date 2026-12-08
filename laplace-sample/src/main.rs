@@ -93,7 +93,9 @@ enum Command {
         backend: String,
         /// JAX backend: the target, a JAX log density as `file.py:function`
         /// taking the unconstrained parameter vector. The module says its
-        /// dimension with PARAM_NAMES = [...] (the CSV columns) or DIM = n
+        /// dimension with PARAM_NAMES = [...] (the CSV columns) or DIM = n.
+        /// Without it, the model argument runs through BridgeStan, on the
+        /// CPU: no speedup, for conformance testing
         #[arg(long, value_name = "FILE.py:FUNCTION")]
         target: Option<String>,
         /// JAX backend: float64 (the default) or float32, for a kernel that
@@ -206,6 +208,12 @@ enum SamplerAction {
         /// a .lapsampler's `hessian = ...;`
         #[arg(long, value_parser = ["finite-diff", "autodiff"])]
         hessian: Option<String>,
+        /// `jax`: run the kernel's JAX twin (rwm, mala, or a .lapkernel
+        /// marked `: jax`) through laplace-jax, every chain at once, the
+        /// models through BridgeStan. For conformance testing: it should
+        /// pass exactly where the CPU backend does
+        #[arg(long, default_value = "cpu", value_parser = ["cpu", "jax"])]
+        backend: String,
     },
 }
 
@@ -253,14 +261,17 @@ fn main() -> ExitCode {
                     sbc_warmup,
                     sbc_thin,
                     hessian,
+                    backend,
                 },
         } => {
             let hessian = hessian.map(|h| HessianMode::parse(&h).expect("clap checked it"));
+            let jax = backend == "jax";
             match sbc {
                 Some(n) => sampler_sbc(
                     &sampler,
                     config.as_deref(),
                     &set,
+                    jax,
                     laplace_sample::sbc::SbcSettings {
                         replicates: n,
                         warmup: sbc_warmup,
@@ -278,6 +289,7 @@ fn main() -> ExitCode {
                     seed,
                     !no_compare,
                     hessian,
+                    jax,
                 ),
             }
         }
@@ -339,15 +351,17 @@ fn main() -> ExitCode {
             }
             let model = match (backend.as_str(), model, &target) {
                 ("jax", None, Some(_)) => PathBuf::new(),
-                ("jax", Some(_), _) => {
-                    eprintln!(
-                        "error: the JAX backend does not run Stan models yet: give a JAX log \
-                         density with --target file.py:function (and no model)"
-                    );
+                ("jax", Some(_), Some(_)) => {
+                    eprintln!("error: give a model or --target file.py:function, not both");
                     return ExitCode::FAILURE;
                 }
+                ("jax", Some(m), None) => m,
                 ("jax", None, None) => {
-                    eprintln!("error: --backend jax needs --target file.py:function");
+                    eprintln!(
+                        "error: --backend jax needs a target: --target file.py:function (a \
+                         JAX log density), or a Stan model (through BridgeStan, for \
+                         conformance testing)"
+                    );
                     return ExitCode::FAILURE;
                 }
                 (_, _, Some(_)) => {
@@ -375,10 +389,14 @@ fn main() -> ExitCode {
                 output_dir,
                 hessian: hessian.map(|h| HessianMode::parse(&h).expect("clap checked it")),
             };
-            if let Some(target) = target {
+            if backend == "jax" {
+                let t = match &target {
+                    Some(t) => laplace_sample::jax::JaxTarget::Python(t),
+                    None => laplace_sample::jax::JaxTarget::Stan,
+                };
                 return match laplace_sample::jax::sample(
                     &args,
-                    &target,
+                    t,
                     precision.as_deref().unwrap_or("float64"),
                 ) {
                     Ok(paths) => {
@@ -416,6 +434,7 @@ fn main() -> ExitCode {
 }
 
 /// `laplace sampler test`: exit 0 when every must-pass target passes.
+#[allow(clippy::too_many_arguments)]
 fn sampler_test(
     spec: &str,
     config: Option<&std::path::Path>,
@@ -424,6 +443,7 @@ fn sampler_test(
     seed: u64,
     compare: bool,
     hessian: Option<HessianMode>,
+    jax: bool,
 ) -> ExitCode {
     use laplace_sample::suite;
     // A5: a file of shared functions has nothing to test on its own; its
@@ -457,6 +477,13 @@ fn sampler_test(
         }
     };
     eprintln!("settings: {}; seed {seed}", prepared.config_source);
+    let kernel = match jax_kernel(jax, &prepared, sets) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            return ExitCode::FAILURE;
+        }
+    };
     let req = suite::Request {
         sampler: &prepared.sampler,
         config: &prepared.config,
@@ -470,6 +497,7 @@ fn sampler_test(
         seed,
         compare,
         hessian,
+        jax: kernel.as_ref(),
     };
     match suite::run_suite(&req, |t| eprintln!("running {t} ...")) {
         Ok(rows) => {
@@ -498,10 +526,32 @@ fn sampler_test(
 
 /// `laplace sampler test --sbc N`: exit 0 when every quantity's ranks are
 /// uniform.
+/// `--backend jax`: the sampler's JAX twin, with the test file's settings
+/// and `--set`, and the note that the models go through BridgeStan.
+fn jax_kernel(
+    jax: bool,
+    prepared: &laplace_sample::suite::Prepared,
+    sets: &[String],
+) -> anyhow::Result<Option<laplace_sample::jax::JaxKernel>> {
+    if !jax {
+        return Ok(None);
+    }
+    let mut all = prepared.config.sets();
+    all.extend(sets.iter().cloned());
+    let k = laplace_sample::jax::for_test(&prepared.sampler, &all)?;
+    eprintln!(
+        "JAX backend: kernel `{}`; the models run through BridgeStan, on the CPU (conformance \
+         testing: the times say nothing about the GPU)",
+        k.checked.kernel.name
+    );
+    Ok(Some(k))
+}
+
 fn sampler_sbc(
     spec: &str,
     config: Option<&std::path::Path>,
     sets: &[String],
+    jax: bool,
     settings: laplace_sample::sbc::SbcSettings,
 ) -> ExitCode {
     let replicates = settings.replicates;
@@ -518,13 +568,23 @@ fn sampler_sbc(
         eprintln!("error: --sbc needs at least 10 replicates and --sbc-thin at least 1");
         return ExitCode::FAILURE;
     }
-    let done = std::sync::atomic::AtomicUsize::new(0);
-    let result = sbc::run_sbc(&prepared.sampler, settings, |_| {
-        let d = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        if d.is_multiple_of(50) || d == replicates {
-            eprintln!("sbc: {d}/{replicates} replicates");
+    let kernel = match jax_kernel(jax, &prepared, sets) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            return ExitCode::FAILURE;
         }
-    });
+    };
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let result = match &kernel {
+        Some(k) => sbc::run_sbc_jax(k, settings),
+        None => sbc::run_sbc(&prepared.sampler, settings, |_| {
+            let d = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if d.is_multiple_of(50) || d == replicates {
+                eprintln!("sbc: {d}/{replicates} replicates");
+            }
+        }),
+    };
     match result {
         Ok(r) => {
             print!("{}", sbc::render(spec, &r));

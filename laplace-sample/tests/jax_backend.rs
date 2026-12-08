@@ -525,7 +525,7 @@ fn the_jax_cli_refuses_what_it_cannot_do() {
     let fixture = kernel_path("tests/fixtures/hmc_diag");
     let fixture = fixture.to_str().unwrap();
     for (args, want) in [
-        (vec!["sample", "--backend", "jax"], "needs --target"),
+        (vec!["sample", "--backend", "jax"], "needs a target"),
         (
             vec![
                 "sample",
@@ -535,7 +535,7 @@ fn the_jax_cli_refuses_what_it_cannot_do() {
                 "--target",
                 "gauss.py:logdensity",
             ],
-            "does not run Stan models yet",
+            "not both",
         ),
         (
             vec!["sample", "m.stan", "--target", "gauss.py:logdensity"],
@@ -1149,4 +1149,280 @@ print(" ".join("%.4f" % x for x in d.mean(0)), " ".join("%.4f" % x for x in d.va
     let acc: f64 = x[8].parse().unwrap();
     assert!((acc - 0.4).abs() < 0.05, "adapted toward 0.4: {out}");
     assert_eq!(x[9], "True", "{out}");
+}
+
+/// JAX step 4: a small model with data, a constrained parameter, a
+/// transformed parameter and a generated quantity, and a `print` in the
+/// model block (native code writing to stdout, where the frames go).
+const GQ_STAN: &str = "data { int N; vector[N] y; }
+parameters { real mu; real<lower=0> sigma; }
+transformed parameters { real log_sigma = log(sigma); }
+model {
+  mu ~ normal(0, 5);
+  sigma ~ lognormal(0, 1);
+  y ~ normal(mu, sigma);
+  print(\"model block\");
+}
+generated quantities { real y_rep = normal_rng(mu, sigma); }
+";
+const GQ_DATA: &str = r#"{"N": 5, "y": [1.2, 0.4, 2.2, 1.9, 0.8]}"#;
+
+/// A Stan model as a JAX function evaluates exactly what the CPU backend's
+/// BridgeStan model does (the same library, called the same way), through
+/// `value_and_grad`, `hessian`, `jit` and `vmap`; a gradient is one host
+/// call; and where Stan throws, the log density is -inf.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax, and BridgeStan"]
+fn a_stan_model_as_a_jax_target_is_bridgestans() {
+    let d = cli_dir("stan_binding");
+    std::fs::write(d.join("gq.stan"), GQ_STAN).unwrap();
+    std::fs::write(d.join("gq.json"), GQ_DATA).unwrap();
+    let prepared = laplace_sample::model::prepare(&d.join("gq.stan")).unwrap();
+    let lib = std::sync::Arc::new(bridgestan::open_library(&prepared.library).unwrap());
+    let data = std::ffi::CString::new(d.join("gq.json").to_str().unwrap()).unwrap();
+    let model = bridgestan::Model::new(lib, Some(data), 1).unwrap();
+    let points = [[0.3, -0.2], [1.5, 0.4], [-2.0, 1.1]];
+    let mut want = vec![];
+    for p in &points {
+        let (mut g, mut h) = (vec![0.0; 2], vec![0.0; 4]);
+        let lp = model.log_density_gradient(p, true, true, &mut g).unwrap();
+        let (mut g2, mut h_lp) = (vec![0.0; 2], 0.0);
+        h_lp += model
+            .log_density_hessian(p, true, true, &mut g2, &mut h)
+            .unwrap();
+        assert_eq!(lp, h_lp);
+        want.push(format!(
+            "{lp:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            g[0], g[1], h[0], h[1], h[2], h[3]
+        ));
+    }
+    let script = r#"
+import sys
+import jax, jax.numpy as jnp, numpy as np
+import laplace_jax
+from laplace_jax.stan import StanModel
+m = StanModel(sys.argv[1], sys.argv[2], 1)
+assert m.unc_names == ["mu", "sigma"], m.unc_names
+calls = {"g": 0, "h": 0}
+g0, h0 = m.log_density_gradient, m.log_density_hessian
+def g1(x): calls["g"] += 1; return g0(x)
+def h1(x): calls["h"] += 1; return h0(x)
+m.log_density_gradient, m.log_density_hessian = g1, h1
+f = m.logdensity()
+xs = jnp.array([[0.3, -0.2], [1.5, 0.4], [-2.0, 1.1]])
+lp, g = jax.jit(jax.vmap(jax.value_and_grad(f)))(xs)
+assert calls == {"g": 3, "h": 0}, calls
+h = jax.jit(jax.vmap(jax.hessian(f)))(xs)
+assert calls["h"] == 3, calls
+for i in range(3):
+    print(repr(float(lp[i])), *[repr(float(v)) for v in g[i]], *[repr(float(v)) for v in h[i].ravel()])
+# Stan throws (sigma = exp(800) overflows to inf): -inf, a zero gradient.
+lp, g = jax.value_and_grad(f)(jnp.array([0.0, 800.0]))
+print(float(lp), bool(jnp.all(g == 0)))
+"#;
+    let out = run_python(
+        script,
+        &[
+            prepared.library.to_str().unwrap(),
+            d.join("gq.json").to_str().unwrap(),
+        ],
+    );
+    // The model's own `print` lines (no fd isolation outside the CLI).
+    let lines: Vec<&str> = out.lines().filter(|l| *l != "model block").collect();
+    assert_eq!(lines.len(), 4, "{out}");
+    for (got, want) in lines.iter().zip(&want) {
+        // Python prints floats as Rust's {:?} does (shortest round trip).
+        assert_eq!(got, want);
+    }
+    assert_eq!(lines[3], "-inf True", "{out}");
+}
+
+fn csv_columns(path: &Path) -> (Vec<String>, Vec<Vec<f64>>) {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut lines = text.lines().filter(|l| !l.starts_with('#'));
+    let head: Vec<String> = lines
+        .next()
+        .unwrap()
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    let rows = lines
+        .map(|l| l.split(',').map(|v| v.parse().unwrap()).collect())
+        .collect();
+    (head, rows)
+}
+
+/// `laplace-sample sample model.stan --backend jax`: the warning, the CPU
+/// backend's columns (constrained, transformed parameters, generated
+/// quantities), prints kept out of the frames, and the same posterior as
+/// the CPU backend with the same kernel.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax, and BridgeStan"]
+fn a_stan_model_samples_on_the_jax_backend() {
+    let d = cli_dir("stan_cli");
+    std::fs::write(d.join("gq.stan"), GQ_STAN).unwrap();
+    std::fs::write(d.join("gq.json"), GQ_DATA).unwrap();
+    let run = |backend: &str, chains: &str, out: &str| {
+        let (ok, stdout, stderr) = cli(
+            &d,
+            &[
+                "sample",
+                "gq.stan",
+                "--data",
+                "gq.json",
+                "--backend",
+                backend,
+                "--sampler",
+                "mala",
+                "--chains",
+                chains,
+                "--warmup",
+                "500",
+                "--draws",
+                "1000",
+                "--seed",
+                "5",
+                "--output-dir",
+                out,
+            ],
+        );
+        assert!(ok, "{stderr}");
+        (stdout, stderr)
+    };
+    let (stdout, stderr) = run("jax", "32", "jax");
+    assert!(stderr.contains("no speedup"), "{stderr}");
+    assert!(stderr.contains("model block"), "the prints went to stderr");
+    assert_eq!(
+        stdout.lines().count(),
+        32,
+        "only the CSV paths on stdout: {stdout}"
+    );
+    run("cpu", "8", "cpu");
+
+    let summary = |dir: &str, chains: usize| {
+        let mut all: Vec<Vec<f64>> = vec![];
+        let mut head = vec![];
+        for c in 1..=chains {
+            let (h, rows) = csv_columns(&d.join(dir).join(format!("gq-{c}.csv")));
+            head = h;
+            all.extend(rows);
+        }
+        (head, all)
+    };
+    let (head, jax) = summary("jax", 32);
+    let (cpu_head, cpu) = summary("cpu", 8);
+    let names = ["mu", "sigma", "log_sigma", "y_rep"];
+    let at = |h: &[String], n: &str| h.iter().position(|c| c == n).unwrap();
+    for n in names {
+        assert_eq!(
+            head.iter().filter(|c| *c == n).count(),
+            1,
+            "{n} in {head:?}"
+        );
+    }
+    assert_eq!(
+        head[head.len() - 4..],
+        cpu_head[cpu_head.len() - 4..],
+        "the CPU backend's parameter columns"
+    );
+    for r in &jax {
+        let (s, ls) = (r[at(&head, "sigma")], r[at(&head, "log_sigma")]);
+        assert!((ls - s.ln()).abs() < 1e-12);
+    }
+    // Means agree: a generous standard error (an effective sample size of
+    // a tenth of the draws), 5 of them.
+    for n in names {
+        let stats = |rows: &[Vec<f64>], k: usize| {
+            let v: Vec<f64> = rows.iter().map(|r| r[k]).collect();
+            let m = v.iter().sum::<f64>() / v.len() as f64;
+            let var = v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / v.len() as f64;
+            (m, var / (v.len() as f64 / 10.0))
+        };
+        let (mj, vj) = stats(&jax, at(&head, n));
+        let (mc, vc) = stats(&cpu, at(&cpu_head, n));
+        assert!(
+            (mj - mc).abs() < 5.0 * (vj + vc).sqrt(),
+            "{n}: jax {mj}, cpu {mc}"
+        );
+    }
+}
+
+/// The evaluation columns of `laplace sampler test` rows, by target.
+fn suite_rows(table: &str) -> Vec<(String, String, u64)> {
+    table
+        .lines()
+        .filter(|l| {
+            ["std_normal_10 ", "corr_gauss_10 ", "eight_schools_nc "]
+                .iter()
+                .any(|t| l.starts_with(t))
+        })
+        .map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            // target, tier (two words), verdict, max|z|, R-hat, ESS, grads
+            (f[0].to_string(), f[3].to_string(), f[7].parse().unwrap())
+        })
+        .collect()
+}
+
+/// JAX step 4: `laplace sampler test --backend jax` runs the kernel's JAX
+/// twin on the reference suite (the models through BridgeStan). mala
+/// passes the must-pass tier, with the CPU backend's evaluation counts
+/// (every iteration, the ones after the last kept draw included).
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax, and BridgeStan"]
+fn the_reference_suite_runs_on_the_jax_backend() {
+    let d = cli_dir("suite");
+    let run = |backend: &str| {
+        let (ok, out, err) = cli(
+            &d,
+            &[
+                "sampler",
+                "test",
+                "mala",
+                "--backend",
+                backend,
+                "--no-compare",
+                "--tier",
+                "must-pass",
+            ],
+        );
+        assert!(ok, "{backend}:\n{out}\n{err}");
+        (out, err)
+    };
+    let (jax, err) = run("jax");
+    assert!(err.contains("through BridgeStan"), "{err}");
+    let (cpu, _) = run("cpu");
+    let (j, c) = (suite_rows(&jax), suite_rows(&cpu));
+    assert_eq!(j.len(), 3, "{jax}");
+    for ((tj, vj, gj), (tc, _, gc)) in j.iter().zip(&c) {
+        assert_eq!(tj, tc);
+        assert_eq!(vj, "pass", "{jax}");
+        assert_eq!(gj, gc, "{tj}: gradients, jax vs cpu");
+    }
+}
+
+/// JAX step 4: `--sbc --backend jax`, one run with a replicate per chain:
+/// mala's ranks are uniform; a kernel without its Metropolis-Hastings
+/// correction fails.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax, and BridgeStan"]
+fn sbc_runs_on_the_jax_backend_and_catches_a_broken_kernel() {
+    let d = cli_dir("sbc");
+    let broken = std::fs::read_to_string(kernel_path("tests/fixtures/broken_mala"))
+        .unwrap()
+        .replace("kernel broken_mala {", "kernel broken_mala : jax {");
+    assert!(broken.contains(": jax"));
+    std::fs::write(d.join("broken_mala.lapkernel"), broken).unwrap();
+    let sbc = |k: &str| {
+        cli(
+            &d,
+            &["sampler", "test", k, "--sbc", "200", "--backend", "jax"],
+        )
+    };
+    let (ok, out, err) = sbc("mala");
+    assert!(ok, "{out}\n{err}");
+    assert!(out.contains("ranks are uniform"), "{out}");
+    let (ok, out, err) = sbc("broken_mala.lapkernel");
+    assert!(!ok, "{out}\n{err}");
+    assert!(out.contains("ranks are NOT uniform"), "{out}\n{err}");
 }

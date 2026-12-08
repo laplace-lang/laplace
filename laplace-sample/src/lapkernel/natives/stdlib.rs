@@ -907,7 +907,23 @@ fn eigen_sym(m: &DMatrix<f64>) -> Result<(DVector<f64>, DMatrix<f64>), String> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     let values = DVector::from_iterator(order.len(), order.iter().map(|&i| e.eigenvalues[i]));
-    let vectors = DMatrix::from_fn(m.nrows(), order.len(), |r, c| e.eigenvectors[(r, order[c])]);
+    let mut vectors =
+        DMatrix::from_fn(m.nrows(), order.len(), |r, c| e.eigenvectors[(r, order[c])]);
+    // The sign convention (JAX step 4): the largest-magnitude component of
+    // each eigenvector, the first on a tie, is positive. An eigenvector's
+    // sign is otherwise the linear-algebra library's choice, and a kernel
+    // that draws along eigenvectors would differ by backend.
+    for mut col in vectors.column_iter_mut() {
+        let mut k = 0;
+        for (i, x) in col.iter().enumerate() {
+            if x.abs() > col[k].abs() {
+                k = i;
+            }
+        }
+        if col[k] < 0.0 {
+            col.neg_mut();
+        }
+    }
     Ok((values, vectors))
 }
 

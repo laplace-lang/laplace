@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import struct
 import sys
 import traceback
@@ -115,7 +116,28 @@ def run(cfg: dict, frames: Frames) -> None:
 
     # Before the target is loaded: its arrays take the run's precision.
     laplace_jax.use_precision(cfg.get("precision", "float64"))
-    fn, names = load_target(cfg["target"])
+    if "stan" in cfg:
+        # A Stan model through BridgeStan (conformance testing): laplace
+        # compiled it; the draws go back unconstrained and laplace-sample
+        # constrains them, as the CPU backend does.
+        from .stan import StanModel, per_chain_logdensity
+
+        s = cfg["stan"]
+        data, seed = s.get("data"), s.get("seed", 0)
+        if isinstance(data, list):
+            # One data set (a path or a JSON string) per chain: SBC.
+            if len(data) != cfg["chains"]:
+                raise TargetError(f"{len(data)} data sets for {cfg['chains']} chains")
+            models = [StanModel(s["library"], d, seed) for d in data]
+            model, fn = models[0], per_chain_logdensity(models)
+        else:
+            model = StanModel(s["library"], data, seed)
+            fn = model.logdensity()
+        if model.dim == 0:
+            raise TargetError(f"the Stan model `{model.name}` has no parameters")
+        names = model.unc_names
+    else:
+        fn, names = load_target(cfg["target"])
     dim = len(names)
     kernel = _load(cfg["kernel"], "laplace_kernel")
     device = jax.devices()[0]
@@ -201,12 +223,20 @@ def run(cfg: dict, frames: Frames) -> None:
         start += n
     if pending is not None:
         emit(*pending)
-    frames.send(b"Z", b"")
+    # Done, with what the iterations after the last saved row evaluated
+    # (gradients, densities, Hessians; summed over chains): no row carries
+    # them, and the reference suite counts every iteration.
+    frames.json(b"Z", {"unsaved": since.sum(axis=0).tolist()})
 
 
 def main() -> int:
-    frames = Frames(sys.stdout.buffer)
-    sys.stdout = sys.stderr  # prints from the target must not corrupt frames
+    # The frames get their own copy of stdout, and stdout itself becomes
+    # stderr: nothing the target prints can corrupt them, from Python or
+    # from native code (a Stan model's `print` writes to C++'s std::cout).
+    sys.stdout.flush()
+    frames = Frames(os.fdopen(os.dup(1), "wb"))
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
     try:
         cfg = json.loads(sys.stdin.readline())
         run(cfg, frames)
