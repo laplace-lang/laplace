@@ -28,6 +28,13 @@ NAN = jnp.nan
 #: `StepInfo.error` codes, and what the runner says about them.
 ERRORS = {
     1: "move() to a point where the log density is not finite",
+    2: "the step reported no acceptance probability, which @adapt(step_size) needs "
+    "on every warmup step: a step ending in move() reports one with "
+    'stat("accept", a)',
+    3: "the step did not report the statistic @adapt(step_size, stat = ...) adapts "
+    "toward, which it needs on every warmup step",
+    4: "the statistic @adapt(step_size, stat = ...) adapts toward is negative: a "
+    "statistic adapted on ln(stat / target) must be >= 0 (report |x| or x^2)",
 }
 
 
@@ -53,6 +60,11 @@ class StepInfo(NamedTuple):
     accepted: Any
     stats: dict
     error: Any
+    #: Whether the step reported each statistic (a reported NaN is not a
+    #: missing one), and whether `accept_prob` is there at all: always for
+    #: `propose`, for `move` only with `stat("accept", a)`.
+    reported: dict
+    accept_reported: Any
 
 
 class Terminal(NamedTuple):
@@ -78,6 +90,18 @@ class Context(NamedTuple):
     is_warmup: Any
     iteration: Any
     logdensity_fn: Callable
+
+
+class Objective(NamedTuple):
+    """What `@adapt(step_size, ...)` steers toward: `stat` is `"accept"`
+    (the acceptance probability) or a statistic the step reports; `increases`
+    says it grows with the step size; `gain` scales the dual-averaging
+    error."""
+
+    stat: str
+    target: float
+    increases: bool
+    gain: float
 
 
 class TuningSpec(NamedTuple):
@@ -212,6 +236,7 @@ def finish(
     stats: dict,
     uses_grad: bool,
     evaluated: bool,
+    reported: Optional[dict] = None,
 ):
     """The end of a step: the target at `t.q` (unless `evaluated`: every
     `propose`/`move` in the kernel passed it on), the accept test for
@@ -224,7 +249,9 @@ def finish(
     log_alpha = jnp.where(lp_new == -jnp.inf, -jnp.inf, lp_new - state.lp + t.corr)
     accepted_mh, p_mh = mh_accept(key, log_alpha)
     accepted = jnp.where(is_propose, accepted_mh, True)
+    reported = {k: jnp.asarray(v) != 0 for k, v in (reported or {}).items()}
     accept_prob = jnp.where(is_propose, p_mh, stats.get("accept", f64(NAN)))
+    accept_reported = is_propose | reported.get("accept", jnp.asarray(False))
     error = jnp.where((~is_propose) & (~jnp.isfinite(lp_new)), 1, 0).astype(jnp.int64)
     new = KernelState(
         q=jnp.where(accepted, t.q, state.q),
@@ -233,4 +260,4 @@ def finish(
         fields=fields,
         iteration=iteration,
     )
-    return new, StepInfo(accept_prob, accepted, stats, error)
+    return new, StepInfo(accept_prob, accepted, stats, error, reported, accept_reported)

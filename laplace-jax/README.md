@@ -29,9 +29,16 @@ def logdensity(x):
     return -0.5 * jnp.sum(x * x)
 
 r = sample(mala, logdensity, random_inits(jax.random.key(0), 1024, 10),
-           seed=1, num_warmup=500, num_draws=1000, tuning={"eps": 0.5})
-r.draws.shape   # (1024, 1000, 10)
+           seed=1, num_warmup=500, num_draws=1000)
+r.draws.shape     # (1024, 1000, 10)
+r.tuning["eps"]   # each chain's adapted step size
 ```
+
+During warmup, every chain adapts the kernel's `@adapt(step_size)` and
+`@adapt(metric)` values the way the Rust backend does (Stan's dual averaging
+and windowed metric estimation); `adapt=False` keeps them as given
+(`tuning={...}` sets starting values), and `target_accept=` replaces the
+kernel's acceptance target.
 
 Importing `laplace_jax` turns on 64-bit floats (`jax_enable_x64`), as the
 kernel language's `real` is a double.
@@ -43,10 +50,11 @@ kernel language's `real` is a double.
   half away from zero, ...).
 - `laplace_jax.runtime`: what every compiled step shares: the state, the
   end of a step (`propose` / `move`, the Metropolis-Hastings test), errors.
+- `laplace_jax.adapt`: warmup adaptation.
 - `laplace_jax.run`: `sample`, the chain runner (`vmap` over chains,
   `lax.scan` over iterations, one compiled program).
 
-Not yet: warmup adaptation of `@adapt(...)` tuning values, CSV output, and
+Not yet: `@adapt(trajectory_length)`, CSV output, and
 running Stan-shaped targets from a `.lapsampler`. See the laplace
 CHANGELOG.
 

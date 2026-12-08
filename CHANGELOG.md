@@ -35,10 +35,12 @@ own versions are its business, tagged with `laplace release`.
   compiler's version) runs it: many chains at once under `jit` and `vmap`,
   on a log density written in JAX. Control flow becomes `lax.cond` /
   `fori_loop` / `while_loop`, every random call gets its own key in source
-  order. Not lowered yet, each a clear error: growable arrays, `break` /
-  `continue`, early `return`, and step-size adaptation toward anything but
-  the acceptance rate. Tuning values stay fixed for now (no warmup
-  adaptation yet).
+  order. Warmup adapts `@adapt(step_size)` (toward the acceptance rate or a
+  reported statistic) and `@adapt(metric)` (diagonal or dense) with the Rust
+  backend's algorithm, per chain: Stan's dual averaging and windows; the
+  two backends' adapted step sizes agree within a few percent. Not lowered
+  yet, each a clear error: growable arrays, `break` / `continue`, early
+  `return`, and `@adapt(trajectory_length)`.
 
 ## [0.4.0] - 2026-12-03
 

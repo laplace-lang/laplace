@@ -34,8 +34,8 @@
 //! Not supported yet, each an error naming the construct: growable arrays,
 //! `break` / `continue`, a `return` before the end of a function (other
 //! than `if (...) return a; ... return b;`), randomness in a `while`
-//! condition or on the right of `&&` / `||`, and adaptation objectives other
-//! than the acceptance rate.
+//! condition or on the right of `&&` / `||`, and
+//! `@adapt(trajectory_length)`.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -52,25 +52,142 @@ pub const RUNTIME_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The built-ins `laplace_jax.builtins` implements (its `__all__`). A test
 /// that runs Python keeps the two lists equal.
 pub const LOWERED: &[&str] = &[
-    "Phi", "Phi_approx", "abs", "acos", "acosh", "append_col", "append_row", "asin", "asinh",
-    "atan", "atan2", "atanh", "cbrt", "ceil", "cholesky_decompose", "choose", "col", "cols",
-    "cos", "cosh", "crossprod", "cumulative_sum", "determinant", "diag_matrix", "diagonal",
-    "digamma", "discrete_range_rng", "distance", "dot_product", "dot_self", "e",
-    "eigendecompose_sym", "eigenvalues_sym", "eigenvectors_sym", "erf", "erfc", "exp", "exp2",
-    "expm1", "fdim", "floor", "fmax", "fmin", "fmod", "head", "hessian_vector", "hypot",
-    "identity_matrix", "int_step", "inv", "inv_Phi", "inv_cloglog", "inv_logit", "inv_sqrt",
-    "inv_square", "inverse", "is_inf", "is_nan", "lbeta", "lchoose", "leapfrog", "lgamma",
-    "linspaced_vector", "log", "log10", "log1m", "log1m_exp", "log1m_inv_logit", "log1p",
-    "log1p_exp", "log2", "log_density", "log_density_grad", "log_density_hessian",
-    "log_determinant", "log_diff_exp", "log_inv_logit", "log_mix", "log_softmax",
-    "log_sum_exp", "logit", "max", "mdivide_left", "mdivide_left_spd", "mdivide_left_tri_low",
-    "mean", "min", "multiply_lower_tri_self_transpose", "negative_infinity", "norm1", "norm2",
-    "normal_lpdf", "normal_rng", "num_elements", "one_hot_vector", "ones_vector", "pi",
-    "positive_infinity", "pow", "prod", "quad_form", "rep_matrix", "rep_vector", "reverse",
-    "round", "row", "rows", "sd", "segment", "select", "set_col", "set_row", "sin", "sinh",
-    "size", "softmax", "sort_asc", "sort_desc", "sqrt", "square", "squared_distance",
-    "std_normal_lpdf", "std_normal_rng", "sum", "tail", "tan", "tanh", "tcrossprod", "tgamma",
-    "to_int", "to_matrix", "to_vector", "trace", "trunc", "uniform_rng", "variance",
+    "Phi",
+    "Phi_approx",
+    "abs",
+    "acos",
+    "acosh",
+    "append_col",
+    "append_row",
+    "asin",
+    "asinh",
+    "atan",
+    "atan2",
+    "atanh",
+    "cbrt",
+    "ceil",
+    "cholesky_decompose",
+    "choose",
+    "col",
+    "cols",
+    "cos",
+    "cosh",
+    "crossprod",
+    "cumulative_sum",
+    "determinant",
+    "diag_matrix",
+    "diagonal",
+    "digamma",
+    "discrete_range_rng",
+    "distance",
+    "dot_product",
+    "dot_self",
+    "e",
+    "eigendecompose_sym",
+    "eigenvalues_sym",
+    "eigenvectors_sym",
+    "erf",
+    "erfc",
+    "exp",
+    "exp2",
+    "expm1",
+    "fdim",
+    "floor",
+    "fmax",
+    "fmin",
+    "fmod",
+    "head",
+    "hessian_vector",
+    "hypot",
+    "identity_matrix",
+    "int_step",
+    "inv",
+    "inv_Phi",
+    "inv_cloglog",
+    "inv_logit",
+    "inv_sqrt",
+    "inv_square",
+    "inverse",
+    "is_inf",
+    "is_nan",
+    "lbeta",
+    "lchoose",
+    "leapfrog",
+    "lgamma",
+    "linspaced_vector",
+    "log",
+    "log10",
+    "log1m",
+    "log1m_exp",
+    "log1m_inv_logit",
+    "log1p",
+    "log1p_exp",
+    "log2",
+    "log_density",
+    "log_density_grad",
+    "log_density_hessian",
+    "log_determinant",
+    "log_diff_exp",
+    "log_inv_logit",
+    "log_mix",
+    "log_softmax",
+    "log_sum_exp",
+    "logit",
+    "max",
+    "mdivide_left",
+    "mdivide_left_spd",
+    "mdivide_left_tri_low",
+    "mean",
+    "min",
+    "multiply_lower_tri_self_transpose",
+    "negative_infinity",
+    "norm1",
+    "norm2",
+    "normal_lpdf",
+    "normal_rng",
+    "num_elements",
+    "one_hot_vector",
+    "ones_vector",
+    "pi",
+    "positive_infinity",
+    "pow",
+    "prod",
+    "quad_form",
+    "rep_matrix",
+    "rep_vector",
+    "reverse",
+    "round",
+    "row",
+    "rows",
+    "sd",
+    "segment",
+    "select",
+    "set_col",
+    "set_row",
+    "sin",
+    "sinh",
+    "size",
+    "softmax",
+    "sort_asc",
+    "sort_desc",
+    "sqrt",
+    "square",
+    "squared_distance",
+    "std_normal_lpdf",
+    "std_normal_rng",
+    "sum",
+    "tail",
+    "tan",
+    "tanh",
+    "tcrossprod",
+    "tgamma",
+    "to_int",
+    "to_matrix",
+    "to_vector",
+    "trace",
+    "trunc",
+    "uniform_rng",
+    "variance",
     "zeros_vector",
 ];
 
@@ -90,11 +207,51 @@ const DENSITY_FNS: &[&str] = &[
 /// Names the emitted code itself uses; a kernel variable with one of them
 /// (or a Python keyword, or a leading underscore) gets a trailing `_`.
 const PY_RESERVED: &[&str] = &[
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
-    "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if",
-    "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try",
-    "while", "with", "yield", "jax", "jnp", "lax", "key", "state", "tuning", "logdensity_fn",
-    "position", "fields", "stats",
+    "False",
+    "None",
+    "True",
+    "and",
+    "as",
+    "assert",
+    "async",
+    "await",
+    "break",
+    "class",
+    "continue",
+    "def",
+    "del",
+    "elif",
+    "else",
+    "except",
+    "finally",
+    "for",
+    "from",
+    "global",
+    "if",
+    "import",
+    "in",
+    "is",
+    "lambda",
+    "nonlocal",
+    "not",
+    "or",
+    "pass",
+    "raise",
+    "return",
+    "try",
+    "while",
+    "with",
+    "yield",
+    "jax",
+    "jnp",
+    "lax",
+    "key",
+    "state",
+    "tuning",
+    "logdensity_fn",
+    "position",
+    "fields",
+    "stats",
 ];
 
 // Operator precedence in the emitted Python, low to high.
@@ -125,7 +282,8 @@ pub fn emit(c: &Checked, reg: &Registry, label: &str) -> Result<String, Vec<LapE
     if e.errors.is_empty() {
         Ok(e.out)
     } else {
-        e.errors.sort_by_key(|x| (x.file.clone(), x.span.line, x.span.col));
+        e.errors
+            .sort_by_key(|x| (x.file.clone(), x.span.line, x.span.col));
         e.errors.dedup();
         Err(e.errors)
     }
@@ -343,7 +501,10 @@ impl<'a> Emitter<'a> {
         self.line("# .lapkernel and build again.");
         self.line(format!("# {} -- {label}:{}", k.name, k.span.line));
         if let Some(b) = &k.docs.brief {
-            self.line(format!("\"\"\"{}\"\"\"", b.replace('\\', "\\\\").replace('"', "\\\"")));
+            self.line(format!(
+                "\"\"\"{}\"\"\"",
+                b.replace('\\', "\\\\").replace('"', "\\\"")
+            ));
         }
         self.blank();
         self.line("import jax");
@@ -366,18 +527,12 @@ impl<'a> Emitter<'a> {
                 Some(AdaptKind::Metric) => ", adapt=\"metric\"".into(),
                 Some(AdaptKind::TrajectoryLength) => ", adapt=\"trajectory_length\"".into(),
             };
-            self.line(format!("    _rt.TuningSpec(\"{}\", \"{kind}\"{adapt}),", t.name));
+            self.line(format!(
+                "    _rt.TuningSpec(\"{}\", \"{kind}\"{adapt}),",
+                t.name
+            ));
         }
         self.line(")");
-        match (c.step_size, &c.step_objective) {
-            (Some(_), Some(o)) if o.stat != "accept" => {
-                self.err(
-                    k.span,
-                    format!("adapting the step size toward the statistic `{}`", o.stat),
-                );
-            }
-            _ => {}
-        }
         if c.trajectory_length.is_some() {
             self.err(k.span, "@adapt(trajectory_length)");
         }
@@ -385,6 +540,26 @@ impl<'a> Emitter<'a> {
             "TARGET_ACCEPT = {}",
             c.target_accept.map_or("None".into(), py_real)
         ));
+        let name_of = |i: Option<usize>| match i {
+            Some(i) => format!("\"{}\"", c.tuning[i].name),
+            None => "None".into(),
+        };
+        self.line(format!("STEP_SIZE = {}", name_of(c.step_size)));
+        self.line(format!("METRIC = {}", name_of(c.metric)));
+        self.line(format!(
+            "METRIC_DENSE = {}",
+            if c.metric_dense { "True" } else { "False" }
+        ));
+        match (&c.step_objective, c.step_size) {
+            (Some(o), Some(_)) => self.line(format!(
+                "STEP_OBJECTIVE = _rt.Objective(\"{}\", {}, {}, {})",
+                o.stat,
+                py_real(o.target),
+                if o.increases { "True" } else { "False" },
+                py_real(o.gain)
+            )),
+            _ => self.line("STEP_OBJECTIVE = None"),
+        }
         let stats: Vec<String> = c.stats.iter().map(|s| format!("\"{s}\"")).collect();
         self.line(format!(
             "STATS = ({}{})",
@@ -532,6 +707,7 @@ impl<'a> Emitter<'a> {
         self.line("_t = _rt.no_terminal(q)");
         for s in &c.stats {
             self.line(format!("{} = _rt.f64(_rt.NAN)", stat_py(s)));
+            self.line(format!("{} = _rt.i64(0)", seen_py(s)));
         }
         if let Some(b) = &k.step {
             self.block(b);
@@ -541,6 +717,11 @@ impl<'a> Emitter<'a> {
             .iter()
             .map(|s| format!("\"{s}\": {}", stat_py(s)))
             .collect();
+        let seen: Vec<String> = c
+            .stats
+            .iter()
+            .map(|s| format!("\"{s}\": {}", seen_py(s)))
+            .collect();
         let fields = self.state_fields();
         self.line("return _rt.finish(");
         self.indent += 1;
@@ -548,6 +729,7 @@ impl<'a> Emitter<'a> {
         self.line("iteration=iteration,");
         self.line(format!("fields={fields},"));
         self.line(format!("stats={{{}}},", stats.join(", ")));
+        self.line(format!("reported={{{}}},", seen.join(", ")));
         self.line("uses_grad=USES_GRAD,");
         self.line(format!(
             "evaluated={},",
@@ -654,7 +836,11 @@ impl<'a> Emitter<'a> {
             }
         }
         // A void function that ends without `return`.
-        self.line(if f.draws { "return None, key" } else { "return None" });
+        self.line(if f.draws {
+            "return None, key"
+        } else {
+            "return None"
+        });
     }
 
     // ---- statements --------------------------------------------------------------
@@ -705,7 +891,11 @@ impl<'a> Emitter<'a> {
             }
             TypeExpr::Tuple(ts) => {
                 let parts: Vec<String> = ts.iter().map(|t| self.zero(t)).collect();
-                format!("({}{})", parts.join(", "), if parts.len() == 1 { "," } else { "" })
+                format!(
+                    "({}{})",
+                    parts.join(", "),
+                    if parts.len() == 1 { "," } else { "" }
+                )
             }
             _ => "None".into(),
         }
@@ -822,9 +1012,7 @@ impl<'a> Emitter<'a> {
                     parts.push(corr);
                 }
                 let known = match &args[0].kind {
-                    ExprKind::Var(x) => self
-                        .lookup(x)
-                        .and_then(|v| self.remembered(&v.py.clone())),
+                    ExprKind::Var(x) => self.lookup(x).and_then(|v| self.remembered(&v.py.clone())),
                     _ => None,
                 };
                 match known {
@@ -842,6 +1030,7 @@ impl<'a> Emitter<'a> {
                 };
                 let (v, _, _) = self.expr(&args[1]);
                 self.line(format!("{} = _rt.f64({v})", stat_py(s)));
+                self.line(format!("{} = _rt.i64(1)", seen_py(s)));
             }
             "append" => self.err(e.span, "growable arrays"),
             _ => match self.funs.get(name).cloned() {
@@ -1050,6 +1239,7 @@ impl<'a> Emitter<'a> {
                             }) = args.first()
                             {
                                 add(stat_py(s), out);
+                                add(seen_py(s), out);
                             }
                         }
                         _ => {}
@@ -1085,7 +1275,12 @@ impl<'a> Emitter<'a> {
             ExprKind::Binary(op, a, b) if is_comparison(*op) => {
                 let (a, _, ap) = self.expr(a);
                 let (b, _, bp) = self.expr(b);
-                format!("{} {} {}", wrap(&a, ap, ADD), py_cmp(*op), wrap(&b, bp, ADD))
+                format!(
+                    "{} {} {}",
+                    wrap(&a, ap, ADD),
+                    py_cmp(*op),
+                    wrap(&b, bp, ADD)
+                )
             }
             ExprKind::Binary(op @ (BinOp::And | BinOp::Or), a, b) => {
                 if self.draws(b) {
@@ -1229,11 +1424,7 @@ impl<'a> Emitter<'a> {
             ),
             BinOp::And => (format!("_rt.and_({ac}, {bc})"), Ty::Int, ATOM),
             BinOp::Or => (format!("_rt.or_({ac}, {bc})"), Ty::Int, ATOM),
-            cmp => (
-                format!("_rt.i({ac} {} {bc})", py_cmp(cmp)),
-                Ty::Int,
-                ATOM,
-            ),
+            cmp => (format!("_rt.i({ac} {} {bc})", py_cmp(cmp)), Ty::Int, ATOM),
         }
     }
 
@@ -1355,6 +1546,12 @@ fn py_name(name: &str) -> String {
     }
 }
 
+/// Whether the step reported `stat(name, ...)`: an unreported statistic
+/// is not the same as a reported NaN (the adapter needs the difference).
+fn seen_py(name: &str) -> String {
+    stat_py(name).replacen("_stat_", "_seen_", 1)
+}
+
 fn stat_py(name: &str) -> String {
     let clean: String = name
         .chars()
@@ -1458,9 +1655,7 @@ fn always_returns_stmt(s: &Stmt) -> bool {
         Stmt::Return(..) => true,
         Stmt::Block(b) => b.stmts.last().is_some_and(always_returns_stmt),
         Stmt::If {
-            then,
-            els: Some(e),
-            ..
+            then, els: Some(e), ..
         } => always_returns_stmt(then) && always_returns_stmt(e),
         _ => false,
     }
@@ -1565,6 +1760,7 @@ mod tests {
             "_rt.require(\"",
             "TUNING = (\n    _rt.TuningSpec(\"eps\", \"real\", adapt=\"step_size\"),\n    _rt.TuningSpec(\"m\", \"vector\", adapt=\"metric\"),\n)\n",
             "TARGET_ACCEPT = 0.574\n",
+            "STEP_SIZE = \"eps\"\nMETRIC = \"m\"\nMETRIC_DENSE = False\nSTEP_OBJECTIVE = _rt.Objective(\"accept\", 0.574, False, 1.0)\n",
             "def tuning_defaults(dim):",
             "    eps = _rt.f64(1)\n    m = _b.rep_vector(1, dim)\n    return {\"eps\": eps, \"m\": m}\n",
             "def init(key, position, logdensity_fn, tuning):",
@@ -1627,8 +1823,15 @@ mod tests {
 
     #[test]
     fn python_names_are_escaped() {
-        let py = emit_src(&kernel("", "    real lambda = 1;\n    real _x = lambda;\n    propose(q, _x);")).unwrap();
-        assert!(py.contains("    lambda_ = _rt.f64(1)\n    u_x = _rt.f64(lambda_)\n"), "{py}");
+        let py = emit_src(&kernel(
+            "",
+            "    real lambda = 1;\n    real _x = lambda;\n    propose(q, _x);",
+        ))
+        .unwrap();
+        assert!(
+            py.contains("    lambda_ = _rt.f64(1)\n    u_x = _rt.f64(lambda_)\n"),
+            "{py}"
+        );
     }
 
     /// What the emitter cannot lower yet is an error naming it, never
@@ -1639,10 +1842,22 @@ mod tests {
         let unmarked = MALA.replace("kernel mala : jax {", "kernel mala {");
         assert!(e(&unmarked).contains("is not marked for the JAX backend"));
         for (step, want) in [
-            ("    while (1) { break; }\n    propose(q, 0);", "does not support `break` yet"),
-            ("    array[<= 3] real xs;\n    propose(q, 0);", "does not support growable arrays yet"),
-            ("    if (is_warmup && uniform_rng(0, 1) < 0.5) { }\n    propose(q, 0);", "random numbers on the right of `&&`"),
-            ("    real x = gamma_rng(1, 1);\n    propose(q, x);", "the built-in `gamma_rng()`"),
+            (
+                "    while (1) { break; }\n    propose(q, 0);",
+                "does not support `break` yet",
+            ),
+            (
+                "    array[<= 3] real xs;\n    propose(q, 0);",
+                "does not support growable arrays yet",
+            ),
+            (
+                "    if (is_warmup && uniform_rng(0, 1) < 0.5) { }\n    propose(q, 0);",
+                "random numbers on the right of `&&`",
+            ),
+            (
+                "    real x = gamma_rng(1, 1);\n    propose(q, x);",
+                "the built-in `gamma_rng()`",
+            ),
         ] {
             let msg = e(&kernel("", step));
             assert!(msg.contains(want), "{step}: {msg}");

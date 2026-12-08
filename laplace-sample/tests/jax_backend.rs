@@ -17,18 +17,28 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
-/// `src` with `kernel <name>` marked `: jax`, written to the scratch
-/// directory; then checked and emitted.
+/// `src` with `kernel <name>` marked `: jax`, written to a scratch
+/// directory of its own; then checked and emitted.
 fn emit_marked(src_path: &Path) -> Result<String, String> {
     let src = std::fs::read_to_string(src_path).unwrap();
     let marked = regex_mark(&src);
     let name = src_path.file_stem().unwrap().to_string_lossy();
-    let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("jax_{name}.lapkernel"));
+    // One file per call: the tests run in parallel and emit the same kernels.
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("jax_kernels_{}_{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join(format!("{name}.lapkernel"));
     std::fs::write(&p, marked).unwrap();
     let f = LapKernelFile::load(&p).map_err(|e| format!("{e:#}"))?;
     let c = f.check(None).map_err(|e| format!("{e:#}"))?;
-    jax_emit::emit(&c, &Registry::standard(), &format!("{name}.lapkernel"))
-        .map_err(|es| es.iter().map(|e| e.message.clone()).collect::<Vec<_>>().join("\n"))
+    jax_emit::emit(&c, &Registry::standard(), &format!("{name}.lapkernel")).map_err(|es| {
+        es.iter()
+            .map(|e| e.message.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
 }
 
 fn regex_mark(src: &str) -> String {
@@ -69,8 +79,12 @@ fn kernel_path(k: &str) -> PathBuf {
 fn the_runtime_has_the_compiler_version() {
     let py = std::fs::read_to_string(repo().join("laplace-jax/pyproject.toml")).unwrap();
     let want = format!("\nversion = \"{}\"\n", jax_emit::RUNTIME_VERSION);
-    assert!(py.contains(&want), "laplace-jax/pyproject.toml lacks {want:?}");
-    let v = std::fs::read_to_string(repo().join("laplace-jax/src/laplace_jax/_version.py")).unwrap();
+    assert!(
+        py.contains(&want),
+        "laplace-jax/pyproject.toml lacks {want:?}"
+    );
+    let v =
+        std::fs::read_to_string(repo().join("laplace-jax/src/laplace_jax/_version.py")).unwrap();
     assert!(v.contains(&format!("__version__ = \"{}\"", jax_emit::RUNTIME_VERSION)));
 }
 
@@ -84,7 +98,7 @@ fn the_shipped_kernels_lower() {
         }
     }
     for (k, want) in [
-        ("tests/fixtures/hmc_energy", "toward the statistic `max_energy_sq`"),
+        ("tests/fixtures/hmc_energy", "`break`"),
         ("tests/fixtures/mclmc", "@adapt(trajectory_length)"),
     ] {
         let e = emit_marked(&kernel_path(k)).unwrap_err();
@@ -137,7 +151,11 @@ fn the_compiled_kernels_sample_correctly() {
     std::fs::create_dir_all(&dir).unwrap();
     for k in KERNELS {
         let py = emit_marked(&kernel_path(k)).unwrap();
-        let name = Path::new(k).file_name().unwrap().to_string_lossy().to_string();
+        let name = Path::new(k)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
         std::fs::write(dir.join(format!("k_{name}.py")), py).unwrap();
     }
     let script = r#"
@@ -157,7 +175,13 @@ for name in sys.argv[2:]:
 "#;
     let names: Vec<String> = KERNELS
         .iter()
-        .map(|k| Path::new(k).file_name().unwrap().to_string_lossy().to_string())
+        .map(|k| {
+            Path::new(k)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string()
+        })
         .collect();
     let mut args = vec![dir.to_str().unwrap()];
     args.extend(names.iter().map(String::as_str));
@@ -179,4 +203,151 @@ for name in sys.argv[2:]:
         }
     }
     assert_eq!(out.lines().count(), KERNELS.len());
+}
+
+/// Adaptation is the same algorithm on both backends: on a Gaussian whose
+/// scales span four orders of magnitude, the adapted step size and the
+/// acceptance rate after warmup agree (averaged over chains; the draws
+/// themselves differ, the generators do), and the metric finds the scales.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn adaptation_matches_the_rust_backend() {
+    use laplace_sample::adapt::Adapt;
+    use laplace_sample::kernel::{InvMetric, Kernel};
+    use laplace_sample::lapkernel::kernel::{InterpretedKernel, LapKernelFile as RustFile};
+    use laplace_sample::runner::{chain_rng, run_chain, Init};
+    use laplace_sample::target::analytic::DiagGaussian;
+    use std::sync::Arc;
+
+    const SD: [f64; 5] = [1.0, 10.0, 100.0, 0.1, 3.0];
+    const WARMUP: u64 = 1000;
+    const DRAWS: u64 = 1000;
+    let kernels = ["kernels/rwm", "kernels/mala", "tests/fixtures/hmc_diag"];
+
+    // Rust: 24 chains each.
+    let target = DiagGaussian {
+        mu: vec![0.0; 5],
+        sd: SD.to_vec(),
+    };
+    let mut rust = vec![];
+    for k in kernels {
+        let file = Arc::new(RustFile::load(&kernel_path(k)).unwrap());
+        let (mut eps, mut acc, mut metric) = (0.0, 0.0, vec![0.0; 5]);
+        let chains = 24;
+        for c in 0..chains {
+            let inner = InterpretedKernel::new(file.clone(), 5, &[]).unwrap();
+            let mut kern = Adapt::new(Box::new(inner), None, WARMUP).unwrap();
+            let mut a = vec![];
+            run_chain(
+                &target,
+                &mut kern,
+                &Init::Radius(2.0),
+                WARMUP,
+                DRAWS,
+                &mut chain_rng(77, c + 1),
+                |_| Ok(()),
+                |_, i, _| {
+                    a.push(i.accept_prob.unwrap_or(f64::NAN));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let t = kern.tuning();
+            eps += t.step_size.unwrap() / chains as f64;
+            acc += a.iter().sum::<f64>() / a.len() as f64 / chains as f64;
+            let Some(InvMetric::Diag(m)) = t.inv_metric else {
+                panic!("{k}: no metric")
+            };
+            for (s, v) in metric.iter_mut().zip(m) {
+                *s += v / chains as f64;
+            }
+        }
+        rust.push((eps, acc, metric));
+    }
+
+    // JAX: 64 chains each.
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("jax_adapt");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut names = vec![];
+    for k in kernels {
+        let name = Path::new(k)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        std::fs::write(
+            dir.join(format!("a_{name}.py")),
+            emit_marked(&kernel_path(k)).unwrap(),
+        )
+        .unwrap();
+        names.push(name);
+    }
+    let script = r#"
+import sys, importlib
+import jax, jax.numpy as jnp
+import laplace_jax
+from laplace_jax.run import sample, random_inits
+sys.path.insert(0, sys.argv[1])
+sd = jnp.array([1.0, 10.0, 100.0, 0.1, 3.0])
+def logdensity(x):
+    return -0.5 * jnp.sum((x / sd) ** 2)
+for name in sys.argv[2:]:
+    k = importlib.import_module("a_" + name)
+    r = sample(k, logdensity, random_inits(jax.random.key(1), 64, 5), seed=5,
+               num_warmup=1000, num_draws=1000)
+    m = r.tuning[k.METRIC].mean(0)
+    print(name, float(r.tuning[k.STEP_SIZE].mean()), float(r.accept_prob.mean()),
+          " ".join("%.6g" % x for x in m))
+"#;
+    let mut args = vec![dir.to_str().unwrap()];
+    args.extend(names.iter().map(String::as_str));
+    let out = run_python(script, &args);
+    for ((line, (eps, acc, metric)), k) in out.lines().zip(&rust).zip(kernels) {
+        let x: Vec<f64> = line
+            .split_whitespace()
+            .skip(1)
+            .map(|v| v.parse().unwrap())
+            .collect();
+        let report = format!("{k}: rust eps {eps:.4} acc {acc:.3} metric {metric:.3?}; jax {line}");
+        eprintln!("{report}");
+        assert!((x[0] / eps - 1.0).abs() < 0.1, "step size: {report}");
+        assert!((x[1] - acc).abs() < 0.04, "acceptance: {report}");
+        for (j, v) in x[2..].iter().enumerate() {
+            // Window estimates from autocorrelated draws are noisy (RWM most).
+            assert!((v / metric[j] - 1.0).abs() < 0.3, "metric: {report}");
+            assert!(
+                (v / (SD[j] * SD[j]) - 1.0).abs() < 0.5,
+                "metric scale: {report}"
+            );
+        }
+    }
+    assert_eq!(out.lines().count(), kernels.len());
+}
+
+/// The warmup windows are computed in Python: exactly Stan's, as in Rust.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn the_warmup_windows_match_the_rust_backend() {
+    use laplace_sample::adapt::Schedule;
+    let warmups = [
+        0u64, 1, 19, 20, 21, 100, 149, 150, 151, 300, 1000, 1234, 5000,
+    ];
+    let script = r#"
+import sys
+from laplace_jax.adapt import stan_schedule
+for w in sys.argv[1:]:
+    s = stan_schedule(int(w))
+    print(s.init_buffer, s.term_buffer, *s.window_ends)
+"#;
+    let args: Vec<String> = warmups.iter().map(u64::to_string).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = run_python(script, &args);
+    for (line, w) in out.lines().zip(warmups) {
+        let s = Schedule::stan(w);
+        let mut want = vec![s.init_buffer, s.term_buffer];
+        want.extend(&s.window_ends);
+        let want: Vec<String> = want.iter().map(u64::to_string).collect();
+        assert_eq!(line.trim(), want.join(" "), "warmup {w}");
+    }
+    assert_eq!(out.lines().count(), warmups.len());
 }

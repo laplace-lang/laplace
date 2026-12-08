@@ -5,8 +5,9 @@ points, and returns the draws. Every chain runs `num_warmup + num_draws`
 steps inside one `lax.scan`; the chains are one `vmap`, so the whole run is
 a single compiled program, which is where a GPU pays off.
 
-Version 1 of this runner keeps tuning values fixed (the kernel's defaults,
-or the ones given). Warmup adaptation of `@adapt(...)` values comes next.
+Tuning values tagged `@adapt(step_size)` / `@adapt(metric)` are adapted
+during warmup, per chain, exactly as on the Rust backend (`adapt.py`);
+the rest stay as given. `Result.tuning` holds each chain's final values.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from . import adapt as _adapt
 from .runtime import ERRORS
 
 
@@ -30,6 +32,9 @@ class Result(NamedTuple):
     lp: Any
     accept_prob: Any
     stats: dict
+    #: Each chain's tuning values after warmup, by name: adapted ones have a
+    #: leading `chains` axis, fixed ones are as given.
+    tuning: dict
 
 
 class ChainError(RuntimeError):
@@ -67,41 +72,56 @@ def sample(
     num_warmup: int,
     num_draws: int,
     tuning: Optional[dict] = None,
+    adapt: bool = True,
+    target_accept: Optional[float] = None,
 ) -> Result:
     """Run `initial_positions.shape[0]` chains of `kernel` on `logdensity_fn`.
 
     Each chain gets its own key, split from `seed`; within a chain, every
     iteration gets its own key, which the step splits further per draw.
     Same seed, same device type and same JAX version give the same draws.
+
+    `adapt=False` keeps every tuning value fixed; `target_accept` replaces
+    the kernel's acceptance target, as `adapt(k, target_accept = ...)`.
     """
     initial_positions = jnp.asarray(initial_positions, jnp.float64)
     chains, dim = initial_positions.shape
     tun = tuning_for(kernel, dim, tuning)
     total = num_warmup + num_draws
+    adapter = _adapt.adapter_for(kernel, target_accept)
+    if not adapt:
+        adapter = _adapt.Adapter(None, None, False, None)
+    flags = _adapt.schedule_flags(_adapt.stan_schedule(num_warmup), total)
 
     def one_chain(key, position):
         k_init, k_run = jax.random.split(key)
         state = kernel.init(k_init, position, logdensity_fn, tun)
+        a_state = _adapt.start(adapter, tun, dim)
 
-        def body(state, xs):
-            it, k = xs
+        def body(carry, xs):
+            state, a_state = carry
+            it, k, fl = xs
             is_warmup = (it < num_warmup).astype(jnp.int64)
-            state, info = kernel.step(k, state, logdensity_fn, tun, is_warmup)
-            return state, (state.q, state.lp, info)
+            current = {**tun, **a_state.values}
+            state, info = kernel.step(k, state, logdensity_fn, current, is_warmup)
+            a_state, a_error = _adapt.update(adapter, a_state, fl, state.q, info)
+            error = jnp.where(info.error != 0, info.error, a_error)
+            return (state, a_state), (state.q, state.lp, info, error)
 
         keys = jax.random.split(k_run, total)
-        _, out = lax.scan(body, state, (jnp.arange(total), keys))
-        return out
+        (_, a_state), out = lax.scan(body, (state, a_state), (jnp.arange(total), keys, flags))
+        return out, a_state.values
 
     keys = jax.random.split(jax.random.key(seed), chains)
-    qs, lps, infos = jax.jit(jax.vmap(one_chain))(keys, initial_positions)
-    _raise_errors(kernel, infos.error, num_warmup)
+    (qs, lps, infos, errors), adapted = jax.jit(jax.vmap(one_chain))(keys, initial_positions)
+    _raise_errors(kernel, errors, num_warmup)
     keep = slice(num_warmup, total)
     return Result(
         draws=qs[:, keep],
         lp=lps[:, keep],
         accept_prob=infos.accept_prob[:, keep],
         stats={name: v[:, keep] for name, v in infos.stats.items()},
+        tuning={**tun, **adapted},
     )
 
 

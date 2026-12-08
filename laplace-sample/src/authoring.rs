@@ -138,7 +138,10 @@ pub fn emit_jax(path: &Path, out: Option<&Path>) -> anyhow::Result<String> {
     let py = laplace_sampler_syntax::lapkernel::jax_emit::emit(&c, &reg, &label).map_err(|es| {
         anyhow::anyhow!(
             "{}",
-            es.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n")
+            es.iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
         )
     })?;
     match out {
