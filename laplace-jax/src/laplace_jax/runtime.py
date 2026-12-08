@@ -69,6 +69,10 @@ class StepInfo(NamedTuple):
     #: `propose`, for `move` only with `stat("accept", a)`.
     reported: dict
     accept_reported: Any
+    #: Evaluations of the target this step really made: gradients
+    #: (with their density), density only, Hessians (or Hessian-vector
+    #: products), as `int64[3]`.
+    counts: Any
 
 
 class Terminal(NamedTuple):
@@ -80,6 +84,9 @@ class Terminal(NamedTuple):
     corr: Any
     lp: Any
     grad: Any
+    #: The Hessian at `q`, for kernels that keep the one at the current
+    #: point (NaN when not known); else None.
+    hess: Any = None
 
 
 class Context(NamedTuple):
@@ -199,26 +206,63 @@ def evaluate(logdensity_fn, x, with_grad: bool):
     return logdensity_fn(x), jnp.zeros_like(x)
 
 
+# ---- counting evaluations ----------------------------------------------------------
+
+#: `counts` positions.
+GRAD, LOGP, HESS = 0, 1, 2
+
+_COUNTED = {
+    "log_density": LOGP,
+    "log_density_grad": GRAD,
+    "log_density_hessian": HESS,
+    "hessian_vector": HESS,
+}
+
+
+def no_counts():
+    return jnp.zeros(3, jnp.int64)
+
+
+def counted(name: str, n, logdensity_fn, *args, **known):
+    """The built-in `name` on the target, and the counts `n` plus what it
+    evaluated. `leapfrog` costs one gradient per step it takes (it stops
+    early where the density is not finite), and one more at its start
+    unless `known` gives the target there (`lp0`, `g0`)."""
+    from . import builtins as _b
+
+    if name == "leapfrog":
+        out, k = _b._leapfrog_steps(logdensity_fn, *args, **known)
+        return out, n.at[GRAD].add(k + (0 if "g0" in known else 1))
+    return getattr(_b, name)(logdensity_fn, *args), n.at[_COUNTED[name]].add(1)
+
+
 # ---- the end of a step ------------------------------------------------------------
 
 
-def no_terminal(q):
-    return Terminal(i64(0), q, f64(0.0), f64(NAN), jnp.zeros_like(q))
+def no_hess(like):
+    """A Hessian not known: NaN, shaped like `like`."""
+    return jnp.full_like(like, NAN)
 
 
-def propose(q_new, log_correction, lp=None, grad=None):
-    """`propose(q_new, log_correction)`; `lp`/`grad` when the kernel already
-    evaluated the target at `q_new`."""
+def no_terminal(q, hess=None):
+    return Terminal(i64(0), q, f64(0.0), f64(NAN), jnp.zeros_like(q),
+                    None if hess is None else no_hess(hess))
+
+
+def propose(q_new, log_correction, lp=None, grad=None, hess=None):
+    """`propose(q_new, log_correction)`; `lp`/`grad` (and `hess`) when the
+    kernel already evaluated the target at `q_new`."""
     return Terminal(
         i64(1),
         f64(q_new),
         f64(log_correction),
         f64(NAN) if lp is None else f64(lp),
         jnp.zeros_like(q_new) if grad is None else f64(grad),
+        None if hess is None else f64(hess),
     )
 
 
-def move(q_new, lp=None, grad=None):
+def move(q_new, lp=None, grad=None, hess=None):
     """`move(q_new)`."""
     return Terminal(
         i64(2),
@@ -226,6 +270,7 @@ def move(q_new, lp=None, grad=None):
         f64(0.0),
         f64(NAN) if lp is None else f64(lp),
         jnp.zeros_like(q_new) if grad is None else f64(grad),
+        None if hess is None else f64(hess),
     )
 
 
@@ -252,15 +297,19 @@ def finish(
     evaluated: bool,
     reported: Optional[dict] = None,
     error=None,
+    counts=None,
+    hess_evaluated: bool = False,
 ):
     """The end of a step: the target at `t.q` (unless `evaluated`: every
     `propose`/`move` in the kernel passed it on), the accept test for
     `propose`, and the next state. `error` is the code of a failure earlier
     in the step, if any."""
+    counts = no_counts() if counts is None else counts
     if evaluated:
         lp_new, g_new = t.lp, t.grad
     else:
         lp_new, g_new = evaluate(logdensity_fn, t.q, uses_grad)
+        counts = counts.at[GRAD if uses_grad else LOGP].add(1)
     is_propose = t.kind == 1
     log_alpha = jnp.where(lp_new == -jnp.inf, -jnp.inf, lp_new - state.lp + t.corr)
     accepted_mh, p_mh = mh_accept(key, log_alpha)
@@ -271,6 +320,16 @@ def finish(
     # An error earlier in the step wins: Rust stops there.
     bad_move = (~is_propose) & (~jnp.isfinite(lp_new))
     error = fail(no_error() if error is None else error, bad_move, 1)
+    if t.hess is not None:
+        # The kernel keeps the Hessian at the current point (`_hess`).
+        if hess_evaluated:
+            h_new = t.hess
+        else:
+            from . import builtins as _b
+
+            _, _, h_new = _b.log_density_hessian(logdensity_fn, t.q)
+            counts = counts.at[HESS].add(1)
+        fields = {**fields, "_hess": jnp.where(accepted, h_new, state.fields["_hess"])}
     new = KernelState(
         q=jnp.where(accepted, t.q, state.q),
         lp=jnp.where(accepted, lp_new, state.lp),
@@ -278,7 +337,7 @@ def finish(
         fields=fields,
         iteration=iteration,
     )
-    return new, StepInfo(accept_prob, accepted, stats, error, reported, accept_reported)
+    return new, StepInfo(accept_prob, accepted, stats, error, reported, accept_reported, counts)
 
 
 # ---- errors ---------------------------------------------------------------------

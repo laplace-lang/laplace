@@ -32,6 +32,9 @@ class Result(NamedTuple):
     lp: Any
     accept_prob: Any
     stats: dict
+    #: Evaluations each iteration really made, `(chains, draws, 3)`:
+    #: gradients, density only, Hessians.
+    counts: Any
     #: Each chain's tuning values after warmup, by name: adapted ones have a
     #: leading `chains` axis, fixed ones are as given.
     tuning: dict
@@ -123,7 +126,8 @@ class Runner:
             a_state, a_error = _adapt.update(self.adapter, a_state, fl, state.q, info)
             error = jnp.where(info.error != 0, info.error, a_error)
             if record:
-                return (state, a_state), (state.q, state.lp, info.accept_prob, info.stats, error)
+                out = (state.q, state.lp, info.accept_prob, info.stats, info.counts, error)
+                return (state, a_state), out
             return (state, a_state), error
 
         its = start + jnp.arange(length)
@@ -142,7 +146,7 @@ class Runner:
     def advance(self, carry, start: int, length: int, record: bool = True):
         """Iterations `start .. start + length` (warmup first, then draws,
         counted together). Returns the new carry and, per chain and
-        iteration, `(q, lp, accept_prob, stats, error)` (`record`), else only
+        iteration, `(q, lp, accept_prob, stats, counts, error)` (`record`), else only
         the error codes. Dispatches without waiting: call `check` on the
         output when it is needed."""
         return self._advance(carry, jnp.int64(start), int(length), bool(record))
@@ -182,9 +186,10 @@ def sample(
     if num_warmup > 0:
         carry, errors = r.advance(carry, 0, num_warmup, record=False)
         r.check(errors, 0)
-    carry, (qs, lps, acc, stats, errors) = r.advance(carry, num_warmup, num_draws)
+    carry, (qs, lps, acc, stats, counts, errors) = r.advance(carry, num_warmup, num_draws)
     r.check(errors, num_warmup)
-    return Result(draws=qs, lp=lps, accept_prob=acc, stats=stats, tuning=r.tuning(carry))
+    return Result(draws=qs, lp=lps, accept_prob=acc, stats=stats, counts=counts,
+                  tuning=r.tuning(carry))
 
 
 def explain(kernel: ModuleType, code: int) -> str:

@@ -681,12 +681,28 @@ fn the_jax_cli_writes_cmdstan_csvs() {
         .collect();
     assert_eq!(rows.len(), 200);
     assert!(rows.iter().all(|r| r.split(',').count() == 11));
+    // MALA: one gradient (with its density) per iteration, nothing else.
+    let counts = |r: &str| -> (String, String) {
+        let c: Vec<&str> = r.split(',').collect();
+        (c[7].to_string(), c[8].to_string())
+    };
+    assert!(
+        rows.iter().all(|r| counts(r) == ("1".into(), "0".into())),
+        "{}",
+        rows[0]
+    );
     run("t", &["--thin", "7"]);
     let thinned = std::fs::read_to_string(d.join("t/gauss-1.csv")).unwrap();
-    assert_eq!(
-        thinned.lines().filter(|l| !l.starts_with('#')).count(),
-        1 + 29
-    );
+    let rows: Vec<&str> = thinned
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .skip(1)
+        .collect();
+    assert_eq!(rows.len(), 29);
+    // A kept row carries the cost of the iterations thinning dropped
+    // before it, as on the CPU backend.
+    assert_eq!(counts(rows[0]).0, "1");
+    assert!(rows[1..].iter().all(|r| counts(r).0 == "7"));
 }
 
 /// An error inside the run comes back as the CLI's error, with the place
@@ -725,4 +741,146 @@ fn the_jax_cli_reports_errors_from_the_run() {
             && last.contains("append(): `archive` is full"),
         "{err}"
     );
+}
+
+/// `n_grad__` / `n_logp__` / `n_hess__`: every kernel costs, per saved
+/// iteration, what it costs on the Rust backend. The CPU backend's cache
+/// makes a second evaluation at a point it has seen free; the JAX emitter
+/// reuses what it can prove known instead (the target at `q`, at an
+/// evaluated proposal, through a stepping loop; the Hessian at `q`).
+/// Kernels match to 5% (costs that depend on the draws match on average),
+/// except the listed ones, where JAX does less, for the reason given.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn evaluation_counts_match_the_rust_backend() {
+    use laplace_sample::adapt::Adapt;
+    use laplace_sample::kernel::Kernel;
+    use laplace_sample::lapkernel::kernel::{InterpretedKernel, LapKernelFile as RustFile};
+    use laplace_sample::runner::{chain_rng, run_chain, Init};
+    use laplace_sample::target::analytic::DiagGaussian;
+    use std::sync::Arc;
+
+    const WARMUP: u64 = 300;
+    const DRAWS: u64 = 600;
+    let target = DiagGaussian {
+        mu: vec![0.0; 4],
+        sd: (1..=4).map(|i| (i as f64).sqrt()).collect(),
+    };
+    let names: Vec<String> = KERNELS
+        .iter()
+        .map(|k| {
+            Path::new(k)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect();
+
+    let mut rust = vec![];
+    for k in KERNELS {
+        let file = Arc::new(RustFile::load(&kernel_path(k)).unwrap());
+        let mut sum = [0.0; 3];
+        let chains = 8;
+        for c in 0..chains {
+            let inner = InterpretedKernel::new(file.clone(), 4, &[]).unwrap();
+            // A kernel with nothing to adapt runs as it is (as JAX does).
+            let mut kern: Box<dyn Kernel> =
+                if inner.tuning().step_size.is_some() || inner.tuning().inv_metric.is_some() {
+                    Box::new(Adapt::new(Box::new(inner), None, WARMUP).unwrap())
+                } else {
+                    Box::new(inner)
+                };
+            run_chain(
+                &target,
+                kern.as_mut(),
+                &Init::Radius(2.0),
+                WARMUP,
+                DRAWS,
+                &mut chain_rng(5, c + 1),
+                |_| Ok(()),
+                |_, i, _| {
+                    sum[0] += i.n_grad as f64;
+                    sum[1] += i.n_logp as f64;
+                    sum[2] += i.n_hess as f64;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        rust.push(sum.map(|s| s / (chains * DRAWS) as f64));
+    }
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("jax_counts");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (k, name) in KERNELS.iter().zip(&names) {
+        let py = emit_marked(&kernel_path(k)).unwrap();
+        std::fs::write(dir.join(format!("k_{name}.py")), py).unwrap();
+    }
+    let script = r#"
+import sys, importlib
+import jax, jax.numpy as jnp
+import laplace_jax
+from laplace_jax.run import sample, random_inits
+sys.path.insert(0, sys.argv[1])
+def logdensity(x):
+    return -0.5 * jnp.sum(x * x / jnp.arange(1, x.shape[0] + 1))
+for name in sys.argv[2:]:
+    k = importlib.import_module("k_" + name)
+    r = sample(k, logdensity, random_inits(jax.random.key(1), 32, 4), seed=3,
+               num_warmup=300, num_draws=600)
+    m = r.counts.reshape(-1, 3).astype(float).mean(0)
+    print(name, " ".join("%.4f" % x for x in m))
+"#;
+    let mut args = vec![dir.to_str().unwrap()];
+    args.extend(names.iter().map(String::as_str));
+    let out = run_python(script, &args);
+    assert_eq!(out.lines().count(), KERNELS.len(), "{out}");
+    // Where JAX is cheaper. A gradient evaluation includes the density.
+    const CHEAPER: &[(&str, &str)] = &[
+        (
+            "broken_mala",
+            "Rust evaluates the density at the proposal, then the gradient only if it is \
+             accepted; JAX evaluates both at once",
+        ),
+        (
+            "ghmc",
+            "Rust's 4-point cache loses q during a 5-step leapfrog and evaluates it again \
+             on rejection",
+        ),
+        (
+            "smmala_softabs",
+            "Rust evaluates the density at the proposal again after its Hessian there",
+        ),
+    ];
+    let mut report = String::new();
+    let mut bad = false;
+    for (line, (name, want)) in out.lines().zip(names.iter().zip(&rust)) {
+        let mut it = line.split_whitespace();
+        assert_eq!(it.next(), Some(name.as_str()));
+        let got: Vec<f64> = it.map(|v| v.parse().unwrap()).collect();
+        let same = got
+            .iter()
+            .zip(want)
+            .all(|(g, w)| (g - w).abs() <= 0.05 * w.abs().max(1.0));
+        let why = CHEAPER.iter().find(|(k, _)| k == name).map(|(_, w)| *w);
+        let ok = match why {
+            None => same,
+            Some(_) => {
+                let eps = 1e-9;
+                !same
+                    && got[0] <= want[0] + want[1] + eps
+                    && got[0] + got[1] <= want[0] + want[1] + eps
+                    && got[2] <= want[2] + eps
+            }
+        };
+        bad |= !ok;
+        report.push_str(&format!(
+            "{} {name}: jax {got:?} rust {want:.4?}{}\n",
+            if ok { "  " } else { "!!" },
+            why.map_or(String::new(), |w| format!(" (cheaper: {w})"))
+        ));
+    }
+    assert!(!bad, "per-iteration evaluations differ:\n{report}");
+    eprintln!("{report}");
 }

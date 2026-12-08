@@ -54,9 +54,19 @@ own versions are its business, tagged with `laplace release`.
   The draws stream off the device in stretches while the next stretch
   runs. Python: `$LAPLACE_PYTHON`, else `python3`, with `laplace-jax` at
   the compiler's version. The shipped `rwm` and `mala` twin kernels are now
-  marked `: jax` (no change on the CPU backend). Not yet: `n_grad__` /
-  `n_logp__` are `NaN` on JAX (evaluations are not counted), and Stan
-  models and `.lapsampler` files do not run on JAX.
+  marked `: jax` (no change on the CPU backend). Not yet: Stan models and
+  `.lapsampler` files do not run on JAX.
+- JAX backend: `n_grad__`, `n_logp__` and `n_hess__` count the evaluations
+  JAX really made, with the CPU backend's rule under `--thin` (a kept row
+  carries the dropped iterations' cost). The CPU backend gets repeated
+  evaluations free from its cache; the JAX emitter instead reuses what it
+  can prove it already has: the target at `q` (the state now keeps the
+  gradient when the step evaluates one at `q`, and the Hessian when it
+  evaluates `log_density_hessian(q)`), at an evaluated proposal, and at
+  the point a stepping loop carries (`(q1, p1, lp1, g1) = leapfrog(q1,
+  ...)`). Every test kernel now costs on JAX what it costs on the CPU
+  backend, or less: a step-by-step leapfrog loop used to cost twice the
+  gradients, and SMMALA two Hessians a step instead of one.
 
 ## [0.4.0] - 2026-12-03
 

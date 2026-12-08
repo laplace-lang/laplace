@@ -128,3 +128,44 @@ def test_the_first_error_is_kept():
     err = rt.fail(err, True, 102)
     err = rt.fail(err, True, 103)
     assert int(err) == 102
+
+
+def test_counted_evaluations():
+    ld = lambda x: -0.5 * jnp.sum(x * x)
+    n = rt.no_counts()
+    _, n = rt.counted("log_density", n, ld, jnp.ones(2))
+    _, n = rt.counted("log_density_grad", n, ld, jnp.ones(2))
+    _, n = rt.counted("log_density_hessian", n, ld, jnp.ones(2))
+    assert n.tolist() == [1, 1, 1]
+    # leapfrog: one gradient per step, plus one at the start unless given.
+    args = (jnp.ones(2), jnp.ones(2), 0.1, 5, jnp.ones(2))
+    _, n = rt.counted("leapfrog", rt.no_counts(), ld, *args)
+    assert n.tolist() == [6, 0, 0]
+    lp0, g0 = jax.value_and_grad(ld)(jnp.ones(2))
+    out, n = rt.counted("leapfrog", rt.no_counts(), ld, *args, lp0=lp0, g0=g0)
+    assert n.tolist() == [5, 0, 0]
+    # The same trajectory either way.
+    ref, _ = rt.counted("leapfrog", rt.no_counts(), ld, *args)
+    assert all(jnp.allclose(a, b) for a, b in zip(out, ref))
+    # Stops where the density stops being finite: fewer steps, fewer counted.
+    wall = lambda x: jnp.where(x[0] > 1.15, -jnp.inf, ld(x))
+    _, n = rt.counted("leapfrog", rt.no_counts(), wall, *args)
+    assert 1 < int(n[0]) < 6
+
+
+def test_the_hessian_at_q_follows_acceptance():
+    ld = lambda x: -0.5 * jnp.sum(x * x)
+    q = jnp.zeros(2)
+    state = rt.KernelState(q, ld(q), jnp.zeros(2), {"_hess": jnp.eye(2)}, rt.i64(0))
+    h1 = 2 * jnp.eye(2)
+    for corr, want in ((0.0, h1), (-jnp.inf, jnp.eye(2))):
+        t = rt.propose(q + 0.1, corr, lp=ld(q + 0.1), grad=-(q + 0.1), hess=h1)
+        new, info = rt.finish(jax.random.key(0), state, t, ld, iteration=rt.i64(1), fields={},
+                              stats={}, uses_grad=True, evaluated=True, hess_evaluated=True)
+        assert jnp.allclose(new.fields["_hess"], want) and info.counts.tolist() == [0, 0, 0]
+    # Not known at the proposal: evaluated there, and counted.
+    t = rt.propose(q + 0.1, 0.0, lp=ld(q + 0.1), grad=-(q + 0.1), hess=rt.no_hess(jnp.eye(2)))
+    new, info = rt.finish(jax.random.key(0), state, t, ld, iteration=rt.i64(1), fields={},
+                          stats={}, uses_grad=True, evaluated=True)
+    assert info.counts.tolist() == [0, 0, 1]
+    assert jnp.allclose(new.fields["_hess"], -jnp.eye(2))

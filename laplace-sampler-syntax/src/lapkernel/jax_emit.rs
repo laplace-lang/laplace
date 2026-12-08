@@ -318,6 +318,23 @@ struct Fun {
     draws: bool,
     /// Reads a context value or the target: takes `_cx`.
     ctx: bool,
+    /// Evaluates the target (directly or through another function): takes
+    /// the evaluation counts `_n` and returns them.
+    evals: bool,
+}
+
+impl Fun {
+    /// What the function threads through besides its value: `key`, `_n`.
+    fn threads(&self) -> Vec<String> {
+        let mut v = vec![];
+        if self.draws {
+            v.push("key".to_string());
+        }
+        if self.evals {
+            v.push("_n".to_string());
+        }
+        v
+    }
 }
 
 struct Emitter<'a> {
@@ -331,7 +348,14 @@ struct Emitter<'a> {
     scopes: Vec<HashMap<String, Var>>,
     /// `log_density_grad(x)` results by the Python name of `x`, per scope:
     /// `(lp, grad)` Python names, valid until any of the three is assigned.
-    memo: Vec<HashMap<String, (String, String)>>,
+    memo: Vec<HashMap<String, (String, Option<String>)>>,
+    /// `a = b` just executed, neither assigned since: `(a, b)`, scoped like
+    /// `memo`. Lets `lp1 = lp` count as the same value when a loop starts.
+    copies: Vec<Vec<(String, String)>>,
+    /// The Hessian at a point, where known: `x -> h`, scoped like `memo`.
+    hmemo: Vec<HashMap<String, String>>,
+    /// Every `propose`/`move` passed the Hessian at its point.
+    all_hess_known: bool,
     funs: HashMap<String, Fun>,
     assigned: BTreeSet<String>,
     /// Emitting a function body: context values are `_cx.<name>`.
@@ -379,6 +403,9 @@ impl<'a> Emitter<'a> {
             counter: 0,
             scopes: vec![HashMap::new()],
             memo: vec![HashMap::new()],
+            copies: vec![vec![]],
+            hmemo: vec![HashMap::new()],
+            all_hess_known: true,
             funs: HashMap::new(),
             assigned: jax::assigned_names(&c.kernel),
             in_fn: false,
@@ -444,21 +471,171 @@ impl<'a> Emitter<'a> {
     fn push(&mut self) {
         self.scopes.push(HashMap::new());
         self.memo.push(HashMap::new());
+        self.copies.push(vec![]);
+        self.hmemo.push(HashMap::new());
     }
 
     fn pop(&mut self) {
         self.scopes.pop();
         self.memo.pop();
+        self.copies.pop();
+        self.hmemo.pop();
     }
 
-    /// A variable was assigned: forget evaluations it was part of.
+    /// A variable was assigned: forget evaluations and copies it was part of.
     fn invalidate(&mut self, py: &str) {
         for m in &mut self.memo {
-            m.retain(|x, (lp, g)| x != py && lp != py && g != py);
+            m.retain(|x, (lp, g)| x != py && lp != py && g.as_deref() != Some(py));
+        }
+        for c in &mut self.copies {
+            c.retain(|(a, b)| a != py && b != py);
+        }
+        for h in &mut self.hmemo {
+            h.retain(|x, m| x != py && m != py);
         }
     }
 
-    fn remembered(&self, py: &str) -> Option<(String, String)> {
+    /// The Hessian at `e`, when it is a variable whose Hessian is known.
+    fn hess_at(&self, e: &Expr) -> Option<String> {
+        let ExprKind::Var(x) = &e.kind else {
+            return None;
+        };
+        let py = match self.lookup(x) {
+            Some(v) => v.py.clone(),
+            None if x == "q" && !self.in_fn => "q".to_string(),
+            None => return None,
+        };
+        self.hmemo.iter().rev().find_map(|m| m.get(&py).cloned())
+    }
+
+    /// The state keeps the Hessian at `q` (field `_hess`) when the step
+    /// evaluates `log_density_hessian(q)`: it is the Hessian at the last
+    /// accepted proposal, which the CPU backend's cache keeps as well.
+    fn keeps_hess(&self) -> bool {
+        let Some(step) = &self.c.kernel.step else {
+            return false;
+        };
+        let mut at_q = false;
+        scan_block(step, &mut |e| {
+            if let ExprKind::Call { name, args, .. } = &e.kind {
+                if name == "log_density_hessian"
+                    && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Var(x)) if x == "q")
+                {
+                    at_q = true;
+                }
+            }
+        });
+        at_q
+    }
+
+    /// `py = value` was just emitted (after `invalidate(py)`): when `value`
+    /// is a plain variable, `py` holds the same value, and the target at
+    /// it is known when it is known at `value`.
+    fn note_copy(&mut self, py: &str, value: &Expr) {
+        let ExprKind::Var(w) = &value.kind else {
+            return;
+        };
+        // `q`, `lp`, `grad`: the step's own names for the current point.
+        let w = match self.lookup(w) {
+            Some(v) => v.py.clone(),
+            None if matches!(w.as_str(), "q" | "lp" | "grad") && !self.in_fn => w.clone(),
+            None => return,
+        };
+        if let Some(known) = self.remembered(&w) {
+            self.memo.last_mut().unwrap().insert(py.to_string(), known);
+        }
+        self.copies.last_mut().unwrap().push((py.to_string(), w));
+    }
+
+    fn same_value(&self, a: &str, b: &str) -> bool {
+        a == b
+            || self
+                .copies
+                .iter()
+                .flatten()
+                .any(|(x, y)| (x == a && y == b) || (x == b && y == a))
+    }
+
+    /// Facts `x -> (lp, g)` true when the loop `body` starts and kept true
+    /// by it: `x`, `lp` and `g` are only ever assigned together, by
+    /// `(x, _, lp, g) = leapfrog(...)` or `(lp, g) = log_density_grad(x)`.
+    /// They hold in every iteration and after the loop, so evaluations at
+    /// `x` there are reused rather than made again (the CPU backend's cache
+    /// gives a stepping loop the same).
+    fn loop_facts(&self, body: &Stmt) -> Vec<(String, String, String)> {
+        let mut cands = vec![];
+        loop_fact_candidates(body, &mut cands);
+        let py = |n: &str| self.lookup(n).map(|v| v.py.clone());
+        let mut out = vec![];
+        for (x, l, g) in cands {
+            if !keeps_fact(body, &x, &l, &g) {
+                continue;
+            }
+            let (Some(xp), Some(lp), Some(gp)) = (py(&x), py(&l), py(&g)) else {
+                continue;
+            };
+            if let Some((kl, Some(kg))) = self.remembered(&xp) {
+                if self.same_value(&lp, &kl) && self.same_value(&gp, &kg) {
+                    out.push((xp, lp, gp));
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn add_facts(&mut self, facts: &[(String, String, String)]) {
+        for (x, l, g) in facts {
+            self.memo
+                .last_mut()
+                .unwrap()
+                .insert(x.clone(), (l.clone(), Some(g.clone())));
+        }
+    }
+
+    /// The target's value (and gradient, if known) at `e`, when it is a
+    /// variable the step already evaluated: `q` itself, or the `x` of an
+    /// earlier `(lp_x, g_x) = log_density_grad(x)`. The CPU backend's cache
+    /// gives these for free; here they are reused.
+    fn known_at(&self, e: &Expr) -> Option<(String, Option<String>)> {
+        let ExprKind::Var(x) = &e.kind else {
+            return None;
+        };
+        let py = match self.lookup(x) {
+            Some(v) => v.py.clone(),
+            None if x == "q" && !self.in_fn => "q".to_string(),
+            None => return None,
+        };
+        self.remembered(&py)
+    }
+
+    /// The state keeps the gradient at `q` when the step reads `grad`, or
+    /// evaluates a gradient at `q` itself (`leapfrog(q, ...)`): kept, it is
+    /// reused instead of evaluated again, as the CPU backend's cache does.
+    fn keeps_grad(&self) -> bool {
+        if self.c.uses_grad {
+            return true;
+        }
+        let Some(step) = &self.c.kernel.step else {
+            return false;
+        };
+        let mut at_q = false;
+        scan_block(step, &mut |e| {
+            if let ExprKind::Call { name, args, .. } = &e.kind {
+                if matches!(
+                    name.as_str(),
+                    "leapfrog" | "log_density_grad" | "log_density_hessian"
+                ) && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Var(x)) if x == "q")
+                {
+                    at_q = true;
+                }
+            }
+        });
+        at_q
+    }
+
+    fn remembered(&self, py: &str) -> Option<(String, Option<String>)> {
         self.memo.iter().rev().find_map(|m| m.get(py).cloned())
     }
 
@@ -477,9 +654,10 @@ impl<'a> Emitter<'a> {
     // ---- functions: what each needs ----------------------------------------------
 
     fn analyse_functions(&mut self) {
-        let mut direct: HashMap<String, (bool, bool, BTreeSet<String>)> = HashMap::new();
+        type Flags = (bool, bool, bool, BTreeSet<String>);
+        let mut direct: HashMap<String, Flags> = HashMap::new();
         for f in &self.c.kernel.functions {
-            let (mut draws, mut ctx, mut calls) = (false, false, BTreeSet::new());
+            let (mut draws, mut ctx, mut evals, mut calls) = (false, false, false, BTreeSet::new());
             scan_block(&f.body, &mut |e| match &e.kind {
                 ExprKind::Call { name, .. } => {
                     if name.ends_with("_rng") {
@@ -487,22 +665,29 @@ impl<'a> Emitter<'a> {
                     }
                     if DENSITY_FNS.contains(&name.as_str()) {
                         ctx = true;
+                        evals = true;
                     }
                     calls.insert(name.clone());
                 }
                 ExprKind::Var(n) if CONTEXT_VALUES.contains(&n.as_str()) => ctx = true,
                 _ => {}
             });
-            direct.entry(f.name.clone()).or_insert((draws, ctx, calls));
+            direct
+                .entry(f.name.clone())
+                .or_insert((draws, ctx, evals, calls));
         }
         // To a fixed point: calling a function that draws (reads the
         // context) means drawing (reading it) too.
         loop {
             let mut changed = false;
             let snapshot = direct.clone();
-            for (draws, ctx, calls) in direct.values_mut() {
+            for (draws, ctx, evals, calls) in direct.values_mut() {
                 for g in calls.iter() {
-                    if let Some((d, c, _)) = snapshot.get(g) {
+                    if let Some((d, c, ev, _)) = snapshot.get(g) {
+                        if *ev && !*evals {
+                            *evals = true;
+                            changed = true;
+                        }
                         if *d && !*draws {
                             *draws = true;
                             changed = true;
@@ -519,12 +704,13 @@ impl<'a> Emitter<'a> {
             }
         }
         for f in &self.c.kernel.functions {
-            let (draws, ctx, _) = direct[&f.name];
+            let (draws, ctx, evals, _) = direct[&f.name];
             self.funs.entry(f.name.clone()).or_insert(Fun {
                 ret: unsized_ty(&f.ret),
                 py: py_name(&f.name),
                 draws,
                 ctx,
+                evals,
             });
         }
     }
@@ -611,7 +797,7 @@ impl<'a> Emitter<'a> {
         ));
         self.line(format!(
             "USES_GRAD = {}",
-            if c.uses_grad { "True" } else { "False" }
+            if self.keeps_grad() { "True" } else { "False" }
         ));
 
         // Shared and kernel functions, in source order.
@@ -720,9 +906,12 @@ impl<'a> Emitter<'a> {
         self.scopes = vec![HashMap::new()];
     }
 
-    /// Binds the context and the tuning values at the top of `init`/`step`.
+    /// Binds the context and the tuning values at the top of `init`/`step`,
+    /// and remembers the target at `q` (`lp`, and `grad` when computed).
     fn bind_context(&mut self) {
         let c = self.c;
+        let g = self.keeps_grad().then(|| "grad".to_string());
+        self.memo = vec![HashMap::from([("q".to_string(), ("lp".to_string(), g))])];
         self.line("dim = q.shape[0]");
         for t in &c.tuning {
             let fixed = t.ty == Ty::Int && t.adapt.is_none();
@@ -756,6 +945,7 @@ impl<'a> Emitter<'a> {
         self.line("iteration = _rt.i64(0)");
         self.bind_context();
         self.line("_err = _rt.no_error()");
+        self.line("_n = _rt.no_counts()  # not reported: the first saved row starts after warmup");
         self.checks = true;
         for d in &c.kernel.state {
             self.decl(d);
@@ -764,7 +954,18 @@ impl<'a> Emitter<'a> {
             self.block(b);
         }
         self.checks = false;
-        let fields = self.state_fields();
+        let mut fields = self.state_fields();
+        if self.keeps_hess() {
+            self.line("_, _, _hess = _b.log_density_hessian(logdensity_fn, q)");
+            fields.insert_str(
+                fields.len() - 1,
+                if c.kernel.state.is_empty() {
+                    "\"_hess\": _hess"
+                } else {
+                    ", \"_hess\": _hess"
+                },
+            );
+        }
         self.line(format!(
             "return _rt.KernelState(q, lp, grad, {fields}, iteration), _err"
         ));
@@ -800,8 +1001,16 @@ impl<'a> Emitter<'a> {
             let py = self.declare(&d.name, ty, false);
             self.line(format!("{py} = state.fields[\"{}\"]", d.name));
         }
-        self.line("_t = _rt.no_terminal(q)");
+        let keeps_hess = self.keeps_hess();
+        if keeps_hess {
+            self.line("_hess = state.fields[\"_hess\"]");
+            self.hmemo = vec![HashMap::from([("q".to_string(), "_hess".to_string())])];
+            self.line("_t = _rt.no_terminal(q, hess=_hess)");
+        } else {
+            self.line("_t = _rt.no_terminal(q)");
+        }
         self.line("_err = _rt.no_error()");
+        self.line("_n = _rt.no_counts()");
         for s in &c.stats {
             self.line(format!("{} = _rt.f64(_rt.NAN)", stat_py(s)));
             self.line(format!("{} = _rt.i64(0)", seen_py(s)));
@@ -833,10 +1042,17 @@ impl<'a> Emitter<'a> {
         self.line(format!("reported={{{}}},", seen.join(", ")));
         self.line("uses_grad=USES_GRAD,");
         self.line("error=_err,");
+        self.line("counts=_n,");
         self.line(format!(
             "evaluated={},",
             if self.all_evaluated { "True" } else { "False" }
         ));
+        if keeps_hess {
+            self.line(format!(
+                "hess_evaluated={},",
+                if self.all_hess_known { "True" } else { "False" }
+            ));
+        }
         self.indent -= 1;
         self.line(")");
         self.indent -= 1;
@@ -853,11 +1069,10 @@ impl<'a> Emitter<'a> {
         if info.ctx {
             params.push("_cx".to_string());
         }
-        if info.draws {
-            params.push("key".to_string());
-        }
+        params.extend(info.threads());
         let saved = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
         self.memo = vec![HashMap::new()];
+        self.hmemo = vec![HashMap::new()];
         self.in_fn = true;
         for (t, n) in &f.params {
             params.push(self.declare(n, unsized_ty(t), false));
@@ -870,6 +1085,7 @@ impl<'a> Emitter<'a> {
         self.in_fn = false;
         self.scopes = saved;
         self.memo = vec![HashMap::new()];
+        self.hmemo = vec![HashMap::new()];
         self.file = self.c.file.clone();
     }
 
@@ -887,10 +1103,9 @@ impl<'a> Emitter<'a> {
                         }
                         None => "None".into(),
                     };
-                    self.line(format!(
-                        "return {ret}{}",
-                        if f.draws { ", key" } else { "" }
-                    ));
+                    let mut parts = vec![ret];
+                    parts.extend(f.threads());
+                    self.line(format!("return {}", parts.join(", ")));
                     return;
                 }
                 Stmt::If {
@@ -902,22 +1117,35 @@ impl<'a> Emitter<'a> {
                     let c = self.cond(cond);
                     let n = self.fresh("");
                     let (t, el) = (format!("_then{n}"), format!("_else{n}"));
-                    self.line(format!("def {t}():"));
-                    self.indent += 1;
-                    self.push();
-                    self.fn_body(stmt_list(then), f);
-                    self.pop();
-                    self.indent -= 1;
-                    self.line(format!("def {el}():"));
-                    self.indent += 1;
-                    self.push();
-                    match els {
-                        Some(e) => self.fn_body(stmt_list(e), f),
-                        None => self.fn_body(&stmts[i + 1..], f),
+                    // `key` / `_n` go in as operands: a branch that draws
+                    // rebinds them, which would make them its own locals.
+                    let threads = f.threads();
+                    let (params, unpack, operands) = if threads.is_empty() {
+                        (String::new(), None, String::new())
+                    } else {
+                        let (lhs, rhs) = tuple_code(&threads);
+                        (
+                            "_c".to_string(),
+                            Some(format!("{lhs} = _c")),
+                            format!(", {rhs}"),
+                        )
+                    };
+                    for (name, body) in [(&t, None), (&el, Some(()))] {
+                        self.line(format!("def {name}({params}):"));
+                        self.indent += 1;
+                        if let Some(u) = &unpack {
+                            self.line(u);
+                        }
+                        self.push();
+                        match (body, els) {
+                            (None, _) => self.fn_body(stmt_list(then), f),
+                            (Some(()), Some(e)) => self.fn_body(stmt_list(e), f),
+                            (Some(()), None) => self.fn_body(&stmts[i + 1..], f),
+                        }
+                        self.pop();
+                        self.indent -= 1;
                     }
-                    self.pop();
-                    self.indent -= 1;
-                    self.line(format!("return lax.cond({c}, {t}, {el})"));
+                    self.line(format!("return lax.cond({c}, {t}, {el}{operands})"));
                     return;
                 }
                 Stmt::Block(b) if last => {
@@ -938,11 +1166,9 @@ impl<'a> Emitter<'a> {
             }
         }
         // A void function that ends without `return`.
-        self.line(if f.draws {
-            "return None, key"
-        } else {
-            "return None"
-        });
+        let mut parts = vec!["None".to_string()];
+        parts.extend(f.threads());
+        self.line(format!("return {}", parts.join(", ")));
     }
 
     // ---- statements --------------------------------------------------------------
@@ -1037,6 +1263,10 @@ impl<'a> Emitter<'a> {
         };
         let py = self.declare(&d.name, ty, fixed);
         self.line(format!("{py} = {code}"));
+        self.invalidate(&py);
+        if let Some(e) = &d.init {
+            self.note_copy(&py, e);
+        }
     }
 
     fn zero(&mut self, t: &TypeExpr) -> String {
@@ -1121,6 +1351,11 @@ impl<'a> Emitter<'a> {
             };
             let code = cast(&var.ty, &new.1, &new.0);
             self.line(format!("{} = {code}", var.py));
+            self.invalidate(&var.py);
+            if bin.is_none() {
+                self.note_copy(&var.py, value);
+            }
+            return;
         } else {
             let idx = self.indices(&target.index);
             let elem = (format!("{}[{idx}]", var.py), Ty::Real, ATOM);
@@ -1237,26 +1472,62 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
-        self.line(format!("{} = {code}", names.join(", ")));
+        // `_v1, _n = _rt.counted(...)` just written for this value:
+        // destructure there, `(a, b), _n = _rt.counted(...)`.
+        let counted = format!("{code}, _n = _rt.counted(");
+        let last_start = self.out[..self.out.len().saturating_sub(1)]
+            .rfind('\n')
+            .map_or(0, |i| i + 1);
+        if code.starts_with("_v") && self.out[last_start..].trim_start().starts_with(&counted) {
+            let line = self.out.split_off(last_start);
+            self.out.push_str(&line.replacen(
+                &format!("{code}, _n ="),
+                &format!("({}), _n =", names.join(", ")),
+                1,
+            ));
+        } else {
+            self.line(format!("{} = {code}", names.join(", ")));
+        }
         for n in &names {
             self.invalidate(n);
         }
-        // (lp_x, g_x) = log_density_grad(x): remember it for propose(x).
+        // `(lp_x, g_x) = log_density_grad(x)`: the target at `x`;
+        // `(q1, p1, lp1, g1) = leapfrog(...)`: the target at `q1`.
+        // Remembered for `propose(x)` and later evaluations at `x`.
         if let ExprKind::Call { name, args, .. } = &value.kind {
-            if name == "log_density_grad" && names.len() == 2 {
-                if let [Expr {
-                    kind: ExprKind::Var(x),
-                    ..
-                }] = &args[..]
-                {
-                    if let Some(v) = self.lookup(x) {
-                        let x = v.py.clone();
-                        self.memo
-                            .last_mut()
-                            .unwrap()
-                            .insert(x, (names[0].clone(), names[1].clone()));
+            let at = match (name.as_str(), &args[..], names.len()) {
+                (
+                    "log_density_grad",
+                    [Expr {
+                        kind: ExprKind::Var(x),
+                        ..
+                    }],
+                    2,
+                ) => self.lookup(x).map(|v| (v.py.clone(), 0, 1)),
+                ("leapfrog", _, 4) => Some((names[0].clone(), 2, 3)),
+                (
+                    "log_density_hessian",
+                    [Expr {
+                        kind: ExprKind::Var(x),
+                        ..
+                    }],
+                    3,
+                ) => {
+                    let x = self
+                        .lookup(x)
+                        .map(|v| v.py.clone())
+                        .or_else(|| (x == "q" && !self.in_fn).then(|| "q".to_string()));
+                    if let Some(x) = &x {
+                        let h = names[2].clone();
+                        self.hmemo.last_mut().unwrap().insert(x.clone(), h);
                     }
+                    x.map(|x| (x, 0, 1))
                 }
+                _ => None,
+            };
+            if let Some((x, lp, g)) = at {
+                let entry = (names[lp].clone(), Some(names[g].clone()));
+                self.memo.last_mut().unwrap().insert(x, entry);
             }
         }
     }
@@ -1275,16 +1546,24 @@ impl<'a> Emitter<'a> {
                     let (corr, _, _) = self.expr(&args[1]);
                     parts.push(corr);
                 }
-                let known = match &args[0].kind {
-                    ExprKind::Var(x) => self.lookup(x).and_then(|v| self.remembered(&v.py.clone())),
-                    _ => None,
-                };
-                match known {
-                    Some((lp, g)) => {
+                // Known when the gradient is too, or when none is needed.
+                let uses_grad = self.keeps_grad();
+                match self.known_at(&args[0]) {
+                    Some((lp, Some(g))) => {
                         parts.push(format!("lp={lp}"));
                         parts.push(format!("grad={g}"));
                     }
-                    None => self.all_evaluated = false,
+                    Some((lp, None)) if !uses_grad => parts.push(format!("lp={lp}")),
+                    _ => self.all_evaluated = false,
+                }
+                if self.keeps_hess() {
+                    match self.hess_at(&args[0]) {
+                        Some(h) => parts.push(format!("hess={h}")),
+                        None => {
+                            parts.push("hess=_rt.no_hess(_hess)".into());
+                            self.all_hess_known = false;
+                        }
+                    }
                 }
                 self.line(format!("_t = _rt.{name}({})", parts.join(", ")));
             }
@@ -1323,9 +1602,11 @@ impl<'a> Emitter<'a> {
                 self.invalidate(&var.py);
             }
             _ => match self.funs.get(name).cloned() {
-                Some(f) if f.draws => {
+                Some(f) if f.draws || f.evals => {
                     let args = self.call_args(args, &f);
-                    self.line(format!("_, key = {}({args})", f.py));
+                    let mut lhs = vec!["_".to_string()];
+                    lhs.extend(f.threads());
+                    self.line(format!("{} = {}({args})", lhs.join(", "), f.py));
                 }
                 _ => {
                     let (code, _, _) = self.expr(e);
@@ -1413,6 +1694,7 @@ impl<'a> Emitter<'a> {
     fn for_stmt(&mut self, var: &str, lo: &Expr, hi: &Expr, body: &Stmt) {
         let (lo, _, _) = self.expr(lo);
         let (hi, _, hp) = self.expr(hi);
+        let facts = self.loop_facts(body);
         let flags = self.loop_flags(body);
         self.push();
         let iv = self.declare(var, Ty::Int, false);
@@ -1427,6 +1709,11 @@ impl<'a> Emitter<'a> {
             return;
         }
         self.pop();
+        // What the body assigns is not what it was before the loop in a
+        // later iteration: only facts the body keeps survive.
+        for v in &carry {
+            self.invalidate(v);
+        }
         if let Some(brk) = flags.brk.clone() {
             // `break`: a while loop that also stops on the flag.
             let n = self.fresh("");
@@ -1446,6 +1733,7 @@ impl<'a> Emitter<'a> {
             self.indent += 1;
             self.line(format!("{lhs} = _c"));
             self.push();
+            self.add_facts(&facts);
             let iv = self.declare(var, Ty::Int, false);
             self.line(format!("{iv} = {iname}"));
             self.loop_body(body, &flags);
@@ -1462,6 +1750,7 @@ impl<'a> Emitter<'a> {
             self.indent += 1;
             self.line(format!("{lhs} = _c"));
             self.push();
+            self.add_facts(&facts);
             self.declare(var, Ty::Int, false);
             self.loop_body(body, &flags);
             self.pop();
@@ -1475,6 +1764,7 @@ impl<'a> Emitter<'a> {
         for v in &carry {
             self.invalidate(v);
         }
+        self.add_facts(&facts);
     }
 
     fn while_stmt(&mut self, cond: &Expr, body: &Stmt, span: Span) {
@@ -1482,6 +1772,11 @@ impl<'a> Emitter<'a> {
             self.err(span, "random numbers in a `while` condition");
             return;
         }
+        if self.evaluates(cond) {
+            self.err(span, "evaluating the target in a `while` condition");
+            return;
+        }
+        let facts = self.loop_facts(body);
         let flags = self.loop_flags(body);
         self.loops.push(flags.clone());
         let carry = self.carry(&[body]);
@@ -1491,6 +1786,9 @@ impl<'a> Emitter<'a> {
             self.dry_run(&[body]);
             self.loops.pop();
             return;
+        }
+        for v in &carry {
+            self.invalidate(v);
         }
         let n = self.fresh("");
         let (cf, bf) = (format!("_cond{n}"), format!("_body{n}"));
@@ -1511,6 +1809,7 @@ impl<'a> Emitter<'a> {
         self.indent += 1;
         self.line(format!("{lhs} = _c"));
         self.push();
+        self.add_facts(&facts);
         self.loop_body(body, &flags);
         self.pop();
         self.line(format!("return {rhs}"));
@@ -1519,6 +1818,7 @@ impl<'a> Emitter<'a> {
         for v in &carry {
             self.invalidate(v);
         }
+        self.add_facts(&facts);
     }
 
     /// The Python names a statement assigns that live outside it: its
@@ -1671,6 +1971,9 @@ impl<'a> Emitter<'a> {
         if exprs.iter().any(|e| self.draws(e)) {
             add("key".into(), out);
         }
+        if exprs.iter().any(|e| self.evaluates(e)) {
+            add("_n".into(), out);
+        }
         // Indexing an array is checked. A name declared inside the
         // statements is not in scope yet: assume it may be an array.
         let array_index = |e: &Expr| {
@@ -1693,6 +1996,21 @@ impl<'a> Emitter<'a> {
         if may_fail && self.checks {
             add("_err".into(), out);
         }
+    }
+
+    /// Does evaluating `e` evaluate the target?
+    fn evaluates(&self, e: &Expr) -> bool {
+        let mut d = false;
+        scan_expr(e, &mut |x| {
+            if let ExprKind::Call { name, .. } = &x.kind {
+                if DENSITY_FNS.contains(&name.as_str())
+                    || self.funs.get(name).is_some_and(|f| f.evals)
+                {
+                    d = true;
+                }
+            }
+        });
+        d
     }
 
     /// Does evaluating `e` draw random numbers?
@@ -1894,9 +2212,7 @@ impl<'a> Emitter<'a> {
         if f.ctx {
             parts.push("_cx".to_string());
         }
-        if f.draws {
-            parts.push("key".to_string());
-        }
+        parts.extend(f.threads());
         for a in args {
             parts.push(self.expr(a).0);
         }
@@ -1906,9 +2222,11 @@ impl<'a> Emitter<'a> {
     fn call(&mut self, name: &str, args: &[Expr], span: Span) -> (String, Ty, u8) {
         if let Some(f) = self.funs.get(name).cloned() {
             let a = self.call_args(args, &f);
-            if f.draws {
+            if f.draws || f.evals {
                 let r = self.fresh("_r");
-                self.line(format!("{r}, key = {}({a})", f.py));
+                let mut lhs = vec![r.clone()];
+                lhs.extend(f.threads());
+                self.line(format!("{} = {}({a})", lhs.join(", "), f.py));
                 return (r, f.ret, ATOM);
             }
             return (format!("{}({a})", f.py), f.ret, ATOM);
@@ -1936,7 +2254,30 @@ impl<'a> Emitter<'a> {
             return ("None".into(), ty, ATOM);
         }
         if DENSITY_FNS.contains(&name) {
-            codes.insert(0, self.density_ref());
+            // At a point already evaluated: reused, not evaluated again.
+            let known = args.first().and_then(|a| self.known_at(a));
+            let mut extra = String::new();
+            match (name, known) {
+                ("log_density", Some((lp, _))) => return (lp, ty, ATOM),
+                ("log_density_grad", Some((lp, Some(g)))) => {
+                    return (format!("({lp}, {g})"), ty, ATOM)
+                }
+                ("log_density_hessian", Some((lp, Some(g)))) => {
+                    if let Some(h) = args.first().and_then(|a| self.hess_at(a)) {
+                        return (format!("({lp}, {g}, {h})"), ty, ATOM);
+                    }
+                }
+                ("leapfrog", Some((lp, Some(g)))) => extra = format!(", lp0={lp}, g0={g}"),
+                _ => {}
+            }
+            // Counted: `_n` gains what the call evaluated.
+            let v = self.fresh("_v");
+            let d = self.density_ref();
+            self.line(format!(
+                "{v}, _n = _rt.counted(\"{name}\", _n, {d}, {}{extra})",
+                codes.join(", ")
+            ));
+            return (v, ty, ATOM);
         }
         if name.ends_with("_rng") {
             let k = self.fresh("_k");
@@ -2166,6 +2507,93 @@ fn always_returns_stmt(s: &Stmt) -> bool {
     }
 }
 
+/// `(x, lp, g)` for each `(x, _, lp, g) = leapfrog(...)` and
+/// `(lp, g) = log_density_grad(x)` in `s`, assigning existing variables.
+fn loop_fact_candidates(s: &Stmt, out: &mut Vec<(String, String, String)>) {
+    match s {
+        Stmt::Destructure { targets, value, .. } => {
+            let existing: Option<Vec<&str>> = targets
+                .iter()
+                .map(|t| match t {
+                    DestructTarget::Existing(n, _) => Some(n.as_str()),
+                    DestructTarget::Declare(..) => None,
+                })
+                .collect();
+            let (Some(t), ExprKind::Call { name, args, .. }) = (existing, &value.kind) else {
+                return;
+            };
+            match (name.as_str(), &t[..], &args[..]) {
+                ("leapfrog", [x, _, l, g], _) => {
+                    out.push((x.to_string(), l.to_string(), g.to_string()))
+                }
+                (
+                    "log_density_grad",
+                    [l, g],
+                    [Expr {
+                        kind: ExprKind::Var(x),
+                        ..
+                    }],
+                ) => out.push((x.clone(), l.to_string(), g.to_string())),
+                _ => {}
+            }
+        }
+        Stmt::If { then, els, .. } => {
+            loop_fact_candidates(then, out);
+            if let Some(e) = els {
+                loop_fact_candidates(e, out);
+            }
+        }
+        Stmt::For { body, .. } | Stmt::While { body, .. } => loop_fact_candidates(body, out),
+        Stmt::Block(b) => b.stmts.iter().for_each(|s| loop_fact_candidates(s, out)),
+        _ => {}
+    }
+}
+
+/// Does `s` assign `x`, `l` and `g` only together, in a way that keeps
+/// "the target at `x` is `(l, g)`" true? A declaration of one of the names
+/// (shadowing) counts as breaking it.
+fn keeps_fact(s: &Stmt, x: &str, l: &str, g: &str) -> bool {
+    let ours = |n: &str| n == x || n == l || n == g;
+    match s {
+        Stmt::Decl(d) => !ours(&d.name),
+        Stmt::Assign { target, .. } => !ours(&target.name),
+        Stmt::Destructure { targets, value, .. } => {
+            let names: Vec<(&str, bool)> = targets
+                .iter()
+                .map(|t| match t {
+                    DestructTarget::Existing(n, _) => (n.as_str(), true),
+                    DestructTarget::Declare(_, n, _) => (n.as_str(), false),
+                })
+                .collect();
+            if !names.iter().any(|(n, _)| ours(n)) {
+                return true;
+            }
+            if names.iter().any(|(n, existing)| ours(n) && !existing) {
+                return false;
+            }
+            let n: Vec<&str> = names.iter().map(|(n, _)| *n).collect();
+            match (&value.kind, &n[..]) {
+                (ExprKind::Call { name, .. }, [a, p, b, c]) if name == "leapfrog" => {
+                    *a == x && *b == l && *c == g && !ours(p)
+                }
+                (ExprKind::Call { name, args, .. }, [b, c]) if name == "log_density_grad" => {
+                    *b == l
+                        && *c == g
+                        && matches!(&args[..], [Expr { kind: ExprKind::Var(a), .. }] if a == x)
+                }
+                _ => false,
+            }
+        }
+        Stmt::If { then, els, .. } => {
+            keeps_fact(then, x, l, g) && els.as_ref().is_none_or(|e| keeps_fact(e, x, l, g))
+        }
+        Stmt::For { var, body, .. } => !ours(var) && keeps_fact(body, x, l, g),
+        Stmt::While { body, .. } => keeps_fact(body, x, l, g),
+        Stmt::Block(b) => b.stmts.iter().all(|s| keeps_fact(s, x, l, g)),
+        _ => true,
+    }
+}
+
 fn contains_return(s: &Stmt) -> bool {
     match s {
         Stmt::Return(..) => true,
@@ -2271,7 +2699,8 @@ mod tests {
             "def init(key, position, logdensity_fn, tuning):",
             "def step(key, state, logdensity_fn, tuning, is_warmup):",
             "    mu_fwd = q + 0.5 * eps ** 2 * m * grad\n    key, _k1 = _rt.split(key)\n    q_new = mu_fwd + eps * _b.sqrt(m) * _b.std_normal_rng(_k1, dim)\n",
-            "    lp_new, g_new = _b.log_density_grad(logdensity_fn, q_new)\n",
+            "    (lp_new, g_new), _n = _rt.counted(\"log_density_grad\", _n, logdensity_fn, q_new)\n",
+            "        counts=_n,\n",
             "lp=lp_new, grad=g_new)\n",
             "        evaluated=True,\n",
         ] {
@@ -2318,9 +2747,9 @@ mod tests {
         for want in [
             "# half -- k.lapkernel:3\ndef half(x):\n    def _then1():\n        return _rt.f64(x)\n    def _else1():\n        return _rt.f64(x / 2)\n    return lax.cond(x < 1, _then1, _else1)\n",
             "def jitter(key, x):\n    key, _k2 = _rt.split(key)\n    return x + 0.1 * _b.std_normal_rng(_k2, _b.rows(x)), key\n",
-            "def here(_cx):\n    return _rt.f64(_b.log_density(_cx.logdensity_fn, _cx.q))\n",
+            "def here(_cx, _n):\n    _v3, _n = _rt.counted(\"log_density\", _n, _cx.logdensity_fn, _cx.q)\n    return _rt.f64(_v3), _n\n",
             "    _cx = _rt.Context(q, lp, grad, dim, metric, is_warmup, iteration, logdensity_fn)\n",
-            "    _r3, key = jitter(key, q)\n    _t = _rt.propose(_r3, half(here(_cx)))\n",
+            "    _r4, key = jitter(key, q)\n    _r5, _n = here(_cx, _n)\n    _t = _rt.propose(_r4, half(_r5))\n",
         ] {
             assert!(py.contains(want), "missing {want:?} in\n{py}");
         }
@@ -2416,6 +2845,53 @@ mod tests {
         ] {
             assert!(py.contains(want), "missing {want:?} in\n{py}");
         }
+    }
+
+    /// A drawing function with `if (...) return a; return b;`: its
+    /// branches take `key` as an operand (rebinding a closed-over name
+    /// would make it local to the branch).
+    #[test]
+    fn branches_of_a_drawing_function_thread_the_key() {
+        let src = "kernel k : jax {\n  functions {\n    real pick(real x) {\n      if (x > 0) return normal_rng(x, 1);\n      return x;\n    }\n  }\n  step {\n    propose(q, pick(1));\n  }\n}\n";
+        let py = emit_src(src).unwrap();
+        let want = "def pick(key, x):\n    def _then1(_c):\n        key, = _c\n        key, _k2 = _rt.split(key)\n        return _rt.f64(_b.normal_rng(_k2, x, 1)), key\n    def _else1(_c):\n        key, = _c\n        return _rt.f64(x), key\n    return lax.cond(x > 0, _then1, _else1, (key,))\n";
+        assert!(py.contains(want), "{py}");
+    }
+
+    /// Evaluations are counted, and an evaluation the step can prove it
+    /// already has is reused instead: the target at `q`, at a stepping
+    /// loop's carried point, and after it.
+    #[test]
+    fn known_evaluations_are_reused_and_the_rest_counted() {
+        let src = "kernel k : jax {\n  tuning {\n    real eps = 0.1;\n  }\n  step {\n    vector[dim] q1 = q;\n    vector[dim] p1 = std_normal_rng(dim);\n    real lp1 = lp;\n    vector[dim] g1 = grad;\n    for (i in 1:4) {\n      (q1, p1, lp1, g1) = leapfrog(q1, p1, eps, 1, metric);\n    }\n    propose(q1, lp - lp1);\n  }\n}\n";
+        let py = emit_src(src).unwrap();
+        for want in [
+            "_rt.counted(\"leapfrog\", _n, logdensity_fn, q1, p1, eps, 1, metric, lp0=lp1, g0=g1)",
+            "_t = _rt.propose(q1, lp - lp1, lp=lp1, grad=g1)",
+            "        evaluated=True,\n",
+            "        counts=_n,\n",
+        ] {
+            assert!(py.contains(want), "missing {want:?} in\n{py}");
+        }
+        // Assigned another way in the loop: the fact is not kept, and
+        // nothing from before the loop is trusted inside it.
+        let broken = src.replace("metric);\n    }", "metric);\n      q1 = q1 * 2;\n    }");
+        let py = emit_src(&broken).unwrap();
+        assert!(!py.contains("lp0="), "{py}");
+        assert!(py.contains("        evaluated=False,\n"), "{py}");
+        // A Hessian at `q`: kept in the state, so one per step.
+        let src = "kernel k : jax {\n  step {\n    (real l0, vector[dim] g0, matrix[dim, dim] h0) = log_density_hessian(q);\n    vector[dim] q1 = q + 0.1 * (h0 * g0);\n    (real l1, vector[dim] g1, matrix[dim, dim] h1) = log_density_hessian(q1);\n    propose(q1, 0);\n  }\n}\n";
+        let py = emit_src(src).unwrap();
+        for want in [
+            "    _, _, _hess = _b.log_density_hessian(logdensity_fn, q)\n    return _rt.KernelState(q, lp, grad, {\"_hess\": _hess}, iteration), _err\n",
+            "    l0, g0, h0 = (lp, grad, _hess)\n",
+            "_t = _rt.propose(q1, 0, lp=l1, grad=g1, hess=h1)",
+            "        hess_evaluated=True,\n",
+            "USES_GRAD = True\n",
+        ] {
+            assert!(py.contains(want), "missing {want:?} in\n{py}");
+        }
+        assert_eq!(py.matches("_rt.counted(").count(), 1, "{py}");
     }
 
     /// Every lowered built-in exists in the registry.

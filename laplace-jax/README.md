@@ -75,8 +75,8 @@ kernel language's `real` is a double.
 - `laplace_jax.run`: `sample`, the chain runner (`vmap` over chains,
   `lax.scan` over iterations, one compiled program).
 
-Not yet: `@adapt(trajectory_length)`, counting gradient evaluations
-(`n_grad__` is `NaN`), Stan models, and targets from a `.lapsampler`. See the laplace
+Not yet: `@adapt(trajectory_length)`, Stan models, and targets from a
+`.lapsampler`. See the laplace
 CHANGELOG.
 
 ## Tests

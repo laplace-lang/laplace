@@ -13,7 +13,10 @@ u64, and the payload:
   metric), for CmdStan's adaptation block;
 - `D` (binary): saved draws: u32 chains, u32 rows, u32 columns, then
   little-endian f64 values in (chain, row, column) order; the columns are
-  `lp__`, `accept_stat__`, then the parameters;
+  `lp__`, `accept_stat__`, `n_grad__`, `n_logp__`, `n_hess__`, then the
+  parameters. The counts cover every iteration since the previous saved
+  row, so they add up to the run's cost whatever `thin` is (as on the CPU
+  backend);
 - `E` (JSON): `{"message": ...}`: the run failed;
 - `Z`: done.
 
@@ -135,7 +138,7 @@ def run(cfg: dict, frames: Frames) -> None:
         cfg.get("init_radius", 2.0),
     )
     carry = runner.start(inits)
-    rows = max(1, FRAME_VALUES // (chains * (dim + 2)))
+    rows = max(1, FRAME_VALUES // (chains * (dim + 5)))
 
     # Warmup: nothing saved, but errors are found a stretch at a time.
     start = 0
@@ -158,18 +161,29 @@ def run(cfg: dict, frames: Frames) -> None:
     adapted["dense"] = bool(kernel.METRIC_DENSE)
     frames.json(b"A", adapted)
 
+    since = np.zeros((chains, 3))  # counts since the last saved row
+
     def emit(begin: int, out) -> None:
-        qs, lps, acc, _stats, errors = out
+        nonlocal since
+        qs, lps, acc, _stats, counts, errors = out
         runner.check(errors, begin)
         k = np.arange(begin, begin + qs.shape[1]) - warmup
-        keep = k % thin == 0
-        block = np.concatenate(
-            [np.asarray(lps)[:, keep, None], np.asarray(acc)[:, keep, None],
-             np.asarray(qs)[:, keep, :]],
-            axis=2,
-        )
-        if block.shape[1]:
+        keep = np.flatnonzero(k % thin == 0)
+        # Running totals; a saved row takes what accumulated up to it.
+        total = since[:, None, :] + np.cumsum(np.asarray(counts, dtype=np.float64), axis=1)
+        if keep.size:
+            at = total[:, keep, :]
+            before = np.concatenate([np.zeros((chains, 1, 3)), at[:, :-1, :]], axis=1)
+            before[:, 0, :] = 0.0
+            block = np.concatenate(
+                [np.asarray(lps)[:, keep, None], np.asarray(acc)[:, keep, None],
+                 at - before, np.asarray(qs)[:, keep, :]],
+                axis=2,
+            )
             frames.draws(block)
+            since = total[:, -1, :] - at[:, -1, :]
+        else:
+            since = total[:, -1, :]
 
     pending = None
     end = warmup + draws

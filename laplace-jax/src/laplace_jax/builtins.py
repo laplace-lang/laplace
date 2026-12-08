@@ -64,8 +64,14 @@ def hessian_vector(logdensity_fn, x, v):
 def leapfrog(logdensity_fn, q, p, eps, steps, metric):
     """`steps` leapfrog steps; stops early with lp = -inf when the density
     stops being finite (as the Rust native)."""
+    return _leapfrog_steps(logdensity_fn, q, p, eps, steps, metric)[0]
+
+
+def _leapfrog_steps(logdensity_fn, q, p, eps, steps, metric, lp0=None, g0=None):
+    """`leapfrog`, and the number of steps it took. `lp0`/`g0`: the target
+    at `q`, when the caller already has it."""
     vg = jax.value_and_grad(logdensity_fn)
-    lp, g = vg(q)
+    lp, g = vg(q) if g0 is None else (lp0, g0)
     dense = jnp.ndim(metric) == 2
     em = eps * metric if dense else None
 
@@ -84,8 +90,8 @@ def leapfrog(logdensity_fn, q, p, eps, steps, metric):
         return k + 1, q, p, lp, g, bad
 
     init = (jnp.asarray(0, jnp.int64), q, p, lp, g, jnp.asarray(False))
-    _, q, p, lp, g, _ = lax.while_loop(cond, body, init)
-    return q, p, lp, g
+    k, q, p, lp, g, _ = lax.while_loop(cond, body, init)
+    return (q, p, lp, g), k
 
 
 # ---- random numbers -------------------------------------------------------------

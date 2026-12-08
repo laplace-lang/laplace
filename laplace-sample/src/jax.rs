@@ -12,8 +12,10 @@
 //! on an unconstrained vector. A `.lapsampler` `target { }` and Stan models
 //! come later (the JAX backend spec, sections 4 and 5).
 //!
-//! Not yet counted: gradient and density evaluations, so `n_grad__` and
-//! `n_logp__` (and `n_hess__`) are `NaN`, the CSV's "does not apply".
+//! `n_grad__` / `n_logp__` / `n_hess__` count the evaluations JAX really
+//! made. The CPU backend's cache makes a repeated evaluation at the same
+//! point free; JAX has no cache, the emitter reuses what it can prove it
+//! already has instead (see `jax_emit`), and costs on par or lower.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -347,6 +349,7 @@ fn consume(
     let mut step_sizes = vec![f64::NAN; chains as usize];
     let mut started = false;
     let mut adapted_seen = false;
+    let mut dim = 0;
     loop {
         let Some(frame) = read_frame(out)? else {
             if !started {
@@ -363,6 +366,7 @@ fn consume(
                     h.param_names.len(),
                     h.dim
                 );
+                dim = h.dim;
                 // The Rust kernel's own view: its name, version and source
                 // for the provenance lines, and the --set values checked.
                 let k = InterpretedKernel::new(fs.file.clone(), h.dim, &fs.sets)?;
@@ -438,7 +442,14 @@ fn consume(
                     adapted_seen && n == writers.len(),
                     "laplace-jax sent draws out of order"
                 );
+                // lp, accept, three counts, then the parameters.
+                anyhow::ensure!(
+                    cols == 5 + dim,
+                    "laplace-jax sent {cols} columns for {dim} parameters (laplace-jax and \
+                     laplace-sample are different versions?)"
+                );
                 let nan = num(f64::NAN);
+                let count = |x: f64| (x as u64).to_string();
                 for (c, w) in writers.iter_mut().enumerate() {
                     for r in 0..rows {
                         let row = &values[(c * rows + r) * cols..(c * rows + r + 1) * cols];
@@ -450,13 +461,13 @@ fn consume(
                             nan.clone(),
                             nan.clone(),
                             nan.clone(),
-                            nan.clone(),
-                            nan.clone(),
+                            count(row[2]),
+                            count(row[3]),
                         ];
                         if hess {
-                            sampler.push(nan.clone());
+                            sampler.push(count(row[4]));
                         }
-                        w.row(&sampler, &row[2..])?;
+                        w.row(&sampler, &row[5..])?;
                     }
                 }
             }
