@@ -42,8 +42,12 @@ vector_type = { kw_vector ~ bounds? ~ "[" ~ expr ~ "]" }
 matrix_type = { kw_matrix ~ bounds? ~ "[" ~ expr ~ "," ~ expr ~ "]" }
 tuple_type  = { kw_tuple ~ "(" ~ sized_type ~ ("," ~ sized_type)* ~ ")" }
 // E4: a growable array, empty until append(). `array` is not reserved: an
-// index is never empty, so `array[] ...` cannot be an expression.
-array_type  = { kw_array ~ "[" ~ "]" ~ sized_type }
+// index is never empty and never starts with `<=`, so `array[] ...` and
+// `array[<= N] ...` cannot be expressions. JAX step 0: `<= N` declares a
+// capacity, the most elements the array may ever hold (an int expression,
+// evaluated when the array is declared, so it may name a tuning value).
+array_type  = { kw_array ~ "[" ~ capacity? ~ "]" ~ sized_type }
+capacity    = { "<=" ~ arith_expr }
 bounds      = { "<" ~ bound ~ ("," ~ bound)? ~ ">" }
 bound       = { (kw_lower | kw_upper) ~ "=" ~ arith_expr }
 

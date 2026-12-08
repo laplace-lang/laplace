@@ -182,7 +182,7 @@ fn signature(f: &FunDef) -> String {
                 "tuple({})",
                 ts.iter().map(ty).collect::<Vec<_>>().join(", ")
             ),
-            TypeExpr::Array(t) => format!("array[] {}", ty(t)),
+            TypeExpr::Array(t, _) => format!("array[] {}", ty(t)),
         }
     }
     let params: Vec<String> = f
@@ -532,7 +532,14 @@ mod tests {
             "/../laplace-sample/tests/fixtures"
         );
         let src = std::fs::read_to_string(format!("{dir}/demcz.lapkernel")).unwrap();
-        assert_eq!(check_lapkernel("demcz.lapkernel", &src, None), vec![]);
+        // The archive has no capacity (JAX step 0): a warning, at its
+        // declaration, and nothing else.
+        let ds = check_lapkernel("demcz.lapkernel", &src, None);
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!(ds[0].severity, Severity::Warning);
+        assert!(ds[0]
+            .message
+            .contains("`archive` is a growable array without a capacity"));
         // @warmup on a local: at the tag.
         let k = "kernel k {\n  step {\n    real x = 1 @warmup;\n    propose(q, x);\n  }\n}\n";
         let ds = check_lapkernel("k.lapkernel", k, None);
@@ -540,7 +547,7 @@ mod tests {
         assert_eq!((ds[0].line, ds[0].column), (3, 16));
         assert!(ds[0].message.contains("only allowed on state fields"));
         // Appending the wrong element type: at the call.
-        let k = "kernel k {\n  state {\n    array[] vector[dim] a @warmup;\n  }\n  step {\n    append(a, 1.0);\n    propose(q, 0);\n  }\n}\n";
+        let k = "kernel k {\n  state {\n    array[<= 10] vector[dim] a @warmup;\n  }\n  step {\n    append(a, 1.0);\n    propose(q, 0);\n  }\n}\n";
         let ds = check_lapkernel("k.lapkernel", k, None);
         assert_eq!(ds.len(), 2, "{ds:#?}");
         assert_eq!(
@@ -554,7 +561,7 @@ mod tests {
             (6, 5, Severity::Warning)
         );
         // A syntax slip in the new type: an error, not a crash.
-        let ds = check_lapkernel("k.lapkernel", &k.replace("array[]", "array[2]"), None);
+        let ds = check_lapkernel("k.lapkernel", &k.replace("array[<= 10]", "array[2]"), None);
         assert!(
             ds.iter()
                 .any(|d| d.message.starts_with("syntax error") && d.line == 3),

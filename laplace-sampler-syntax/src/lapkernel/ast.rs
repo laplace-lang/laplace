@@ -79,8 +79,9 @@ pub enum TypeExpr {
     Matrix(Option<(Box<Expr>, Box<Expr>)>),
     Tuple(Vec<TypeExpr>),
     /// `array[] T` (E4): growable, one index. Bounds on a declaration
-    /// apply to every element.
-    Array(Box<TypeExpr>),
+    /// apply to every element. The expression is the declared capacity,
+    /// `array[<= N] T` (JAX step 0): always `None` in a function signature.
+    Array(Box<TypeExpr>, Option<Box<Expr>>),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

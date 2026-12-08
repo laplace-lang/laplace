@@ -459,7 +459,7 @@ fn select_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
 
 fn size_or_length_sig(a: &[Ty], k: Consts, d: Option<usize>) -> Result<Ty, String> {
     match a {
-        [Ty::Array(_)] => Ok(Ty::Int),
+        [Ty::Array(..)] => Ok(Ty::Int),
         [Ty::Vector(_) | Ty::Matrix(..)] => size_sig(a, k, d),
         _ => Err(bad_args(
             "size(vector v), size(matrix m) or size(array[] T a)",

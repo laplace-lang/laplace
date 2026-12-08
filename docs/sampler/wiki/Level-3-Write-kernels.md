@@ -492,6 +492,18 @@ step {
     appended to an `array[] real` becomes a real.
   - Arrays work in `state`, as locals, and as function parameters and
     results. They cannot be tuning values or have bounds.
+  - **Capacity:** `array[<= N] T` declares the most elements the array
+    may ever hold, for example
+    `array[<= max_archive] vector[dim] archive @warmup;` with
+    `int<lower=1> max_archive = 5000;` in `tuning`. `N` is evaluated when
+    the array is declared, so `--set max_archive=20000` raises it. Going
+    past it stops the run with an error naming the kernel, the array and
+    the capacity. Nested arrays take one at each level:
+    `array[<= 10] array[<= 3] real`. Function signatures stay `array[] T`.
+  - The planned JAX backend needs fixed-size buffers, so it will require a
+    capacity on every array. `laplace sampler check` and the editor already
+    **warn** about an array declared without one; on this backend it still
+    works.
   - A state array moves through each step without being copied, and
     `a[i]` and `size(a)` read it in place, so an archive of thousands of
     points costs nothing extra per step.

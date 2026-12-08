@@ -429,7 +429,7 @@ impl<'r> Checker<'r> {
                      by the kernel",
                 );
             }
-            if matches!(ty, Ty::Array(_)) {
+            if matches!(ty, Ty::Array(..)) {
                 self.err(
                     d.span,
                     format!(
@@ -1032,7 +1032,56 @@ impl<'r> Checker<'r> {
             TypeExpr::Tuple(ts) => {
                 Ty::Tuple(ts.iter().map(|t| self.declared_ty(t, span)).collect())
             }
-            TypeExpr::Array(t) => Ty::Array(Box::new(self.declared_ty(t, span))),
+            TypeExpr::Array(t, capacity) => {
+                if let Some(c) = capacity {
+                    self.capacity(c);
+                }
+                Ty::Array(Box::new(self.declared_ty(t, span)), None)
+            }
+        }
+    }
+
+    /// `array[<= N] T` (JAX step 0): `N` is an int, at least 1 when it is
+    /// a constant. Anything else is checked when the array is declared.
+    fn capacity(&mut self, e: &Expr) {
+        if let Some(t) = self.expr(e) {
+            if t != Ty::Int {
+                self.err(e.span, format!("a capacity must be an int, this is {t}"));
+            }
+        }
+        if let Some(n) = self.const_int(e) {
+            if n < 1 {
+                self.err(
+                    e.span,
+                    format!("capacity {n}: an array's capacity must be at least 1"),
+                );
+            }
+        }
+    }
+
+    /// JAX step 0: a growable array declared without a capacity, at any
+    /// nesting level. A warning on the Rust backend, which keeps accepting
+    /// it; the JAX backend will refuse it.
+    fn capacity_warning(&mut self, t: &TypeExpr, name: &str, span: Span) {
+        fn missing(t: &TypeExpr) -> bool {
+            match t {
+                TypeExpr::Array(_, None) => true,
+                TypeExpr::Array(e, Some(_)) => missing(e),
+                TypeExpr::Tuple(ts) => ts.iter().any(missing),
+                _ => false,
+            }
+        }
+        if missing(t) {
+            self.warnings.push(LapError::new(
+                &self.file,
+                span,
+                format!(
+                    "`{name}` is a growable array without a capacity. It works on this \
+                     backend, but the JAX backend will require one. help: declare the most \
+                     elements it may hold, as `array[<= N] ...` (at every nesting level); \
+                     `N` may name a tuning value"
+                ),
+            ));
         }
     }
 
@@ -1044,7 +1093,7 @@ impl<'r> Checker<'r> {
             TypeExpr::Vector(_) => Ty::Vector(Size::Unknown),
             TypeExpr::Matrix(_) => Ty::Matrix(Size::Unknown, Size::Unknown),
             TypeExpr::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.unsized_ty(t)).collect()),
-            TypeExpr::Array(t) => Ty::Array(Box::new(self.unsized_ty(t))),
+            TypeExpr::Array(t, _) => Ty::Array(Box::new(self.unsized_ty(t)), None),
         }
     }
 
@@ -1083,7 +1132,8 @@ impl<'r> Checker<'r> {
             self.bounds(&d.bounds);
         }
         let ty = self.declared_ty(&d.ty, d.span);
-        if matches!(ty, Ty::Array(_)) && (d.bounds.lower.is_some() || d.bounds.upper.is_some()) {
+        self.capacity_warning(&d.ty, &d.name, d.span);
+        if matches!(ty, Ty::Array(..)) && (d.bounds.lower.is_some() || d.bounds.upper.is_some()) {
             self.err(
                 d.span,
                 format!(
@@ -1193,6 +1243,7 @@ impl<'r> Checker<'r> {
                     match t {
                         DestructTarget::Declare(te, name, sp) => {
                             let ty = self.declared_ty(te, *sp);
+                            self.capacity_warning(te, name, *sp);
                             if let Some(et) = &et {
                                 self.assignable(&ty, et, *sp, &format!("`{name}`"));
                             }
@@ -1344,8 +1395,8 @@ impl<'r> Checker<'r> {
         match (base, idx.len()) {
             (Ty::Vector(_), 1) | (Ty::Matrix(_, _), 2) => Some(Ty::Real),
             // E4: a[i] is an element; a[i, ...] indexes into it.
-            (Ty::Array(t), 1) => Some(t.as_ref().clone()),
-            (Ty::Array(t), _) => self.index_ty(t, &idx[1..], span),
+            (Ty::Array(t, _), 1) => Some(t.as_ref().clone()),
+            (Ty::Array(t, _), _) => self.index_ty(t, &idx[1..], span),
             (t, n) => {
                 self.err(
                     span,
@@ -2391,7 +2442,7 @@ mod tests {
     fn unguarded_warmup_writes_warn() {
         let warnings = |step: &str| {
             let src = format!(
-                "kernel k {{\n  state {{\n    array[] vector[dim] a @warmup;\n    real s @warmup;\n    real t;\n  }}\n  step {{\n{step}\n    propose(q, 0);\n  }}\n}}\n"
+                "kernel k {{\n  state {{\n    array[<= 100] vector[dim] a @warmup;\n    real s @warmup;\n    real t;\n  }}\n  step {{\n{step}\n    propose(q, 0);\n  }}\n}}\n"
             );
             let c = run(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
             c.warnings
@@ -2600,5 +2651,68 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(es.len(), 3, "{es:#?}");
+    }
+
+    // ---- array capacity (JAX step 0) ----------------------------------------
+
+    fn capacity_warnings(src: &str) -> Vec<String> {
+        run(src, None)
+            .unwrap_or_else(|e| panic!("{e:#?}"))
+            .warnings
+            .iter()
+            .filter(|w| w.message.contains("without a capacity"))
+            .map(|w| format!("{}:{} {}", w.span.line, w.span.col, w.message))
+            .collect()
+    }
+
+    /// `array[<= N] T` checks, with a constant or a tuning value, at every
+    /// level, in state, locals and destructuring; nothing warns then.
+    #[test]
+    fn a_declared_capacity_checks_without_a_warning() {
+        let src = "kernel k {\n  tuning {\n    int<lower=1> cap = 100;\n  }\n  state {\n    array[<= cap] vector[dim] a;\n  }\n  functions {\n    array[] real two(array[] real a) {\n      array[<= 4] real b = a;\n      append(b, 2);\n      return b;\n    }\n  }\n  step {\n    array[<= 2 * cap] array[<= 3] real xs;\n    array[<= 3] real w;\n    array[<= 3] real x = two(w);\n    append(xs, x);\n    (array[<= 3] real y, real z) = (x, 1.0);\n    append(a, q);\n    propose(q, xs[1, 1] + y[1] + z);\n  }\n}\n";
+        assert_eq!(capacity_warnings(src), Vec::<String>::new());
+    }
+
+    /// No capacity at some level: one warning per declaration, at it, in
+    /// state, locals (also inside functions) and destructuring. Function
+    /// signatures are unsized and never warn.
+    #[test]
+    fn an_array_without_a_capacity_warns() {
+        let src = "kernel k {\n  state {\n    array[] vector[dim] a;\n  }\n  functions {\n    array[] real f(array[] real p) {\n      array[] real b = p;\n      return b;\n    }\n  }\n  step {\n    array[<= 3] array[] real xs;\n    (array[] real y, real z) = (f(xs[1]), 1.0);\n    propose(q, z);\n  }\n}\n";
+        let w = capacity_warnings(src);
+        assert_eq!(w.len(), 4, "{w:#?}");
+        for (i, (at, name)) in [("3:5", "a"), ("7:7", "b"), ("12:5", "xs"), ("13:6", "y")]
+            .iter()
+            .enumerate()
+        {
+            assert!(
+                w[i].starts_with(&format!(
+                    "{at} `{name}` is a growable array without a capacity"
+                )),
+                "{w:#?}"
+            );
+        }
+        assert!(w[0].contains("the JAX backend will require one"));
+        assert!(w[0].contains("help: declare the most elements it may hold"));
+    }
+
+    #[test]
+    fn a_capacity_must_be_a_positive_int() {
+        let e = |cap: &str| {
+            one_error(
+                &kernel(&format!("    array[<= {cap}] real xs;\n    propose(q, 0);")),
+                None,
+            )
+        };
+        assert!(
+            e("eps").contains("a capacity must be an int, this is real"),
+            "{}",
+            e("eps")
+        );
+        assert!(e("0").contains("capacity 0: an array's capacity must be at least 1"));
+        assert!(e("2 - 5").contains("capacity -3"));
+        // A tuning value is checked at run time instead.
+        let src = "kernel k {\n  tuning {\n    int n = 0;\n  }\n  step {\n    array[<= n] real xs;\n    propose(q, 0);\n  }\n}\n";
+        assert!(run(src, None).is_ok());
     }
 }

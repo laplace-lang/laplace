@@ -149,7 +149,13 @@ array[] vector[dim] archive;   // a[i] is a vector, a[i, j] a real
 - Allowed in `state { }`, as a local, and as a function parameter or \
 result. Not a tuning value, and no bounds (`array[] real<lower=0>` is an \
 error).
-- `array` is not reserved: it only means this type before `[]`.";
+- **Capacity:** `array[<= N] T` declares the most elements the array may \
+ever hold. `N` is an `int` (at least 1), evaluated when the array is \
+declared, so it may name a tuning value and be raised with `--set`. Going \
+past it is a run-time error naming the kernel, the array and the capacity. \
+The JAX backend will require a capacity at every nesting level; without \
+one the checker warns. Function signatures stay `array[] T`.
+- `array` is not reserved: it only means this type before `[`.";
 
 /// One tag that `@adapt(...)` accepts.
 #[derive(Clone, Debug, PartialEq)]

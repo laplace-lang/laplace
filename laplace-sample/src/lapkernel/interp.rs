@@ -319,7 +319,12 @@ impl Interp {
                             .rev()
                             .find_map(|s| s.get_mut(a))
                             .ok_or_else(|| self.err(e.span, format!("unknown variable `{a}`")))?;
-                        let Value::Array { elem, items } = slot else {
+                        let Value::Array {
+                            elem,
+                            items,
+                            capacity,
+                        } = slot
+                        else {
                             return Err(self.err(e.span, format!("`{a}` is not an array")));
                         };
                         if !elem.accepts(&x.ty()) {
@@ -328,10 +333,22 @@ impl Interp {
                                 format!("append(): `{a}` holds {elem}, this is a {}", x.ty()),
                             ));
                         }
-                        items.push(match (&*elem, x) {
-                            (Ty::Real, Value::Int(i)) => Value::Real(i as f64),
-                            (_, x) => x,
-                        });
+                        if let Some(c) = *capacity {
+                            if items.len() >= c {
+                                return Err(self.err(
+                                    e.span,
+                                    format!(
+                                        "append(): `{a}` is full: kernel `{}` declared it to hold \
+                                         at most {c} elements. help: raise the capacity in its \
+                                         declaration (`array[<= N] ...`), or with --set if it \
+                                         names a tuning value",
+                                        self.checked.kernel.name
+                                    ),
+                                ));
+                            }
+                        }
+                        let x = self.fit(elem, x, a, args[1].span)?;
+                        items.push(x);
                         return Ok(Flow::Normal);
                     }
                     if name == "stat" {
@@ -511,7 +528,7 @@ impl Interp {
         if idx.is_empty() {
             // A whole array: every element must fit the declared element
             // type, which the variable keeps.
-            if let Value::Array { elem, .. } = &*slot {
+            if let Value::Array { elem, capacity, .. } = &*slot {
                 let Value::Array { items, .. } = v else {
                     return Err(self.err(lv.span, format!("`{}` is an array", lv.name)));
                 };
@@ -521,8 +538,18 @@ impl Interp {
                         format!("`{}` holds {elem}, the value has a {}", lv.name, x.ty()),
                     ));
                 }
-                let elem = elem.clone();
-                *slot = Value::Array { elem, items };
+                // The variable keeps its own capacity, whatever the value's.
+                let ty = Ty::Array(Box::new(elem.clone()), *capacity);
+                *slot = self.fit(
+                    &ty,
+                    Value::Array {
+                        elem: elem.clone(),
+                        items,
+                        capacity: None,
+                    },
+                    &lv.name,
+                    lv.span,
+                )?;
                 return Ok(());
             }
             let same_shape = match (&*slot, &v) {
@@ -633,11 +660,77 @@ impl Interp {
                     .map(|t| self.runtime_ty(t, scopes, ctx))
                     .collect::<Result<_, _>>()?,
             ),
-            TypeExpr::Array(t) => Ty::Array(Box::new(self.runtime_ty(t, scopes, ctx)?)),
+            TypeExpr::Array(t, capacity) => Ty::Array(
+                Box::new(self.runtime_ty(t, scopes, ctx)?),
+                match capacity {
+                    Some(c) => Some(self.capacity_of(c, scopes, ctx)?),
+                    None => None,
+                },
+            ),
         })
     }
 
     // ---- values ------------------------------------------------------------------
+
+    /// `array[<= N] T` (JAX step 0): `N`, evaluated when the array is
+    /// declared. The checker has already refused a constant below 1.
+    fn capacity_of(
+        &self,
+        e: &Expr,
+        scopes: &mut Vec<Scope>,
+        ctx: &mut Ctx<'_, '_>,
+    ) -> Result<usize, LapError> {
+        let n = self.int(e, scopes, ctx)?;
+        match usize::try_from(n) {
+            Ok(n) if n >= 1 => Ok(n),
+            _ => Err(self.err(
+                e.span,
+                format!("capacity {n}: an array's capacity must be at least 1"),
+            )),
+        }
+    }
+
+    /// A value stored where `ty` is declared, after the type check: `int`
+    /// promotes to `real`, and an array takes `ty`'s capacity, at every
+    /// nesting level, refusing one with more elements than that.
+    fn fit(&self, ty: &Ty, v: Value, name: &str, span: Span) -> Result<Value, LapError> {
+        match (ty, v) {
+            (Ty::Real, Value::Int(i)) => Ok(Value::Real(i as f64)),
+            (Ty::Array(elem, capacity), Value::Array { items, .. }) => {
+                if let Some(c) = *capacity {
+                    if items.len() > c {
+                        return Err(self.err(
+                            span,
+                            format!(
+                                "`{name}` holds at most {c} elements (a capacity kernel `{}` \
+                                 declared), the value has {}. help: raise the capacity in its \
+                                 declaration (`array[<= N] ...`), or with --set if it names a \
+                                 tuning value",
+                                self.checked.kernel.name,
+                                items.len()
+                            ),
+                        ));
+                    }
+                }
+                let items = items
+                    .into_iter()
+                    .map(|x| self.fit(elem, x, name, span))
+                    .collect::<Result<_, _>>()?;
+                Ok(Value::Array {
+                    elem: (**elem).clone(),
+                    items,
+                    capacity: *capacity,
+                })
+            }
+            (Ty::Tuple(ts), Value::Tuple(vs)) => Ok(Value::Tuple(
+                ts.iter()
+                    .zip(vs)
+                    .map(|(t, x)| self.fit(t, x, name, span))
+                    .collect::<Result<_, _>>()?,
+            )),
+            (_, v) => Ok(v),
+        }
+    }
 
     fn size_of(
         &self,
@@ -687,9 +780,9 @@ impl Interp {
                 }
                 Ok(Value::Matrix(m))
             }
-            (TypeExpr::Array(_), Value::Array { items, .. }) => {
-                let elem = self.runtime_ty(ty, scopes, ctx)?;
-                let Ty::Array(elem) = elem else {
+            (TypeExpr::Array(..), Value::Array { items, .. }) => {
+                let declared = self.runtime_ty(ty, scopes, ctx)?;
+                let Ty::Array(elem, _) = &declared else {
                     unreachable!()
                 };
                 if let Some(x) = items.iter().find(|x| !elem.accepts(&x.ty())) {
@@ -698,7 +791,17 @@ impl Interp {
                         format!("`{name}` holds {elem}, the value has a {}", x.ty()),
                     ));
                 }
-                Ok(Value::Array { elem: *elem, items })
+                let elem = (**elem).clone();
+                self.fit(
+                    &declared,
+                    Value::Array {
+                        elem,
+                        items,
+                        capacity: None,
+                    },
+                    name,
+                    span,
+                )
             }
             (TypeExpr::Tuple(ts), Value::Tuple(vs)) => Ok(Value::Tuple(
                 ts.iter()
@@ -732,10 +835,16 @@ impl Interp {
                     .map(|t| self.zero(t, scopes, ctx, span))
                     .collect::<Result<_, _>>()?,
             ),
-            TypeExpr::Array(t) => Value::Array {
-                elem: self.runtime_ty(t, scopes, ctx)?,
-                items: vec![],
-            },
+            TypeExpr::Array(..) => {
+                let Ty::Array(elem, capacity) = self.runtime_ty(ty, scopes, ctx)? else {
+                    unreachable!()
+                };
+                Value::Array {
+                    elem: *elem,
+                    items: vec![],
+                    capacity,
+                }
+            }
             _ => return Err(self.err(span, "cannot create a value of this type")),
         })
     }

@@ -232,12 +232,20 @@ fn build_sized_type(p: Pair<Rule>) -> (TypeExpr, Bounds) {
     let inner = p.into_inner().next().expect("type");
     let rule = inner.as_rule();
     if rule == Rule::array_type {
-        let elem = inner
-            .into_inner()
-            .find(|c| c.as_rule() == Rule::sized_type)
-            .expect("element type");
-        let (t, b) = build_sized_type(elem);
-        return (TypeExpr::Array(Box::new(t)), b);
+        let mut capacity = None;
+        let mut elem = None;
+        for c in inner.into_inner() {
+            match c.as_rule() {
+                Rule::capacity => {
+                    let e = c.into_inner().next().expect("capacity expression");
+                    capacity = Some(Box::new(build_expr(e)));
+                }
+                Rule::sized_type => elem = Some(c),
+                _ => {}
+            }
+        }
+        let (t, b) = build_sized_type(elem.expect("element type"));
+        return (TypeExpr::Array(Box::new(t), capacity), b);
     }
     let mut bounds = Bounds::default();
     let mut exprs = vec![];
@@ -273,12 +281,15 @@ fn build_fun_type(p: Pair<Rule>) -> TypeExpr {
         Rule::kw_real => TypeExpr::Real,
         Rule::kw_vector => TypeExpr::Vector(None),
         Rule::kw_matrix => TypeExpr::Matrix(None),
-        Rule::fun_array_type => TypeExpr::Array(Box::new(build_fun_type(
-            inner
-                .into_inner()
-                .find(|c| c.as_rule() == Rule::fun_type)
-                .expect("element type"),
-        ))),
+        Rule::fun_array_type => TypeExpr::Array(
+            Box::new(build_fun_type(
+                inner
+                    .into_inner()
+                    .find(|c| c.as_rule() == Rule::fun_type)
+                    .expect("element type"),
+            )),
+            None,
+        ),
         Rule::fun_tuple_type => TypeExpr::Tuple(
             inner
                 .into_inner()

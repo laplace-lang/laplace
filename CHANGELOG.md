@@ -7,6 +7,22 @@ project uses [Semantic Versioning](https://semver.org/).
 This file tracks *compiler* releases (the `laplace` binary). A Stan library's
 own versions are its business, tagged with `laplace release`.
 
+## [Unreleased]
+
+### Added
+
+- `.lapkernel`: a growable array can declare a **capacity**,
+  `array[<= N] T`: the most elements it may ever hold. `N` is an `int`
+  evaluated when the array is declared, so it may name a tuning value and be
+  raised with `--set`. Appending past it, or assigning an array with more
+  elements, stops the run with an error naming the kernel, the array and the
+  capacity. Nested arrays take one at each level. This is step 0 of the
+  planned JAX backend, which needs fixed-size buffers; the meaning is the
+  same on both backends.
+- `laplace sampler check` and the editor warn about a growable array
+  declared without a capacity. It keeps working on the current backend; the
+  JAX backend will require one.
+
 ## [0.4.0] - 2026-12-03
 
 The package registry and library tests. The laplace-lang package index

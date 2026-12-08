@@ -174,8 +174,8 @@ impl Registry {
             needs_chain: true,
             kind: Kind::Function {
                 sig: |a, _, _| match a {
-                    [Ty::Array(t), x] if t.accepts(x) => Ok(Ty::Void),
-                    [Ty::Array(t), x] => Err(format!("a holds {t}, x is {x}")),
+                    [Ty::Array(t, _), x] if t.accepts(x) => Ok(Ty::Void),
+                    [Ty::Array(t, _), x] => Err(format!("a holds {t}, x is {x}")),
                     _ => Err(bad_args("append(array[] T a, T x)", a)),
                 },
                 terminal: false,
@@ -968,7 +968,9 @@ array `a`, so `size(a)` grows by one and `a[size(a)]` is `x`.
 (a `@warmup` one only during warmup).
 - `x` must have `a`'s element type, sizes included: an `array[] vector[dim]` \
 only takes `vector[dim]` values. An `int` appended to an `array[] real` \
-becomes a real, as in any assignment.";
+becomes a real, as in any assignment.
+- If `a` was declared with a capacity (`array[<= N] T`), appending to a full \
+array is a run-time error naming the kernel, the array and the capacity.";
 
 const DIM_DOC: &str = "\
 The number of coordinates this kernel updates: the size of `q`, `grad` and \
@@ -1152,7 +1154,7 @@ mod tests {
         if let Some(elem) = ty.strip_prefix("array[] ") {
             return alternatives(&format!("{elem} _"))
                 .into_iter()
-                .map(|t| Ty::Array(Box::new(t)))
+                .map(|t| Ty::Array(Box::new(t), None))
                 .collect();
         }
         ty.split('|')
