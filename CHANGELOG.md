@@ -45,6 +45,18 @@ own versions are its business, tagged with `laplace release`.
   in the kernel, the chain and the iteration. Not lowered yet, each a clear
   error: an early `return` in a function, writing an array inside a
   function, and `@adapt(trajectory_length)`.
+- Experimental: `laplace sample --backend jax --target file.py:fn --sampler
+  <rwm|mala|kernel.lapkernel>` runs every chain at once in JAX on a JAX log
+  density (the module names its parameters with `PARAM_NAMES` or gives
+  `DIM`), and writes the same CmdStan-style CSVs as the CPU backend, plus
+  a `# laplace_backend = jax (...)` line with the JAX version, device and
+  precision. Same seed, device type and JAX version: byte-identical files.
+  The draws stream off the device in stretches while the next stretch
+  runs. Python: `$LAPLACE_PYTHON`, else `python3`, with `laplace-jax` at
+  the compiler's version. The shipped `rwm` and `mala` twin kernels are now
+  marked `: jax` (no change on the CPU backend). Not yet: `n_grad__` /
+  `n_logp__` are `NaN` on JAX (evaluations are not counted), and Stan
+  models and `.lapsampler` files do not run on JAX.
 
 ## [0.4.0] - 2026-12-03
 

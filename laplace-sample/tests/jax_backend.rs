@@ -53,11 +53,11 @@ fn emit_marked_src(name: &str, src: &str) -> Result<String, String> {
 fn regex_mark(src: &str) -> String {
     src.lines()
         .map(|l| match l.strip_prefix("kernel ") {
-            Some(rest) => {
+            Some(rest) if !rest.contains(" : jax") => {
                 let (name, tail) = rest.split_once(' ').unwrap_or((rest, ""));
                 format!("kernel {name} : jax {tail}")
             }
-            None => l.to_string(),
+            _ => l.to_string(),
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -483,4 +483,246 @@ print(*(float(r.stats[n][0, 0]) for n in ("s", "w", "j")))
         "the expected values themselves"
     );
     assert_eq!(jax, rust);
+}
+
+// ---- the CLI: `laplace-sample sample --backend jax` -----------------------------
+
+fn cli_dir(name: &str) -> PathBuf {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("jax_cli_{name}"));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join("gauss.py"),
+        "import jax.numpy as jnp\nPARAM_NAMES = [\"a\", \"b\"]\nSD = jnp.array([1.0, 10.0])\n\
+         def logdensity(x):\n    return -0.5 * jnp.sum((x / SD) ** 2)\n",
+    )
+    .unwrap();
+    d
+}
+
+/// `(succeeded, stdout, stderr)` of `laplace-sample` in `dir`.
+fn cli(dir: &Path, args: &[&str]) -> (bool, String, String) {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_laplace-sample"));
+    c.current_dir(dir)
+        .args(args)
+        .env("LAPLACE_JAX_CACHE", dir.join("cache"))
+        .env("PYTHONPATH", repo().join("laplace-jax/src"));
+    if let Ok(p) = std::env::var("LAPLACE_PYTHON") {
+        c.env("LAPLACE_PYTHON", p);
+    }
+    let out = c.output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// What the JAX backend refuses, before any Python runs.
+#[test]
+fn the_jax_cli_refuses_what_it_cannot_do() {
+    let d = cli_dir("refuse");
+    let fixture = kernel_path("tests/fixtures/hmc_diag");
+    let fixture = fixture.to_str().unwrap();
+    for (args, want) in [
+        (vec!["sample", "--backend", "jax"], "needs --target"),
+        (
+            vec![
+                "sample",
+                "m.stan",
+                "--backend",
+                "jax",
+                "--target",
+                "gauss.py:logdensity",
+            ],
+            "does not run Stan models yet",
+        ),
+        (
+            vec!["sample", "m.stan", "--target", "gauss.py:logdensity"],
+            "--target is for --backend jax",
+        ),
+        (
+            vec![
+                "sample",
+                "--backend",
+                "jax",
+                "--target",
+                "gauss.py:logdensity",
+            ],
+            "the default sampler, nuts, does not run on the JAX backend",
+        ),
+        (
+            vec![
+                "sample",
+                "--backend",
+                "jax",
+                "--target",
+                "gauss.py:logdensity",
+                "--sampler",
+                "hmc",
+            ],
+            "`hmc` does not run on the JAX backend yet",
+        ),
+        (
+            vec![
+                "sample",
+                "--backend",
+                "jax",
+                "--target",
+                "gauss.py:logdensity",
+                "--sampler",
+                fixture,
+            ],
+            "is not marked for the JAX backend",
+        ),
+        (
+            vec![
+                "sample",
+                "--backend",
+                "jax",
+                "--target",
+                "missing.py:f",
+                "--sampler",
+                "mala",
+            ],
+            "missing.py does not exist",
+        ),
+        (
+            vec![
+                "sample",
+                "--backend",
+                "jax",
+                "--target",
+                "gauss.py:logdensity",
+                "--sampler",
+                "mala",
+                "--parallel-chains",
+                "2",
+            ],
+            "--parallel-chains means nothing",
+        ),
+        (
+            vec![
+                "sample",
+                "--backend",
+                "jax",
+                "--target",
+                "gauss.py:logdensity",
+                "--sampler",
+                "mala",
+                "--data",
+                "d.json",
+            ],
+            "--data does not apply",
+        ),
+    ] {
+        let (ok, _, err) = cli(&d, &args);
+        assert!(!ok && err.contains(want), "{args:?}: {err}");
+    }
+}
+
+/// A JAX run writes one CSV per chain with the CPU backend's columns and
+/// header, plus a `laplace_backend` line; the same seed gives the same
+/// bytes; `--thin` keeps every n-th draw.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn the_jax_cli_writes_cmdstan_csvs() {
+    let d = cli_dir("csv");
+    let run = |out: &str, extra: &[&str]| {
+        let mut args = vec![
+            "sample",
+            "--backend",
+            "jax",
+            "--target",
+            "gauss.py:logdensity",
+            "--sampler",
+            "mala",
+            "--chains",
+            "8",
+            "--seed",
+            "11",
+            "--warmup",
+            "300",
+            "--draws",
+            "200",
+            "--output-dir",
+            out,
+        ];
+        args.extend(extra);
+        let (ok, stdout, err) = cli(&d, &args);
+        assert!(ok, "{err}");
+        stdout
+    };
+    let printed = run("a", &[]);
+    assert_eq!(printed.lines().count(), 8);
+    assert!(printed.lines().next().unwrap().ends_with("gauss-1.csv"));
+    run("b", &[]);
+    for c in 1..=8 {
+        let a = std::fs::read(d.join(format!("a/gauss-{c}.csv"))).unwrap();
+        let b = std::fs::read(d.join(format!("b/gauss-{c}.csv"))).unwrap();
+        assert!(a == b, "chain {c}: not byte-identical");
+    }
+    let text = std::fs::read_to_string(d.join("a/gauss-1.csv")).unwrap();
+    for want in [
+        "# model = gauss_model\n",
+        "# num_samples = 200\n# num_warmup = 300\n",
+        "# metric = diag_e\n# id = 1\n# seed = 11\n",
+        &format!("# laplace_kernel_rest = mala {} sha256:", jax_emit::RUNTIME_VERSION),
+        "# laplace_backend = jax (jax ",
+        "\nlp__,accept_stat__,stepsize__,treedepth__,n_leapfrog__,divergent__,energy__,n_grad__,n_logp__,a,b\n# Adaptation terminated\n# Step size = ",
+        "# Diagonal elements of inverse mass matrix:\n# ",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{}", &text[..1200.min(text.len())]);
+    }
+    let rows: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .skip(1)
+        .collect();
+    assert_eq!(rows.len(), 200);
+    assert!(rows.iter().all(|r| r.split(',').count() == 11));
+    run("t", &["--thin", "7"]);
+    let thinned = std::fs::read_to_string(d.join("t/gauss-1.csv")).unwrap();
+    assert_eq!(
+        thinned.lines().filter(|l| !l.starts_with('#')).count(),
+        1 + 29
+    );
+}
+
+/// An error inside the run comes back as the CLI's error, with the place
+/// in the kernel, the chain and the iteration.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn the_jax_cli_reports_errors_from_the_run() {
+    let d = cli_dir("err");
+    let src = std::fs::read_to_string(kernel_path("tests/fixtures/demcz"))
+        .unwrap()
+        .replace("array[] ", "array[<= 10 * dim + 3] ");
+    std::fs::write(d.join("demcz.lapkernel"), regex_mark(&src)).unwrap();
+    let (ok, _, err) = cli(
+        &d,
+        &[
+            "sample",
+            "--backend",
+            "jax",
+            "--target",
+            "gauss.py:logdensity",
+            "--sampler",
+            "demcz.lapkernel",
+            "--chains",
+            "2",
+            "--seed",
+            "1",
+            "--output-dir",
+            "o",
+        ],
+    );
+    assert!(!ok);
+    let last = err.lines().last().unwrap();
+    assert!(
+        last.starts_with("error: kernel `demcz`")
+            && last.contains("chain 1, iteration 4 (warmup)")
+            && last.contains("append(): `archive` is full"),
+        "{err}"
+    );
 }

@@ -30,8 +30,8 @@ enum Command {
     /// paths, one per line.
     Sample {
         /// The model: a .laplace file (compiled with `laplace build` first)
-        /// or a .stan file
-        model: PathBuf,
+        /// or a .stan file. Not with --target
+        model: Option<PathBuf>,
         /// Data as a JSON file (cmdstanr::write_stan_json format)
         #[arg(long)]
         data: Option<PathBuf>,
@@ -84,6 +84,18 @@ enum Command {
         /// either, finite-diff. Experimental
         #[arg(long, value_parser = ["finite-diff", "autodiff"])]
         hessian: Option<String>,
+        /// Where the chains run: `cpu` (this program, the default) or `jax`
+        /// (experimental: every chain at once in JAX, on a GPU if JAX has
+        /// one; needs the Python package laplace-jax, run with
+        /// $LAPLACE_PYTHON, else python3). The kernel must be rwm, mala or
+        /// a .lapkernel marked `: jax`
+        #[arg(long, default_value = "cpu", value_parser = ["cpu", "jax"])]
+        backend: String,
+        /// JAX backend: the target, a JAX log density as `file.py:function`
+        /// taking the unconstrained parameter vector. The module says its
+        /// dimension with PARAM_NAMES = [...] (the CSV columns) or DIM = n
+        #[arg(long, value_name = "FILE.py:FUNCTION")]
+        target: Option<String>,
     },
     /// Work with .lapsampler files and kernels
     Sampler {
@@ -311,7 +323,32 @@ fn main() -> ExitCode {
             set,
             output_dir,
             hessian,
+            backend,
+            target,
         } => {
+            let model = match (backend.as_str(), model, &target) {
+                ("jax", None, Some(_)) => PathBuf::new(),
+                ("jax", Some(_), _) => {
+                    eprintln!(
+                        "error: the JAX backend does not run Stan models yet: give a JAX log \
+                         density with --target file.py:function (and no model)"
+                    );
+                    return ExitCode::FAILURE;
+                }
+                ("jax", None, None) => {
+                    eprintln!("error: --backend jax needs --target file.py:function");
+                    return ExitCode::FAILURE;
+                }
+                (_, _, Some(_)) => {
+                    eprintln!("error: --target is for --backend jax");
+                    return ExitCode::FAILURE;
+                }
+                (_, Some(m), None) => m,
+                (_, None, None) => {
+                    eprintln!("error: give the model to sample (a .laplace or .stan file)");
+                    return ExitCode::FAILURE;
+                }
+            };
             let args = SampleArgs {
                 model,
                 data,
@@ -327,6 +364,20 @@ fn main() -> ExitCode {
                 output_dir,
                 hessian: hessian.map(|h| HessianMode::parse(&h).expect("clap checked it")),
             };
+            if let Some(target) = target {
+                return match laplace_sample::jax::sample(&args, &target) {
+                    Ok(paths) => {
+                        for p in paths {
+                            println!("{}", display(&p));
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e:#}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
             // Fail on a bad --sampler (or a .lapkernel / .lapsampler that
             // does not parse or check) before compiling anything.
             if let Err(e) = Sampler::from_arg(&args.sampler, &args.set) {

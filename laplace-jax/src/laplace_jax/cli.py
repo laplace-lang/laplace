@@ -1,0 +1,211 @@
+"""The process `laplace-sample sample --backend jax` runs:
+`python -m laplace_jax.cli`.
+
+It reads one JSON line of settings on stdin, samples, and writes frames to
+stdout, which laplace-sample turns into the same CmdStan-style CSV files the
+Rust backend writes (one writer for both backends, so the format cannot
+drift). A frame is one type byte, the payload's length as a little-endian
+u64, and the payload:
+
+- `H` (JSON): the target's dimension and column names, and the JAX version,
+  device and precision, for the CSV header;
+- `A` (JSON): each chain's tuning after warmup (the adapted step size and
+  metric), for CmdStan's adaptation block;
+- `D` (binary): saved draws: u32 chains, u32 rows, u32 columns, then
+  little-endian f64 values in (chain, row, column) order; the columns are
+  `lp__`, `accept_stat__`, then the parameters;
+- `E` (JSON): `{"message": ...}`: the run failed;
+- `Z`: done.
+
+Output is cut into stretches of iterations. The next stretch is dispatched
+to the device before the last one is copied off it, so the device keeps
+sampling while laplace-sample writes text.
+
+Anything the target prints goes to stderr: stdout carries only frames.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import struct
+import sys
+import traceback
+from pathlib import Path
+
+import numpy as np
+
+#: The most f64 values one `D` frame holds (64 MiB).
+FRAME_VALUES = 1 << 23
+
+
+class TargetError(ValueError):
+    """`--target` names something that is not a usable log density."""
+
+
+def _load(path: str, name: str):
+    p = Path(path)
+    if not p.is_file():
+        raise TargetError(f"{path} does not exist")
+    spec = importlib.util.spec_from_file_location(name, p)
+    module = importlib.util.module_from_spec(spec)
+    # The target may import modules beside it.
+    sys.path.insert(0, str(p.resolve().parent))
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_target(arg: str):
+    """`file.py:fn` -> `(fn, param_names)`. The module says the dimension
+    with `PARAM_NAMES` (the CSV columns) or `DIM` (columns `q.1`, ...)."""
+    path, sep, fn_name = arg.rpartition(":")
+    if not sep or not path.endswith(".py") or not fn_name.isidentifier():
+        raise TargetError(f"--target expects file.py:function, got `{arg}`")
+    module = _load(path, "laplace_target")
+    fn = getattr(module, fn_name, None)
+    if not callable(fn):
+        raise TargetError(f"{path} has no function `{fn_name}`")
+    names = getattr(module, "PARAM_NAMES", None)
+    dim = getattr(module, "DIM", None)
+    if names is not None:
+        names = [str(n) for n in names]
+        if dim is not None and int(dim) != len(names):
+            raise TargetError(
+                f"{path}: DIM = {dim} but PARAM_NAMES has {len(names)} names"
+            )
+    elif dim is not None:
+        names = [f"q.{i}" for i in range(1, int(dim) + 1)]
+    else:
+        raise TargetError(
+            f"{path} must say the target's dimension: PARAM_NAMES = [...] (the CSV "
+            "columns) or DIM = n"
+        )
+    if not names:
+        raise TargetError(f"{path}: the target has no parameters")
+    return fn, names
+
+
+class Frames:
+    def __init__(self, out):
+        self.out = out
+
+    def send(self, kind: bytes, payload: bytes) -> None:
+        self.out.write(kind + struct.pack("<Q", len(payload)) + payload)
+        self.out.flush()
+
+    def json(self, kind: bytes, value) -> None:
+        self.send(kind, json.dumps(value).encode())
+
+    def draws(self, block: np.ndarray) -> None:
+        c, r, k = block.shape
+        data = np.ascontiguousarray(block, dtype="<f8").tobytes()
+        self.send(b"D", struct.pack("<III", c, r, k) + data)
+
+
+def run(cfg: dict, frames: Frames) -> None:
+    import jax
+    import jax.numpy as jnp
+
+    import laplace_jax
+    from .run import Runner, random_inits
+
+    fn, names = load_target(cfg["target"])
+    dim = len(names)
+    kernel = _load(cfg["kernel"], "laplace_kernel")
+    device = jax.devices()[0]
+    frames.json(b"H", {
+        "dim": dim,
+        "param_names": names,
+        "jax_version": jax.__version__,
+        "runtime_version": laplace_jax.__version__,
+        "device": f"{device.platform} ({device.device_kind})",
+        "precision": "float64",
+    })
+
+    chains, warmup, draws = cfg["chains"], cfg["warmup"], cfg["draws"]
+    thin = cfg.get("thin", 1)
+    runner = Runner(
+        kernel, fn, chains, dim, seed=cfg["seed"], num_warmup=warmup, num_draws=draws,
+        tuning=cfg.get("tuning") or None, adapt=cfg.get("adapt", True),
+        target_accept=cfg.get("target_accept"),
+    )
+    # Inits: Uniform(-R, R) on the unconstrained scale, from their own key.
+    inits = random_inits(
+        jax.random.fold_in(jax.random.key(cfg["seed"]), 0x1A17), chains, dim,
+        cfg.get("init_radius", 2.0),
+    )
+    carry = runner.start(inits)
+    rows = max(1, FRAME_VALUES // (chains * (dim + 2)))
+
+    # Warmup: nothing saved, but errors are found a stretch at a time.
+    start = 0
+    while start < warmup:
+        n = min(rows, warmup - start)
+        carry, errors = runner.advance(carry, start, n, record=False)
+        runner.check(errors, start)
+        start += n
+
+    values = carry[1].values  # the adapted ones, with a chains axis
+    adapted = {}
+    for role, name in (("step_size", kernel.STEP_SIZE), ("metric", kernel.METRIC)):
+        if name is None:
+            adapted[role] = None
+        elif name in values:
+            adapted[role] = np.asarray(values[name], dtype=np.float64).tolist()
+        else:  # not adapted: the same value for every chain
+            v = np.asarray(runner.tun[name], dtype=np.float64)
+            adapted[role] = np.broadcast_to(v, (chains,) + v.shape).tolist()
+    adapted["dense"] = bool(kernel.METRIC_DENSE)
+    frames.json(b"A", adapted)
+
+    def emit(begin: int, out) -> None:
+        qs, lps, acc, _stats, errors = out
+        runner.check(errors, begin)
+        k = np.arange(begin, begin + qs.shape[1]) - warmup
+        keep = k % thin == 0
+        block = np.concatenate(
+            [np.asarray(lps)[:, keep, None], np.asarray(acc)[:, keep, None],
+             np.asarray(qs)[:, keep, :]],
+            axis=2,
+        )
+        if block.shape[1]:
+            frames.draws(block)
+
+    pending = None
+    end = warmup + draws
+    while start < end:
+        n = min(rows, end - start)
+        carry, out = runner.advance(carry, start, n)  # dispatched, not waited for
+        if pending is not None:
+            emit(*pending)  # copies the previous stretch while this one runs
+        pending = (start, out)
+        start += n
+    if pending is not None:
+        emit(*pending)
+    frames.send(b"Z", b"")
+
+
+def main() -> int:
+    frames = Frames(sys.stdout.buffer)
+    sys.stdout = sys.stderr  # prints from the target must not corrupt frames
+    try:
+        cfg = json.loads(sys.stdin.readline())
+        run(cfg, frames)
+        return 0
+    except Exception as e:  # noqa: BLE001 - reported to laplace-sample
+        from .run import ChainError
+
+        if isinstance(e, (ChainError, TargetError)):
+            message = str(e)
+        else:
+            traceback.print_exc()
+            message = f"{type(e).__name__}: {e}"
+        try:
+            frames.json(b"E", {"message": message})
+        except BrokenPipeError:
+            pass
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -344,6 +344,7 @@ fn run_one_chain(
         dense_metric: spec.dense_metric(),
         hessian: hess.then_some(args.hessian.unwrap_or(model::HessianMode::FiniteDiff)),
         init: init_lines,
+        backend: None,
     };
     let path = args.output_dir.join(format!("{stem}-{chain_id}.csv"));
     let output = std::cell::RefCell::new(ChainOutput::create(

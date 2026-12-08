@@ -63,6 +63,99 @@ def tuning_for(kernel: ModuleType, dim: int, overrides: Optional[dict] = None) -
     return tuning
 
 
+class Runner:
+    """Chains of `kernel` on `logdensity_fn`, run a stretch of iterations at
+    a time, so a caller can copy one stretch off the device while the next
+    runs (the CLI does). `sample` is a runner that does it all at once.
+
+    Every chain has its own key, split from `seed`; iteration `i`'s key is
+    `fold_in(chain_key, i)`, so how the run is cut into stretches never
+    changes a draw. Same seed, same device type and same JAX version give
+    the same draws.
+    """
+
+    def __init__(
+        self,
+        kernel: ModuleType,
+        logdensity_fn: Callable,
+        chains: int,
+        dim: int,
+        *,
+        seed: int,
+        num_warmup: int,
+        num_draws: int,
+        tuning: Optional[dict] = None,
+        adapt: bool = True,
+        target_accept: Optional[float] = None,
+    ):
+        self.kernel, self.logdensity_fn = kernel, logdensity_fn
+        self.chains, self.dim = chains, dim
+        self.seed, self.num_warmup, self.num_draws = seed, num_warmup, num_draws
+        self.tun = tuning_for(kernel, dim, tuning)
+        adapter = _adapt.adapter_for(kernel, target_accept)
+        self.adapter = adapter if adapt else _adapt.Adapter(None, None, False, None)
+        self.flags = _adapt.schedule_flags(
+            _adapt.stan_schedule(num_warmup), num_warmup + num_draws
+        )
+        self._init = jax.jit(jax.vmap(self._init_one))
+        self._advance = jax.jit(jax.vmap(self._advance_one, in_axes=(0, None, None, None)),
+                                static_argnums=(2, 3))
+
+    # ---- one chain ----
+
+    def _init_one(self, key, position):
+        k_init, k_run = jax.random.split(key)
+        state, error = self.kernel.init(k_init, position, self.logdensity_fn, self.tun)
+        a_state = _adapt.start(self.adapter, self.tun, self.dim)
+        return (state, a_state, k_run), error
+
+    def _advance_one(self, carry, start, length: int, record: bool):
+        state, a_state, k_run = carry
+        tun, num_warmup = self.tun, self.num_warmup
+
+        def body(c, it):
+            state, a_state = c
+            fl = {name: v[it] for name, v in self.flags.items()}
+            is_warmup = (it < num_warmup).astype(jnp.int64)
+            current = {**tun, **a_state.values}
+            k = jax.random.fold_in(k_run, it)
+            state, info = self.kernel.step(k, state, self.logdensity_fn, current, is_warmup)
+            a_state, a_error = _adapt.update(self.adapter, a_state, fl, state.q, info)
+            error = jnp.where(info.error != 0, info.error, a_error)
+            if record:
+                return (state, a_state), (state.q, state.lp, info.accept_prob, info.stats, error)
+            return (state, a_state), error
+
+        its = start + jnp.arange(length)
+        (state, a_state), out = lax.scan(body, (state, a_state), its)
+        return (state, a_state, k_run), out
+
+    # ---- all chains ----
+
+    def start(self, initial_positions):
+        """The chains' first states, at `initial_positions` `(chains, dim)`."""
+        keys = jax.random.split(jax.random.key(self.seed), self.chains)
+        carry, errors = self._init(keys, jnp.asarray(initial_positions, jnp.float64))
+        _raise_init_errors(self.kernel, errors)
+        return carry
+
+    def advance(self, carry, start: int, length: int, record: bool = True):
+        """Iterations `start .. start + length` (warmup first, then draws,
+        counted together). Returns the new carry and, per chain and
+        iteration, `(q, lp, accept_prob, stats, error)` (`record`), else only
+        the error codes. Dispatches without waiting: call `check` on the
+        output when it is needed."""
+        return self._advance(carry, jnp.int64(start), int(length), bool(record))
+
+    def check(self, errors, start: int) -> None:
+        """Raise the first error in a stretch that began at `start`."""
+        _raise_errors(self.kernel, errors, self.num_warmup, start)
+
+    def tuning(self, carry) -> dict:
+        """Each chain's tuning values now: adapted ones with a `chains` axis."""
+        return {**self.tun, **carry[1].values}
+
+
 def sample(
     kernel: ModuleType,
     logdensity_fn: Callable,
@@ -77,55 +170,21 @@ def sample(
 ) -> Result:
     """Run `initial_positions.shape[0]` chains of `kernel` on `logdensity_fn`.
 
-    Each chain gets its own key, split from `seed`; within a chain, every
-    iteration gets its own key, which the step splits further per draw.
-    Same seed, same device type and same JAX version give the same draws.
-
     `adapt=False` keeps every tuning value fixed; `target_accept` replaces
     the kernel's acceptance target, as `adapt(k, target_accept = ...)`.
+    See `Runner` for the keys.
     """
     initial_positions = jnp.asarray(initial_positions, jnp.float64)
     chains, dim = initial_positions.shape
-    tun = tuning_for(kernel, dim, tuning)
-    total = num_warmup + num_draws
-    adapter = _adapt.adapter_for(kernel, target_accept)
-    if not adapt:
-        adapter = _adapt.Adapter(None, None, False, None)
-    flags = _adapt.schedule_flags(_adapt.stan_schedule(num_warmup), total)
-
-    def one_chain(key, position):
-        k_init, k_run = jax.random.split(key)
-        state, init_error = kernel.init(k_init, position, logdensity_fn, tun)
-        a_state = _adapt.start(adapter, tun, dim)
-
-        def body(carry, xs):
-            state, a_state = carry
-            it, k, fl = xs
-            is_warmup = (it < num_warmup).astype(jnp.int64)
-            current = {**tun, **a_state.values}
-            state, info = kernel.step(k, state, logdensity_fn, current, is_warmup)
-            a_state, a_error = _adapt.update(adapter, a_state, fl, state.q, info)
-            error = jnp.where(info.error != 0, info.error, a_error)
-            return (state, a_state), (state.q, state.lp, info, error)
-
-        keys = jax.random.split(k_run, total)
-        (_, a_state), out = lax.scan(body, (state, a_state), (jnp.arange(total), keys, flags))
-        return out, a_state.values, init_error
-
-    keys = jax.random.split(jax.random.key(seed), chains)
-    (qs, lps, infos, errors), adapted, init_errors = jax.jit(jax.vmap(one_chain))(
-        keys, initial_positions
-    )
-    _raise_init_errors(kernel, init_errors)
-    _raise_errors(kernel, errors, num_warmup)
-    keep = slice(num_warmup, total)
-    return Result(
-        draws=qs[:, keep],
-        lp=lps[:, keep],
-        accept_prob=infos.accept_prob[:, keep],
-        stats={name: v[:, keep] for name, v in infos.stats.items()},
-        tuning={**tun, **adapted},
-    )
+    r = Runner(kernel, logdensity_fn, chains, dim, seed=seed, num_warmup=num_warmup,
+               num_draws=num_draws, tuning=tuning, adapt=adapt, target_accept=target_accept)
+    carry = r.start(initial_positions)
+    if num_warmup > 0:
+        carry, errors = r.advance(carry, 0, num_warmup, record=False)
+        r.check(errors, 0)
+    carry, (qs, lps, acc, stats, errors) = r.advance(carry, num_warmup, num_draws)
+    r.check(errors, num_warmup)
+    return Result(draws=qs, lp=lps, accept_prob=acc, stats=stats, tuning=r.tuning(carry))
 
 
 def explain(kernel: ModuleType, code: int) -> str:
@@ -146,12 +205,13 @@ def _raise_init_errors(kernel: ModuleType, errors) -> None:
     )
 
 
-def _raise_errors(kernel: ModuleType, errors, num_warmup: int) -> None:
+def _raise_errors(kernel: ModuleType, errors, num_warmup: int, start: int = 0) -> None:
     bad = jnp.argwhere(errors != 0)
     if bad.shape[0] == 0:
         return
-    chain, it = (int(x) for x in bad[0])
-    code = int(errors[chain, it])
+    chain, k = (int(x) for x in bad[0])
+    code = int(errors[chain, k])
+    it = start + k
     phase = "warmup" if it < num_warmup else "sampling"
     raise ChainError(
         f"kernel `{kernel.KERNEL}` ({kernel.SOURCE}), chain {chain + 1}, "

@@ -13,6 +13,27 @@ The package version follows the laplace compiler's: a compiled module asks
 for the `MAJOR.MINOR` it was built with and says what to install if it does
 not get it.
 
+## From the command line
+
+```python
+# gauss.py
+import jax.numpy as jnp
+
+PARAM_NAMES = ["mu", "log_sigma"]   # the CSV columns (or DIM = n)
+
+def logdensity(x):                  # x: the unconstrained parameter vector
+    return -0.5 * jnp.sum(x ** 2)
+```
+
+```sh
+laplace sample --backend jax --target gauss.py:logdensity --sampler mala --chains 1024
+```
+
+writes `gauss-1.csv` ... `gauss-1024.csv`, CmdStan-style, like the CPU
+backend (`cmdstanr::as_cmdstan_fit()` reads them). `--sampler` is `rwm`,
+`mala`, or a `.lapkernel` marked `: jax`. laplace runs this package with
+`$LAPLACE_PYTHON`, else `python3`.
+
 ## Running a compiled kernel
 
 ```sh
@@ -54,8 +75,8 @@ kernel language's `real` is a double.
 - `laplace_jax.run`: `sample`, the chain runner (`vmap` over chains,
   `lax.scan` over iterations, one compiled program).
 
-Not yet: `@adapt(trajectory_length)`, CSV output, and
-running Stan-shaped targets from a `.lapsampler`. See the laplace
+Not yet: `@adapt(trajectory_length)`, counting gradient evaluations
+(`n_grad__` is `NaN`), Stan models, and targets from a `.lapsampler`. See the laplace
 CHANGELOG.
 
 ## Tests
