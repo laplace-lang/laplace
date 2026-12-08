@@ -109,6 +109,12 @@ pub fn check_kernel(path: &Path) -> anyhow::Result<String> {
             format!("; adapted: {}", tags.join(", "))
         }
     );
+    if c.jax {
+        out.push_str(
+            "\n  marked `: jax`: it meets the JAX backend's rules (static shapes, array \
+             capacities, no recursion); it runs here unchanged",
+        );
+    }
     if !shared.is_empty() {
         out.push_str(&format!(
             "\n  shares with its package: {}",

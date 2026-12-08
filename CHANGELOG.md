@@ -22,6 +22,13 @@ own versions are its business, tagged with `laplace release`.
 - `laplace sampler check` and the editor warn about a growable array
   declared without a capacity. It keeps working on the current backend; the
   JAX backend will require one.
+- `.lapkernel`: `kernel name : jax { ... }` marks a kernel for the planned
+  JAX backend (step 1). The checker then holds the kernel, and every
+  function it reaches, to the rules that let it compile under JAX: every
+  shape fixed for the run (sizes, array capacities, and the shape-giving
+  arguments of built-ins such as `rep_vector(x, n)`), a capacity on every
+  growable array, no recursion, and no population kernels yet. A marked
+  kernel runs on the current backend exactly as an unmarked one.
 
 ## [0.4.0] - 2026-12-03
 

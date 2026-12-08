@@ -2,7 +2,7 @@
 //
 //   //@laplace
 //   //@brief ...
-//   kernel <name> {
+//   kernel <name> [: jax] [uses population] {
 //     tuning    { <declarations, optionally tagged @adapt(...)> }
 //     state     { <declarations> }            // optional, kept across iterations
 //     init      { <statements> }              // optional, runs once
@@ -21,7 +21,11 @@ COMMENT    = _{ ("//" ~ (!"\n" ~ ANY)*) | ("/*" ~ (!"*/" ~ ANY)* ~ "*/") }
 // directory); a file may hold only such blocks.
 file   = { SOI ~ shared_functions* ~ (kernel ~ shared_functions*)? ~ EOI }
 shared_functions = { kw_functions ~ "{" ~ fundef* ~ "}" }
-kernel = { kw_kernel ~ ident ~ uses_population? ~ "{" ~ section* ~ "}" }
+kernel = { kw_kernel ~ ident ~ backend_marker? ~ uses_population? ~ "{" ~ section* ~ "}" }
+// JAX step 1: `kernel mala : jax { ... }` asks the checker to hold the
+// kernel (and every function it reaches) to the rules that let it lower to
+// JAX. The word is checked, not parsed: `jax` is not reserved.
+backend_marker = { ":" ~ ident }
 // Extensions C2 (E7): `kernel demc uses population { ... }` reads the other
 // members of its population (`others`, `shared_archive`). `uses` and
 // `population` are not reserved: they are keywords only here.

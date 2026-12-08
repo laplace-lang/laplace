@@ -13,6 +13,7 @@ pub mod builtins;
 pub mod check;
 pub mod doc;
 pub mod file;
+pub mod jax;
 pub mod parse;
 pub mod types;
 

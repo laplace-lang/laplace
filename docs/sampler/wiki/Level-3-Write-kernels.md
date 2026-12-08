@@ -252,6 +252,44 @@ kernel smmala {
 - A package file that does not parse shares nothing. If a kernel then
   fails to check, the message names that file.
 
+## Preparing a kernel for the JAX backend (experimental)
+
+A JAX backend is planned: kernels compiled to JAX, for GPUs and for
+running many chains at once. It is not built yet, but a kernel can already
+be marked for it:
+
+```lapkernel
+kernel mala : jax {
+  ...
+}
+```
+
+The marker asks the checker to hold the kernel to the rules that let it
+compile under JAX. It changes nothing else: a marked kernel runs on the
+current backend exactly as before, draw for draw. The rules apply to the
+kernel and to every function it calls, directly or through other functions
+(a shared function that only other kernels call is not affected):
+
+- **Every shape is fixed for the run.** Each size in a declaration
+  (`vector[n]`, `matrix[r, c]`), each array capacity, and each argument that
+  sets the shape of a built-in's result (`rep_vector(x, n)`, `head(v, n)`,
+  `std_normal_rng(n)`, ...) must be built from numbers, `dim`, `int` tuning
+  values without `@adapt`, `rows()`/`cols()`/`size()` of a vector or matrix,
+  and `int` locals that are never assigned after their declaration. A loop
+  variable, `size()` of a growable array, or a function's `int` parameter
+  can change, so none of them can size anything.
+- **Every growable array has a capacity**, at every nesting level
+  (`array[<= N] T`, see "Warmup-only state"). Unmarked kernels only get a
+  warning.
+- **No recursion.** Functions the kernel reaches may not call each other in
+  a cycle; write the loop as a `while`.
+- **No population kernels yet.** `kernel k : jax uses population` is an
+  error for now; population mode on JAX comes later.
+
+`while`, `break`, `continue` and early `return` are all fine: a kernel is
+never differentiated, so they compile to JAX loops. `laplace sampler check`
+reports a marked kernel as such.
+
 ## When to write Rust instead
 
 The interpreter's cost is a few µs per step, more with loops over
