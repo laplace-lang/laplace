@@ -75,8 +75,23 @@ pub const LOWERED: &[&str] = &[
     "atan",
     "atan2",
     "atanh",
+    "bernoulli_logit_lpmf",
+    "bernoulli_logit_rng",
+    "bernoulli_lpmf",
+    "bernoulli_rng",
+    "beta_lpdf",
+    "beta_rng",
+    "binomial_lpmf",
+    "binomial_rng",
+    "categorical_logit_lpmf",
+    "categorical_logit_rng",
+    "categorical_lpmf",
+    "categorical_rng",
+    "cauchy_lpdf",
+    "cauchy_rng",
     "cbrt",
     "ceil",
+    "chi_square_rng",
     "cholesky_decompose",
     "choose",
     "col",
@@ -89,10 +104,13 @@ pub const LOWERED: &[&str] = &[
     "diag_matrix",
     "diagonal",
     "digamma",
+    "dirichlet_rng",
     "discrete_range_rng",
     "distance",
     "dot_product",
     "dot_self",
+    "double_exponential_lpdf",
+    "double_exponential_rng",
     "e",
     "eigendecompose_sym",
     "eigenvalues_sym",
@@ -102,11 +120,15 @@ pub const LOWERED: &[&str] = &[
     "exp",
     "exp2",
     "expm1",
+    "exponential_lpdf",
+    "exponential_rng",
     "fdim",
     "floor",
     "fmax",
     "fmin",
     "fmod",
+    "gamma_lpdf",
+    "gamma_rng",
     "head",
     "hessian_vector",
     "hypot",
@@ -143,23 +165,36 @@ pub const LOWERED: &[&str] = &[
     "log_mix",
     "log_softmax",
     "log_sum_exp",
+    "logistic_lpdf",
     "logit",
+    "lognormal_lpdf",
+    "lognormal_rng",
     "max",
     "mdivide_left",
     "mdivide_left_spd",
     "mdivide_left_tri_low",
     "mean",
     "min",
+    "multi_normal_cholesky_lpdf",
+    "multi_normal_cholesky_rng",
+    "multi_normal_lpdf",
+    "multi_normal_rng",
     "multiply_lower_tri_self_transpose",
     "negative_infinity",
     "norm1",
     "norm2",
+    "normal_lccdf",
+    "normal_lcdf",
     "normal_lpdf",
     "normal_rng",
     "num_elements",
     "one_hot_vector",
     "ones_vector",
     "pi",
+    "poisson_log_lpmf",
+    "poisson_log_rng",
+    "poisson_lpmf",
+    "poisson_rng",
     "positive_infinity",
     "pow",
     "prod",
@@ -184,8 +219,12 @@ pub const LOWERED: &[&str] = &[
     "sqrt",
     "square",
     "squared_distance",
+    "std_normal_lccdf",
+    "std_normal_lcdf",
     "std_normal_lpdf",
     "std_normal_rng",
+    "student_t_lpdf",
+    "student_t_rng",
     "sum",
     "tail",
     "tan",
@@ -197,6 +236,7 @@ pub const LOWERED: &[&str] = &[
     "to_vector",
     "trace",
     "trunc",
+    "uniform_lpdf",
     "uniform_rng",
     "variance",
     "zeros_vector",
@@ -2798,10 +2838,6 @@ mod tests {
                 "    if (is_warmup && uniform_rng(0, 1) < 0.5) { }\n    propose(q, 0);",
                 "random numbers on the right of `&&`",
             ),
-            (
-                "    real x = gamma_rng(1, 1);\n    propose(q, x);",
-                "the built-in `gamma_rng()`",
-            ),
         ] {
             if want.is_empty() {
                 emit_src(&kernel("", step)).unwrap();
@@ -2917,13 +2953,23 @@ mod tests {
         );
     }
 
-    /// Every lowered built-in exists in the registry.
+    /// Every lowered built-in exists in the registry, and (JAX step 3)
+    /// every built-in function of the registry is lowered, apart from the
+    /// statements the emitter handles itself.
     #[test]
     fn lowered_builtins_exist() {
         let reg = Registry::standard();
         for n in LOWERED {
             assert!(reg.get(n).is_some(), "{n}");
         }
+        let missing: Vec<&str> = reg
+            .entries()
+            .iter()
+            .filter(|e| matches!(e.kind, Kind::Function { .. }))
+            .map(|e| e.name)
+            .filter(|n| !LOWERED.contains(n) && !["append", "propose", "move", "stat"].contains(n))
+            .collect();
+        assert!(missing.is_empty(), "not lowered: {missing:?}");
         let mut sorted = LOWERED.to_vec();
         sorted.sort();
         sorted.dedup();

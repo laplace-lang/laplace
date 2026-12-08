@@ -68,7 +68,10 @@ kernel language's `real` is a double.
 
 - `laplace_jax.builtins`: the kernel language's built-in functions with
   their laplace meaning (1-based indices, column-major `to_matrix`, round
-  half away from zero, ...).
+  half away from zero, ...). All of them, distributions included. Densities
+  match the CPU backend's values; random numbers match it in distribution
+  only (JAX's own generators; each docstring says what a call draws). An
+  invalid parameter, an error on the CPU backend, gives NaN here.
 - `laplace_jax.runtime`: what every compiled step shares: the state, the
   end of a step (`propose` / `move`, the Metropolis-Hastings test), errors.
 - `laplace_jax.adapt`: warmup adaptation.

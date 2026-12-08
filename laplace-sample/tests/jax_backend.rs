@@ -1079,3 +1079,74 @@ fn the_jax_cli_records_the_trajectory_length() {
         .unwrap();
     assert!(l.is_finite() && l > 0.0 && l != 2.0, "{l}");
 }
+
+/// JAX step 3: a kernel built from the distribution built-ins lowers and
+/// samples correctly. A random-scan Metropolis step: one coordinate picked
+/// by `categorical_rng`, moved by a symmetric scale mixture (a Student-t
+/// times independent positive gamma and Poisson factors), so plain MH is
+/// exact; a statistic from `student_t_lpdf`.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn a_kernel_of_distribution_builtins_samples_correctly() {
+    let src = "kernel scan {
+  tuning {
+    real<lower=0> eps = 1.0 @adapt(step_size, target_accept = 0.4);
+  }
+  step {
+    int j = categorical_rng(rep_vector(1.0 / dim, dim));
+    int k = poisson_rng(2) + 1;
+    real t = student_t_rng(5, 0, 1);
+    real s = eps * t * gamma_rng(2, 2) / k;
+    stat(\"t_lpdf\", student_t_lpdf(t | 5, 0, 1));
+    vector[dim] q1 = q;
+    q1[j] = q1[j] + s;
+    propose(q1, 0);
+  }
+}
+";
+    let py = emit_marked_src("scan", src).unwrap();
+    for f in [
+        "categorical_rng",
+        "poisson_rng",
+        "student_t_rng",
+        "gamma_rng",
+        "student_t_lpdf",
+    ] {
+        assert!(py.contains(&format!("_b.{f}(")), "{f}: {py}");
+    }
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("jax_scan");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("k_scan.py"), py).unwrap();
+    let script = r#"
+import sys
+import jax, jax.numpy as jnp
+import laplace_jax
+from laplace_jax.run import sample, random_inits
+sys.path.insert(0, sys.argv[1])
+import k_scan as k
+def logdensity(x):
+    return -0.5 * jnp.sum(x * x / jnp.arange(1, x.shape[0] + 1))
+r = sample(k, logdensity, random_inits(jax.random.key(1), 256, 4), seed=3,
+           num_warmup=500, num_draws=2000)
+d = r.draws.reshape(-1, 4)
+t = r.stats["t_lpdf"]
+print(" ".join("%.4f" % x for x in d.mean(0)), " ".join("%.4f" % x for x in d.var(0)),
+      float(r.accept_prob.mean()), bool(jnp.all(jnp.isfinite(t))))
+"#;
+    let out = run_python(script, &[dir.to_str().unwrap()]);
+    let x: Vec<&str> = out.split_whitespace().collect();
+    let (mean, var): (Vec<f64>, Vec<f64>) = (
+        x[..4].iter().map(|v| v.parse().unwrap()).collect(),
+        x[4..8].iter().map(|v| v.parse().unwrap()).collect(),
+    );
+    assert!(mean.iter().all(|m| m.abs() < 0.1), "{out}");
+    assert!(
+        var.iter()
+            .enumerate()
+            .all(|(i, v)| (v / (i + 1) as f64 - 1.0).abs() < 0.1),
+        "{out}"
+    );
+    let acc: f64 = x[8].parse().unwrap();
+    assert!((acc - 0.4).abs() < 0.05, "adapted toward 0.4: {out}");
+    assert_eq!(x[9], "True", "{out}");
+}

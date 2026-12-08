@@ -87,6 +87,13 @@ own versions are its business, tagged with `laplace release`.
   size and `L` agree with the CPU backend's. The CSV gets the CPU
   backend's `# laplace_trajectory_length = ...` line. Every kernel the
   repository ships now lowers to JAX.
+- JAX backend: every kernel-language built-in now lowers, the 40
+  distribution built-ins included (18 `_rng`, the `_lpdf` / `_lpmf` /
+  `_lcdf` / `_lccdf` functions). Densities agree with the CPU backend to
+  about 1e-15 on fixed inputs, support boundaries included; random numbers
+  come from JAX's generators and agree in distribution (20,000-draw CDF
+  comparisons). As documented for the JAX backend, an invalid parameter,
+  an error on the CPU backend, gives NaN.
 
 ## [0.4.0] - 2026-12-03
 

@@ -121,6 +121,165 @@ def discrete_range_rng(key, lower, upper):
     return jax.random.randint(key, (), lower, upper + 1, dtype=int)
 
 
+# ---- random numbers: the rest of the standard library -----------------------------
+#
+# Draw order. The emitter splits a fresh key for every call (`key, k =
+# _rt.split(key)`), so a call's draws never depend on another call's. Within
+# a call, the draws are listed in each docstring ("JAX draws: ..."); they
+# are JAX's own generators, so values never equal the CPU backend's draw
+# for draw, only in distribution (conformance tests compare distributions,
+# or inject the uniforms / normals the docstring names). An invalid
+# argument, an error on the CPU backend, gives NaN here (a clamped argument
+# for the int results), as the JAX backend's known differences say.
+
+
+def _nan_unless(ok, x):
+    return jnp.where(ok, x, jnp.nan)
+
+
+def _bcast(*xs):
+    shape = _shape(*xs)
+    return shape, [jnp.broadcast_to(jnp.asarray(x, float), shape) for x in xs]
+
+
+def exponential_rng(key, beta):
+    """Rate beta. JAX draws: one standard exponential per element."""
+    shape, (beta,) = _bcast(beta)
+    e = jax.random.exponential(key, shape, dtype=float)
+    return _nan_unless(beta > 0, e / beta)
+
+
+def gamma_rng(key, alpha, beta):
+    """Shape alpha, rate beta. JAX draws: `jax.random.gamma`, one call over
+    the broadcast shape (rejection sampling: a variable number of normals
+    and uniforms per element)."""
+    shape, (alpha, beta) = _bcast(alpha, beta)
+    ok = (alpha > 0) & (beta > 0)
+    g = jax.random.gamma(key, jnp.where(ok, alpha, 1.0), shape, dtype=float)
+    return _nan_unless(ok, g / beta)
+
+
+def beta_rng(key, a, b):
+    """JAX draws: `jax.random.beta`, one call over the broadcast shape."""
+    shape, (a, b) = _bcast(a, b)
+    ok = (a > 0) & (b > 0)
+    x = jax.random.beta(key, jnp.where(ok, a, 1.0), jnp.where(ok, b, 1.0), shape, dtype=float)
+    return _nan_unless(ok, x)
+
+
+def lognormal_rng(key, mu, sigma):
+    """exp(mu + sigma z). JAX draws: one standard normal per element."""
+    shape, (mu, sigma) = _bcast(mu, sigma)
+    z = jax.random.normal(key, shape, dtype=float)
+    return _nan_unless(sigma > 0, jnp.exp(mu + sigma * z))
+
+
+def cauchy_rng(key, mu, sigma):
+    """mu + sigma tan(pi (u - 1/2)). JAX draws: one uniform per element."""
+    shape, (mu, sigma) = _bcast(mu, sigma)
+    u = jax.random.uniform(key, shape, dtype=float)
+    return _nan_unless(sigma > 0, mu + sigma * jnp.tan(jnp.pi * (u - 0.5)))
+
+
+def double_exponential_rng(key, mu, sigma):
+    """By inverting the CDF, w = u - 1/2: mu - sigma sign(w) log(1 - 2|w|).
+    JAX draws: one uniform per element."""
+    shape, (mu, sigma) = _bcast(mu, sigma)
+    w = jax.random.uniform(key, shape, dtype=float) - 0.5
+    return _nan_unless(sigma > 0, mu - sigma * jnp.sign(w) * jnp.log1p(-2.0 * jnp.abs(w)))
+
+
+def student_t_rng(key, nu, mu, sigma):
+    """mu + sigma t. JAX draws: `jax.random.t`, one call over the broadcast
+    shape (a normal and a gamma per element)."""
+    shape, (nu, mu, sigma) = _bcast(nu, mu, sigma)
+    ok = (nu > 0) & (sigma > 0)
+    t = jax.random.t(key, jnp.where(ok, nu, 1.0), shape, dtype=float)
+    return _nan_unless(ok, mu + sigma * t)
+
+
+def chi_square_rng(key, nu):
+    """Gamma(nu / 2, rate 1 / 2). JAX draws: as `gamma_rng`."""
+    shape, (nu,) = _bcast(nu)
+    ok = nu > 0
+    g = jax.random.gamma(key, jnp.where(ok, nu / 2.0, 1.0), shape, dtype=float)
+    return _nan_unless(ok, 2.0 * g)
+
+
+def bernoulli_rng(key, theta):
+    """1 if u < theta. JAX draws: one uniform."""
+    u = jax.random.uniform(key, dtype=float)
+    return (u < jnp.clip(theta, 0.0, 1.0)).astype(int)
+
+
+def bernoulli_logit_rng(key, alpha):
+    """1 if u < inv_logit(alpha). JAX draws: one uniform."""
+    u = jax.random.uniform(key, dtype=float)
+    return (u < jax.nn.sigmoid(alpha)).astype(int)
+
+
+def binomial_rng(key, n, theta):
+    """JAX draws: `jax.random.binomial` (a variable number)."""
+    n = jnp.maximum(jnp.asarray(n, float), 0.0)
+    x = jax.random.binomial(key, n, jnp.clip(theta, 0.0, 1.0), dtype=float)
+    return jnp.round(x).astype(int)
+
+
+def poisson_rng(key, lam):
+    """Mean lambda (below 2^30). JAX draws: `jax.random.poisson` (a
+    variable number)."""
+    lam = jnp.clip(jnp.asarray(lam, float), 0.0, 2.0**30 - 1)
+    return jax.random.poisson(key, lam, dtype=int)
+
+
+def poisson_log_rng(key, alpha):
+    """Mean exp(alpha). JAX draws: as `poisson_rng`."""
+    return poisson_rng(key, jnp.exp(alpha))
+
+
+def _pick(w, u):
+    """The 1-based category u falls in through the cumulative sum of w; if
+    rounding leaves the total just under u, the last category with any
+    weight (Rust's `pick`)."""
+    hit = u < jnp.cumsum(w)
+    n = w.shape[0]
+    last = n - jnp.argmax((w > 0)[::-1]) if n else 0
+    last = jnp.where(jnp.any(w > 0), last, n)
+    return jnp.where(jnp.any(hit), jnp.argmax(hit) + 1, last).astype(int)
+
+
+def categorical_rng(key, theta):
+    """k with probability theta[k]. JAX draws: one uniform."""
+    return _pick(theta, jax.random.uniform(key, dtype=float))
+
+
+def categorical_logit_rng(key, beta):
+    """k with probability softmax(beta)[k]. JAX draws: one uniform."""
+    return _pick(jax.nn.softmax(beta), jax.random.uniform(key, dtype=float))
+
+
+def multi_normal_rng(key, mu, sigma):
+    """mu + L z, L = cholesky_decompose(Sigma). JAX draws: size(mu)
+    standard normals, in index order."""
+    z = jax.random.normal(key, mu.shape, dtype=float)
+    return mu + jnp.linalg.cholesky(sigma) @ z
+
+
+def multi_normal_cholesky_rng(key, mu, l):
+    """mu + L z, reading only the lower triangle of L. JAX draws: as
+    `multi_normal_rng`."""
+    z = jax.random.normal(key, mu.shape, dtype=float)
+    return mu + jnp.tril(l) @ z
+
+
+def dirichlet_rng(key, alpha):
+    """Independent gamma(alpha[k], 1) draws, normalized. JAX draws: as
+    `gamma_rng` over alpha."""
+    ok = jnp.all(alpha > 0)
+    g = jax.random.gamma(key, jnp.where(alpha > 0, alpha, 1.0), alpha.shape, dtype=float)
+    return _nan_unless(ok, g / jnp.sum(g))
+
+
 # ---- densities -------------------------------------------------------------------
 
 
@@ -131,6 +290,226 @@ def normal_lpdf(y, mu, sigma):
 
 def std_normal_lpdf(y):
     return jnp.sum(-0.5 * y * y - HALF_LN_2PI * jnp.ones_like(y))
+
+
+# The rest follow the CPU backend's definitions (Stan's, with constants),
+# summed over broadcast elements; -inf outside the support, NaN for an
+# invalid parameter (an error on the CPU backend).
+
+_LN_PI = 1.1447298858494001741434273513530587116472948129153115715136230714
+_LN_2 = 0.6931471805599453094172321214581765680755001343602552541206800094
+
+
+def _xlogy(c, y):
+    """c log y, with 0 log 0 = 0 (and its gradient kept finite)."""
+    safe = jnp.where(c == 0, 1.0, y)
+    return jnp.where((c == 0) & ~jnp.isnan(y), 0.0, c * jnp.log(safe))
+
+
+def _xlog1my(c, y):
+    """c log(1 - y), with 0 log 0 = 0."""
+    safe = jnp.where(c == 0, 0.0, y)
+    return jnp.where((c == 0) & ~jnp.isnan(y), 0.0, c * jnp.log1p(-safe))
+
+
+def _sum_where(ok, inside, x):
+    """Sum of `x` where the parameters are valid (`ok`) and the outcome is
+    inside the support (`inside`): -inf if any outcome is outside, NaN if
+    any parameter is invalid."""
+    x = jnp.where(inside, x, -jnp.inf)
+    return jnp.where(jnp.all(ok), jnp.sum(x), jnp.nan)
+
+
+def exponential_lpdf(y, beta):
+    shape, (y, beta) = _bcast(y, beta)
+    ok = beta > 0
+    return _sum_where(ok, y >= 0, jnp.log(jnp.where(ok, beta, 1.0)) - beta * y)
+
+
+def gamma_lpdf(y, alpha, beta):
+    shape, (y, alpha, beta) = _bcast(y, alpha, beta)
+    ok = (alpha > 0) & (beta > 0)
+    a, b = jnp.where(ok, alpha, 1.0), jnp.where(ok, beta, 1.0)
+    inside = y >= 0
+    yy = jnp.where(inside, y, 1.0)
+    return _sum_where(ok, inside, a * jnp.log(b) - jss.gammaln(a) + _xlogy(a - 1.0, yy) - b * yy)
+
+
+def beta_lpdf(y, a, b):
+    shape, (y, a, b) = _bcast(y, a, b)
+    ok = (a > 0) & (b > 0)
+    a, b = jnp.where(ok, a, 1.0), jnp.where(ok, b, 1.0)
+    inside = (y >= 0) & (y <= 1)
+    yy = jnp.where(inside, y, 0.5)
+    return _sum_where(ok, inside, _xlogy(a - 1.0, yy) + _xlog1my(b - 1.0, yy) - lbeta(a, b))
+
+
+def lognormal_lpdf(y, mu, sigma):
+    shape, (y, mu, sigma) = _bcast(y, mu, sigma)
+    ok = sigma > 0
+    s = jnp.where(ok, sigma, 1.0)
+    inside = y > 0
+    ly = jnp.log(jnp.where(inside, y, 1.0))
+    z = (ly - mu) / s
+    return _sum_where(ok, inside, -ly - jnp.log(s) - HALF_LN_2PI - 0.5 * z * z)
+
+
+def cauchy_lpdf(y, mu, sigma):
+    shape, (y, mu, sigma) = _bcast(y, mu, sigma)
+    ok = sigma > 0
+    s = jnp.where(ok, sigma, 1.0)
+    z = (y - mu) / s
+    return _sum_where(ok, True, -_LN_PI - jnp.log(s) - jnp.log1p(z * z))
+
+
+def double_exponential_lpdf(y, mu, sigma):
+    shape, (y, mu, sigma) = _bcast(y, mu, sigma)
+    ok = sigma > 0
+    s = jnp.where(ok, sigma, 1.0)
+    return _sum_where(ok, True, -_LN_2 - jnp.log(s) - jnp.abs(y - mu) / s)
+
+
+def student_t_lpdf(y, nu, mu, sigma):
+    shape, (y, nu, mu, sigma) = _bcast(y, nu, mu, sigma)
+    ok = (nu > 0) & (sigma > 0)
+    n, s = jnp.where(ok, nu, 1.0), jnp.where(ok, sigma, 1.0)
+    z = (y - mu) / s
+    return _sum_where(
+        ok, True,
+        jss.gammaln((n + 1.0) / 2.0) - jss.gammaln(n / 2.0) - 0.5 * jnp.log(n * jnp.pi)
+        - jnp.log(s) - (n + 1.0) / 2.0 * jnp.log1p(z * z / n),
+    )
+
+
+def uniform_lpdf(y, a, b):
+    shape, (y, a, b) = _bcast(y, a, b)
+    ok = jnp.isfinite(a) & jnp.isfinite(b) & (a < b)
+    width = jnp.where(ok, b - a, 1.0)
+    return _sum_where(ok, (y >= a) & (y <= b), -jnp.log(width))
+
+
+def logistic_lpdf(y, mu, sigma):
+    shape, (y, mu, sigma) = _bcast(y, mu, sigma)
+    ok = sigma > 0
+    s = jnp.where(ok, sigma, 1.0)
+    z = (y - mu) / s
+    return _sum_where(ok, True, -z - jnp.log(s) - 2.0 * log1p_exp(-z))
+
+
+def _mvn_cholesky_lpdf(y, mu, l):
+    d = jnp.diagonal(l)
+    ok = jnp.all(d > 0)
+    r = jsl.solve_triangular(l, y - mu, lower=True)
+    lp = -y.shape[0] * HALF_LN_2PI - jnp.sum(jnp.log(jnp.where(d > 0, d, 1.0))) - 0.5 * r @ r
+    return _nan_unless(ok, lp)
+
+
+def multi_normal_lpdf(y, mu, sigma):
+    """Through Cholesky; NaN unless Sigma is symmetric positive definite
+    (JAX's Cholesky gives NaN there)."""
+    return _mvn_cholesky_lpdf(y, mu, jnp.linalg.cholesky(sigma))
+
+
+def multi_normal_cholesky_lpdf(y, mu, l):
+    return _mvn_cholesky_lpdf(y, mu, jnp.tril(l))
+
+
+def _log_phi(z):
+    """log Phi(z), as the CPU backend: log1p of the upper tail above 0,
+    erfc in the middle, the asymptotic series below -37.5."""
+    zp = jnp.where(z > 0, z, 0.0)
+    upper = jnp.log1p(-0.5 * jss.erfc(zp / jnp.sqrt(2.0)))
+    zm = jnp.where((z <= 0) & (z > -37.5), z, -1.0)
+    middle = jnp.log(0.5 * jss.erfc(-zm / jnp.sqrt(2.0)))
+    zt = jnp.where(z <= -37.5, z, -40.0)
+    zt = jnp.where(jnp.isinf(zt), -40.0, zt)
+    w = 1.0 / (zt * zt)
+    tail = -0.5 * zt * zt - HALF_LN_2PI - jnp.log(-zt) + jnp.log1p(-w + 3.0 * w * w - 15.0 * w ** 3)
+    out = jnp.where(z > 0, upper, jnp.where(z > -37.5, middle, tail))
+    out = jnp.where(z == -jnp.inf, -jnp.inf, out)
+    return jnp.where(jnp.isnan(z), jnp.nan, out)
+
+
+def normal_lcdf(y, mu, sigma):
+    shape, (y, mu, sigma) = _bcast(y, mu, sigma)
+    ok = sigma > 0
+    return _sum_where(ok, True, _log_phi((y - mu) / jnp.where(ok, sigma, 1.0)))
+
+
+def normal_lccdf(y, mu, sigma):
+    shape, (y, mu, sigma) = _bcast(y, mu, sigma)
+    ok = sigma > 0
+    return _sum_where(ok, True, _log_phi(-(y - mu) / jnp.where(ok, sigma, 1.0)))
+
+
+def std_normal_lcdf(y):
+    return jnp.sum(_log_phi(jnp.asarray(y, float)))
+
+
+def std_normal_lccdf(y):
+    return jnp.sum(_log_phi(-jnp.asarray(y, float)))
+
+
+def bernoulli_lpmf(y, theta):
+    ok = (theta >= 0) & (theta <= 1)
+    t = jnp.where(ok, theta, 0.5)
+    lp = jnp.where(y == 1, jnp.log(t), jnp.where(y == 0, jnp.log1p(-t), -jnp.inf))
+    return _nan_unless(ok, _real(lp))
+
+
+def bernoulli_logit_lpmf(y, alpha):
+    return _real(jnp.where(y == 1, -log1p_exp(-alpha),
+                           jnp.where(y == 0, -log1p_exp(alpha), -jnp.inf)))
+
+
+def poisson_lpmf(n, lam):
+    ok = lam >= 0  # NaN fails too
+    lam = jnp.where(ok, lam, 1.0)
+    nf = jnp.asarray(n, float)
+    lp = _xlogy(nf, lam) - lam - jss.gammaln(jnp.maximum(nf, 0.0) + 1.0)
+    return _nan_unless(ok, jnp.where(n < 0, -jnp.inf, lp))
+
+
+def poisson_log_lpmf(n, alpha):
+    nf = jnp.asarray(n, float)
+    a = jnp.where(alpha == -jnp.inf, 0.0, alpha)
+    lp = nf * a - jnp.exp(a) - jss.gammaln(jnp.maximum(nf, 0.0) + 1.0)
+    lp = jnp.where(alpha == -jnp.inf, jnp.where(n == 0, 0.0, -jnp.inf), lp)
+    return _real(jnp.where(n < 0, -jnp.inf, lp))
+
+
+def binomial_lpmf(n, big_n, theta):
+    ok = (big_n >= 0) & (theta >= 0) & (theta <= 1)
+    t = jnp.where(ok, theta, 0.5)
+    nf, bf = jnp.asarray(n, float), jnp.asarray(big_n, float)
+    inside = (n >= 0) & (n <= big_n)
+    nn = jnp.where(inside, nf, 0.0)
+    bb = jnp.where(ok, bf, 0.0)
+    lp = lchoose(bb, nn) + _xlogy(nn, t) + _xlog1my(bb - nn, t)
+    return _nan_unless(ok, jnp.where(inside, lp, -jnp.inf))
+
+
+def _simplex_ok(theta):
+    return (jnp.all(jnp.isfinite(theta) & (theta >= 0))
+            & (jnp.abs(jnp.sum(theta) - 1.0) <= 1e-8))
+
+
+def categorical_lpmf(k, theta):
+    n = theta.shape[0]
+    inside = (k >= 1) & (k <= n)
+    lp = jnp.log(theta[jnp.clip(k - 1, 0, n - 1)])
+    return _nan_unless(_simplex_ok(theta), jnp.where(inside, lp, -jnp.inf))
+
+
+def categorical_logit_lpmf(k, beta):
+    n = beta.shape[0]
+    inside = (k >= 1) & (k <= n)
+    lp = beta[jnp.clip(k - 1, 0, n - 1)] - jax.scipy.special.logsumexp(beta)
+    return jnp.where(inside, lp, -jnp.inf)
+
+
+def _real(x):
+    return jnp.asarray(x, float)
 
 
 # ---- elementwise -----------------------------------------------------------------
