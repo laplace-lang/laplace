@@ -49,7 +49,7 @@ def _move_kernel(report_accept: bool):
     def init(key, position, logdensity_fn, tuning):
         q = rt.f64(position)
         lp, grad = rt.evaluate(logdensity_fn, q, False)
-        return rt.KernelState(q, lp, grad, {}, rt.i64(0))
+        return rt.KernelState(q, lp, grad, {}, rt.i64(0)), rt.no_error()
 
     def step(key, state, logdensity_fn, tuning, is_warmup):
         key, k = rt.split(key)

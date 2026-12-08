@@ -95,7 +95,7 @@ def sample(
 
     def one_chain(key, position):
         k_init, k_run = jax.random.split(key)
-        state = kernel.init(k_init, position, logdensity_fn, tun)
+        state, init_error = kernel.init(k_init, position, logdensity_fn, tun)
         a_state = _adapt.start(adapter, tun, dim)
 
         def body(carry, xs):
@@ -110,10 +110,13 @@ def sample(
 
         keys = jax.random.split(k_run, total)
         (_, a_state), out = lax.scan(body, (state, a_state), (jnp.arange(total), keys, flags))
-        return out, a_state.values
+        return out, a_state.values, init_error
 
     keys = jax.random.split(jax.random.key(seed), chains)
-    (qs, lps, infos, errors), adapted = jax.jit(jax.vmap(one_chain))(keys, initial_positions)
+    (qs, lps, infos, errors), adapted, init_errors = jax.jit(jax.vmap(one_chain))(
+        keys, initial_positions
+    )
+    _raise_init_errors(kernel, init_errors)
     _raise_errors(kernel, errors, num_warmup)
     keep = slice(num_warmup, total)
     return Result(
@@ -122,6 +125,24 @@ def sample(
         accept_prob=infos.accept_prob[:, keep],
         stats={name: v[:, keep] for name, v in infos.stats.items()},
         tuning={**tun, **adapted},
+    )
+
+
+def explain(kernel: ModuleType, code: int) -> str:
+    """What an error code means: the runtime's, or a place in the kernel."""
+    if code >= 100:
+        return getattr(kernel, "SITES", {}).get(code, f"error {code}")
+    return ERRORS.get(code, f"error {code}")
+
+
+def _raise_init_errors(kernel: ModuleType, errors) -> None:
+    bad = jnp.argwhere(errors != 0)
+    if bad.shape[0] == 0:
+        return
+    chain = int(bad[0][0])
+    raise ChainError(
+        f"kernel `{kernel.KERNEL}` ({kernel.SOURCE}), chain {chain + 1}, init: "
+        f"{explain(kernel, int(errors[chain]))}"
     )
 
 
@@ -134,5 +155,5 @@ def _raise_errors(kernel: ModuleType, errors, num_warmup: int) -> None:
     phase = "warmup" if it < num_warmup else "sampling"
     raise ChainError(
         f"kernel `{kernel.KERNEL}` ({kernel.SOURCE}), chain {chain + 1}, "
-        f"iteration {it + 1} ({phase}): {ERRORS.get(code, f'error {code}')}"
+        f"iteration {it + 1} ({phase}): {explain(kernel, code)}"
     )

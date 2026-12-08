@@ -8,9 +8,13 @@ kernel already did, run the Metropolis-Hastings test for `propose`, and
 build the next `KernelState`.
 
 Errors that the Rust backend raises in the middle of a step (a `move()` to
-a point where the density is not finite) cannot be raised inside `jit`.
-They are recorded as a code in `StepInfo.error` and raised by the runner
-after the run, naming the chain and the iteration (see `ERRORS`).
+a point where the density is not finite, an array index out of range)
+cannot be raised inside `jit`. They are recorded as a code in
+`StepInfo.error` and raised by the runner after the run, naming the chain
+and the iteration. Codes below 100 are the runtime's (`ERRORS`); from 100
+on they are one place in the kernel each, explained by the emitted
+module's `SITES`. The first error in a step is the one kept, as the Rust
+backend stops at the first.
 """
 
 from __future__ import annotations
@@ -90,6 +94,16 @@ class Context(NamedTuple):
     is_warmup: Any
     iteration: Any
     logdensity_fn: Callable
+
+
+class GrowArray(NamedTuple):
+    """A growable array, `array[<= N] T`: a buffer of `N` elements (every
+    leaf of `buf` has a leading axis of length `N`, so the elements may be
+    vectors, tuples or arrays themselves) and the current length `n`.
+    Elements past `n` are never read."""
+
+    buf: Any
+    n: Any
 
 
 class Objective(NamedTuple):
@@ -237,10 +251,12 @@ def finish(
     uses_grad: bool,
     evaluated: bool,
     reported: Optional[dict] = None,
+    error=None,
 ):
     """The end of a step: the target at `t.q` (unless `evaluated`: every
     `propose`/`move` in the kernel passed it on), the accept test for
-    `propose`, and the next state."""
+    `propose`, and the next state. `error` is the code of a failure earlier
+    in the step, if any."""
     if evaluated:
         lp_new, g_new = t.lp, t.grad
     else:
@@ -252,7 +268,9 @@ def finish(
     reported = {k: jnp.asarray(v) != 0 for k, v in (reported or {}).items()}
     accept_prob = jnp.where(is_propose, p_mh, stats.get("accept", f64(NAN)))
     accept_reported = is_propose | reported.get("accept", jnp.asarray(False))
-    error = jnp.where((~is_propose) & (~jnp.isfinite(lp_new)), 1, 0).astype(jnp.int64)
+    # An error earlier in the step wins: Rust stops there.
+    bad_move = (~is_propose) & (~jnp.isfinite(lp_new))
+    error = fail(no_error() if error is None else error, bad_move, 1)
     new = KernelState(
         q=jnp.where(accepted, t.q, state.q),
         lp=jnp.where(accepted, lp_new, state.lp),
@@ -261,3 +279,101 @@ def finish(
         iteration=iteration,
     )
     return new, StepInfo(accept_prob, accepted, stats, error, reported, accept_reported)
+
+
+# ---- errors ---------------------------------------------------------------------
+
+
+def no_error():
+    return i64(0)
+
+
+def fail(err, cond, code: int):
+    """`err`, or `code` if `cond` holds and nothing failed before."""
+    return jnp.where((err == 0) & jnp.asarray(cond), code, err).astype(jnp.int64)
+
+
+# ---- growable arrays ---------------------------------------------------------------
+
+
+def _tree_map(f, *trees):
+    return jax.tree_util.tree_map(f, *trees)
+
+
+def capacity(a: GrowArray) -> int:
+    return jax.tree_util.tree_leaves(a.buf)[0].shape[0]
+
+
+def array_empty(cap: int, elem) -> GrowArray:
+    """An empty array of capacity `cap` whose elements look like `elem`."""
+    cap = int(cap)
+    buf = _tree_map(lambda z: jnp.zeros((cap,) + jnp.shape(z), jnp.result_type(z)), elem)
+    return GrowArray(buf, i64(0))
+
+
+def _conform(template, x):
+    """`x` in the shape of `template`: an array element that is an array
+    itself takes the template's capacity. `(value, overflowed)`."""
+    if isinstance(template, GrowArray):
+        return array_assign(template, x)
+    if isinstance(template, tuple) and not hasattr(template, "_fields"):
+        parts = [_conform(t, v) for t, v in zip(template, x)]
+        over = jnp.asarray(False)
+        for _, o in parts:
+            over = over | o
+        return tuple(p for p, _ in parts), over
+    return jnp.asarray(x, jnp.result_type(template)), jnp.asarray(False)
+
+
+def _first(buf):
+    return _tree_map(lambda b: b[0], buf)
+
+
+def array_append(a: GrowArray, x):
+    """`append(a, x)`: `(a', past_capacity)`. Past the capacity, `a` is
+    returned unchanged."""
+    cap = capacity(a)
+    x, over = _conform(_first(a.buf), x)
+    ok = a.n < cap
+    buf = _tree_map(lambda b, v: b.at[a.n].set(v, mode="drop"), a.buf, x)
+    buf = _tree_map(lambda new, old: jnp.where(ok, new, old), buf, a.buf)
+    return GrowArray(buf, jnp.where(ok, a.n + 1, a.n)), (~ok) | over
+
+
+def out_of_range(a: GrowArray, i):
+    """Is the 1-based `i` outside `1..size(a)`?"""
+    return (i < 1) | (i > a.n)
+
+
+def array_get(a: GrowArray, i):
+    """`a[i]`, 1-based (clamped into the buffer: check `out_of_range`)."""
+    j = jnp.clip(i - 1, 0, capacity(a) - 1)
+    return _tree_map(lambda b: b[j], a.buf)
+
+
+def array_set(a: GrowArray, i, x):
+    """`a[i] = x`: `(a', overflowed)` (an element array too long for its
+    capacity). An index out of range changes nothing: check
+    `out_of_range`."""
+    x, over = _conform(_first(a.buf), x)
+    inside = ~out_of_range(a, i)
+    buf = _tree_map(
+        lambda b, v: jnp.where(inside, b.at[jnp.clip(i - 1, 0, b.shape[0] - 1)].set(v), b),
+        a.buf, x,
+    )
+    return GrowArray(buf, a.n), over
+
+
+def array_assign(dst: GrowArray, src: GrowArray):
+    """`dst = src`, keeping `dst`'s capacity: `(value, overflowed)`."""
+    cd, cs = capacity(dst), capacity(src)
+    if cs <= cd:
+        buf = _tree_map(lambda d, s_: jnp.zeros_like(d).at[:cs].set(s_), dst.buf, src.buf)
+        return GrowArray(buf, i64(src.n)), jnp.asarray(False)
+    buf = _tree_map(lambda d, s_: s_[:cd].astype(d.dtype), dst.buf, src.buf)
+    return GrowArray(buf, jnp.minimum(i64(src.n), cd)), src.n > cd
+
+
+def array_fit(cap: int, src: GrowArray):
+    """A declaration's initial value: `src` in an array of capacity `cap`."""
+    return array_assign(array_empty(cap, _first(src.buf)), src)

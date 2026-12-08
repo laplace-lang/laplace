@@ -31,10 +31,22 @@
 //!   target at the new point itself (`log_density_grad(q_new)`), that value
 //!   is passed on instead of evaluated again.
 //!
-//! Not supported yet, each an error naming the construct: growable arrays,
-//! `break` / `continue`, a `return` before the end of a function (other
-//! than `if (...) return a; ... return b;`), randomness in a `while`
-//! condition or on the right of `&&` / `||`, and
+//! - **`break` / `continue`** are flags carried through the loop: what
+//!   follows a statement that may leave the iteration runs under a
+//!   `lax.cond` on them, and a `for` with `break` becomes a `while_loop`
+//!   that also stops on its flag.
+//! - **Growable arrays** (`array[<= N] T`) are `_rt.GrowArray`s: a buffer of
+//!   `N` elements and a length. The Rust backend's run-time errors (full,
+//!   index out of range, a `@warmup` field written after warmup) cannot be
+//!   raised under `jit`: each check records a code in `_err`, one per place
+//!   in the kernel, and `SITES` at the end of the module says what each
+//!   means. The runner raises the first after the run. (Vector and matrix
+//!   indices are not checked: JAX clamps them.)
+//!
+//! Not supported yet, each an error naming the construct: a `return`
+//! before the end of a function (other than `if (...) return a; ...
+//! return b;`), writing a growable array inside a function, randomness in
+//! a `while` condition or on the right of `&&` / `||`, and
 //! `@adapt(trajectory_length)`.
 
 use std::collections::{BTreeSet, HashMap};
@@ -326,7 +338,34 @@ struct Emitter<'a> {
     in_fn: bool,
     /// Every `propose` / `move` passed the target's value on.
     all_evaluated: bool,
+    /// The loops being emitted, innermost last: their `break` / `continue`
+    /// flags, when the loop has them.
+    loops: Vec<LoopFlags>,
+    /// Run-time checks may record into `_err` here (in `init` / `step`, not
+    /// in a function or a `while` condition).
+    checks: bool,
+    /// Emitting `step` (a `@warmup` field written here is checked).
+    in_step: bool,
+    /// The error sites: code (from 100) and message, for `SITES`.
+    sites: Vec<(usize, String)>,
     errors: Vec<LapError>,
+}
+
+#[derive(Clone, Default)]
+struct LoopFlags {
+    brk: Option<String>,
+    cnt: Option<String>,
+}
+
+impl LoopFlags {
+    /// The Python condition "this iteration goes on".
+    fn live(&self) -> Option<String> {
+        match (&self.brk, &self.cnt) {
+            (Some(b), Some(c)) => Some(format!("~({b} | {c})")),
+            (Some(f), None) | (None, Some(f)) => Some(format!("~{f}")),
+            (None, None) => None,
+        }
+    }
 }
 
 impl<'a> Emitter<'a> {
@@ -344,6 +383,10 @@ impl<'a> Emitter<'a> {
             assigned: jax::assigned_names(&c.kernel),
             in_fn: false,
             all_evaluated: true,
+            loops: vec![],
+            checks: false,
+            in_step: false,
+            sites: vec![],
             errors: vec![],
         };
         e.analyse_functions();
@@ -591,6 +634,54 @@ impl<'a> Emitter<'a> {
         self.blank();
         self.blank();
         self.step();
+        self.blank();
+        self.blank();
+        self.line("# What each error code in this module means (see laplace_jax.runtime).");
+        if self.sites.is_empty() {
+            self.line("SITES = {}");
+        } else {
+            self.line("SITES = {");
+            for (code, msg) in self.sites.clone() {
+                self.line(format!("    {code}: {},", py_str(&msg)));
+            }
+            self.line("}");
+        }
+    }
+
+    /// A new error site at `span`: its code.
+    fn site(&mut self, span: Span, msg: String) -> usize {
+        let code = 100 + self.sites.len();
+        let at = format!("{}:{span}", self.file);
+        self.sites.push((code, format!("{at}: {msg}")));
+        code
+    }
+
+    /// `_err = ...` if `cond` holds, when checks are on.
+    fn check(&mut self, cond: &str, span: Span, msg: String) {
+        if self.checks {
+            let code = self.site(span, msg);
+            self.line(format!("_err = _rt.fail(_err, {cond}, {code})"));
+        }
+    }
+
+    /// E4: writing a `@warmup` field in `step` after warmup is an error.
+    fn warmup_guard(&mut self, name: &str, span: Span) {
+        if self.in_step
+            && self.checks
+            && self.c.warmup_fields.iter().any(|f| f == name)
+            && self.lookup(name).is_some_and(|v| v.py == py_name(name))
+        {
+            let k = self.c.kernel.name.clone();
+            self.check(
+                "is_warmup == 0",
+                span,
+                format!(
+                    "kernel `{k}`: `{name}` is a @warmup field, written after warmup ended. A \
+                     @warmup field is frozen once warmup ends, so the draws come from one fixed \
+                     kernel; guard the write with `if (is_warmup)`"
+                ),
+            );
+        }
     }
 
     fn tuning_defaults(&mut self) {
@@ -656,21 +747,26 @@ impl<'a> Emitter<'a> {
         let c = self.c;
         self.line("def init(key, position, logdensity_fn, tuning):");
         self.indent += 1;
-        self.line("\"\"\"The chain's first state, at `position`.\"\"\"");
+        self.line(
+            "\"\"\"The chain's first state, at `position`, and an error code (0: none).\"\"\"",
+        );
         self.line("q = _rt.f64(position)");
         self.line("lp, grad = _rt.evaluate(logdensity_fn, q, USES_GRAD)");
         self.line("is_warmup = _rt.i64(1)");
         self.line("iteration = _rt.i64(0)");
         self.bind_context();
+        self.line("_err = _rt.no_error()");
+        self.checks = true;
         for d in &c.kernel.state {
             self.decl(d);
         }
         if let Some(b) = &c.kernel.init {
             self.block(b);
         }
+        self.checks = false;
         let fields = self.state_fields();
         self.line(format!(
-            "return _rt.KernelState(q, lp, grad, {fields}, iteration)"
+            "return _rt.KernelState(q, lp, grad, {fields}, iteration), _err"
         ));
         self.indent -= 1;
         self.scopes = vec![HashMap::new()];
@@ -705,13 +801,18 @@ impl<'a> Emitter<'a> {
             self.line(format!("{py} = state.fields[\"{}\"]", d.name));
         }
         self.line("_t = _rt.no_terminal(q)");
+        self.line("_err = _rt.no_error()");
         for s in &c.stats {
             self.line(format!("{} = _rt.f64(_rt.NAN)", stat_py(s)));
             self.line(format!("{} = _rt.i64(0)", seen_py(s)));
         }
+        self.checks = true;
+        self.in_step = true;
         if let Some(b) = &k.step {
             self.block(b);
         }
+        self.checks = false;
+        self.in_step = false;
         let stats: Vec<String> = c
             .stats
             .iter()
@@ -731,6 +832,7 @@ impl<'a> Emitter<'a> {
         self.line(format!("stats={{{}}},", stats.join(", ")));
         self.line(format!("reported={{{}}},", seen.join(", ")));
         self.line("uses_grad=USES_GRAD,");
+        self.line("error=_err,");
         self.line(format!(
             "evaluated={},",
             if self.all_evaluated { "True" } else { "False" }
@@ -847,17 +949,78 @@ impl<'a> Emitter<'a> {
 
     fn block(&mut self, b: &Block) {
         self.push();
-        for s in &b.stmts {
-            self.stmt(s);
-        }
+        self.stmts(&b.stmts);
         self.pop();
+    }
+
+    /// A statement list. Inside a loop with `break` / `continue`, what
+    /// follows a statement that may leave the iteration runs only while the
+    /// iteration goes on.
+    fn stmts(&mut self, list: &[Stmt]) {
+        for (i, s) in list.iter().enumerate() {
+            self.stmt(s);
+            let rest = &list[i + 1..];
+            if rest.is_empty() || !exits_iteration(s) {
+                continue;
+            }
+            let Some(live) = self.loops.last().and_then(LoopFlags::live) else {
+                continue;
+            };
+            let refs: Vec<&Stmt> = rest.iter().collect();
+            let carry = self.carry(&refs);
+            if carry.is_empty() {
+                self.dry_run(&refs);
+                return;
+            }
+            let n = self.fresh("");
+            let (t, el) = (format!("_live{n}"), format!("_skip{n}"));
+            let (lhs, rhs) = tuple_code(&carry);
+            self.line(format!("def {t}(_c):"));
+            self.indent += 1;
+            self.line(format!("{lhs} = _c"));
+            self.push();
+            self.stmts(rest);
+            self.pop();
+            self.line(format!("return {rhs}"));
+            self.indent -= 1;
+            self.line(format!("def {el}(_c):"));
+            self.indent += 1;
+            self.line("return _c");
+            self.indent -= 1;
+            self.line(format!("{lhs} = lax.cond({live}, {t}, {el}, {rhs})"));
+            for v in &carry {
+                self.invalidate(v);
+            }
+            return;
+        }
     }
 
     fn decl(&mut self, d: &Decl) {
         let Some(ty) = decl_ty(&d.ty) else {
-            self.err(d.span, "growable arrays");
             return;
         };
+        if let TypeExpr::Array(_, cap) = &d.ty {
+            let Some(cap) = cap else {
+                self.err(d.span, "a growable array without a capacity");
+                return;
+            };
+            let (cap, _, _) = self.expr(cap);
+            let py = py_name(&d.name);
+            match &d.init {
+                Some(e) => {
+                    let (code, _, _) = self.expr(e);
+                    self.line(format!("{py}, _over = _rt.array_fit({cap}, {code})"));
+                    let k = self.c.kernel.name.clone();
+                    self.check("_over", d.span, capacity_msg(&d.name, &k));
+                }
+                None => {
+                    let z = self.zero(&d.ty);
+                    self.line(format!("{py} = {z}"));
+                }
+            }
+            self.declare(&d.name, ty, false);
+            return;
+        }
         let fixed = ty == Ty::Int
             && !self.assigned.contains(&d.name)
             && d.init.as_ref().is_some_and(|e| self.is_fixed(e));
@@ -889,6 +1052,11 @@ impl<'a> Emitter<'a> {
                 let (c, _, _) = self.expr(c);
                 format!("jnp.zeros(({r}, {c}))")
             }
+            TypeExpr::Array(t, Some(cap)) => {
+                let (cap, _, _) = self.expr(cap);
+                let elem = self.zero(t);
+                format!("_rt.array_empty({cap}, {elem})")
+            }
             TypeExpr::Tuple(ts) => {
                 let parts: Vec<String> = ts.iter().map(|t| self.zero(t)).collect();
                 format!(
@@ -916,8 +1084,14 @@ impl<'a> Emitter<'a> {
             } => self.for_stmt(var, lo, hi, body),
             Stmt::While { cond, body, span } => self.while_stmt(cond, body, *span),
             Stmt::Return(_, sp) => self.err(*sp, "a `return` here"),
-            Stmt::Break(sp) => self.err(*sp, "`break`"),
-            Stmt::Continue(sp) => self.err(*sp, "`continue`"),
+            Stmt::Break(sp) | Stmt::Continue(sp) => {
+                let brk = matches!(s, Stmt::Break(_));
+                let flags = self.loops.last().cloned().unwrap_or_default();
+                match if brk { flags.brk } else { flags.cnt } {
+                    Some(f) => self.line(format!("{f} = jnp.asarray(True)")),
+                    None => self.err(*sp, "`break` / `continue` here"),
+                }
+            }
             Stmt::Block(b) => self.block(b),
             Stmt::Expr(e) => self.expr_stmt(e),
         }
@@ -927,6 +1101,11 @@ impl<'a> Emitter<'a> {
         let Some(var) = self.lookup(&target.name).cloned() else {
             return;
         };
+        self.warmup_guard(&target.name, target.span);
+        if let Ty::Array(elem, _) = &var.ty {
+            self.assign_array(target, &var, elem, op, value);
+            return;
+        }
         let rhs = self.expr(value);
         let bin = match op {
             AssignOp::Set => None,
@@ -954,7 +1133,92 @@ impl<'a> Emitter<'a> {
         self.invalidate(&var.py);
     }
 
+    /// `a = b`, `a[i] = x`, `a[i, j] += x` on a growable array.
+    fn assign_array(&mut self, target: &LValue, var: &Var, elem: &Ty, op: AssignOp, value: &Expr) {
+        let k = self.c.kernel.name.clone();
+        if self.in_fn {
+            self.err(target.span, "writing a growable array inside a function");
+            return;
+        }
+        if target.index.is_empty() {
+            let (code, _, _) = self.expr(value);
+            self.line(format!(
+                "{0}, _over = _rt.array_assign({0}, {code})",
+                var.py
+            ));
+            self.check("_over", target.span, capacity_msg(&target.name, &k));
+            self.invalidate(&var.py);
+            return;
+        }
+        let i = self.expr(&target.index[0]).0;
+        self.check(
+            &format!("_rt.out_of_range({}, {i})", var.py),
+            target.span,
+            format!(
+                "`{}`: index out of range 1..size({})",
+                target.name, target.name
+            ),
+        );
+        let current = format!("_rt.array_get({}, {i})", var.py);
+        let new = self.update_elem((current, elem.clone()), &target.index[1..], op, value);
+        self.line(format!(
+            "{0}, _over = _rt.array_set({0}, {i}, {new})",
+            var.py
+        ));
+        if matches!(elem, Ty::Array(..)) {
+            self.check("_over", target.span, capacity_msg(&target.name, &k));
+        }
+        self.invalidate(&var.py);
+    }
+
+    /// The new value of an element after `elem[rest] op= value`.
+    fn update_elem(
+        &mut self,
+        (cur, ty): (String, Ty),
+        rest: &[Expr],
+        op: AssignOp,
+        value: &Expr,
+    ) -> String {
+        let bin = match op {
+            AssignOp::Set => None,
+            AssignOp::Add => Some(BinOp::Add),
+            AssignOp::Sub => Some(BinOp::Sub),
+            AssignOp::Mul => Some(BinOp::Mul),
+            AssignOp::Div => Some(BinOp::Div),
+        };
+        if rest.is_empty() {
+            let rhs = self.expr(value);
+            let new = match bin {
+                None => rhs,
+                Some(op) => self.binop(op, (cur, ty.clone(), ATOM), rhs),
+            };
+            return cast(&ty, &new.1, &new.0);
+        }
+        if let Ty::Array(inner, _) = &ty {
+            let i = self.expr(&rest[0]).0;
+            let get = format!("_rt.array_get({cur}, {i})");
+            let new = self.update_elem((get, (**inner).clone()), &rest[1..], op, value);
+            return format!("_rt.array_set({cur}, {i}, {new})[0]");
+        }
+        let idx = self.indices(rest);
+        let elem = (format!("{cur}[{idx}]"), Ty::Real, ATOM);
+        let rhs = self.expr(value);
+        let new = match bin {
+            None => rhs,
+            Some(op) => self.binop(op, elem, rhs),
+        };
+        format!("{cur}.at[{idx}].set({})", new.0)
+    }
+
     fn destructure(&mut self, targets: &[DestructTarget], value: &Expr) {
+        for t in targets {
+            if let DestructTarget::Existing(n, sp) = t {
+                self.warmup_guard(n, *sp);
+                if matches!(self.lookup(n).map(|v| &v.ty), Some(Ty::Array(..))) {
+                    self.err(*sp, "a growable array assigned by destructuring");
+                }
+            }
+        }
         let (code, ty, _) = self.expr(value);
         let elems = match &ty {
             Ty::Tuple(ts) => ts.clone(),
@@ -1032,7 +1296,32 @@ impl<'a> Emitter<'a> {
                 self.line(format!("{} = _rt.f64({v})", stat_py(s)));
                 self.line(format!("{} = _rt.i64(1)", seen_py(s)));
             }
-            "append" => self.err(e.span, "growable arrays"),
+            "append" => {
+                let ExprKind::Var(a) = &args[0].kind else {
+                    return;
+                };
+                let Some(var) = self.lookup(a).cloned() else {
+                    return;
+                };
+                if self.in_fn {
+                    self.err(e.span, "writing a growable array inside a function");
+                    return;
+                }
+                self.warmup_guard(a, e.span);
+                let (x, _, _) = self.expr(&args[1]);
+                self.line(format!("{0}, _over = _rt.array_append({0}, {x})", var.py));
+                let k = self.c.kernel.name.clone();
+                self.check(
+                    "_over",
+                    e.span,
+                    format!(
+                        "append(): `{a}` is full: kernel `{k}` declared it to hold at most its \
+                         capacity. help: raise the capacity in its declaration \
+                         (`array[<= N] ...`), or with --set if it names a tuning value"
+                    ),
+                );
+                self.invalidate(&var.py);
+            }
             _ => match self.funs.get(name).cloned() {
                 Some(f) if f.draws => {
                     let args = self.call_args(args, &f);
@@ -1094,33 +1383,95 @@ impl<'a> Emitter<'a> {
         self.indent -= 1;
     }
 
+    /// A loop's `break` / `continue` flags, declared before it.
+    fn loop_flags(&mut self, body: &Stmt) -> LoopFlags {
+        let (b, c) = loop_exits(body);
+        let mut f = LoopFlags::default();
+        if b {
+            let n = self.fresh("_brk");
+            self.line(format!("{n} = jnp.asarray(False)"));
+            f.brk = Some(n);
+        }
+        if c {
+            let n = self.fresh("_cnt");
+            self.line(format!("{n} = jnp.asarray(False)"));
+            f.cnt = Some(n);
+        }
+        f
+    }
+
+    /// A loop body: the `continue` flag starts each iteration cleared.
+    fn loop_body(&mut self, body: &Stmt, flags: &LoopFlags) {
+        if let Some(c) = &flags.cnt {
+            self.line(format!("{c} = jnp.asarray(False)"));
+        }
+        self.loops.push(flags.clone());
+        self.stmts(stmt_list(body));
+        self.loops.pop();
+    }
+
     fn for_stmt(&mut self, var: &str, lo: &Expr, hi: &Expr, body: &Stmt) {
         let (lo, _, _) = self.expr(lo);
         let (hi, _, hp) = self.expr(hi);
+        let flags = self.loop_flags(body);
         self.push();
         let iv = self.declare(var, Ty::Int, false);
+        self.loops.push(flags.clone());
         let carry = self.carry(&[body]);
+        self.loops.pop();
         if carry.is_empty() {
+            self.loops.push(flags.clone());
             self.dry_run(&[body]);
+            self.loops.pop();
             self.pop();
             return;
         }
         self.pop();
-        let n = self.fresh("_for");
-        let (lhs, rhs) = tuple_code(&carry);
-        self.line(format!("def {n}({iv}, _c):"));
-        self.indent += 1;
-        self.line(format!("{lhs} = _c"));
-        self.push();
-        self.declare(var, Ty::Int, false);
-        self.stmt(body);
-        self.pop();
-        self.line(format!("return {rhs}"));
-        self.indent -= 1;
-        self.line(format!(
-            "{lhs} = lax.fori_loop({lo}, {} + 1, {n}, {rhs})",
-            wrap(&hi, hp, ADD)
-        ));
+        if let Some(brk) = flags.brk.clone() {
+            // `break`: a while loop that also stops on the flag.
+            let n = self.fresh("");
+            let (cf, bf, hv) = (format!("_cond{n}"), format!("_body{n}"), format!("_hi{n}"));
+            let iname = format!("_i{n}");
+            let mut all = vec![iname.clone()];
+            all.extend(carry.iter().cloned());
+            let (lhs, rhs) = tuple_code(&all);
+            self.line(format!("{hv} = {hi}"));
+            self.line(format!("{iname} = _rt.i64({lo})"));
+            self.line(format!("def {cf}(_c):"));
+            self.indent += 1;
+            self.line(format!("{lhs} = _c"));
+            self.line(format!("return ({iname} <= {hv}) & ~{brk}"));
+            self.indent -= 1;
+            self.line(format!("def {bf}(_c):"));
+            self.indent += 1;
+            self.line(format!("{lhs} = _c"));
+            self.push();
+            let iv = self.declare(var, Ty::Int, false);
+            self.line(format!("{iv} = {iname}"));
+            self.loop_body(body, &flags);
+            self.pop();
+            let mut ret = vec![format!("{iname} + 1")];
+            ret.extend(carry.iter().cloned());
+            self.line(format!("return ({})", ret.join(", ")));
+            self.indent -= 1;
+            self.line(format!("{lhs} = lax.while_loop({cf}, {bf}, {rhs})"));
+        } else {
+            let n = self.fresh("_for");
+            let (lhs, rhs) = tuple_code(&carry);
+            self.line(format!("def {n}({iv}, _c):"));
+            self.indent += 1;
+            self.line(format!("{lhs} = _c"));
+            self.push();
+            self.declare(var, Ty::Int, false);
+            self.loop_body(body, &flags);
+            self.pop();
+            self.line(format!("return {rhs}"));
+            self.indent -= 1;
+            self.line(format!(
+                "{lhs} = lax.fori_loop({lo}, {} + 1, {n}, {rhs})",
+                wrap(&hi, hp, ADD)
+            ));
+        }
         for v in &carry {
             self.invalidate(v);
         }
@@ -1131,9 +1482,14 @@ impl<'a> Emitter<'a> {
             self.err(span, "random numbers in a `while` condition");
             return;
         }
+        let flags = self.loop_flags(body);
+        self.loops.push(flags.clone());
         let carry = self.carry(&[body]);
+        self.loops.pop();
         if carry.is_empty() {
+            self.loops.push(flags.clone());
             self.dry_run(&[body]);
+            self.loops.pop();
             return;
         }
         let n = self.fresh("");
@@ -1142,10 +1498,23 @@ impl<'a> Emitter<'a> {
         self.line(format!("def {cf}(_c):"));
         self.indent += 1;
         self.line(format!("{lhs} = _c"));
+        // No `_err` from inside a condition: it could not leave it.
+        let checks = std::mem::replace(&mut self.checks, false);
         let c = self.cond(cond);
-        self.line(format!("return {c}"));
+        self.checks = checks;
+        match &flags.brk {
+            Some(b) => self.line(format!("return ~{b} & ({c})")),
+            None => self.line(format!("return {c}")),
+        }
         self.indent -= 1;
-        self.branch_def(&bf, &lhs, &rhs, Some(body));
+        self.line(format!("def {bf}(_c):"));
+        self.indent += 1;
+        self.line(format!("{lhs} = _c"));
+        self.push();
+        self.loop_body(body, &flags);
+        self.pop();
+        self.line(format!("return {rhs}"));
+        self.indent -= 1;
         self.line(format!("{lhs} = lax.while_loop({cf}, {bf}, {rhs})"));
         for v in &carry {
             self.invalidate(v);
@@ -1158,26 +1527,47 @@ impl<'a> Emitter<'a> {
         let mut out: Vec<String> = vec![];
         let mut local: BTreeSet<String> = BTreeSet::new();
         for s in stmts {
-            self.carry_stmt(s, &mut local, &mut out);
+            self.carry_stmt(s, &mut local, &mut out, false);
         }
         out
     }
 
-    fn carry_stmt(&self, s: &Stmt, local: &mut BTreeSet<String>, out: &mut Vec<String>) {
+    /// `inner`: inside a loop nested in the statements, whose `break` /
+    /// `continue` are its own.
+    fn carry_stmt(
+        &self,
+        s: &Stmt,
+        local: &mut BTreeSet<String>,
+        out: &mut Vec<String>,
+        inner: bool,
+    ) {
         let add = |name: String, out: &mut Vec<String>| {
             if !out.contains(&name) {
                 out.push(name);
             }
         };
         let mut exprs: Vec<&Expr> = vec![];
+        let mut may_fail = false;
         match s {
             Stmt::Decl(d) => {
                 local.insert(d.name.clone());
                 exprs.extend(d.init.iter());
+                if matches!(d.ty, TypeExpr::Array(..)) && d.init.is_some() {
+                    may_fail = true;
+                }
             }
             Stmt::Assign { target, value, .. } => {
                 exprs.push(value);
                 exprs.extend(target.index.iter());
+                if self.c.warmup_fields.contains(&target.name)
+                    || local.contains(&target.name)
+                    || matches!(
+                        self.lookup(&target.name).map(|v| &v.ty),
+                        Some(Ty::Array(..))
+                    )
+                {
+                    may_fail = true;
+                }
                 if !local.contains(&target.name) {
                     if let Some(v) = self.lookup(&target.name) {
                         add(v.py.clone(), out);
@@ -1192,6 +1582,9 @@ impl<'a> Emitter<'a> {
                             local.insert(n.clone());
                         }
                         DestructTarget::Existing(n, _) => {
+                            if self.c.warmup_fields.contains(n) {
+                                may_fail = true;
+                            }
                             if !local.contains(n) {
                                 if let Some(v) = self.lookup(n) {
                                     add(v.py.clone(), out);
@@ -1205,9 +1598,9 @@ impl<'a> Emitter<'a> {
                 cond, then, els, ..
             } => {
                 exprs.push(cond);
-                self.carry_stmt(then, local, out);
+                self.carry_stmt(then, local, out, inner);
                 if let Some(e) = els {
-                    self.carry_stmt(e, local, out);
+                    self.carry_stmt(e, local, out, inner);
                 }
             }
             Stmt::For {
@@ -1216,15 +1609,15 @@ impl<'a> Emitter<'a> {
                 exprs.push(lo);
                 exprs.push(hi);
                 local.insert(var.clone());
-                self.carry_stmt(body, local, out);
+                self.carry_stmt(body, local, out, true);
             }
             Stmt::While { cond, body, .. } => {
                 exprs.push(cond);
-                self.carry_stmt(body, local, out);
+                self.carry_stmt(body, local, out, true);
             }
             Stmt::Block(b) => {
                 for s in &b.stmts {
-                    self.carry_stmt(s, local, out);
+                    self.carry_stmt(s, local, out, inner);
                 }
             }
             Stmt::Expr(e) => {
@@ -1232,6 +1625,21 @@ impl<'a> Emitter<'a> {
                 if let ExprKind::Call { name, args, .. } = &e.kind {
                     match name.as_str() {
                         "propose" | "move" => add("_t".into(), out),
+                        "append" => {
+                            may_fail = true;
+                            // It writes its first argument.
+                            if let Some(Expr {
+                                kind: ExprKind::Var(a),
+                                ..
+                            }) = args.first()
+                            {
+                                if !local.contains(a) {
+                                    if let Some(v) = self.lookup(a) {
+                                        add(v.py.clone(), out);
+                                    }
+                                }
+                            }
+                        }
                         "stat" => {
                             if let Some(Expr {
                                 kind: ExprKind::Str(s),
@@ -1247,10 +1655,43 @@ impl<'a> Emitter<'a> {
                 }
             }
             Stmt::Return(e, _) => exprs.extend(e.iter()),
+            Stmt::Break(_) | Stmt::Continue(_) if !inner => {
+                let f = self.loops.last().cloned().unwrap_or_default();
+                let flag = if matches!(s, Stmt::Break(_)) {
+                    f.brk
+                } else {
+                    f.cnt
+                };
+                if let Some(flag) = flag {
+                    add(flag, out);
+                }
+            }
             Stmt::Break(_) | Stmt::Continue(_) => {}
         }
         if exprs.iter().any(|e| self.draws(e)) {
             add("key".into(), out);
+        }
+        // Indexing an array is checked. A name declared inside the
+        // statements is not in scope yet: assume it may be an array.
+        let array_index = |e: &Expr| {
+            let mut found = false;
+            scan_expr(e, &mut |x| {
+                if let ExprKind::Index(b, _) = &x.kind {
+                    let n = base_name(b);
+                    if local.contains(&n)
+                        || matches!(self.lookup(&n).map(|v| &v.ty), Some(Ty::Array(..)))
+                    {
+                        found = true;
+                    }
+                }
+            });
+            found
+        };
+        if exprs.iter().any(|e| array_index(e)) {
+            may_fail = true;
+        }
+        if may_fail && self.checks {
+            add("_err".into(), out);
         }
     }
 
@@ -1341,12 +1782,7 @@ impl<'a> Emitter<'a> {
             }
             ExprKind::Index(base, idx) => {
                 let (b, bt, bp) = self.expr(base);
-                if matches!(bt, Ty::Array(..)) {
-                    self.err(e.span, "growable arrays");
-                    return (b, Ty::Real, ATOM);
-                }
-                let i = self.indices(idx);
-                (format!("{}[{i}]", wrap(&b, bp, ATOM)), Ty::Real, ATOM)
+                self.index_expr((b, bt, bp), idx, e.span, &base_name(base))
             }
             ExprKind::TupleIndex(t, k) => {
                 let (code, ty, p) = self.expr(t);
@@ -1363,6 +1799,31 @@ impl<'a> Emitter<'a> {
                 (format!("({})", code.join(", ")), Ty::Tuple(tys), ATOM)
             }
         }
+    }
+
+    /// `base[idx...]`: an array element (checked), then indices into it.
+    fn index_expr(
+        &mut self,
+        (b, bt, bp): (String, Ty, u8),
+        idx: &[Expr],
+        span: Span,
+        name: &str,
+    ) -> (String, Ty, u8) {
+        if idx.is_empty() {
+            return (b, bt, bp);
+        }
+        if let Ty::Array(elem, _) = bt {
+            let (i, _, _) = self.expr(&idx[0]);
+            self.check(
+                &format!("_rt.out_of_range({b}, {i})"),
+                span,
+                format!("`{name}`: index out of range 1..size({name})"),
+            );
+            let got = (format!("_rt.array_get({b}, {i})"), *elem, ATOM);
+            return self.index_expr(got, &idx[1..], span, name);
+        }
+        let i = self.indices(idx);
+        (format!("{}[{i}]", wrap(&b, bp, ATOM)), Ty::Real, ATOM)
     }
 
     /// 1-based indices as 0-based Python ones.
@@ -1473,9 +1934,6 @@ impl<'a> Emitter<'a> {
         if !LOWERED.contains(&name) {
             self.err(span, format!("the built-in `{name}()`"));
             return ("None".into(), ty, ATOM);
-        }
-        if name == "size" && matches!(tys.first(), Some(Ty::Array(..))) {
-            self.err(span, "growable arrays");
         }
         if DENSITY_FNS.contains(&name) {
             codes.insert(0, self.density_ref());
@@ -1635,8 +2093,55 @@ fn decl_ty(t: &TypeExpr) -> Option<Ty> {
         TypeExpr::Vector(_) => Ty::Vector(Size::Unknown),
         TypeExpr::Matrix(_) => Ty::Matrix(Size::Unknown, Size::Unknown),
         TypeExpr::Tuple(ts) => Ty::Tuple(ts.iter().map(decl_ty).collect::<Option<_>>()?),
-        TypeExpr::Array(..) | TypeExpr::Void => return None,
+        TypeExpr::Array(t, _) => Ty::Array(Box::new(decl_ty(t)?), None),
+        TypeExpr::Void => return None,
     })
+}
+
+fn capacity_msg(name: &str, kernel: &str) -> String {
+    format!(
+        "`{name}` holds at most its capacity (a capacity kernel `{kernel}` declared), the value \
+         has more elements. help: raise the capacity in its declaration (`array[<= N] ...`), or \
+         with --set if it names a tuning value"
+    )
+}
+
+/// A Python string literal.
+fn py_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The variable an index expression starts from, for messages.
+fn base_name(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::Var(n) => n.clone(),
+        ExprKind::Index(b, _) | ExprKind::TupleIndex(b, _) => base_name(b),
+        _ => "array".into(),
+    }
+}
+
+/// Does `s` contain a `break` / `continue` (`(break, continue)`) for the
+/// loop it is in, i.e. not inside a loop nested in it?
+fn loop_exits(s: &Stmt) -> (bool, bool) {
+    match s {
+        Stmt::Break(_) => (true, false),
+        Stmt::Continue(_) => (false, true),
+        Stmt::Block(b) => b.stmts.iter().fold((false, false), |(a, c), s| {
+            let (x, y) = loop_exits(s);
+            (a || x, c || y)
+        }),
+        Stmt::If { then, els, .. } => {
+            let (a, c) = loop_exits(then);
+            let (x, y) = els.as_ref().map_or((false, false), |e| loop_exits(e));
+            (a || x, c || y)
+        }
+        _ => (false, false),
+    }
+}
+
+fn exits_iteration(s: &Stmt) -> bool {
+    let (b, c) = loop_exits(s);
+    b || c
 }
 
 fn unsized_ty(t: &TypeExpr) -> Ty {
@@ -1843,12 +2348,12 @@ mod tests {
         assert!(e(&unmarked).contains("is not marked for the JAX backend"));
         for (step, want) in [
             (
-                "    while (1) { break; }\n    propose(q, 0);",
-                "does not support `break` yet",
+                "    real s = 0;\n    while (s < 1) s = s + uniform_rng(0, 1);\n    propose(q, s);",
+                "",
             ),
             (
-                "    array[<= 3] real xs;\n    propose(q, 0);",
-                "does not support growable arrays yet",
+                "    real s = 0;\n    while (uniform_rng(0, 1) < 0.5) s += 1;\n    propose(q, s);",
+                "random numbers in a `while` condition",
             ),
             (
                 "    if (is_warmup && uniform_rng(0, 1) < 0.5) { }\n    propose(q, 0);",
@@ -1859,9 +2364,57 @@ mod tests {
                 "the built-in `gamma_rng()`",
             ),
         ] {
+            if want.is_empty() {
+                emit_src(&kernel("", step)).unwrap();
+                continue;
+            }
             let msg = e(&kernel("", step));
             assert!(msg.contains(want), "{step}: {msg}");
             assert!(msg.contains("(kernel `k`)"), "{msg}");
+        }
+    }
+
+    /// `break` turns a `for` into a `while_loop` that stops on a flag;
+    /// `continue` is a flag cleared each iteration; what follows a
+    /// statement that may leave the iteration is guarded.
+    #[test]
+    fn break_and_continue() {
+        let py = emit_src(&kernel(
+            "",
+            "    real s = 0;\n    for (i in 1:10) {\n      if (i == 3) continue;\n      s += i;\n      if (s > 20) break;\n      s += 0.5;\n    }\n    propose(q, s);",
+        ))
+        .unwrap();
+        for want in [
+            "    _brk1 = jnp.asarray(False)\n    _cnt2 = jnp.asarray(False)\n",
+            "    _hi3 = 10\n    _i3 = _rt.i64(1)\n",
+            "        return (_i3 <= _hi3) & ~_brk1\n",
+            "    def _body3(_c):\n        _i3, _cnt2, s, _brk1 = _c\n        i = _i3\n        _cnt2 = jnp.asarray(False)\n",
+            "        _cnt2, = lax.cond(i == 3, _then4, _else4, (_cnt2,))\n",
+            "lax.cond(~(_brk1 | _cnt2), _live",
+            "        return (_i3 + 1, _cnt2, s, _brk1)\n",
+            "    _i3, _cnt2, s, _brk1 = lax.while_loop(_cond3, _body3, (_i3, _cnt2, s, _brk1))\n",
+        ] {
+            assert!(py.contains(want), "missing {want:?} in\n{py}");
+        }
+    }
+
+    /// Arrays: a buffer of their capacity; appends, reads and writes are
+    /// checked, each check a site with its own message.
+    #[test]
+    fn growable_arrays() {
+        let src = "kernel k : jax {\n  tuning {\n    int<lower=1> cap = 50;\n  }\n  state {\n    array[<= cap] vector[dim] hist @warmup;\n  }\n  step {\n    if (is_warmup) append(hist, q);\n    int n = size(hist);\n    vector[dim] last = q;\n    if (n > 0) last = hist[n];\n    hist[1, 1] = 0;\n    propose(last, 0);\n  }\n}\n";
+        let py = emit_src(src).unwrap();
+        for want in [
+            "    hist = _rt.array_empty(cap, jnp.zeros(dim))\n",
+            "    def _then1(_c):\n        hist, _err = _c\n        _err = _rt.fail(_err, is_warmup == 0, 100)\n        hist, _over = _rt.array_append(hist, q)\n        _err = _rt.fail(_err, _over, 101)\n",
+            "    n = _rt.i64(_b.size(hist))\n",
+            "        _err = _rt.fail(_err, _rt.out_of_range(hist, n), 102)\n        last = _rt.array_get(hist, n)\n",
+            "    _err = _rt.fail(_err, is_warmup == 0, 103)\n",
+            "    hist, _over = _rt.array_set(hist, 1, _rt.array_get(hist, 1).at[0].set(0))\n",
+            "SITES = {\n    100: \"k.lapkernel:9:20: kernel `k`: `hist` is a @warmup field",
+            "    101: \"k.lapkernel:9:20: append(): `hist` is full",
+        ] {
+            assert!(py.contains(want), "missing {want:?} in\n{py}");
         }
     }
 

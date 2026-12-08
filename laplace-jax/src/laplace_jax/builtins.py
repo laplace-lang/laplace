@@ -32,6 +32,8 @@ import jax.scipy.linalg as jsl
 import jax.scipy.special as jss
 from jax import lax
 
+from .runtime import GrowArray as _GrowArray
+
 HALF_LN_2PI = 0.9189385332046727417803297364056176398613974736377834128171515404
 
 # ---- the target ---------------------------------------------------------------
@@ -404,7 +406,11 @@ def cols(x) -> int:
     return 1 if jnp.ndim(x) == 1 else jnp.shape(x)[1]
 
 
-def size(x) -> int:
+def size(x):
+    """A vector's or matrix's size (a Python int, fixed for the run), or a
+    growable array's current length (traced: it changes as the run goes)."""
+    if isinstance(x, _GrowArray):
+        return x.n
     return jnp.size(x)
 
 

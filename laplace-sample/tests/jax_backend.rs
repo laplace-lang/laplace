@@ -17,12 +17,21 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
 
+/// The kernel at `src_path`, marked `: jax`, with every growable array
+/// given a capacity of 2000 (the fixtures predate capacities): see
+/// [`emit_marked_src`].
+fn emit_marked(src_path: &Path) -> Result<String, String> {
+    let src = std::fs::read_to_string(src_path)
+        .unwrap()
+        .replace("array[] ", "array[<= 2000] ");
+    let name = src_path.file_stem().unwrap().to_string_lossy();
+    emit_marked_src(&name, &src)
+}
+
 /// `src` with `kernel <name>` marked `: jax`, written to a scratch
 /// directory of its own; then checked and emitted.
-fn emit_marked(src_path: &Path) -> Result<String, String> {
-    let src = std::fs::read_to_string(src_path).unwrap();
-    let marked = regex_mark(&src);
-    let name = src_path.file_stem().unwrap().to_string_lossy();
+fn emit_marked_src(name: &str, src: &str) -> Result<String, String> {
+    let marked = regex_mark(src);
     // One file per call: the tests run in parallel and emit the same kernels.
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -60,10 +69,12 @@ const KERNELS: &[&str] = &[
     "tests/fixtures/am_dense",
     "tests/fixtures/am_diag",
     "tests/fixtures/broken_mala",
+    "tests/fixtures/demcz",
     "tests/fixtures/ghmc",
     "tests/fixtures/hessian_probe",
     "tests/fixtures/hmc_dense",
     "tests/fixtures/hmc_dense_jitter",
+    "tests/fixtures/hmc_energy",
     "tests/fixtures/hmc_diag",
     "tests/fixtures/hmc_diag_jitter",
     "tests/fixtures/smmala_softabs",
@@ -97,13 +108,8 @@ fn the_shipped_kernels_lower() {
             panic!("{k}: {e}");
         }
     }
-    for (k, want) in [
-        ("tests/fixtures/hmc_energy", "`break`"),
-        ("tests/fixtures/mclmc", "@adapt(trajectory_length)"),
-    ] {
-        let e = emit_marked(&kernel_path(k)).unwrap_err();
-        assert!(e.contains(want), "{k}: {e}");
-    }
+    let e = emit_marked(&kernel_path("tests/fixtures/mclmc")).unwrap_err();
+    assert!(e.contains("@adapt(trajectory_length)"), "{e}");
 }
 
 fn python() -> String {
@@ -111,7 +117,8 @@ fn python() -> String {
         .expect("set LAPLACE_PYTHON to a Python with jax (see the top of this file)")
 }
 
-fn run_python(script: &str, args: &[&str]) -> String {
+/// `(succeeded, stdout, stderr)`.
+fn try_python(script: &str, args: &[&str]) -> (bool, String, String) {
     let out = Command::new(python())
         .arg("-c")
         .arg(script)
@@ -119,13 +126,17 @@ fn run_python(script: &str, args: &[&str]) -> String {
         .env("PYTHONPATH", repo().join("laplace-jax/src"))
         .output()
         .unwrap();
-    assert!(
+    (
         out.status.success(),
-        "python failed:\n{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn run_python(script: &str, args: &[&str]) -> String {
+    let (ok, out, err) = try_python(script, args);
+    assert!(ok, "python failed:\n{out}{err}");
+    out
 }
 
 #[test]
@@ -350,4 +361,126 @@ for w in sys.argv[1:]:
         assert_eq!(line.trim(), want.join(" "), "warmup {w}");
     }
     assert_eq!(out.lines().count(), warmups.len());
+}
+
+/// A run-time error stops the run with the Rust backend's message, the
+/// place in the kernel, the chain and the iteration: here an archive whose
+/// capacity is too small.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn a_full_array_stops_the_run() {
+    let src = std::fs::read_to_string(kernel_path("tests/fixtures/demcz"))
+        .unwrap()
+        .replace("array[] ", "array[<= 10 * dim + 5] ");
+    let py = emit_marked_src("demcz", &src).unwrap();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("jax_full");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("small_demcz.py"), py).unwrap();
+    let script = r#"
+import sys
+import jax, jax.numpy as jnp
+import laplace_jax
+from laplace_jax.run import sample, random_inits
+sys.path.insert(0, sys.argv[1])
+import small_demcz
+sample(small_demcz, lambda x: -0.5 * jnp.sum(x * x), random_inits(jax.random.key(1), 4, 2),
+       seed=1, num_warmup=50, num_draws=10)
+"#;
+    let (ok, _, err) = try_python(script, &[dir.to_str().unwrap()]);
+    assert!(!ok);
+    let last = err.lines().last().unwrap_or("");
+    assert!(
+        last.contains("ChainError: kernel `demcz`")
+            && last.contains("chain 1, iteration 6 (warmup)")
+            && last.contains("demcz.lapkernel:35:")
+            && last.contains("append(): `archive` is full"),
+        "{err}"
+    );
+}
+
+/// `break` and `continue` in `for` and `while` loops, nested, compute the
+/// same values on both backends.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn loops_with_break_and_continue_match_the_rust_backend() {
+    use laplace_sample::kernel::Kernel;
+    use laplace_sample::lapkernel::kernel::{InterpretedKernel, LapKernelFile as RustFile};
+    use laplace_sample::runner::{chain_rng, run_chain, Init};
+    use laplace_sample::target::analytic::DiagGaussian;
+    use std::sync::Arc;
+
+    let src = "kernel loops {
+  step {
+    real s = 0;
+    for (i in 1:10) {
+      if (i == 3) continue;
+      s += i;
+      if (s > 20) break;
+      s += 0.5;
+    }
+    real w = 0;
+    int j = 0;
+    while (j < 50) {
+      j += 1;
+      if (j % 2 == 0) continue;
+      for (k in 1:j) {
+        if (k > 3) break;
+        w += k * j;
+      }
+      if (w > 200) break;
+    }
+    stat(\"s\", s);
+    stat(\"w\", w);
+    stat(\"j\", j);
+    propose(q, 0);
+  }
+}
+";
+    // Rust.
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("jax_loops");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("loops.lapkernel");
+    std::fs::write(&path, src).unwrap();
+    let mut k = InterpretedKernel::new(Arc::new(RustFile::load(&path).unwrap()), 2, &[]).unwrap();
+    let mut rust = vec![];
+    run_chain(
+        &DiagGaussian::std_normal(2),
+        &mut k as &mut dyn Kernel,
+        &Init::Radius(2.0),
+        0,
+        1,
+        &mut chain_rng(1, 1),
+        |_| Ok(()),
+        |_, i, _| {
+            rust = i.stats.iter().map(|(_, v)| *v).collect();
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    // JAX.
+    std::fs::write(
+        dir.join("k_loops.py"),
+        emit_marked_src("loops", src).unwrap(),
+    )
+    .unwrap();
+    let script = r#"
+import sys
+import jax, jax.numpy as jnp
+import laplace_jax
+from laplace_jax.run import sample
+sys.path.insert(0, sys.argv[1])
+import k_loops
+r = sample(k_loops, lambda x: -0.5 * jnp.sum(x * x), jnp.zeros((1, 2)), seed=1,
+           num_warmup=0, num_draws=1)
+print(*(float(r.stats[n][0, 0]) for n in ("s", "w", "j")))
+"#;
+    let out = run_python(script, &[dir.to_str().unwrap()]);
+    let jax: Vec<f64> = out.split_whitespace().map(|v| v.parse().unwrap()).collect();
+    assert_eq!(
+        rust,
+        vec![27.5, 211.0, 11.0],
+        "the expected values themselves"
+    );
+    assert_eq!(jax, rust);
 }

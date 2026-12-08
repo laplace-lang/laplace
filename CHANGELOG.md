@@ -38,9 +38,13 @@ own versions are its business, tagged with `laplace release`.
   order. Warmup adapts `@adapt(step_size)` (toward the acceptance rate or a
   reported statistic) and `@adapt(metric)` (diagonal or dense) with the Rust
   backend's algorithm, per chain: Stan's dual averaging and windows; the
-  two backends' adapted step sizes agree within a few percent. Not lowered
-  yet, each a clear error: growable arrays, `break` / `continue`, early
-  `return`, and `@adapt(trajectory_length)`.
+  two backends' adapted step sizes agree within a few percent. `break` /
+  `continue` and growable arrays lower too; the Rust backend's run-time
+  errors (an array full or indexed out of range, a `@warmup` field written
+  after warmup) stop a JAX run after it with the same message, the place
+  in the kernel, the chain and the iteration. Not lowered yet, each a clear
+  error: an early `return` in a function, writing an array inside a
+  function, and `@adapt(trajectory_length)`.
 
 ## [0.4.0] - 2026-12-03
 

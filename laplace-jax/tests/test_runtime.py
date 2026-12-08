@@ -85,3 +85,46 @@ def test_leapfrog_stops_where_the_density_is_not_finite():
     q, p, lp, _ = b.leapfrog(ld, jnp.zeros(2), jnp.array([10.0, 0.0]), 0.1, 20, jnp.ones(2))
     assert lp == -jnp.inf
     assert q[0] < 3.0  # it stopped after crossing, not 20 steps later
+
+
+def test_growable_arrays():
+    a = rt.array_empty(3, jnp.zeros(2))
+    for v in range(3):
+        a, over = rt.array_append(a, jnp.full(2, float(v)))
+        assert not over
+    assert int(b.size(a)) == 3
+    full, over = rt.array_append(a, jnp.ones(2))
+    assert over and int(full.n) == 3 and list(rt.array_get(full, 3)) == [2.0, 2.0]
+    assert list(rt.array_get(a, 2)) == [1.0, 1.0]
+    assert bool(rt.out_of_range(a, 0)) and bool(rt.out_of_range(a, 4))
+    assert not bool(rt.out_of_range(a, 3))
+    a, _ = rt.array_set(a, 1, jnp.array([7.0, 8.0]))
+    assert list(rt.array_get(a, 1)) == [7.0, 8.0]
+    # Assignment keeps the destination's capacity.
+    small, over = rt.array_assign(rt.array_empty(2, jnp.zeros(2)), a)
+    assert over and int(small.n) == 2
+    big, over = rt.array_assign(rt.array_empty(5, jnp.zeros(2)), a)
+    assert not over and int(big.n) == 3 and big.buf.shape == (5, 2)
+
+
+def test_nested_arrays_take_the_element_capacity():
+    outer = rt.array_empty(2, rt.array_empty(4, rt.f64(0)))
+    inner = rt.array_empty(1, rt.f64(0))
+    inner, _ = rt.array_append(inner, 5.0)
+    outer, over = rt.array_append(outer, inner)
+    assert not over
+    got = rt.array_get(outer, 1)
+    assert int(got.n) == 1 and got.buf.shape == (4,) and float(rt.array_get(got, 1)) == 5.0
+    too_long = rt.array_empty(6, rt.f64(0))
+    for _ in range(5):
+        too_long, _ = rt.array_append(too_long, 1.0)
+    _, over = rt.array_append(outer, too_long)
+    assert over
+
+
+def test_the_first_error_is_kept():
+    err = rt.no_error()
+    err = rt.fail(err, False, 101)
+    err = rt.fail(err, True, 102)
+    err = rt.fail(err, True, 103)
+    assert int(err) == 102
