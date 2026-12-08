@@ -14,6 +14,7 @@ pub mod check;
 pub mod doc;
 pub mod file;
 pub mod jax;
+pub mod jax_emit;
 pub mod parse;
 pub mod types;
 

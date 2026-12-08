@@ -29,6 +29,16 @@ own versions are its business, tagged with `laplace release`.
   arguments of built-ins such as `rep_vector(x, n)`), a capacity on every
   growable array, no recursion, and no population kernels yet. A marked
   kernel runs on the current backend exactly as an unmarked one.
+- Experimental (JAX step 2): `laplace-sample sampler emit-jax <kernel>`
+  compiles a kernel marked `: jax` to a readable Python module, and the new
+  Python package `laplace-jax` (in `laplace-jax/`, released at the
+  compiler's version) runs it: many chains at once under `jit` and `vmap`,
+  on a log density written in JAX. Control flow becomes `lax.cond` /
+  `fori_loop` / `while_loop`, every random call gets its own key in source
+  order. Not lowered yet, each a clear error: growable arrays, `break` /
+  `continue`, early `return`, and step-size adaptation toward anything but
+  the acceptance rate. Tuning values stay fixed for now (no warmup
+  adaptation yet).
 
 ## [0.4.0] - 2026-12-03
 

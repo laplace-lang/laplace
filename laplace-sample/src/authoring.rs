@@ -128,6 +128,29 @@ pub fn check_kernel(path: &Path) -> anyhow::Result<String> {
     Ok(out)
 }
 
+/// `sampler emit-jax`: the kernel as a Python module for laplace-jax,
+/// printed, or written to `out` (then the message says where).
+pub fn emit_jax(path: &Path, out: Option<&Path>) -> anyhow::Result<String> {
+    let f = LapKernelFile::load(path)?;
+    let c = f.check(None)?;
+    let label = path.display().to_string();
+    let reg = laplace_sampler_syntax::lapkernel::builtins::Registry::standard();
+    let py = laplace_sampler_syntax::lapkernel::jax_emit::emit(&c, &reg, &label).map_err(|es| {
+        anyhow::anyhow!(
+            "{}",
+            es.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n")
+        )
+    })?;
+    match out {
+        None => Ok(py.trim_end().to_string()),
+        Some(o) => {
+            std::fs::write(o, &py)
+                .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", o.display()))?;
+            Ok(format!("wrote {}", o.display()))
+        }
+    }
+}
+
 /// What `laplace new kernel` scaffolds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KernelKind {

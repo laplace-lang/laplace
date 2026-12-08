@@ -1,0 +1,1665 @@
+//! JAX step 2: a checked kernel marked `: jax`, written out as a Python
+//! module for the `laplace-jax` runtime.
+//!
+//! The output follows the same rules as laplace's `.stan` output: it is
+//! deterministic, readable and meant to be opened, with provenance comments
+//! pointing back at the `.lapkernel` source. Its shape:
+//!
+//! ```python
+//! def tuning_defaults(dim): ...                      # the tuning { } defaults
+//! def init(key, position, logdensity_fn, tuning): ...      # -> KernelState
+//! def step(key, state, logdensity_fn, tuning, is_warmup):  # -> (KernelState, StepInfo)
+//! ```
+//!
+//! How the kernel language lowers:
+//!
+//! - **Variables** are Python names, rebound on assignment; `v[i] = x`
+//!   becomes `v = v.at[i - 1].set(x)`. Scalars are cast on every
+//!   assignment, so values keep one dtype across `lax` control flow. An
+//!   `int` that sizes things stays a Python int (`jax::STATIC_HELP`).
+//! - **Control flow** becomes `lax.cond` / `lax.fori_loop` /
+//!   `lax.while_loop` over the variables the statement assigns (its carry),
+//!   written as nested `def`s. Everything else is read by closure.
+//! - **Randomness**: one `key` threaded through the step. Every random call
+//!   first splits it (`key, _k3 = _rt.split(key)`), in evaluation order, so
+//!   the draw order is the source order, as on the Rust backend.
+//! - **Built-ins** are `_b.<name>(...)` from `laplace_jax.builtins`, which
+//!   holds their laplace semantics (1-based indices and so on). [`LOWERED`]
+//!   lists those the runtime has; a call to any other is an error here.
+//! - **`propose` / `move`** record a terminal (`_t`); `_rt.finish` does the
+//!   accept test and builds the next state. When the kernel evaluated the
+//!   target at the new point itself (`log_density_grad(q_new)`), that value
+//!   is passed on instead of evaluated again.
+//!
+//! Not supported yet, each an error naming the construct: growable arrays,
+//! `break` / `continue`, a `return` before the end of a function (other
+//! than `if (...) return a; ... return b;`), randomness in a `while`
+//! condition or on the right of `&&` / `||`, and adaptation objectives other
+//! than the acceptance rate.
+
+use std::collections::{BTreeSet, HashMap};
+
+use super::ast::*;
+use super::builtins::{Kind, Registry};
+use super::check::{AdaptKind, Checked};
+use super::jax;
+use super::types::Ty;
+use super::LapError;
+
+/// The `laplace-jax` version an emitted module asks for: the compiler's own.
+pub const RUNTIME_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The built-ins `laplace_jax.builtins` implements (its `__all__`). A test
+/// that runs Python keeps the two lists equal.
+pub const LOWERED: &[&str] = &[
+    "Phi", "Phi_approx", "abs", "acos", "acosh", "append_col", "append_row", "asin", "asinh",
+    "atan", "atan2", "atanh", "cbrt", "ceil", "cholesky_decompose", "choose", "col", "cols",
+    "cos", "cosh", "crossprod", "cumulative_sum", "determinant", "diag_matrix", "diagonal",
+    "digamma", "discrete_range_rng", "distance", "dot_product", "dot_self", "e",
+    "eigendecompose_sym", "eigenvalues_sym", "eigenvectors_sym", "erf", "erfc", "exp", "exp2",
+    "expm1", "fdim", "floor", "fmax", "fmin", "fmod", "head", "hessian_vector", "hypot",
+    "identity_matrix", "int_step", "inv", "inv_Phi", "inv_cloglog", "inv_logit", "inv_sqrt",
+    "inv_square", "inverse", "is_inf", "is_nan", "lbeta", "lchoose", "leapfrog", "lgamma",
+    "linspaced_vector", "log", "log10", "log1m", "log1m_exp", "log1m_inv_logit", "log1p",
+    "log1p_exp", "log2", "log_density", "log_density_grad", "log_density_hessian",
+    "log_determinant", "log_diff_exp", "log_inv_logit", "log_mix", "log_softmax",
+    "log_sum_exp", "logit", "max", "mdivide_left", "mdivide_left_spd", "mdivide_left_tri_low",
+    "mean", "min", "multiply_lower_tri_self_transpose", "negative_infinity", "norm1", "norm2",
+    "normal_lpdf", "normal_rng", "num_elements", "one_hot_vector", "ones_vector", "pi",
+    "positive_infinity", "pow", "prod", "quad_form", "rep_matrix", "rep_vector", "reverse",
+    "round", "row", "rows", "sd", "segment", "select", "set_col", "set_row", "sin", "sinh",
+    "size", "softmax", "sort_asc", "sort_desc", "sqrt", "square", "squared_distance",
+    "std_normal_lpdf", "std_normal_rng", "sum", "tail", "tan", "tanh", "tcrossprod", "tgamma",
+    "to_int", "to_matrix", "to_vector", "trace", "trunc", "uniform_rng", "variance",
+    "zeros_vector",
+];
+
+/// Context values: plain names in `init` / `step`, `_cx.<name>` in a
+/// function.
+const CONTEXT_VALUES: &[&str] = &["q", "lp", "grad", "dim", "metric", "is_warmup", "iteration"];
+
+/// Built-ins that read the target: `logdensity_fn` goes first.
+const DENSITY_FNS: &[&str] = &[
+    "log_density",
+    "log_density_grad",
+    "log_density_hessian",
+    "hessian_vector",
+    "leapfrog",
+];
+
+/// Names the emitted code itself uses; a kernel variable with one of them
+/// (or a Python keyword, or a leading underscore) gets a trailing `_`.
+const PY_RESERVED: &[&str] = &[
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
+    "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if",
+    "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try",
+    "while", "with", "yield", "jax", "jnp", "lax", "key", "state", "tuning", "logdensity_fn",
+    "position", "fields", "stats",
+];
+
+// Operator precedence in the emitted Python, low to high.
+const ADD: u8 = 5;
+const MUL: u8 = 6;
+const UNARY: u8 = 7;
+const POW: u8 = 8;
+const ATOM: u8 = 10;
+
+/// Writes `c` (which must have checked, and be marked `: jax`) as a Python
+/// module. `label` names the source in provenance comments and messages,
+/// e.g. `langevin v1.2.0 -- langevin/kernels/mala.lapkernel`.
+pub fn emit(c: &Checked, reg: &Registry, label: &str) -> Result<String, Vec<LapError>> {
+    let k = &c.kernel;
+    if !c.jax {
+        return Err(vec![LapError::new(
+            &c.file,
+            k.span,
+            format!(
+                "kernel `{}` is not marked for the JAX backend. help: write `kernel {} : jax {{`; \
+                 the checker then makes sure it can be compiled",
+                k.name, k.name
+            ),
+        )]);
+    }
+    let mut e = Emitter::new(c, reg);
+    e.module(label);
+    if e.errors.is_empty() {
+        Ok(e.out)
+    } else {
+        e.errors.sort_by_key(|x| (x.file.clone(), x.span.line, x.span.col));
+        e.errors.dedup();
+        Err(e.errors)
+    }
+}
+
+#[derive(Clone)]
+struct Var {
+    ty: Ty,
+    py: String,
+    /// A Python int, fixed for the run.
+    fixed: bool,
+}
+
+#[derive(Clone)]
+struct Fun {
+    ret: Ty,
+    py: String,
+    /// Draws random numbers (directly or through another function): takes
+    /// `key` and returns it.
+    draws: bool,
+    /// Reads a context value or the target: takes `_cx`.
+    ctx: bool,
+}
+
+struct Emitter<'a> {
+    c: &'a Checked,
+    reg: &'a Registry,
+    /// The file being emitted from (a shared function's own file).
+    file: String,
+    out: String,
+    indent: usize,
+    counter: usize,
+    scopes: Vec<HashMap<String, Var>>,
+    /// `log_density_grad(x)` results by the Python name of `x`, per scope:
+    /// `(lp, grad)` Python names, valid until any of the three is assigned.
+    memo: Vec<HashMap<String, (String, String)>>,
+    funs: HashMap<String, Fun>,
+    assigned: BTreeSet<String>,
+    /// Emitting a function body: context values are `_cx.<name>`.
+    in_fn: bool,
+    /// Every `propose` / `move` passed the target's value on.
+    all_evaluated: bool,
+    errors: Vec<LapError>,
+}
+
+impl<'a> Emitter<'a> {
+    fn new(c: &'a Checked, reg: &'a Registry) -> Self {
+        let mut e = Emitter {
+            c,
+            reg,
+            file: c.file.clone(),
+            out: String::new(),
+            indent: 0,
+            counter: 0,
+            scopes: vec![HashMap::new()],
+            memo: vec![HashMap::new()],
+            funs: HashMap::new(),
+            assigned: jax::assigned_names(&c.kernel),
+            in_fn: false,
+            all_evaluated: true,
+            errors: vec![],
+        };
+        e.analyse_functions();
+        e
+    }
+
+    fn err(&mut self, span: Span, what: impl Into<String>) {
+        self.errors.push(LapError::new(
+            &self.file,
+            span,
+            format!(
+                "the JAX backend does not support {} yet (kernel `{}`)",
+                what.into(),
+                self.c.kernel.name
+            ),
+        ));
+    }
+
+    fn line(&mut self, s: impl AsRef<str>) {
+        for _ in 0..self.indent {
+            self.out.push_str("    ");
+        }
+        self.out.push_str(s.as_ref());
+        self.out.push('\n');
+    }
+
+    fn blank(&mut self) {
+        self.out.push('\n');
+    }
+
+    fn fresh(&mut self, base: &str) -> String {
+        self.counter += 1;
+        format!("{base}{}", self.counter)
+    }
+
+    // ---- names and scopes ----------------------------------------------------
+
+    fn lookup(&self, name: &str) -> Option<&Var> {
+        self.scopes.iter().rev().find_map(|s| s.get(name))
+    }
+
+    fn declare(&mut self, name: &str, ty: Ty, fixed: bool) -> String {
+        let py = py_name(name);
+        self.scopes.last_mut().unwrap().insert(
+            name.to_string(),
+            Var {
+                ty,
+                py: py.clone(),
+                fixed,
+            },
+        );
+        py
+    }
+
+    fn push(&mut self) {
+        self.scopes.push(HashMap::new());
+        self.memo.push(HashMap::new());
+    }
+
+    fn pop(&mut self) {
+        self.scopes.pop();
+        self.memo.pop();
+    }
+
+    /// A variable was assigned: forget evaluations it was part of.
+    fn invalidate(&mut self, py: &str) {
+        for m in &mut self.memo {
+            m.retain(|x, (lp, g)| x != py && lp != py && g != py);
+        }
+    }
+
+    fn remembered(&self, py: &str) -> Option<(String, String)> {
+        self.memo.iter().rev().find_map(|m| m.get(py).cloned())
+    }
+
+    fn ctx_ref(&self, name: &str) -> String {
+        if self.in_fn {
+            format!("_cx.{name}")
+        } else {
+            name.to_string()
+        }
+    }
+
+    fn density_ref(&self) -> String {
+        self.ctx_ref("logdensity_fn")
+    }
+
+    // ---- functions: what each needs ----------------------------------------------
+
+    fn analyse_functions(&mut self) {
+        let mut direct: HashMap<String, (bool, bool, BTreeSet<String>)> = HashMap::new();
+        for f in &self.c.kernel.functions {
+            let (mut draws, mut ctx, mut calls) = (false, false, BTreeSet::new());
+            scan_block(&f.body, &mut |e| match &e.kind {
+                ExprKind::Call { name, .. } => {
+                    if name.ends_with("_rng") {
+                        draws = true;
+                    }
+                    if DENSITY_FNS.contains(&name.as_str()) {
+                        ctx = true;
+                    }
+                    calls.insert(name.clone());
+                }
+                ExprKind::Var(n) if CONTEXT_VALUES.contains(&n.as_str()) => ctx = true,
+                _ => {}
+            });
+            direct.entry(f.name.clone()).or_insert((draws, ctx, calls));
+        }
+        // To a fixed point: calling a function that draws (reads the
+        // context) means drawing (reading it) too.
+        loop {
+            let mut changed = false;
+            let snapshot = direct.clone();
+            for (draws, ctx, calls) in direct.values_mut() {
+                for g in calls.iter() {
+                    if let Some((d, c, _)) = snapshot.get(g) {
+                        if *d && !*draws {
+                            *draws = true;
+                            changed = true;
+                        }
+                        if *c && !*ctx {
+                            *ctx = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for f in &self.c.kernel.functions {
+            let (draws, ctx, _) = direct[&f.name];
+            self.funs.entry(f.name.clone()).or_insert(Fun {
+                ret: unsized_ty(&f.ret),
+                py: py_name(&f.name),
+                draws,
+                ctx,
+            });
+        }
+    }
+
+    fn any_fn_needs_ctx(&self) -> bool {
+        self.funs.values().any(|f| f.ctx)
+    }
+
+    // ---- the module ----------------------------------------------------------------
+
+    fn module(&mut self, label: &str) {
+        let c = self.c;
+        let k = &c.kernel;
+        self.line(format!(
+            "# Generated by laplace {RUNTIME_VERSION} from {label}. Do not edit: edit the"
+        ));
+        self.line("# .lapkernel and build again.");
+        self.line(format!("# {} -- {label}:{}", k.name, k.span.line));
+        if let Some(b) = &k.docs.brief {
+            self.line(format!("\"\"\"{}\"\"\"", b.replace('\\', "\\\\").replace('"', "\\\"")));
+        }
+        self.blank();
+        self.line("import jax");
+        self.line("import jax.numpy as jnp");
+        self.line("from jax import lax");
+        self.blank();
+        self.line("import laplace_jax.builtins as _b");
+        self.line("import laplace_jax.runtime as _rt");
+        self.blank();
+        self.line(format!("_rt.require(\"{RUNTIME_VERSION}\")"));
+        self.blank();
+        self.line(format!("KERNEL = \"{}\"", k.name));
+        self.line(format!("SOURCE = \"{label}\""));
+        self.line("TUNING = (");
+        for t in &c.tuning {
+            let kind = ty_kind(&t.ty);
+            let adapt = match t.adapt {
+                None => String::new(),
+                Some(AdaptKind::StepSize) => ", adapt=\"step_size\"".into(),
+                Some(AdaptKind::Metric) => ", adapt=\"metric\"".into(),
+                Some(AdaptKind::TrajectoryLength) => ", adapt=\"trajectory_length\"".into(),
+            };
+            self.line(format!("    _rt.TuningSpec(\"{}\", \"{kind}\"{adapt}),", t.name));
+        }
+        self.line(")");
+        match (c.step_size, &c.step_objective) {
+            (Some(_), Some(o)) if o.stat != "accept" => {
+                self.err(
+                    k.span,
+                    format!("adapting the step size toward the statistic `{}`", o.stat),
+                );
+            }
+            _ => {}
+        }
+        if c.trajectory_length.is_some() {
+            self.err(k.span, "@adapt(trajectory_length)");
+        }
+        self.line(format!(
+            "TARGET_ACCEPT = {}",
+            c.target_accept.map_or("None".into(), py_real)
+        ));
+        let stats: Vec<String> = c.stats.iter().map(|s| format!("\"{s}\"")).collect();
+        self.line(format!(
+            "STATS = ({}{})",
+            stats.join(", "),
+            if stats.len() == 1 { "," } else { "" }
+        ));
+        self.line(format!(
+            "USES_GRAD = {}",
+            if c.uses_grad { "True" } else { "False" }
+        ));
+
+        // Shared and kernel functions, in source order.
+        let funs = k.functions.clone();
+        let mut seen = BTreeSet::new();
+        for f in &funs {
+            if seen.insert(f.name.clone()) {
+                self.blank();
+                self.blank();
+                self.function(f, label);
+            }
+        }
+
+        self.blank();
+        self.blank();
+        self.tuning_defaults();
+        self.blank();
+        self.blank();
+        self.init();
+        self.blank();
+        self.blank();
+        self.step();
+    }
+
+    fn tuning_defaults(&mut self) {
+        let c = self.c;
+        self.line("def tuning_defaults(dim):");
+        self.indent += 1;
+        self.line("\"\"\"The tuning values' defaults, for a target of dimension `dim`.\"\"\"");
+        let mut names = vec![];
+        for (d, t) in c.kernel.tuning.iter().zip(&c.tuning) {
+            let fixed = t.ty == Ty::Int && t.adapt.is_none();
+            let code = match &d.init {
+                Some(e) => {
+                    let (code, ety, _) = self.expr(e);
+                    if fixed {
+                        format!("_rt.static_int({code})")
+                    } else {
+                        cast(&t.ty, &ety, &code)
+                    }
+                }
+                // Only @adapt(metric) may go without a default.
+                None => match t.ty {
+                    Ty::Matrix(..) => "jnp.eye(dim)".to_string(),
+                    _ => "jnp.ones(dim)".to_string(),
+                },
+            };
+            let py = self.declare(&t.name, t.ty.clone(), fixed);
+            self.line(format!("{py} = {code}"));
+            names.push((t.name.clone(), py));
+        }
+        let dict: Vec<String> = names
+            .iter()
+            .map(|(n, py)| format!("\"{n}\": {py}"))
+            .collect();
+        self.line(format!("return {{{}}}", dict.join(", ")));
+        self.indent -= 1;
+        self.scopes = vec![HashMap::new()];
+    }
+
+    /// Binds the context and the tuning values at the top of `init`/`step`.
+    fn bind_context(&mut self) {
+        let c = self.c;
+        self.line("dim = q.shape[0]");
+        for t in &c.tuning {
+            let fixed = t.ty == Ty::Int && t.adapt.is_none();
+            let py = self.declare(&t.name, t.ty.clone(), fixed);
+            self.line(format!("{py} = tuning[\"{}\"]", t.name));
+        }
+        match c.metric {
+            Some(i) => {
+                let py = py_name(&c.tuning[i].name);
+                self.line(format!("metric = {py}"));
+            }
+            None => self.line("metric = jnp.ones(dim)"),
+        }
+        if self.any_fn_needs_ctx() {
+            self.line(
+                "_cx = _rt.Context(q, lp, grad, dim, metric, is_warmup, iteration, logdensity_fn)",
+            );
+        }
+    }
+
+    fn init(&mut self) {
+        let c = self.c;
+        self.line("def init(key, position, logdensity_fn, tuning):");
+        self.indent += 1;
+        self.line("\"\"\"The chain's first state, at `position`.\"\"\"");
+        self.line("q = _rt.f64(position)");
+        self.line("lp, grad = _rt.evaluate(logdensity_fn, q, USES_GRAD)");
+        self.line("is_warmup = _rt.i64(1)");
+        self.line("iteration = _rt.i64(0)");
+        self.bind_context();
+        for d in &c.kernel.state {
+            self.decl(d);
+        }
+        if let Some(b) = &c.kernel.init {
+            self.block(b);
+        }
+        let fields = self.state_fields();
+        self.line(format!(
+            "return _rt.KernelState(q, lp, grad, {fields}, iteration)"
+        ));
+        self.indent -= 1;
+        self.scopes = vec![HashMap::new()];
+    }
+
+    fn state_fields(&self) -> String {
+        let fields: Vec<String> = self
+            .c
+            .kernel
+            .state
+            .iter()
+            .map(|d| format!("\"{}\": {}", d.name, py_name(&d.name)))
+            .collect();
+        format!("{{{}}}", fields.join(", "))
+    }
+
+    fn step(&mut self) {
+        let c = self.c;
+        let k = &c.kernel;
+        self.line("def step(key, state, logdensity_fn, tuning, is_warmup):");
+        self.indent += 1;
+        self.line(format!(
+            "\"\"\"One step of `{}`. Returns the next state and what the step reports.\"\"\"",
+            k.name
+        ));
+        self.line("q, lp, grad = state.q, state.lp, state.grad");
+        self.line("iteration = state.iteration + 1");
+        self.bind_context();
+        for d in &k.state {
+            let ty = decl_ty(&d.ty).unwrap_or(Ty::Void);
+            let py = self.declare(&d.name, ty, false);
+            self.line(format!("{py} = state.fields[\"{}\"]", d.name));
+        }
+        self.line("_t = _rt.no_terminal(q)");
+        for s in &c.stats {
+            self.line(format!("{} = _rt.f64(_rt.NAN)", stat_py(s)));
+        }
+        if let Some(b) = &k.step {
+            self.block(b);
+        }
+        let stats: Vec<String> = c
+            .stats
+            .iter()
+            .map(|s| format!("\"{s}\": {}", stat_py(s)))
+            .collect();
+        let fields = self.state_fields();
+        self.line("return _rt.finish(");
+        self.indent += 1;
+        self.line("key, state, _t, logdensity_fn,");
+        self.line("iteration=iteration,");
+        self.line(format!("fields={fields},"));
+        self.line(format!("stats={{{}}},", stats.join(", ")));
+        self.line("uses_grad=USES_GRAD,");
+        self.line(format!(
+            "evaluated={},",
+            if self.all_evaluated { "True" } else { "False" }
+        ));
+        self.indent -= 1;
+        self.line(")");
+        self.indent -= 1;
+    }
+
+    fn function(&mut self, f: &FunDef, label: &str) {
+        let info = self.funs[&f.name].clone();
+        self.file = f.origin.clone().unwrap_or_else(|| self.c.file.clone());
+        let at = match &f.origin {
+            Some(o) => format!("{o}:{}", f.span.line),
+            None => format!("{label}:{}", f.span.line),
+        };
+        let mut params = vec![];
+        if info.ctx {
+            params.push("_cx".to_string());
+        }
+        if info.draws {
+            params.push("key".to_string());
+        }
+        let saved = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
+        self.memo = vec![HashMap::new()];
+        self.in_fn = true;
+        for (t, n) in &f.params {
+            params.push(self.declare(n, unsized_ty(t), false));
+        }
+        self.line(format!("# {} -- {at}", f.name));
+        self.line(format!("def {}({}):", info.py, params.join(", ")));
+        self.indent += 1;
+        self.fn_body(&f.body.stmts, &info);
+        self.indent -= 1;
+        self.in_fn = false;
+        self.scopes = saved;
+        self.memo = vec![HashMap::new()];
+        self.file = self.c.file.clone();
+    }
+
+    /// A function body: statements, then a value returned at the end, or
+    /// `if (c) return a; ...; return b;`, which becomes a `lax.cond`.
+    fn fn_body(&mut self, stmts: &[Stmt], f: &Fun) {
+        for (i, s) in stmts.iter().enumerate() {
+            let last = i + 1 == stmts.len();
+            match s {
+                Stmt::Return(e, _) if last => {
+                    let ret = match e {
+                        Some(e) => {
+                            let (code, ety, _) = self.expr(e);
+                            cast(&f.ret, &ety, &code)
+                        }
+                        None => "None".into(),
+                    };
+                    self.line(format!(
+                        "return {ret}{}",
+                        if f.draws { ", key" } else { "" }
+                    ));
+                    return;
+                }
+                Stmt::If {
+                    cond, then, els, ..
+                } if always_returns_stmt(then)
+                    && (els.as_ref().is_some_and(|e| always_returns_stmt(e))
+                        || (els.is_none() && !last)) =>
+                {
+                    let c = self.cond(cond);
+                    let n = self.fresh("");
+                    let (t, el) = (format!("_then{n}"), format!("_else{n}"));
+                    self.line(format!("def {t}():"));
+                    self.indent += 1;
+                    self.push();
+                    self.fn_body(stmt_list(then), f);
+                    self.pop();
+                    self.indent -= 1;
+                    self.line(format!("def {el}():"));
+                    self.indent += 1;
+                    self.push();
+                    match els {
+                        Some(e) => self.fn_body(stmt_list(e), f),
+                        None => self.fn_body(&stmts[i + 1..], f),
+                    }
+                    self.pop();
+                    self.indent -= 1;
+                    self.line(format!("return lax.cond({c}, {t}, {el})"));
+                    return;
+                }
+                Stmt::Block(b) if last => {
+                    self.push();
+                    self.fn_body(&b.stmts, f);
+                    self.pop();
+                    return;
+                }
+                s if contains_return(s) => {
+                    self.err(
+                        s.span(),
+                        "a `return` before the end of a function (other than \
+                         `if (...) return a; ... return b;`)",
+                    );
+                    return;
+                }
+                s => self.stmt(s),
+            }
+        }
+        // A void function that ends without `return`.
+        self.line(if f.draws { "return None, key" } else { "return None" });
+    }
+
+    // ---- statements --------------------------------------------------------------
+
+    fn block(&mut self, b: &Block) {
+        self.push();
+        for s in &b.stmts {
+            self.stmt(s);
+        }
+        self.pop();
+    }
+
+    fn decl(&mut self, d: &Decl) {
+        let Some(ty) = decl_ty(&d.ty) else {
+            self.err(d.span, "growable arrays");
+            return;
+        };
+        let fixed = ty == Ty::Int
+            && !self.assigned.contains(&d.name)
+            && d.init.as_ref().is_some_and(|e| self.is_fixed(e));
+        let code = match &d.init {
+            Some(e) => {
+                let (code, ety, _) = self.expr(e);
+                if fixed {
+                    code
+                } else {
+                    cast(&ty, &ety, &code)
+                }
+            }
+            None => self.zero(&d.ty),
+        };
+        let py = self.declare(&d.name, ty, fixed);
+        self.line(format!("{py} = {code}"));
+    }
+
+    fn zero(&mut self, t: &TypeExpr) -> String {
+        match t {
+            TypeExpr::Int => "_rt.i64(0)".into(),
+            TypeExpr::Real => "_rt.f64(0)".into(),
+            TypeExpr::Vector(Some(n)) => {
+                let (n, _, _) = self.expr(n);
+                format!("jnp.zeros({n})")
+            }
+            TypeExpr::Matrix(Some((r, c))) => {
+                let (r, _, _) = self.expr(r);
+                let (c, _, _) = self.expr(c);
+                format!("jnp.zeros(({r}, {c}))")
+            }
+            TypeExpr::Tuple(ts) => {
+                let parts: Vec<String> = ts.iter().map(|t| self.zero(t)).collect();
+                format!("({}{})", parts.join(", "), if parts.len() == 1 { "," } else { "" })
+            }
+            _ => "None".into(),
+        }
+    }
+
+    fn stmt(&mut self, s: &Stmt) {
+        match s {
+            Stmt::Decl(d) => self.decl(d),
+            Stmt::Assign {
+                target, op, value, ..
+            } => self.assign(target, *op, value),
+            Stmt::Destructure { targets, value, .. } => self.destructure(targets, value),
+            Stmt::If {
+                cond, then, els, ..
+            } => self.if_stmt(cond, then, els.as_deref()),
+            Stmt::For {
+                var, lo, hi, body, ..
+            } => self.for_stmt(var, lo, hi, body),
+            Stmt::While { cond, body, span } => self.while_stmt(cond, body, *span),
+            Stmt::Return(_, sp) => self.err(*sp, "a `return` here"),
+            Stmt::Break(sp) => self.err(*sp, "`break`"),
+            Stmt::Continue(sp) => self.err(*sp, "`continue`"),
+            Stmt::Block(b) => self.block(b),
+            Stmt::Expr(e) => self.expr_stmt(e),
+        }
+    }
+
+    fn assign(&mut self, target: &LValue, op: AssignOp, value: &Expr) {
+        let Some(var) = self.lookup(&target.name).cloned() else {
+            return;
+        };
+        let rhs = self.expr(value);
+        let bin = match op {
+            AssignOp::Set => None,
+            AssignOp::Add => Some(BinOp::Add),
+            AssignOp::Sub => Some(BinOp::Sub),
+            AssignOp::Mul => Some(BinOp::Mul),
+            AssignOp::Div => Some(BinOp::Div),
+        };
+        if target.index.is_empty() {
+            let new = match bin {
+                None => rhs,
+                Some(op) => self.binop(op, (var.py.clone(), var.ty.clone(), ATOM), rhs),
+            };
+            let code = cast(&var.ty, &new.1, &new.0);
+            self.line(format!("{} = {code}", var.py));
+        } else {
+            let idx = self.indices(&target.index);
+            let elem = (format!("{}[{idx}]", var.py), Ty::Real, ATOM);
+            let new = match bin {
+                None => rhs,
+                Some(op) => self.binop(op, elem, rhs),
+            };
+            self.line(format!("{0} = {0}.at[{idx}].set({1})", var.py, new.0));
+        }
+        self.invalidate(&var.py);
+    }
+
+    fn destructure(&mut self, targets: &[DestructTarget], value: &Expr) {
+        let (code, ty, _) = self.expr(value);
+        let elems = match &ty {
+            Ty::Tuple(ts) => ts.clone(),
+            _ => vec![Ty::Void; targets.len()],
+        };
+        let mut names = vec![];
+        for (t, ety) in targets.iter().zip(elems) {
+            match t {
+                DestructTarget::Declare(te, n, _) => {
+                    let ty = decl_ty(te).unwrap_or(ety);
+                    names.push(self.declare(n, ty, false));
+                }
+                DestructTarget::Existing(n, _) => {
+                    let py = self.lookup(n).map_or_else(|| py_name(n), |v| v.py.clone());
+                    names.push(py);
+                }
+            }
+        }
+        self.line(format!("{} = {code}", names.join(", ")));
+        for n in &names {
+            self.invalidate(n);
+        }
+        // (lp_x, g_x) = log_density_grad(x): remember it for propose(x).
+        if let ExprKind::Call { name, args, .. } = &value.kind {
+            if name == "log_density_grad" && names.len() == 2 {
+                if let [Expr {
+                    kind: ExprKind::Var(x),
+                    ..
+                }] = &args[..]
+                {
+                    if let Some(v) = self.lookup(x) {
+                        let x = v.py.clone();
+                        self.memo
+                            .last_mut()
+                            .unwrap()
+                            .insert(x, (names[0].clone(), names[1].clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn expr_stmt(&mut self, e: &Expr) {
+        let ExprKind::Call { name, args, .. } = &e.kind else {
+            let (code, _, _) = self.expr(e);
+            self.line(code);
+            return;
+        };
+        match name.as_str() {
+            "propose" | "move" => {
+                let (q_new, _, _) = self.expr(&args[0]);
+                let mut parts = vec![q_new.clone()];
+                if name == "propose" {
+                    let (corr, _, _) = self.expr(&args[1]);
+                    parts.push(corr);
+                }
+                let known = match &args[0].kind {
+                    ExprKind::Var(x) => self
+                        .lookup(x)
+                        .and_then(|v| self.remembered(&v.py.clone())),
+                    _ => None,
+                };
+                match known {
+                    Some((lp, g)) => {
+                        parts.push(format!("lp={lp}"));
+                        parts.push(format!("grad={g}"));
+                    }
+                    None => self.all_evaluated = false,
+                }
+                self.line(format!("_t = _rt.{name}({})", parts.join(", ")));
+            }
+            "stat" => {
+                let ExprKind::Str(s) = &args[0].kind else {
+                    return;
+                };
+                let (v, _, _) = self.expr(&args[1]);
+                self.line(format!("{} = _rt.f64({v})", stat_py(s)));
+            }
+            "append" => self.err(e.span, "growable arrays"),
+            _ => match self.funs.get(name).cloned() {
+                Some(f) if f.draws => {
+                    let args = self.call_args(args, &f);
+                    self.line(format!("_, key = {}({args})", f.py));
+                }
+                _ => {
+                    let (code, _, _) = self.expr(e);
+                    self.line(code);
+                }
+            },
+        }
+    }
+
+    /// A statement with no visible effect is not written out, but it is
+    /// still lowered (into a scratch buffer), so that anything in it the
+    /// backend cannot lower is reported.
+    fn dry_run(&mut self, stmts: &[&Stmt]) {
+        let (out, counter) = (std::mem::take(&mut self.out), self.counter);
+        self.push();
+        for s in stmts {
+            self.stmt(s);
+        }
+        self.pop();
+        self.out = out;
+        self.counter = counter;
+    }
+
+    fn if_stmt(&mut self, cond: &Expr, then: &Stmt, els: Option<&Stmt>) {
+        let c = self.cond(cond);
+        let mut both = vec![then];
+        both.extend(els);
+        let carry = self.carry(&both);
+        if carry.is_empty() {
+            // Nothing it does is visible after it: no effect.
+            self.dry_run(&both);
+            return;
+        }
+        let n = self.fresh("");
+        let (t, el) = (format!("_then{n}"), format!("_else{n}"));
+        let (lhs, rhs) = tuple_code(&carry);
+        self.branch_def(&t, &lhs, &rhs, Some(then));
+        self.branch_def(&el, &lhs, &rhs, els);
+        self.line(format!("{lhs} = lax.cond({c}, {t}, {el}, {rhs})"));
+        for v in &carry {
+            self.invalidate(v);
+        }
+    }
+
+    fn branch_def(&mut self, name: &str, lhs: &str, rhs: &str, body: Option<&Stmt>) {
+        self.line(format!("def {name}(_c):"));
+        self.indent += 1;
+        self.line(format!("{lhs} = _c"));
+        self.push();
+        if let Some(b) = body {
+            self.stmt(b);
+        }
+        self.pop();
+        self.line(format!("return {rhs}"));
+        self.indent -= 1;
+    }
+
+    fn for_stmt(&mut self, var: &str, lo: &Expr, hi: &Expr, body: &Stmt) {
+        let (lo, _, _) = self.expr(lo);
+        let (hi, _, hp) = self.expr(hi);
+        self.push();
+        let iv = self.declare(var, Ty::Int, false);
+        let carry = self.carry(&[body]);
+        if carry.is_empty() {
+            self.dry_run(&[body]);
+            self.pop();
+            return;
+        }
+        self.pop();
+        let n = self.fresh("_for");
+        let (lhs, rhs) = tuple_code(&carry);
+        self.line(format!("def {n}({iv}, _c):"));
+        self.indent += 1;
+        self.line(format!("{lhs} = _c"));
+        self.push();
+        self.declare(var, Ty::Int, false);
+        self.stmt(body);
+        self.pop();
+        self.line(format!("return {rhs}"));
+        self.indent -= 1;
+        self.line(format!(
+            "{lhs} = lax.fori_loop({lo}, {} + 1, {n}, {rhs})",
+            wrap(&hi, hp, ADD)
+        ));
+        for v in &carry {
+            self.invalidate(v);
+        }
+    }
+
+    fn while_stmt(&mut self, cond: &Expr, body: &Stmt, span: Span) {
+        if self.draws(cond) {
+            self.err(span, "random numbers in a `while` condition");
+            return;
+        }
+        let carry = self.carry(&[body]);
+        if carry.is_empty() {
+            self.dry_run(&[body]);
+            return;
+        }
+        let n = self.fresh("");
+        let (cf, bf) = (format!("_cond{n}"), format!("_body{n}"));
+        let (lhs, rhs) = tuple_code(&carry);
+        self.line(format!("def {cf}(_c):"));
+        self.indent += 1;
+        self.line(format!("{lhs} = _c"));
+        let c = self.cond(cond);
+        self.line(format!("return {c}"));
+        self.indent -= 1;
+        self.branch_def(&bf, &lhs, &rhs, Some(body));
+        self.line(format!("{lhs} = lax.while_loop({cf}, {bf}, {rhs})"));
+        for v in &carry {
+            self.invalidate(v);
+        }
+    }
+
+    /// The Python names a statement assigns that live outside it: its
+    /// carry through `lax` control flow, in first-assignment order.
+    fn carry(&self, stmts: &[&Stmt]) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        let mut local: BTreeSet<String> = BTreeSet::new();
+        for s in stmts {
+            self.carry_stmt(s, &mut local, &mut out);
+        }
+        out
+    }
+
+    fn carry_stmt(&self, s: &Stmt, local: &mut BTreeSet<String>, out: &mut Vec<String>) {
+        let add = |name: String, out: &mut Vec<String>| {
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        };
+        let mut exprs: Vec<&Expr> = vec![];
+        match s {
+            Stmt::Decl(d) => {
+                local.insert(d.name.clone());
+                exprs.extend(d.init.iter());
+            }
+            Stmt::Assign { target, value, .. } => {
+                exprs.push(value);
+                exprs.extend(target.index.iter());
+                if !local.contains(&target.name) {
+                    if let Some(v) = self.lookup(&target.name) {
+                        add(v.py.clone(), out);
+                    }
+                }
+            }
+            Stmt::Destructure { targets, value, .. } => {
+                exprs.push(value);
+                for t in targets {
+                    match t {
+                        DestructTarget::Declare(_, n, _) => {
+                            local.insert(n.clone());
+                        }
+                        DestructTarget::Existing(n, _) => {
+                            if !local.contains(n) {
+                                if let Some(v) = self.lookup(n) {
+                                    add(v.py.clone(), out);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::If {
+                cond, then, els, ..
+            } => {
+                exprs.push(cond);
+                self.carry_stmt(then, local, out);
+                if let Some(e) = els {
+                    self.carry_stmt(e, local, out);
+                }
+            }
+            Stmt::For {
+                var, lo, hi, body, ..
+            } => {
+                exprs.push(lo);
+                exprs.push(hi);
+                local.insert(var.clone());
+                self.carry_stmt(body, local, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                exprs.push(cond);
+                self.carry_stmt(body, local, out);
+            }
+            Stmt::Block(b) => {
+                for s in &b.stmts {
+                    self.carry_stmt(s, local, out);
+                }
+            }
+            Stmt::Expr(e) => {
+                exprs.push(e);
+                if let ExprKind::Call { name, args, .. } = &e.kind {
+                    match name.as_str() {
+                        "propose" | "move" => add("_t".into(), out),
+                        "stat" => {
+                            if let Some(Expr {
+                                kind: ExprKind::Str(s),
+                                ..
+                            }) = args.first()
+                            {
+                                add(stat_py(s), out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Stmt::Return(e, _) => exprs.extend(e.iter()),
+            Stmt::Break(_) | Stmt::Continue(_) => {}
+        }
+        if exprs.iter().any(|e| self.draws(e)) {
+            add("key".into(), out);
+        }
+    }
+
+    /// Does evaluating `e` draw random numbers?
+    fn draws(&self, e: &Expr) -> bool {
+        let mut d = false;
+        scan_expr(e, &mut |x| {
+            if let ExprKind::Call { name, .. } = &x.kind {
+                if name.ends_with("_rng") || self.funs.get(name).is_some_and(|f| f.draws) {
+                    d = true;
+                }
+            }
+        });
+        d
+    }
+
+    // ---- expressions -------------------------------------------------------------
+
+    /// A condition, as a Python boolean.
+    fn cond(&mut self, e: &Expr) -> String {
+        match &e.kind {
+            ExprKind::Binary(op, a, b) if is_comparison(*op) => {
+                let (a, _, ap) = self.expr(a);
+                let (b, _, bp) = self.expr(b);
+                format!("{} {} {}", wrap(&a, ap, ADD), py_cmp(*op), wrap(&b, bp, ADD))
+            }
+            ExprKind::Binary(op @ (BinOp::And | BinOp::Or), a, b) => {
+                if self.draws(b) {
+                    self.err(b.span, "random numbers on the right of `&&` or `||`");
+                }
+                let a = self.cond(a);
+                let b = self.cond(b);
+                let sym = if *op == BinOp::And { "&" } else { "|" };
+                format!("({a}) {sym} ({b})")
+            }
+            ExprKind::Unary(UnOp::Not, a) => {
+                let a = self.cond(a);
+                format!("~({a})")
+            }
+            _ => {
+                let (code, _, _) = self.expr(e);
+                format!("_rt.truthy({code})")
+            }
+        }
+    }
+
+    /// `(code, type, precedence)`.
+    fn expr(&mut self, e: &Expr) -> (String, Ty, u8) {
+        match &e.kind {
+            ExprKind::Int(i) => (i.to_string(), Ty::Int, ATOM),
+            ExprKind::Real(x) => (py_real(*x), Ty::Real, ATOM),
+            ExprKind::Str(s) => (format!("\"{s}\""), Ty::Str, ATOM),
+            ExprKind::Var(n) => {
+                if let Some(v) = self.lookup(n) {
+                    return (v.py.clone(), v.ty.clone(), ATOM);
+                }
+                let ty = if n == "metric" && self.c.metric_dense {
+                    Ty::Matrix(super::types::Size::Unknown, super::types::Size::Unknown)
+                } else {
+                    match self.reg.get(n).map(|e| &e.kind) {
+                        Some(Kind::Value { ty }) => ty(None),
+                        _ => Ty::Void,
+                    }
+                };
+                (self.ctx_ref(n), ty, ATOM)
+            }
+            ExprKind::Call { name, args, .. } => self.call(name, args, e.span),
+            ExprKind::Binary(op, a, b) => {
+                if matches!(op, BinOp::And | BinOp::Or) && self.draws(b) {
+                    self.err(b.span, "random numbers on the right of `&&` or `||`");
+                }
+                let a = self.expr(a);
+                let b = self.expr(b);
+                self.binop(*op, a, b)
+            }
+            ExprKind::Unary(UnOp::Neg, a) => {
+                let (a, t, p) = self.expr(a);
+                (format!("-{}", wrap(&a, p, POW)), t, UNARY)
+            }
+            ExprKind::Unary(UnOp::Not, a) => {
+                let (a, _, _) = self.expr(a);
+                (format!("_rt.not_({a})"), Ty::Int, ATOM)
+            }
+            ExprKind::Index(base, idx) => {
+                let (b, bt, bp) = self.expr(base);
+                if matches!(bt, Ty::Array(..)) {
+                    self.err(e.span, "growable arrays");
+                    return (b, Ty::Real, ATOM);
+                }
+                let i = self.indices(idx);
+                (format!("{}[{i}]", wrap(&b, bp, ATOM)), Ty::Real, ATOM)
+            }
+            ExprKind::TupleIndex(t, k) => {
+                let (code, ty, p) = self.expr(t);
+                let ety = match ty {
+                    Ty::Tuple(ts) => ts.get(k - 1).cloned().unwrap_or(Ty::Void),
+                    _ => Ty::Void,
+                };
+                (format!("{}[{}]", wrap(&code, p, ATOM), k - 1), ety, ATOM)
+            }
+            ExprKind::Tuple(es) => {
+                let parts: Vec<(String, Ty, u8)> = es.iter().map(|x| self.expr(x)).collect();
+                let code: Vec<&str> = parts.iter().map(|p| p.0.as_str()).collect();
+                let tys = parts.iter().map(|p| p.1.clone()).collect();
+                (format!("({})", code.join(", ")), Ty::Tuple(tys), ATOM)
+            }
+        }
+    }
+
+    /// 1-based indices as 0-based Python ones.
+    fn indices(&mut self, idx: &[Expr]) -> String {
+        let parts: Vec<String> = idx
+            .iter()
+            .map(|i| match &i.kind {
+                ExprKind::Int(n) => (n - 1).to_string(),
+                _ => {
+                    let (c, _, p) = self.expr(i);
+                    format!("{} - 1", wrap(&c, p, ADD))
+                }
+            })
+            .collect();
+        parts.join(", ")
+    }
+
+    fn binop(&mut self, op: BinOp, a: (String, Ty, u8), b: (String, Ty, u8)) -> (String, Ty, u8) {
+        let (ac, at, ap) = a;
+        let (bc, bt, bp) = b;
+        let scalar = |t: &Ty| matches!(t, Ty::Int | Ty::Real);
+        let both_int = at == Ty::Int && bt == Ty::Int;
+        let shape = |a: &Ty, b: &Ty| -> Ty {
+            match (a, b) {
+                (Ty::Matrix(..), _) | (_, Ty::Matrix(..)) => a_or_b(a, b, true),
+                (Ty::Vector(_), _) | (_, Ty::Vector(_)) => a_or_b(a, b, false),
+                _ if *a == Ty::Int && *b == Ty::Int => Ty::Int,
+                _ => Ty::Real,
+            }
+        };
+        let infix = |sym: &str, prec: u8, ty: Ty| {
+            (
+                format!("{} {sym} {}", wrap(&ac, ap, prec), wrap(&bc, bp, prec + 1)),
+                ty,
+                prec,
+            )
+        };
+        match op {
+            BinOp::Add => infix("+", ADD, shape(&at, &bt)),
+            BinOp::Sub => infix("-", ADD, shape(&at, &bt)),
+            BinOp::ElMul => infix("*", MUL, shape(&at, &bt)),
+            BinOp::ElDiv => infix("/", MUL, shape(&at, &bt)),
+            BinOp::Mul if scalar(&at) || scalar(&bt) => infix("*", MUL, shape(&at, &bt)),
+            BinOp::Mul => {
+                let ty = match (&at, &bt) {
+                    (Ty::Matrix(r, _), Ty::Vector(_)) => Ty::Vector(*r),
+                    (Ty::Matrix(r, _), Ty::Matrix(_, c)) => Ty::Matrix(*r, *c),
+                    _ => Ty::Void,
+                };
+                infix("@", MUL, ty)
+            }
+            BinOp::Div if both_int => (format!("_rt.idiv({ac}, {bc})"), Ty::Int, ATOM),
+            BinOp::Div => infix("/", MUL, shape(&at, &bt)),
+            BinOp::Mod => (format!("_rt.imod({ac}, {bc})"), Ty::Int, ATOM),
+            BinOp::Pow => (
+                format!("{} ** {}", wrap(&ac, ap, POW + 1), wrap(&bc, bp, UNARY)),
+                Ty::Real,
+                POW,
+            ),
+            BinOp::And => (format!("_rt.and_({ac}, {bc})"), Ty::Int, ATOM),
+            BinOp::Or => (format!("_rt.or_({ac}, {bc})"), Ty::Int, ATOM),
+            cmp => (
+                format!("_rt.i({ac} {} {bc})", py_cmp(cmp)),
+                Ty::Int,
+                ATOM,
+            ),
+        }
+    }
+
+    fn call_args(&mut self, args: &[Expr], f: &Fun) -> String {
+        let mut parts = vec![];
+        if f.ctx {
+            parts.push("_cx".to_string());
+        }
+        if f.draws {
+            parts.push("key".to_string());
+        }
+        for a in args {
+            parts.push(self.expr(a).0);
+        }
+        parts.join(", ")
+    }
+
+    fn call(&mut self, name: &str, args: &[Expr], span: Span) -> (String, Ty, u8) {
+        if let Some(f) = self.funs.get(name).cloned() {
+            let a = self.call_args(args, &f);
+            if f.draws {
+                let r = self.fresh("_r");
+                self.line(format!("{r}, key = {}({a})", f.py));
+                return (r, f.ret, ATOM);
+            }
+            return (format!("{}({a})", f.py), f.ret, ATOM);
+        }
+        let mut codes = vec![];
+        let mut tys = vec![];
+        for a in args {
+            let (c, t, _) = self.expr(a);
+            codes.push(c);
+            tys.push(t);
+        }
+        let consts: Vec<Option<i64>> = args
+            .iter()
+            .map(|a| match a.kind {
+                ExprKind::Int(i) => Some(i),
+                _ => None,
+            })
+            .collect();
+        let ty = match self.reg.get(name).map(|e| &e.kind) {
+            Some(Kind::Function { sig, .. }) => sig(&tys, &consts, None).unwrap_or(Ty::Void),
+            _ => Ty::Void,
+        };
+        if !LOWERED.contains(&name) {
+            self.err(span, format!("the built-in `{name}()`"));
+            return ("None".into(), ty, ATOM);
+        }
+        if name == "size" && matches!(tys.first(), Some(Ty::Array(..))) {
+            self.err(span, "growable arrays");
+        }
+        if DENSITY_FNS.contains(&name) {
+            codes.insert(0, self.density_ref());
+        }
+        if name.ends_with("_rng") {
+            let k = self.fresh("_k");
+            self.line(format!("key, {k} = _rt.split(key)"));
+            codes.insert(0, k);
+        }
+        (format!("_b.{name}({})", codes.join(", ")), ty, ATOM)
+    }
+
+    /// Fixed for the run (`jax::STATIC_HELP`): the checker's rule, again.
+    fn is_fixed(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(_) => true,
+            ExprKind::Var(n) => match self.lookup(n) {
+                Some(v) => v.fixed,
+                None => n == "dim",
+            },
+            ExprKind::Binary(_, a, b) => self.is_fixed(a) && self.is_fixed(b),
+            ExprKind::Unary(_, a) => self.is_fixed(a),
+            ExprKind::Call { name, args, .. } if !self.funs.contains_key(name) => {
+                match (name.as_str(), &args[..]) {
+                    ("rows" | "cols" | "num_elements", [_]) => true,
+                    (
+                        "size",
+                        [Expr {
+                            kind: ExprKind::Var(v),
+                            ..
+                        }],
+                    ) => match self.lookup(v) {
+                        Some(v) => matches!(v.ty, Ty::Vector(_) | Ty::Matrix(..)),
+                        None => ["q", "grad", "metric"].contains(&v.as_str()),
+                    },
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+// ---- helpers -----------------------------------------------------------------------
+
+fn a_or_b(a: &Ty, b: &Ty, matrix: bool) -> Ty {
+    let pick = |t: &Ty| {
+        if matrix {
+            matches!(t, Ty::Matrix(..))
+        } else {
+            matches!(t, Ty::Vector(_))
+        }
+    };
+    if pick(a) {
+        a.clone()
+    } else {
+        b.clone()
+    }
+}
+
+fn py_name(name: &str) -> String {
+    if name.starts_with('_') {
+        format!("u{name}")
+    } else if PY_RESERVED.contains(&name) {
+        format!("{name}_")
+    } else {
+        name.to_string()
+    }
+}
+
+fn stat_py(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("_stat_{clean}")
+}
+
+fn py_real(x: f64) -> String {
+    let s = format!("{x:?}");
+    if s.contains(['.', 'e', 'E']) || s.contains("inf") || s.contains("NaN") {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
+fn py_cmp(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Eq => "==",
+        BinOp::Ne => "!=",
+        BinOp::Lt => "<",
+        BinOp::Le => "<=",
+        BinOp::Gt => ">",
+        BinOp::Ge => ">=",
+        _ => unreachable!("not a comparison"),
+    }
+}
+
+fn is_comparison(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+    )
+}
+
+/// Parenthesizes `code` (of precedence `prec`) where `need` is required.
+fn wrap(code: &str, prec: u8, need: u8) -> String {
+    if prec < need {
+        format!("({code})")
+    } else {
+        code.to_string()
+    }
+}
+
+/// A scalar stored where `ty` is declared, in `ty`'s dtype.
+fn cast(ty: &Ty, value_ty: &Ty, code: &str) -> String {
+    match ty {
+        Ty::Int => format!("_rt.i64({code})"),
+        Ty::Real => format!("_rt.f64({code})"),
+        Ty::Vector(_) | Ty::Matrix(..) if matches!(value_ty, Ty::Int | Ty::Real) => {
+            format!("_rt.f64({code})")
+        }
+        _ => code.to_string(),
+    }
+}
+
+fn tuple_code(names: &[String]) -> (String, String) {
+    if names.len() == 1 {
+        (format!("{},", names[0]), format!("({},)", names[0]))
+    } else {
+        (names.join(", "), format!("({})", names.join(", ")))
+    }
+}
+
+fn ty_kind(t: &Ty) -> &'static str {
+    match t {
+        Ty::Int => "int",
+        Ty::Real => "real",
+        Ty::Vector(_) => "vector",
+        Ty::Matrix(..) => "matrix",
+        _ => "other",
+    }
+}
+
+fn decl_ty(t: &TypeExpr) -> Option<Ty> {
+    use super::types::Size;
+    Some(match t {
+        TypeExpr::Int => Ty::Int,
+        TypeExpr::Real => Ty::Real,
+        TypeExpr::Vector(_) => Ty::Vector(Size::Unknown),
+        TypeExpr::Matrix(_) => Ty::Matrix(Size::Unknown, Size::Unknown),
+        TypeExpr::Tuple(ts) => Ty::Tuple(ts.iter().map(decl_ty).collect::<Option<_>>()?),
+        TypeExpr::Array(..) | TypeExpr::Void => return None,
+    })
+}
+
+fn unsized_ty(t: &TypeExpr) -> Ty {
+    decl_ty(t).unwrap_or(Ty::Void)
+}
+
+fn stmt_list(s: &Stmt) -> &[Stmt] {
+    match s {
+        Stmt::Block(b) => &b.stmts,
+        s => std::slice::from_ref(s),
+    }
+}
+
+fn always_returns_stmt(s: &Stmt) -> bool {
+    match s {
+        Stmt::Return(..) => true,
+        Stmt::Block(b) => b.stmts.last().is_some_and(always_returns_stmt),
+        Stmt::If {
+            then,
+            els: Some(e),
+            ..
+        } => always_returns_stmt(then) && always_returns_stmt(e),
+        _ => false,
+    }
+}
+
+fn contains_return(s: &Stmt) -> bool {
+    match s {
+        Stmt::Return(..) => true,
+        Stmt::Block(b) => b.stmts.iter().any(contains_return),
+        Stmt::If { then, els, .. } => {
+            contains_return(then) || els.as_ref().is_some_and(|e| contains_return(e))
+        }
+        Stmt::For { body, .. } | Stmt::While { body, .. } => contains_return(body),
+        _ => false,
+    }
+}
+
+fn scan_block(b: &Block, f: &mut impl FnMut(&Expr)) {
+    for s in &b.stmts {
+        scan_stmt(s, f);
+    }
+}
+
+fn scan_stmt(s: &Stmt, f: &mut impl FnMut(&Expr)) {
+    match s {
+        Stmt::Decl(d) => {
+            if let Some(e) = &d.init {
+                scan_expr(e, f);
+            }
+        }
+        Stmt::Assign { target, value, .. } => {
+            target.index.iter().for_each(|e| scan_expr(e, f));
+            scan_expr(value, f);
+        }
+        Stmt::Destructure { value, .. } => scan_expr(value, f),
+        Stmt::If {
+            cond, then, els, ..
+        } => {
+            scan_expr(cond, f);
+            scan_stmt(then, f);
+            if let Some(e) = els {
+                scan_stmt(e, f);
+            }
+        }
+        Stmt::For { lo, hi, body, .. } => {
+            scan_expr(lo, f);
+            scan_expr(hi, f);
+            scan_stmt(body, f);
+        }
+        Stmt::While { cond, body, .. } => {
+            scan_expr(cond, f);
+            scan_stmt(body, f);
+        }
+        Stmt::Return(Some(e), _) | Stmt::Expr(e) => scan_expr(e, f),
+        Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) => {}
+        Stmt::Block(b) => scan_block(b, f),
+    }
+}
+
+fn scan_expr(e: &Expr, f: &mut impl FnMut(&Expr)) {
+    f(e);
+    match &e.kind {
+        ExprKind::Call { args, .. } | ExprKind::Tuple(args) => {
+            args.iter().for_each(|a| scan_expr(a, f))
+        }
+        ExprKind::Binary(_, a, b) => {
+            scan_expr(a, f);
+            scan_expr(b, f);
+        }
+        ExprKind::Unary(_, a) | ExprKind::TupleIndex(a, _) => scan_expr(a, f),
+        ExprKind::Index(a, idx) => {
+            scan_expr(a, f);
+            idx.iter().for_each(|i| scan_expr(i, f));
+        }
+        ExprKind::Int(_) | ExprKind::Real(_) | ExprKind::Str(_) | ExprKind::Var(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::check::check;
+    use super::super::parse::parse;
+    use super::*;
+
+    fn emit_src(src: &str) -> Result<String, Vec<String>> {
+        let k = parse("k.lapkernel", src).unwrap_or_else(|e| panic!("parse: {e}"));
+        let reg = Registry::standard();
+        let c = check("k.lapkernel", &k, None, &reg).unwrap_or_else(|e| panic!("check: {e:#?}"));
+        emit(&c, &reg, "k.lapkernel").map_err(|es| es.iter().map(|e| e.to_string()).collect())
+    }
+
+    const MALA: &str = "//@brief MALA\nkernel mala : jax {\n  tuning {\n    real<lower=0> eps = 1 @adapt(step_size, target_accept = 0.574);\n    vector<lower=0>[dim] m = rep_vector(1, dim) @adapt(metric);\n  }\n  step {\n    vector[dim] mu_fwd = q + 0.5 * eps^2 * m .* grad;\n    vector[dim] q_new = mu_fwd + eps * sqrt(m) .* std_normal_rng(dim);\n    (real lp_new, vector[dim] g_new) = log_density_grad(q_new);\n    vector[dim] mu_bwd = q_new + 0.5 * eps^2 * m .* g_new;\n    propose(q_new, normal_lpdf(q | mu_bwd, eps * sqrt(m)) - normal_lpdf(q_new | mu_fwd, eps * sqrt(m)));\n  }\n}\n";
+
+    /// The module's shape, the draw before its use, and the target's value
+    /// at `q_new` passed on to `propose`. Emitting twice gives the same
+    /// bytes.
+    #[test]
+    fn mala_lowers_readably_and_deterministically() {
+        let py = emit_src(MALA).unwrap();
+        for want in [
+            "# mala -- k.lapkernel:2\n\"\"\"MALA\"\"\"\n",
+            "_rt.require(\"",
+            "TUNING = (\n    _rt.TuningSpec(\"eps\", \"real\", adapt=\"step_size\"),\n    _rt.TuningSpec(\"m\", \"vector\", adapt=\"metric\"),\n)\n",
+            "TARGET_ACCEPT = 0.574\n",
+            "def tuning_defaults(dim):",
+            "    eps = _rt.f64(1)\n    m = _b.rep_vector(1, dim)\n    return {\"eps\": eps, \"m\": m}\n",
+            "def init(key, position, logdensity_fn, tuning):",
+            "def step(key, state, logdensity_fn, tuning, is_warmup):",
+            "    mu_fwd = q + 0.5 * eps ** 2 * m * grad\n    key, _k1 = _rt.split(key)\n    q_new = mu_fwd + eps * _b.sqrt(m) * _b.std_normal_rng(_k1, dim)\n",
+            "    lp_new, g_new = _b.log_density_grad(logdensity_fn, q_new)\n",
+            "lp=lp_new, grad=g_new)\n",
+            "        evaluated=True,\n",
+        ] {
+            assert!(py.contains(want), "missing {want:?} in\n{py}");
+        }
+        assert_eq!(py, emit_src(MALA).unwrap());
+    }
+
+    fn kernel(tuning: &str, step: &str) -> String {
+        format!("kernel k : jax {{\n  tuning {{\n{tuning}\n  }}\n  step {{\n{step}\n  }}\n}}\n")
+    }
+
+    /// Control flow carries exactly what it assigns, `key` when it draws,
+    /// and `_t` when it ends the step; indices shift to 0-based; ints
+    /// divide toward zero.
+    #[test]
+    fn control_flow_and_carries() {
+        let py = emit_src(&kernel(
+            "    int<lower=1> n = 3;",
+            "    real s = 0;\n    int h = n / 2;\n    vector[dim] v = q;\n    for (i in 1:n) {\n      s += v[i] * i / 2;\n      v[i] = std_normal_rng();\n    }\n    while (s > 1) s = s / 2;\n    if (s > 0) {\n      propose(v, 0);\n    } else {\n      move(q);\n    }",
+        ))
+        .unwrap();
+        for want in [
+            "    def _for1(i, _c):\n        s, v, key = _c\n",
+            "    h = _rt.idiv(n, 2)\n",
+            "        s = _rt.f64(s + v[i - 1] * i / 2)\n",
+            "        key, _k2 = _rt.split(key)\n        v = v.at[i - 1].set(_b.std_normal_rng(_k2))\n",
+            "    s, v, key = lax.fori_loop(1, n + 1, _for1, (s, v, key))\n",
+            "    def _cond3(_c):\n        s, = _c\n        return s > 1\n",
+            "    s, = lax.while_loop(_cond3, _body3, (s,))\n",
+            "    _t, = lax.cond(s > 0, _then4, _else4, (_t,))\n",
+            "        evaluated=False,\n",
+        ] {
+            assert!(py.contains(want), "missing {want:?} in\n{py}");
+        }
+    }
+
+    /// Functions take `_cx` / `key` only when they need them, and
+    /// `if (...) return a; return b;` becomes a `lax.cond`.
+    #[test]
+    fn functions() {
+        let src = "kernel k : jax {\n  functions {\n    real half(real x) {\n      if (x < 1) return x;\n      return x / 2;\n    }\n    vector jitter(vector x) {\n      return x + 0.1 * std_normal_rng(rows(x));\n    }\n    real here() {\n      return log_density(q);\n    }\n  }\n  step {\n    propose(jitter(q), half(here()));\n  }\n}\n";
+        let py = emit_src(src).unwrap();
+        for want in [
+            "# half -- k.lapkernel:3\ndef half(x):\n    def _then1():\n        return _rt.f64(x)\n    def _else1():\n        return _rt.f64(x / 2)\n    return lax.cond(x < 1, _then1, _else1)\n",
+            "def jitter(key, x):\n    key, _k2 = _rt.split(key)\n    return x + 0.1 * _b.std_normal_rng(_k2, _b.rows(x)), key\n",
+            "def here(_cx):\n    return _rt.f64(_b.log_density(_cx.logdensity_fn, _cx.q))\n",
+            "    _cx = _rt.Context(q, lp, grad, dim, metric, is_warmup, iteration, logdensity_fn)\n",
+            "    _r3, key = jitter(key, q)\n    _t = _rt.propose(_r3, half(here(_cx)))\n",
+        ] {
+            assert!(py.contains(want), "missing {want:?} in\n{py}");
+        }
+    }
+
+    #[test]
+    fn python_names_are_escaped() {
+        let py = emit_src(&kernel("", "    real lambda = 1;\n    real _x = lambda;\n    propose(q, _x);")).unwrap();
+        assert!(py.contains("    lambda_ = _rt.f64(1)\n    u_x = _rt.f64(lambda_)\n"), "{py}");
+    }
+
+    /// What the emitter cannot lower yet is an error naming it, never
+    /// wrong code.
+    #[test]
+    fn unsupported_constructs_are_errors() {
+        let e = |src: &str| emit_src(src).unwrap_err().join("\n");
+        let unmarked = MALA.replace("kernel mala : jax {", "kernel mala {");
+        assert!(e(&unmarked).contains("is not marked for the JAX backend"));
+        for (step, want) in [
+            ("    while (1) { break; }\n    propose(q, 0);", "does not support `break` yet"),
+            ("    array[<= 3] real xs;\n    propose(q, 0);", "does not support growable arrays yet"),
+            ("    if (is_warmup && uniform_rng(0, 1) < 0.5) { }\n    propose(q, 0);", "random numbers on the right of `&&`"),
+            ("    real x = gamma_rng(1, 1);\n    propose(q, x);", "the built-in `gamma_rng()`"),
+        ] {
+            let msg = e(&kernel("", step));
+            assert!(msg.contains(want), "{step}: {msg}");
+            assert!(msg.contains("(kernel `k`)"), "{msg}");
+        }
+    }
+
+    /// Every lowered built-in exists in the registry.
+    #[test]
+    fn lowered_builtins_exist() {
+        let reg = Registry::standard();
+        for n in LOWERED {
+            assert!(reg.get(n).is_some(), "{n}");
+        }
+        let mut sorted = LOWERED.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), LOWERED.len());
+    }
+}

@@ -1,0 +1,57 @@
+# laplace-jax
+
+The runtime for laplace's experimental JAX backend. A `.lapkernel` kernel
+marked `: jax` is compiled to a Python module; this package runs it, many
+chains at once, on a log density written in JAX, on CPU or GPU.
+
+```sh
+pip install laplace-jax            # CPU
+pip install laplace-jax "jax[cuda12]"   # NVIDIA GPU
+```
+
+The package version follows the laplace compiler's: a compiled module asks
+for the `MAJOR.MINOR` it was built with and says what to install if it does
+not get it.
+
+## Running a compiled kernel
+
+```sh
+laplace-sample sampler emit-jax mala.lapkernel -o mala.py
+```
+
+```python
+import jax, jax.numpy as jnp
+import laplace_jax
+from laplace_jax.run import sample, random_inits
+import mala
+
+def logdensity(x):
+    return -0.5 * jnp.sum(x * x)
+
+r = sample(mala, logdensity, random_inits(jax.random.key(0), 1024, 10),
+           seed=1, num_warmup=500, num_draws=1000, tuning={"eps": 0.5})
+r.draws.shape   # (1024, 1000, 10)
+```
+
+Importing `laplace_jax` turns on 64-bit floats (`jax_enable_x64`), as the
+kernel language's `real` is a double.
+
+## What is here
+
+- `laplace_jax.builtins`: the kernel language's built-in functions with
+  their laplace meaning (1-based indices, column-major `to_matrix`, round
+  half away from zero, ...).
+- `laplace_jax.runtime`: what every compiled step shares: the state, the
+  end of a step (`propose` / `move`, the Metropolis-Hastings test), errors.
+- `laplace_jax.run`: `sample`, the chain runner (`vmap` over chains,
+  `lax.scan` over iterations, one compiled program).
+
+Not yet: warmup adaptation of `@adapt(...)` tuning values, CSV output, and
+running Stan-shaped targets from a `.lapsampler`. See the laplace
+CHANGELOG.
+
+## Tests
+
+```sh
+python -m pytest
+```

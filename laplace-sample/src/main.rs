@@ -137,6 +137,14 @@ enum SamplerAction {
     /// `<package>::<kernel>` (an installed kernel package; `laplace doc`
     /// forwards here) or a .lapkernel file.
     Doc { spec: String },
+    /// Experimental (JAX step 2): compile a kernel marked `: jax` to a
+    /// Python module for the laplace-jax runtime. Prints it, or writes it
+    /// to --out.
+    EmitJax {
+        kernel: PathBuf,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
     /// The built-in kernels and the kernels of this project's kernel
     /// packages, with their settings and tuning values
     List,
@@ -208,6 +216,9 @@ fn main() -> ExitCode {
         Command::Sampler {
             action: SamplerAction::Doc { spec },
         } => report(authoring::doc(&spec, &project())),
+        Command::Sampler {
+            action: SamplerAction::EmitJax { kernel, out },
+        } => report(authoring::emit_jax(&kernel, out.as_deref())),
         Command::Sampler {
             action: SamplerAction::List,
         } => report(Ok(authoring::list(&project()))),
