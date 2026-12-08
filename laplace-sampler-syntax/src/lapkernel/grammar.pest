@@ -21,6 +21,9 @@ COMMENT    = _{ ("//" ~ (!"\n" ~ ANY)*) | ("/*" ~ (!"*/" ~ ANY)* ~ "*/") }
 // directory); a file may hold only such blocks.
 file   = { SOI ~ shared_functions* ~ (kernel ~ shared_functions*)? ~ EOI }
 shared_functions = { kw_functions ~ "{" ~ fundef* ~ "}" }
+// JAX step 5: the declarations of a `.lapsampler`'s `target { data { } parameters { } }`,
+// parsed with this grammar so the two languages share their types and bounds.
+decls = { SOI ~ decl* ~ EOI }
 kernel = { kw_kernel ~ ident ~ backend_marker? ~ uses_population? ~ "{" ~ section* ~ "}" }
 // JAX step 1: `kernel mala : jax { ... }` asks the checker to hold the
 // kernel (and every function it reaches) to the rules that let it lower to

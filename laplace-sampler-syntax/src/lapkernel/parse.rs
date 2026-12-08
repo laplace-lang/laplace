@@ -141,6 +141,41 @@ pub fn parse(file: &str, src: &str) -> Result<KernelFile, LapError> {
 
 /// `//@laplace`, `//@brief text`, `//@param name text` lines before the
 /// `kernel` keyword.
+/// JAX step 5: the declarations in `src[start..end]` (a `.lapsampler`'s
+/// `target { data { ... } }`), with spans in `src`'s own lines and columns:
+/// everything outside the range is blanked before parsing.
+pub fn parse_decls(file: &str, src: &str, start: usize, end: usize) -> Result<Vec<Decl>, LapError> {
+    let blanked: String = src
+        .char_indices()
+        .map(|(i, c)| {
+            if (start..end).contains(&i) || c == '\n' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let mut pairs = KernelParser::parse(Rule::decls, &blanked).map_err(|e| {
+        let (line, col) = match e.line_col {
+            pest::error::LineColLocation::Pos(p) => p,
+            pest::error::LineColLocation::Span(p, _) => p,
+        };
+        let e = e.renamed_rules(rule_name);
+        let msg = match &e.variant {
+            pest::error::ErrorVariant::ParsingError { .. } => dedupe(&e.variant.message()),
+            pest::error::ErrorVariant::CustomError { message } => dedupe(message),
+        };
+        LapError::new(file, Span { line, col }, format!("syntax error: {msg}"))
+    })?;
+    Ok(pairs
+        .next()
+        .expect("decls rule")
+        .into_inner()
+        .filter(|p| p.as_rule() == Rule::decl)
+        .map(build_decl)
+        .collect())
+}
+
 pub fn doc_comments(src: &str) -> Docs {
     let mut d = Docs::default();
     for line in src.lines() {

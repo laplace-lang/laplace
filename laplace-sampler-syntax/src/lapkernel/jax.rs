@@ -67,6 +67,19 @@ pub fn reachable(k: &KernelFile) -> BTreeSet<String> {
     for b in k.init.iter().chain(&k.step) {
         calls_in_block(b, &mut roots);
     }
+    closure(&graph, roots)
+}
+
+/// JAX step 5: the functions reachable from `entry` (a target's log
+/// density), `entry` included if `k` defines it.
+pub fn reachable_from(k: &KernelFile, entry: &str) -> BTreeSet<String> {
+    closure(&call_graph(k), BTreeSet::from([entry.to_string()]))
+}
+
+fn closure(
+    graph: &BTreeMap<String, BTreeSet<String>>,
+    roots: BTreeSet<String>,
+) -> BTreeSet<String> {
     let mut seen = BTreeSet::new();
     let mut todo: Vec<String> = roots
         .into_iter()

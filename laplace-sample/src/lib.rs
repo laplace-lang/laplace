@@ -17,6 +17,7 @@ pub mod compiler;
 pub mod csv;
 pub mod diagnostics;
 pub mod jax;
+pub mod jax_target;
 pub mod kernel;
 pub mod kernels;
 pub mod lapkernel;

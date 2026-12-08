@@ -54,8 +54,8 @@ own versions are its business, tagged with `laplace release`.
   The draws stream off the device in stretches while the next stretch
   runs. Python: `$LAPLACE_PYTHON`, else `python3`, with `laplace-jax` at
   the compiler's version. The shipped `rwm` and `mala` twin kernels are now
-  marked `: jax` (no change on the CPU backend). Not yet: Stan models and
-  `.lapsampler` files do not run on JAX.
+  marked `: jax` (no change on the CPU backend). Stan models and
+  `.lapsampler` files came in later steps (below).
 - JAX backend: `n_grad__`, `n_logp__` and `n_hess__` count the evaluations
   JAX really made, with the CPU backend's rule under `--thin` (a kept row
   carries the dropped iterations' cost). The CPU backend gets repeated
@@ -118,6 +118,31 @@ own versions are its business, tagged with `laplace release`.
   tests on JAX reach the same state after each of 40 steps (to 1e-9),
   with the same draw counts, acceptance probabilities and statistics; a
   compiled step with a 0.5 changed to 0.45 is caught at its second step.
+- JAX backend, step 5: **the model in laplace's own language.** A
+  `.lapsampler` can hold a `target { }`: `data { }` and `parameters { }`
+  declarations (lapkernel syntax) and `log_density = <function>(<names>);`,
+  a function in a local `.lapkernel` file (`./model.lapkernel::f`, with its
+  directory's shared functions) or an imported package (`pkg::f`).
+  `laplace sample --sampler fit.lapsampler --backend jax --data d.json`
+  compiles the function to JAX as well, so the kernel and the target are
+  one program on the GPU; JAX differentiates it. Parameters are `real`,
+  `vector` and `matrix`, with `<lower=...>` and/or `<upper=...>`; the
+  transforms and the unconstrained layout are Stan's, so the log density
+  agrees with the same model written in Stan (checked: differences and
+  gradients equal BridgeStan's to 1e-10 on three models), and the CSV
+  columns and values are Stan's (`beta.1`, `m.1.2`). Data: `int`, `real`,
+  `vector`, `matrix`, and `array[] T` of those, read from CmdStan-style
+  JSON and checked against the declarations (presence, shapes, ints,
+  bounds) before anything compiles. The function is held to the JAX
+  rules plus the target rules: no `*_rng`, no sampler context (`q`, `lp`,
+  `log_density()`, ...), no `while`, `break` or `continue`; a `for` loop
+  over the data is a warning (vectorize it). A `# laplace_target` header
+  line records the function and a hash of its files. In this release a
+  target runs only on `--backend jax` (the CPU backend has no automatic
+  differentiation; JAX also runs on a CPU), with one kernel line,
+  `rest : <kernel>` or `rest : adapt(<kernel>, ...)`. That form of
+  `.lapsampler` also gives the kernel for a `--target file.py:fn` or a Stan
+  model on the JAX backend.
 
 ### Changed
 

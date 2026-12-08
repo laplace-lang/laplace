@@ -13,6 +13,7 @@
 //! Every error is `file:line:column`.
 
 pub mod parse;
+pub mod target;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -423,6 +424,8 @@ pub struct SamplerFile {
     /// The file checks, but something looks wrong (C2: an archive nobody
     /// reads, or a kernel reading an archive that does not exist).
     pub warnings: Vec<LapError>,
+    /// `target { }` (JAX step 5), checked without data.
+    pub target: Option<target::TargetSpec>,
 }
 
 impl SamplerFile {
@@ -643,6 +646,16 @@ impl SamplerFile {
                 Err(e) => c.err(imp.span, e),
             }
         }
+        // target { } (JAX step 5).
+        let target = ast.target.as_ref().and_then(|t| {
+            match target::check(path, t, dir, &imported, &libraries) {
+                Ok(spec) => Some(spec),
+                Err(es) => {
+                    c.errors.extend(es);
+                    None
+                }
+            }
+        });
         let scope = Scope {
             dir,
             imported,
@@ -748,6 +761,22 @@ impl SamplerFile {
             }
         }
 
+        if let Some(t) = &target {
+            warnings.extend(t.checked.warnings.iter().cloned());
+            if population.is_some() {
+                c.err(
+                    t.span,
+                    "`target { }` cannot be combined with `population { }` in this release: \
+                     population mode does not run on the JAX backend yet",
+                );
+            }
+            if optimize.is_some() {
+                c.err(
+                    t.span,
+                    "`target { }` cannot be combined with `init { optimize }` in this release",
+                );
+            }
+        }
         if c.errors.is_empty() {
             Ok(Self {
                 path: path.to_string(),
@@ -756,6 +785,7 @@ impl SamplerFile {
                 kernels,
                 libraries,
                 warnings,
+                target,
             })
         } else {
             c.errors

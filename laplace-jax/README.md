@@ -34,6 +34,40 @@ backend (`cmdstanr::as_cmdstan_fit()` reads them). `--sampler` is `rwm`,
 `mala`, or a `.lapkernel` marked `: jax`. laplace runs this package with
 `$LAPLACE_PYTHON`, else `python3`.
 
+The main path is a `.lapsampler` whose `target { }` writes the model in
+laplace's own language, compiled to JAX together with the kernel:
+
+```
+// model.lapkernel
+functions {
+  real normal_model(vector y, real mu, real sigma) {
+    return normal_lpdf(y | mu, sigma) + normal_lpdf(mu | 0, 10)
+           + exponential_lpdf(sigma | 1);
+  }
+}
+```
+
+```
+// fit.lapsampler
+sampler fit {
+  target {
+    data       { int<lower=0> N; vector[N] y; }
+    parameters { real mu; real<lower=0> sigma; }
+    log_density = ./model.lapkernel::normal_model(y, mu, sigma);
+  }
+  kernel { rest : mala(); }
+}
+```
+
+```sh
+laplace sample --sampler fit.lapsampler --backend jax --data d.json --chains 512
+```
+
+laplace checks the data against the declarations, compiles the function,
+and `laplace_jax.target` builds the log density on the unconstrained scale
+around it with Stan's transforms, so it is the same model as in Stan and
+the CSVs have Stan's columns.
+
 A Stan model also runs on the JAX backend, `laplace sample model.stan
 --backend jax --sampler mala`, through BridgeStan on the CPU: every
 evaluation leaves JAX, so there is no speedup (the CPU backend is faster).
@@ -89,6 +123,9 @@ kernel language's `real` is a double.
   by the CPU backend, the JAX backend's step-by-step conformance test.
 - `laplace_jax.per_chain(fn)`: marks `fn(x, chain)` as a target that
   differs by chain (SBC runs one replicate per chain).
+- `laplace_jax.target`: a `.lapsampler`'s `target { }` as a log density:
+  the compiled functions, the data, Stan's constraint transforms and their
+  Jacobians.
 
 ## Precision
 
@@ -100,8 +137,9 @@ arrays then become float32 as well). Consumer GPUs run float64 at 1/32 to
 1/64 of their float32 rate, so this is where they pay off. HMC-style
 kernels stay float64.
 
-Not yet: targets from a `.lapsampler` (`target { }`). See the laplace
-CHANGELOG.
+Not yet: a `target { }` with more than one kernel line (blocks,
+combinators), constraint types beyond `lower`/`upper`, and population
+kernels. See the laplace CHANGELOG.
 
 ## Tests
 

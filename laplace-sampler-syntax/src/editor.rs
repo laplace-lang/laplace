@@ -32,7 +32,7 @@ pub use crate::symbols::{
     population_builtins, population_settings, sampler_sections, sampler_settings,
     shared_archive_settings, AdaptTag, Builtin, BuiltinKind, Combinator, InitItem, KernelEntry,
     KernelOrigin, KernelSetting, PopulationSetting, SamplerSetting, ADAPT_DOC, ARRAY_DOC,
-    POPULATION_DOC, SHARED_ARCHIVE_DOC, WARMUP_DOC,
+    POPULATION_DOC, SHARED_ARCHIVE_DOC, TARGET_DOC, WARMUP_DOC,
 };
 
 /// How bad a diagnostic is. An [`Severity::Error`] means `laplace sample`

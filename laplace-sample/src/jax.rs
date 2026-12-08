@@ -15,7 +15,12 @@
 //! CPU backend, `laplace_jax.stan` loads the library, and the draws come
 //! back unconstrained, so this side constrains them (generated quantities
 //! included) with the CPU backend's own model and gq streams.
-//! A `.lapsampler` `target { }` comes later (section 4).
+//! A `.lapsampler`'s `target { }` (JAX step 5) is the main path: its
+//! functions compiled to JAX too, the data checked here first
+//! ([`crate::jax_target`]); the draws are constrained here, with the
+//! layout worked out from its declarations. A `.lapsampler` runs on this
+//! backend when its `kernel { }` is one line, `rest : <kernel>` (blocks and
+//! combinators come later).
 //!
 //! `n_grad__` / `n_logp__` / `n_hess__` count the evaluations JAX really
 //! made. The CPU backend's cache makes a repeated evaluation at the same
@@ -45,6 +50,8 @@ pub enum JaxTarget<'a> {
     Python(&'a str),
     /// The model argument, a `.stan` or `.laplace` file, through BridgeStan.
     Stan,
+    /// The `--sampler` `.lapsampler`'s own `target { }` (JAX step 5).
+    Sampler,
 }
 
 /// The warning a Stan model on the JAX backend gets (spec, section 5).
@@ -52,6 +59,14 @@ pub const STAN_WARNING: &str = "warning: a Stan model on the JAX backend runs th
 on the CPU: every evaluation leaves JAX, so there is no speedup and the CPU backend (drop \
 --backend jax) is faster. This path is for conformance testing. help: for the GPU, write \
 the log density in JAX (--target file.py:function)";
+
+/// How a draw reaches the CSV: as it is (a Python target), constrained by
+/// the Stan model, or by a `target { }`'s transforms.
+enum Constrain {
+    No,
+    Stan(StanSide),
+    Target(crate::jax_target::Layout, Vec<f64>),
+}
 
 /// A Stan target's host side: the CPU backend's model, for the CSV
 /// columns and to constrain each draw, and one gq stream per chain.
@@ -293,16 +308,49 @@ pub fn sample(
         );
     }
 
-    // The kernel: checked, marked, compiled.
-    let label = if args.sampler.ends_with(".lapkernel") {
-        None
+    // The kernel: checked, marked, compiled. A .lapsampler gives it (one
+    // line, `rest : <kernel>`), its run lengths and maybe the target.
+    let (kernel_spec, label, file) = if args.sampler.ends_with(".lapsampler") {
+        anyhow::ensure!(
+            args.set.is_empty(),
+            "--set does not apply to a .lapsampler: kernel settings go in the file, e.g. \
+             mala(step_size = 0.1)"
+        );
+        let f = crate::lapsampler::SamplerFile::load(Path::new(&args.sampler))
+            .map_err(crate::lapsampler::errors)?;
+        for w in &f.warnings {
+            eprintln!("warning: {w}");
+        }
+        let (spec, label) = lapsampler_kernel(&f)?;
+        (spec, label, Some(f))
     } else {
-        Some(format!("{} (built-in)", args.sampler))
+        let label = if args.sampler.ends_with(".lapkernel") {
+            None
+        } else {
+            Some(format!("{} (built-in)", args.sampler))
+        };
+        (
+            Sampler::from_arg(&kernel_path(&args.sampler)?, &args.set)?,
+            label,
+            None,
+        )
     };
-    let kernel = compile(
-        Sampler::from_arg(&kernel_path(&args.sampler)?, &args.set)?,
-        label,
-    )?;
+    let builtin = label.is_some();
+    let file_target = file.as_ref().and_then(|f| f.target.as_ref());
+    match (target, file_target) {
+        (JaxTarget::Sampler, None) => anyhow::bail!(
+            "{} has no `target {{ }}`: give the target with --target file.py:function, or a \
+             Stan model",
+            args.sampler
+        ),
+        (JaxTarget::Python(_) | JaxTarget::Stan, Some(_)) => anyhow::bail!(
+            "{} has a `target {{ }}`, so it is the target: give a model or --target, or a \
+             .lapsampler with a target, not both",
+            args.sampler
+        ),
+        _ => {}
+    }
+    let kernel = compile(kernel_spec, label)?;
     let (spec, checked) = (&kernel.spec, &kernel.checked);
     let fs = kernel.file();
     anyhow::ensure!(
@@ -313,7 +361,26 @@ pub fn sample(
         k = checked.kernel.name
     );
 
-    let run = resolve_run(args, spec)?;
+    let run = match &file {
+        // The file's warmup { } and draws { }, unless the command line says.
+        Some(f) => {
+            let r = crate::sample::Run {
+                warmup: args
+                    .warmup
+                    .or(f.warmup())
+                    .unwrap_or(crate::sample::DEFAULT_WARMUP),
+                draws: args
+                    .draws
+                    .or(f.draws())
+                    .unwrap_or(crate::sample::DEFAULT_DRAWS),
+                thin: args.thin.or(f.thin()).unwrap_or(1),
+            };
+            anyhow::ensure!(r.draws >= 1, "draws must be at least 1");
+            anyhow::ensure!(r.thin >= 1, "thin must be at least 1");
+            r
+        }
+        None => resolve_run(args, spec)?,
+    };
     let chains = args.chains.unwrap_or(DEFAULT_CHAINS);
     anyhow::ensure!(chains >= 1, "--chains must be at least 1");
     let seed = args.seed.unwrap_or_else(|| rand::random::<u32>() as u64);
@@ -324,7 +391,30 @@ pub fn sample(
                 .file_stem()
                 .map_or("target".into(), |s| s.to_string_lossy().into_owned());
             let model_name = format!("{stem}_model");
-            (stem, model_name, None, ("target", serde_json::json!(t)))
+            (
+                stem,
+                model_name,
+                Constrain::No,
+                ("target", serde_json::json!(t)),
+            )
+        }
+        JaxTarget::Sampler => {
+            let f = file.as_ref().expect("checked above");
+            let t = f.target.as_ref().expect("checked above");
+            anyhow::ensure!(
+                args.hessian.is_none(),
+                "--hessian does not apply to a target {{ }}: its Hessians are exact (autodiff)"
+            );
+            let prepared = crate::jax_target::prepare(t, args.data.as_deref())?;
+            let stem = Path::new(&args.sampler)
+                .file_stem()
+                .map_or("target".into(), |s| s.to_string_lossy().into_owned());
+            (
+                stem,
+                f.ast.name.clone(),
+                Constrain::Target(prepared.layout, vec![]),
+                ("lapkernel_target", prepared.config),
+            )
         }
         JaxTarget::Stan => {
             if let Some(d) = &args.data {
@@ -360,7 +450,12 @@ pub fn sample(
                 names,
                 out,
             };
-            (prepared.stem, model_name, Some(side), ("stan", cfg))
+            (
+                prepared.stem,
+                model_name,
+                Constrain::Stan(side),
+                ("stan", cfg),
+            )
         }
     };
     let cfg = kernel.config(
@@ -388,10 +483,129 @@ pub fn sample(
             Names {
                 stem: &stem,
                 model: &model_name,
+                builtin,
+                target: file_target.map(|t| {
+                    let mut all = String::new();
+                    // The files' text only: their paths depend on where
+                    // laplace runs from.
+                    for (_, src) in &t.sources {
+                        all.push_str(src);
+                    }
+                    format!(
+                        "{} ({}, sha256: {})",
+                        t.entry,
+                        t.label,
+                        crate::sha256_hex(all.as_bytes())
+                    )
+                }),
             },
             stan,
         )
     })
+}
+
+/// The kernel of a `.lapsampler` on this backend: its one kernel line,
+/// `rest : <kernel>` or `rest : adapt(<kernel>, ...)`, where the kernel is
+/// rwm, mala, a local `.lapkernel` or a library kernel, with its settings.
+/// As on the CPU backend, a `.lapkernel` adapts only inside `adapt(...)`;
+/// the built-ins adapt unless told `adapt = false`. The label is the
+/// built-in's, `None` for a file.
+fn lapsampler_kernel(
+    f: &crate::lapsampler::SamplerFile,
+) -> anyhow::Result<(Sampler, Option<String>)> {
+    use crate::lapsampler::parse::{ArgValue, KExpr, LineTarget};
+    let one_line = || {
+        anyhow::anyhow!(
+            "{}: on the JAX backend a .lapsampler has one kernel line, `rest : <kernel>` \
+             (or `rest : adapt(<kernel>)`), in this release; blocks and combinators run on \
+             the CPU backend",
+            f.path
+        )
+    };
+    let [line] = &f.ast.lines[..] else {
+        return Err(one_line());
+    };
+    if !matches!(line.target, LineTarget::Rest) {
+        return Err(one_line());
+    }
+    let (k, adapt, target_accept) = match &line.kernel {
+        KExpr::Adapt(k, args, _) => (
+            k.as_ref(),
+            true,
+            args.iter()
+                .find(|a| a.name == "target_accept")
+                .and_then(crate::lapsampler::number),
+        ),
+        k => (k, false, None),
+    };
+    let numbers = |args: &[crate::lapsampler::parse::Arg]| -> Vec<(String, f64)> {
+        args.iter()
+            .filter_map(|a| Some((a.name.clone(), crate::lapsampler::number(a)?)))
+            .collect()
+    };
+    match k {
+        KExpr::BuiltIn { name, args, .. } => {
+            let twin = kernel_path(name)?;
+            let file = crate::lapkernel::kernel::LapKernelFile::load(Path::new(&twin))?;
+            // The built-in's `step_size` is the twin's @adapt(step_size) value.
+            let step = file
+                .check(None)?
+                .step_size
+                .map(|i| file.check(None).map(|c| c.tuning[i].name.clone()))
+                .transpose()?;
+            let mut sets: Vec<String> = args
+                .iter()
+                .map(|a| {
+                    let key = match (&step, a.name.as_str()) {
+                        (Some(s), "step_size") => s.clone(),
+                        (_, n) => n.to_string(),
+                    };
+                    match a.value {
+                        ArgValue::Number(v) => format!("{key}={v}"),
+                        ArgValue::Bool(v) => format!("{key}={v}"),
+                    }
+                })
+                .collect();
+            if let Some(ta) = target_accept {
+                sets.push(format!("target_accept={ta}"));
+            }
+            Ok((
+                Sampler::from_arg(&twin, &sets)?,
+                Some(format!("{name} (built-in)")),
+            ))
+        }
+        KExpr::Path { .. } | KExpr::Library { .. } => {
+            let key = crate::lapsampler::kernel_key(k).expect("a file");
+            let file = f
+                .kernels
+                .iter()
+                .find(|(kk, _)| *kk == key)
+                .map(|(_, f)| f.clone())
+                .ok_or_else(|| anyhow::anyhow!("kernel {key} was not loaded"))?;
+            let settable = file.settable();
+            let sets = numbers(match k {
+                KExpr::Path { args, .. } | KExpr::Library { args, .. } => args,
+                _ => unreachable!(),
+            });
+            for (n, _) in &sets {
+                anyhow::ensure!(
+                    settable.contains(n),
+                    "`{key}` has no setting `{n}`; its settings are: {}",
+                    settable.join(", ")
+                );
+            }
+            Ok((
+                Sampler::File(crate::runner::FileSampler {
+                    file,
+                    sets,
+                    adapt,
+                    target_accept,
+                }),
+                None,
+            ))
+        }
+        _ => Err(one_line()),
+    }
 }
 
 /// A kernel compiled for the JAX runtime: checked, marked, emitted into the
@@ -629,10 +843,14 @@ fn install_help() -> String {
     )
 }
 
-/// The CSV files' stem and the header's model name.
+/// The CSV files' stem and the header's model name; whether the kernel
+/// is a built-in's twin (part of this release).
 struct Names<'a> {
     stem: &'a str,
     model: &'a str,
+    builtin: bool,
+    /// The `# laplace_target` line's value, for a `target { }`.
+    target: Option<String>,
 }
 
 /// Reads the child's frames and writes the CSVs. `Ok(None)`: it said
@@ -648,7 +866,7 @@ fn consume(
     chains: u64,
     seed: u64,
     names: Names<'_>,
-    mut stan: Option<StanSide>,
+    mut stan: Constrain,
 ) -> anyhow::Result<Option<Vec<PathBuf>>> {
     let stem = names.stem;
     let paths: Vec<PathBuf> = (1..=chains)
@@ -678,15 +896,29 @@ fn consume(
                     h.dim
                 );
                 dim = h.dim;
-                if let Some(s) = &stan {
-                    anyhow::ensure!(
-                        h.dim == s.model.param_unc_num(),
-                        "laplace-jax sees {} parameters, the Stan model {}",
-                        h.dim,
-                        s.model.param_unc_num()
-                    );
-                }
-                let columns = stan.as_ref().map_or(&h.param_names, |s| &s.names);
+                let target_columns;
+                let columns = match &stan {
+                    Constrain::No => &h.param_names,
+                    Constrain::Stan(s) => {
+                        anyhow::ensure!(
+                            h.dim == s.model.param_unc_num(),
+                            "laplace-jax sees {} parameters, the Stan model {}",
+                            h.dim,
+                            s.model.param_unc_num()
+                        );
+                        &s.names
+                    }
+                    Constrain::Target(l, _) => {
+                        anyhow::ensure!(
+                            h.dim == l.dim(),
+                            "laplace-jax sees {} parameters, the target {}",
+                            h.dim,
+                            l.dim()
+                        );
+                        target_columns = l.columns();
+                        &target_columns
+                    }
+                };
                 single = h.precision == "float32";
                 // The Rust kernel's own view: its name, version and source
                 // for the provenance lines, and the --set values checked.
@@ -710,10 +942,10 @@ fn consume(
                             label: "rest".to_string(),
                             name: k.name().to_string(),
                             // A built-in's twin is part of this release.
-                            version: if args.sampler.ends_with(".lapkernel") {
-                                k.version()
-                            } else {
+                            version: if names.builtin {
                                 crate::VERSION.to_string()
+                            } else {
+                                k.version()
                             },
                             source: k.source().into_owned(),
                         }],
@@ -724,6 +956,7 @@ fn consume(
                             "jax (jax {}, laplace-jax {}, {}, {})",
                             h.jax_version, h.runtime_version, h.device, h.precision
                         )),
+                        target: names.target.clone(),
                     };
                     let file = std::io::BufWriter::new(std::fs::File::create(p)?);
                     let block_cols = if hess {
@@ -812,8 +1045,12 @@ fn consume(
                             sampler.push(count(row[4]));
                         }
                         match &mut stan {
-                            None => w.row(&sampler, &row[5..])?,
-                            Some(s) => {
+                            Constrain::No => w.row(&sampler, &row[5..])?,
+                            Constrain::Target(l, out) => {
+                                l.constrain(&row[5..], out);
+                                w.row(&sampler, out)?;
+                            }
+                            Constrain::Stan(s) => {
                                 s.model.param_constrain(
                                     &row[5..],
                                     true,

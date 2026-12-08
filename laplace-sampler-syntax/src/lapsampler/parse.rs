@@ -4,7 +4,7 @@ use pest::iterators::Pair;
 use pest::Parser;
 use pest_derive::Parser;
 
-use crate::lapkernel::ast::Span;
+use crate::lapkernel::ast::{Decl, Span};
 use crate::lapkernel::LapError;
 
 #[derive(Parser)]
@@ -26,8 +26,45 @@ pub struct SamplerAst {
     pub hessian: Option<WordSetting>,
     /// `population { }` (extensions C2), the first one if several.
     pub population: Option<PopulationBlock>,
+    /// `target { }` (JAX step 5), the first one if several.
+    pub target: Option<TargetBlock>,
     /// Sections in source order (for duplicate errors).
     pub sections: Vec<(&'static str, Span)>,
+}
+
+/// `target { data { } parameters { } log_density = f(...); }` (JAX step 5):
+/// the model, as lapkernel functions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TargetBlock {
+    pub span: Span,
+    /// `data { }`'s declarations (lapkernel syntax).
+    pub data: Vec<Decl>,
+    /// `parameters { }`'s declarations.
+    pub parameters: Vec<Decl>,
+    pub density: Option<Density>,
+    /// `data`, `parameters`, `log_density`, in source order (duplicates are
+    /// reported by the checker; only the first of each counts).
+    pub parts: Vec<(&'static str, Span)>,
+}
+
+/// `log_density = source::name(a, b, c);`
+#[derive(Clone, Debug, PartialEq)]
+pub struct Density {
+    pub source: DensitySource,
+    pub name: String,
+    /// Data and parameter names, as passed.
+    pub args: Vec<(String, Span)>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DensitySource {
+    /// `f(...)`: no source given (an error with a `help:`).
+    None,
+    /// `./model.lapkernel::f(...)`, as written.
+    Path(String),
+    /// `package::f(...)`.
+    Library(String),
 }
 
 /// `import langevin` (a version, `import langevin@0.1`, parses so that it
@@ -216,6 +253,11 @@ fn rule_name(r: &Rule) -> String {
         Rule::population_block => "`population {`".into(),
         Rule::pop_setting => "`name = value;`".into(),
         Rule::shared_archive => "`shared_archive {`".into(),
+        Rule::target_block => "`target {`".into(),
+        Rule::target_data => "`data {`".into(),
+        Rule::target_params => "`parameters {`".into(),
+        Rule::target_density => "`log_density = ...;`".into(),
+        Rule::density_fn => "a function (`package::name` or `./file.lapkernel::name`)".into(),
         other => format!("{other:?}"),
     }
 }
@@ -238,6 +280,69 @@ fn dedupe(msg: &str) -> String {
         1 => format!("expected {}", items[0]),
         n => format!("expected {} or {}", items[..n - 1].join(", "), items[n - 1]),
     }
+}
+
+/// `target { }`: the declarations' text goes through the `.lapkernel`
+/// grammar, with spans in this file.
+fn build_target(file: &str, src: &str, p: Pair<Rule>) -> Result<TargetBlock, LapError> {
+    let mut t = TargetBlock {
+        span: span(&p),
+        data: vec![],
+        parameters: vec![],
+        density: None,
+        parts: vec![],
+    };
+    for part in p.into_inner() {
+        let psp = span(&part);
+        match part.as_rule() {
+            Rule::target_data | Rule::target_params => {
+                let data = part.as_rule() == Rule::target_data;
+                t.parts
+                    .push((if data { "data" } else { "parameters" }, psp));
+                let text = part
+                    .into_inner()
+                    .find(|x| x.as_rule() == Rule::decl_text)
+                    .unwrap();
+                let (a, b) = (text.as_span().start(), text.as_span().end());
+                let decls = crate::lapkernel::parse::parse_decls(file, src, a, b)?;
+                let list = if data { &mut t.data } else { &mut t.parameters };
+                if list.is_empty() {
+                    *list = decls;
+                }
+            }
+            Rule::target_density => {
+                t.parts.push(("log_density", psp));
+                let mut it = part
+                    .into_inner()
+                    .filter(|x| x.as_rule() != Rule::kw_log_density);
+                let f = it.next().unwrap();
+                let mut fi = f.into_inner();
+                let first = fi.next().unwrap();
+                let (source, name) = match fi.next() {
+                    None => (DensitySource::None, first.as_str().to_string()),
+                    Some(n) => (
+                        if first.as_rule() == Rule::fn_path {
+                            DensitySource::Path(first.as_str().to_string())
+                        } else {
+                            DensitySource::Library(first.as_str().to_string())
+                        },
+                        n.as_str().to_string(),
+                    ),
+                };
+                let args = it.map(|a| (a.as_str().to_string(), span(&a))).collect();
+                if t.density.is_none() {
+                    t.density = Some(Density {
+                        source,
+                        name,
+                        args,
+                        span: psp,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(t)
 }
 
 pub fn parse(file: &str, src: &str) -> Result<SamplerAst, LapError> {
@@ -268,6 +373,7 @@ pub fn parse(file: &str, src: &str) -> Result<SamplerAst, LapError> {
         init: None,
         hessian: None,
         population: None,
+        target: None,
         sections: vec![],
     };
     for s in it {
@@ -286,6 +392,13 @@ pub fn parse(file: &str, src: &str) -> Result<SamplerAst, LapError> {
                         span: ssp,
                         value_span: span(&v),
                     });
+                }
+            }
+            Rule::target_block => {
+                ast.sections.push(("target", ssp));
+                let t = build_target(file, src, s)?;
+                if ast.target.is_none() {
+                    ast.target = Some(t);
                 }
             }
             Rule::library_block => {

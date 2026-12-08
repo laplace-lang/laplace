@@ -136,6 +136,12 @@ def run(cfg: dict, frames: Frames) -> None:
         if model.dim == 0:
             raise TargetError(f"the Stan model `{model.name}` has no parameters")
         names = model.unc_names
+    elif "lapkernel_target" in cfg:
+        # A .lapsampler's target { } (JAX step 5): laplace checked the data
+        # and compiled the functions; the draws go back unconstrained.
+        from .target import build
+
+        fn, names = build(cfg["lapkernel_target"])
     else:
         fn, names = load_target(cfg["target"])
     dim = len(names)

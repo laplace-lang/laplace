@@ -216,6 +216,12 @@ struct Checker<'r> {
     jax_rules: bool,
     /// `jax::assigned_names`: never static.
     jax_assigned: BTreeSet<String>,
+    /// JAX step 5: checking a target's functions; the log density's name.
+    target: Option<String>,
+    /// The target rules apply to what is being checked now (a function
+    /// the log density reaches): no randomness, no sampler context, no
+    /// `while` / `break` / `continue`.
+    target_rules: bool,
 }
 
 /// Check a parsed kernel. `dim` is the size of the block it will update,
@@ -271,6 +277,106 @@ pub fn check_with_warnings(
     } else {
         c.errors.sort_by_key(|e| (e.span.line, e.span.col));
         (Err(c.errors), warnings)
+    }
+}
+
+/// JAX step 5: a target's log density, `entry`, called with arguments of
+/// types `args` (named, for messages) at `call` (`(file, span)`, the
+/// `.lapsampler`'s `log_density = ...;`). `functions` is every function in
+/// scope, each with its `origin` file. The functions `entry` reaches are
+/// held to the JAX rules and the target rules; an error in one is reported
+/// in its own file. The result's `kernel.functions` is `functions`.
+pub fn check_target(
+    functions: &[FunDef],
+    entry: &str,
+    args: &[(String, Ty)],
+    call: (&str, Span),
+    reg: &Registry,
+) -> Result<Checked, Vec<LapError>> {
+    let (call_file, call_span) = call;
+    let k = KernelFile {
+        docs: Docs::default(),
+        name: String::new(),
+        span: call_span,
+        tuning: vec![],
+        state: vec![],
+        init: None,
+        // As `merged` would give for a file of shared functions.
+        functions: functions.to_vec(),
+        step: None,
+        sections: vec![],
+        has_kernel: false,
+        shared: functions.to_vec(),
+        uses_population: false,
+        backend: Some((jax::BACKEND.to_string(), call_span)),
+        backend_option: None,
+    };
+    let mut c = Checker::new(call_file, reg, None);
+    c.target = Some(entry.to_string());
+    let mut checked = c.kernel(&k);
+    c.file = call_file.to_string();
+    match functions.iter().find(|f| f.name == entry) {
+        None => {
+            let mut names: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
+            names.sort();
+            names.dedup();
+            c.err(
+                call_span,
+                if names.is_empty() {
+                    format!("there is no function `{entry}`: no functions were found")
+                } else {
+                    format!(
+                        "there is no function `{entry}`; the functions are: {}",
+                        names.join(", ")
+                    )
+                },
+            );
+        }
+        Some(f) => {
+            let sig = c.funs.get(entry).cloned();
+            if let Some(sig) = sig {
+                if sig.ret != Ty::Real {
+                    c.err(
+                        call_span,
+                        format!(
+                            "`{entry}` returns {}; a log density returns a real",
+                            sig.ret
+                        ),
+                    );
+                }
+                if sig.params.len() != args.len() {
+                    c.err(
+                        call_span,
+                        format!(
+                            "`{entry}` takes {} arguments, {} are passed",
+                            sig.params.len(),
+                            args.len()
+                        ),
+                    );
+                } else {
+                    for (((n, t), p), (_, pname)) in args.iter().zip(&sig.params).zip(&f.params) {
+                        if !p.accepts(t) {
+                            c.err(
+                                call_span,
+                                format!("`{n}` is a {t}, but `{entry}` takes a {p} as `{pname}`"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    c.warnings
+        .sort_by_key(|e| (e.file.clone(), e.span.line, e.span.col));
+    if c.errors.is_empty() {
+        checked.warnings = c.warnings;
+        checked.file = call_file.to_string();
+        Ok(checked)
+    } else {
+        c.errors
+            .sort_by_key(|e| (e.file.clone(), e.span.line, e.span.col));
+        c.errors.dedup();
+        Err(c.errors)
     }
 }
 
@@ -332,7 +438,30 @@ impl<'r> Checker<'r> {
             jax_float32: false,
             jax_rules: false,
             jax_assigned: BTreeSet::new(),
+            target: None,
+            target_rules: false,
         }
+    }
+
+    /// Who the JAX rules apply to, for messages: "kernel `k` is marked
+    /// `: jax`", or the target's log density.
+    fn jax_subject(&self) -> String {
+        match &self.target {
+            Some(f) => format!("`{f}` is a target's log density, which runs on JAX"),
+            None => format!("kernel `{}` is marked `: jax`", self.kernel_name),
+        }
+    }
+
+    /// Under the target rules: `what` (a phrase) is not allowed.
+    fn target_err(&mut self, span: Span, what: &str, help: &str) {
+        let f = self.target.clone().unwrap_or_default();
+        self.err(
+            span,
+            format!(
+                "{what} in a target: `{f}` is a log density, which must be a pure, \
+                     differentiable function of its arguments. help: {help}"
+            ),
+        );
     }
 
     fn err(&mut self, span: Span, msg: impl Into<String>) {
@@ -543,6 +672,7 @@ impl<'r> Checker<'r> {
             self.in_shared = f.origin.is_some();
             self.ctx = Ctx::Function;
             self.jax_rules = self.jax_marked && jax_reachable.contains(&f.name);
+            self.target_rules = self.target.is_some() && jax_reachable.contains(&f.name);
             let saved = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
             let sig = self.funs[&f.name].clone();
             for ((_, name), t) in f.params.iter().zip(&sig.params) {
@@ -565,6 +695,7 @@ impl<'r> Checker<'r> {
         self.file = own_file;
         self.in_shared = false;
         self.jax_rules = self.jax_marked;
+        self.target_rules = false;
 
         if let Some(b) = &k.init {
             self.ctx = Ctx::Init;
@@ -1084,7 +1215,10 @@ impl<'r> Checker<'r> {
             );
         }
         self.jax_assigned = jax::assigned_names(k);
-        let reachable = jax::reachable(k);
+        let reachable = match &self.target {
+            Some(entry) => jax::reachable_from(k, entry),
+            None => jax::reachable(k),
+        };
         if let Some((opt, osp)) = &k.backend_option {
             if opt != jax::FLOAT32 {
                 self.err(
@@ -1121,9 +1255,9 @@ impl<'r> Checker<'r> {
             self.err(
                 f.map_or(*sp, |f| f.span),
                 format!(
-                    "kernel `{}` is marked `: jax`, and these functions call each other in a \
-                     cycle: {}. JAX cannot trace recursion. help: rewrite it as a `while` loop",
-                    k.name,
+                    "{}, and these functions call each other in a cycle: {}. JAX cannot \
+                     trace recursion. help: rewrite it as a loop",
+                    self.jax_subject(),
                     cycle.join(" -> ")
                 ),
             );
@@ -1176,9 +1310,9 @@ impl<'r> Checker<'r> {
             self.err(
                 e.span,
                 format!(
-                    "kernel `{}` is marked `: jax`, so {what} must be fixed for the whole \
-                     run, and this one can change. help: {}",
-                    self.kernel_name,
+                    "{}, so {what} must be fixed for the whole run, and this one can \
+                     change. help: {}",
+                    self.jax_subject(),
                     jax::STATIC_HELP
                 ),
             );
@@ -1251,11 +1385,10 @@ impl<'r> Checker<'r> {
             self.err(
                 span,
                 format!(
-                    "`{name}` is a growable array without a capacity, and kernel `{}` is \
-                     marked `: jax`, where every array needs one. help: declare the most \
-                     elements it may hold, as `array[<= N] ...` (at every nesting level); \
-                     `N` may name a tuning value",
-                    self.kernel_name
+                    "`{name}` is a growable array without a capacity, and {}, where every \
+                     array needs one. help: declare the most elements it may hold, as \
+                     `array[<= N] ...` (at every nesting level); `N` may name a tuning value",
+                    self.jax_subject()
                 ),
             );
         } else if missing(t) {
@@ -1483,6 +1616,22 @@ impl<'r> Checker<'r> {
                         }
                     }
                 }
+                if self.target_rules
+                    && !(self.const_int(lo).is_some() && self.const_int(hi).is_some())
+                {
+                    let f = self.target.clone().unwrap_or_default();
+                    self.warnings.push(LapError::new(
+                        &self.file,
+                        *span,
+                        format!(
+                            "a loop in a target (`{f}` reaches it): JAX runs its iterations \
+                             one after another, typically 10-100x slower on a GPU than the \
+                             same work on whole vectors. help: write it with vector \
+                             operations, e.g. `normal_lpdf(y | mu, sigma)` over a vector `y` \
+                             instead of a sum over `y[n]`"
+                        ),
+                    ));
+                }
                 self.scopes.push(HashMap::new());
                 self.declare(var, Ty::Int, false, "loop variable", *span);
                 self.loop_depth += 1;
@@ -1490,7 +1639,15 @@ impl<'r> Checker<'r> {
                 self.loop_depth -= 1;
                 self.scopes.pop();
             }
-            Stmt::While { cond, body, .. } => {
+            Stmt::While { cond, body, span } => {
+                if self.target_rules {
+                    self.target_err(
+                        *span,
+                        "`while`",
+                        "JAX cannot differentiate a loop whose length depends on values; use \
+                         `for` over a range fixed by the data",
+                    );
+                }
                 self.condition(cond);
                 let guard = mentions(cond, "is_warmup") as usize;
                 self.warmup_guards += guard;
@@ -1500,6 +1657,19 @@ impl<'r> Checker<'r> {
                 self.warmup_guards -= guard;
             }
             Stmt::Break(span) | Stmt::Continue(span) => {
+                if self.target_rules {
+                    let kw = if matches!(s, Stmt::Break(_)) {
+                        "`break`"
+                    } else {
+                        "`continue`"
+                    };
+                    self.target_err(
+                        *span,
+                        kw,
+                        "JAX cannot differentiate a loop that leaves early; compute every \
+                         iteration and select with `if` (or a mask)",
+                    );
+                }
                 if self.loop_depth == 0 {
                     let kw = if matches!(s, Stmt::Break(_)) {
                         "break"
@@ -1651,6 +1821,14 @@ impl<'r> Checker<'r> {
                     return Some(v.ty.clone());
                 }
                 match self.reg.get(name).map(|en| (en.needs_chain, &en.kind)) {
+                    Some((_, Kind::Value { .. })) if self.target_rules => {
+                        self.target_err(
+                            e.span,
+                            &format!("`{name}` (the sampler's context)"),
+                            "a target sees only its arguments: pass what it needs",
+                        );
+                        None
+                    }
                     Some((needs_chain, Kind::Value { ty, .. })) => {
                         let ty = if name == "metric" && self.metric_dense {
                             let n = self.dim.map_or(Size::Unknown, Size::Known);
@@ -1837,6 +2015,23 @@ impl<'r> Checker<'r> {
             }
         };
         let needs_chain = entry.needs_chain;
+        if needs_chain && self.target_rules {
+            if name.ends_with("_rng") {
+                self.target_err(
+                    span,
+                    &format!("`{name}()` draws random numbers, which is not allowed"),
+                    "a log density is deterministic; draws belong in a kernel",
+                );
+            } else {
+                self.target_err(
+                    span,
+                    &format!("`{name}()` (the sampler's context)"),
+                    "a target cannot evaluate itself or end a step; it only returns a log \
+                     density",
+                );
+            }
+            return None;
+        }
         if HESSIAN_FUNCTIONS.contains(&name) {
             self.uses_hessian = true;
         }

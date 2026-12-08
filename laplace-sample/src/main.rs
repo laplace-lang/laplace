@@ -87,15 +87,17 @@ enum Command {
         /// Where the chains run: `cpu` (this program, the default) or `jax`
         /// (experimental: every chain at once in JAX, on a GPU if JAX has
         /// one; needs the Python package laplace-jax, run with
-        /// $LAPLACE_PYTHON, else python3). The kernel must be rwm, mala or
-        /// a .lapkernel marked `: jax`
+        /// $LAPLACE_PYTHON, else python3). The kernel must be rwm, mala, a
+        /// .lapkernel marked `: jax`, or a .lapsampler with one kernel line
+        /// (`rest : <kernel>`). A .lapsampler's `target { }` runs only here
         #[arg(long, default_value = "cpu", value_parser = ["cpu", "jax"])]
         backend: String,
         /// JAX backend: the target, a JAX log density as `file.py:function`
         /// taking the unconstrained parameter vector. The module says its
         /// dimension with PARAM_NAMES = [...] (the CSV columns) or DIM = n.
-        /// Without it, the model argument runs through BridgeStan, on the
-        /// CPU: no speedup, for conformance testing
+        /// Without it: the --sampler .lapsampler's `target { }`, else the
+        /// model argument through BridgeStan, on the CPU (no speedup, for
+        /// conformance testing)
         #[arg(long, value_name = "FILE.py:FUNCTION")]
         target: Option<String>,
         /// JAX backend: float64 (the default) or float32, for a kernel that
@@ -356,11 +358,13 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 ("jax", Some(m), None) => m,
+                // The .lapsampler's own target { } (JAX step 5).
+                ("jax", None, None) if sampler.ends_with(".lapsampler") => PathBuf::new(),
                 ("jax", None, None) => {
                     eprintln!(
-                        "error: --backend jax needs a target: --target file.py:function (a \
-                         JAX log density), or a Stan model (through BridgeStan, for \
-                         conformance testing)"
+                        "error: --backend jax needs a target: a .lapsampler with `target {{ }}` \
+                         (--sampler), --target file.py:function (a JAX log density), or a Stan \
+                         model (through BridgeStan, for conformance testing)"
                     );
                     return ExitCode::FAILURE;
                 }
@@ -369,6 +373,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 (_, Some(m), None) => m,
+                (_, None, None) if sampler.ends_with(".lapsampler") => PathBuf::new(),
                 (_, None, None) => {
                     eprintln!("error: give the model to sample (a .laplace or .stan file)");
                     return ExitCode::FAILURE;
@@ -392,6 +397,9 @@ fn main() -> ExitCode {
             if backend == "jax" {
                 let t = match &target {
                     Some(t) => laplace_sample::jax::JaxTarget::Python(t),
+                    None if args.model.as_os_str().is_empty() => {
+                        laplace_sample::jax::JaxTarget::Sampler
+                    }
                     None => laplace_sample::jax::JaxTarget::Stan,
                 };
                 return match laplace_sample::jax::sample(

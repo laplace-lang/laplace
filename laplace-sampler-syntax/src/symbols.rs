@@ -412,10 +412,45 @@ pub fn init_settings() -> &'static [(&'static str, &'static [&'static str])] {
 }
 
 /// The sections of a `.lapsampler`, in the order they are usually written:
-/// `library`, `kernel`, `warmup`, `draws`, `init`, `population`.
+/// `library`, `target`, `kernel`, `warmup`, `draws`, `init`, `population`.
 pub fn sampler_sections() -> &'static [&'static str] {
-    &["library", "kernel", "warmup", "draws", "init", "population"]
+    &[
+        "library",
+        "target",
+        "kernel",
+        "warmup",
+        "draws",
+        "init",
+        "population",
+    ]
 }
+
+/// Hover text for the `target` section (JAX step 5).
+pub const TARGET_DOC: &str = "\
+*Experimental (JAX backend).* The model, as lapkernel functions: runs with \
+`laplace sample --sampler <file> --backend jax --data data.json`.
+
+```lapsampler
+target {
+  data       { int<lower=0> N; vector[N] y; }
+  parameters { real mu; real<lower=0> sigma; }
+  log_density = ./model.lapkernel::normal_model(y, mu, sigma);
+}
+```
+
+- `data { }` and `parameters { }` hold lapkernel declarations. Data: \
+`int`, `real`, `vector`, `matrix`, `array[] T` of those (its length is the \
+data's). Parameters: `real`, `vector`, `matrix`, with `<lower=...>` and/or \
+`<upper=...>`; the transforms are Stan's.
+- `log_density` names a function in a local file (`./f.lapkernel::name`, \
+with its directory's shared functions) or an imported package \
+(`pkg::name`), and passes it data and parameter names, nothing else.
+- The function must be pure and differentiable: no `*_rng`, no sampler \
+context, no `while`/`break`/`continue`. A loop is a warning: vectorize.
+- The data is checked against the declarations before anything runs. The \
+CSV columns are Stan's (`beta.1`, `m.1.2`).
+- Not on the CPU backend, and on the JAX backend with one kernel line, \
+`rest : <kernel>`, in this release.";
 
 /// Hover text for the `population` section (C2).
 pub const POPULATION_DOC: &str = "\
