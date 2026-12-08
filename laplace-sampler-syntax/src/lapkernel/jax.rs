@@ -80,6 +80,33 @@ pub fn reachable(k: &KernelFile) -> BTreeSet<String> {
     seen
 }
 
+/// Every name the kernel calls, built-ins included: in its own sections
+/// and in the functions it reaches.
+pub fn all_calls(k: &KernelFile, reachable: &BTreeSet<String>) -> BTreeSet<String> {
+    let graph = call_graph(k);
+    let mut out = BTreeSet::new();
+    for d in k.tuning.iter().chain(&k.state) {
+        if let Some(e) = &d.init {
+            calls_in_expr(e, &mut out);
+        }
+        decl_sizes(&d.ty, &mut |e| calls_in_expr(e, &mut out));
+    }
+    for b in k.init.iter().chain(&k.step) {
+        calls_in_block(b, &mut out);
+    }
+    for f in reachable {
+        out.extend(graph[f].iter().cloned());
+    }
+    out
+}
+
+/// `kernel k : jax(float32)`: the kernel tolerates single precision.
+pub const FLOAT32: &str = "float32";
+
+/// Built-ins that make a kernel HMC-style: float64 only (the spec: energy
+/// errors and acceptance ratios need it).
+pub const FLOAT64_ONLY: &[&str] = &["leapfrog"];
+
 /// A call cycle among the reachable functions, as the names around it
 /// (`f -> g -> f`), if there is one. JAX traces a function by running it,
 /// so recursion of data-dependent depth cannot be traced.

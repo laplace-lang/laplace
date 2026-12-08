@@ -44,12 +44,12 @@ def _move_kernel(report_accept: bool):
     """A tiny hand-written module of the emitted shape: a move() step."""
 
     def tuning_defaults(dim):
-        return {"eps": rt.f64(0.5)}
+        return {"eps": rt.real(0.5)}
 
     def init(key, position, logdensity_fn, tuning):
-        q = rt.f64(position)
+        q = rt.real(position)
         lp, grad = rt.evaluate(logdensity_fn, q, False)
-        return rt.KernelState(q, lp, grad, {}, rt.i64(0)), rt.no_error()
+        return rt.KernelState(q, lp, grad, {}, rt.integer(0)), rt.no_error()
 
     def step(key, state, logdensity_fn, tuning, is_warmup):
         key, k = rt.split(key)
@@ -57,8 +57,8 @@ def _move_kernel(report_accept: bool):
         return rt.finish(
             key, state, rt.move(q_new), logdensity_fn,
             iteration=state.iteration + 1, fields={},
-            stats={"accept": rt.f64(0.5)},
-            reported={"accept": rt.i64(1 if report_accept else 0)},
+            stats={"accept": rt.real(0.5)},
+            reported={"accept": rt.integer(1 if report_accept else 0)},
             uses_grad=False, evaluated=False,
         )
 
@@ -102,8 +102,8 @@ def _stat_kernel(value, reported=True):
         return rt.finish(
             key, state, rt.propose(q_new, 0.0), logdensity_fn,
             iteration=state.iteration + 1, fields={},
-            stats={"energy": rt.f64(value(tuning["eps"]))},
-            reported={"energy": rt.i64(1 if reported else 0)},
+            stats={"energy": rt.real(value(tuning["eps"]))},
+            reported={"energy": rt.integer(1 if reported else 0)},
             uses_grad=False, evaluated=False,
         )
 

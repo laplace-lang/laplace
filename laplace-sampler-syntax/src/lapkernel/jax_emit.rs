@@ -799,6 +799,11 @@ impl<'a> Emitter<'a> {
             "USES_GRAD = {}",
             if self.keeps_grad() { "True" } else { "False" }
         ));
+        self.line(if c.jax_float32 {
+            "PRECISIONS = (\"float64\", \"float32\")  # kernel k : jax(float32)"
+        } else {
+            "PRECISIONS = (\"float64\",)"
+        });
 
         // Shared and kernel functions, in source order.
         let funs = k.functions.clone();
@@ -939,10 +944,10 @@ impl<'a> Emitter<'a> {
         self.line(
             "\"\"\"The chain's first state, at `position`, and an error code (0: none).\"\"\"",
         );
-        self.line("q = _rt.f64(position)");
+        self.line("q = _rt.real(position)");
         self.line("lp, grad = _rt.evaluate(logdensity_fn, q, USES_GRAD)");
-        self.line("is_warmup = _rt.i64(1)");
-        self.line("iteration = _rt.i64(0)");
+        self.line("is_warmup = _rt.integer(1)");
+        self.line("iteration = _rt.integer(0)");
         self.bind_context();
         self.line("_err = _rt.no_error()");
         self.line("_n = _rt.no_counts()  # not reported: the first saved row starts after warmup");
@@ -1012,8 +1017,8 @@ impl<'a> Emitter<'a> {
         self.line("_err = _rt.no_error()");
         self.line("_n = _rt.no_counts()");
         for s in &c.stats {
-            self.line(format!("{} = _rt.f64(_rt.NAN)", stat_py(s)));
-            self.line(format!("{} = _rt.i64(0)", seen_py(s)));
+            self.line(format!("{} = _rt.real(_rt.NAN)", stat_py(s)));
+            self.line(format!("{} = _rt.integer(0)", seen_py(s)));
         }
         self.checks = true;
         self.in_step = true;
@@ -1271,8 +1276,8 @@ impl<'a> Emitter<'a> {
 
     fn zero(&mut self, t: &TypeExpr) -> String {
         match t {
-            TypeExpr::Int => "_rt.i64(0)".into(),
-            TypeExpr::Real => "_rt.f64(0)".into(),
+            TypeExpr::Int => "_rt.integer(0)".into(),
+            TypeExpr::Real => "_rt.real(0)".into(),
             TypeExpr::Vector(Some(n)) => {
                 let (n, _, _) = self.expr(n);
                 format!("jnp.zeros({n})")
@@ -1572,8 +1577,8 @@ impl<'a> Emitter<'a> {
                     return;
                 };
                 let (v, _, _) = self.expr(&args[1]);
-                self.line(format!("{} = _rt.f64({v})", stat_py(s)));
-                self.line(format!("{} = _rt.i64(1)", seen_py(s)));
+                self.line(format!("{} = _rt.real({v})", stat_py(s)));
+                self.line(format!("{} = _rt.integer(1)", seen_py(s)));
             }
             "append" => {
                 let ExprKind::Var(a) = &args[0].kind else {
@@ -1723,7 +1728,7 @@ impl<'a> Emitter<'a> {
             all.extend(carry.iter().cloned());
             let (lhs, rhs) = tuple_code(&all);
             self.line(format!("{hv} = {hi}"));
-            self.line(format!("{iname} = _rt.i64({lo})"));
+            self.line(format!("{iname} = _rt.integer({lo})"));
             self.line(format!("def {cf}(_c):"));
             self.indent += 1;
             self.line(format!("{lhs} = _c"));
@@ -2399,10 +2404,10 @@ fn wrap(code: &str, prec: u8, need: u8) -> String {
 /// A scalar stored where `ty` is declared, in `ty`'s dtype.
 fn cast(ty: &Ty, value_ty: &Ty, code: &str) -> String {
     match ty {
-        Ty::Int => format!("_rt.i64({code})"),
-        Ty::Real => format!("_rt.f64({code})"),
+        Ty::Int => format!("_rt.integer({code})"),
+        Ty::Real => format!("_rt.real({code})"),
         Ty::Vector(_) | Ty::Matrix(..) if matches!(value_ty, Ty::Int | Ty::Real) => {
-            format!("_rt.f64({code})")
+            format!("_rt.real({code})")
         }
         _ => code.to_string(),
     }
@@ -2695,7 +2700,7 @@ mod tests {
             "TARGET_ACCEPT = 0.574\n",
             "STEP_SIZE = \"eps\"\nMETRIC = \"m\"\nMETRIC_DENSE = False\nSTEP_OBJECTIVE = _rt.Objective(\"accept\", 0.574, False, 1.0)\n",
             "def tuning_defaults(dim):",
-            "    eps = _rt.f64(1)\n    m = _b.rep_vector(1, dim)\n    return {\"eps\": eps, \"m\": m}\n",
+            "    eps = _rt.real(1)\n    m = _b.rep_vector(1, dim)\n    return {\"eps\": eps, \"m\": m}\n",
             "def init(key, position, logdensity_fn, tuning):",
             "def step(key, state, logdensity_fn, tuning, is_warmup):",
             "    mu_fwd = q + 0.5 * eps ** 2 * m * grad\n    key, _k1 = _rt.split(key)\n    q_new = mu_fwd + eps * _b.sqrt(m) * _b.std_normal_rng(_k1, dim)\n",
@@ -2726,7 +2731,7 @@ mod tests {
         for want in [
             "    def _for1(i, _c):\n        s, v, key = _c\n",
             "    h = _rt.idiv(n, 2)\n",
-            "        s = _rt.f64(s + v[i - 1] * i / 2)\n",
+            "        s = _rt.real(s + v[i - 1] * i / 2)\n",
             "        key, _k2 = _rt.split(key)\n        v = v.at[i - 1].set(_b.std_normal_rng(_k2))\n",
             "    s, v, key = lax.fori_loop(1, n + 1, _for1, (s, v, key))\n",
             "    def _cond3(_c):\n        s, = _c\n        return s > 1\n",
@@ -2745,9 +2750,9 @@ mod tests {
         let src = "kernel k : jax {\n  functions {\n    real half(real x) {\n      if (x < 1) return x;\n      return x / 2;\n    }\n    vector jitter(vector x) {\n      return x + 0.1 * std_normal_rng(rows(x));\n    }\n    real here() {\n      return log_density(q);\n    }\n  }\n  step {\n    propose(jitter(q), half(here()));\n  }\n}\n";
         let py = emit_src(src).unwrap();
         for want in [
-            "# half -- k.lapkernel:3\ndef half(x):\n    def _then1():\n        return _rt.f64(x)\n    def _else1():\n        return _rt.f64(x / 2)\n    return lax.cond(x < 1, _then1, _else1)\n",
+            "# half -- k.lapkernel:3\ndef half(x):\n    def _then1():\n        return _rt.real(x)\n    def _else1():\n        return _rt.real(x / 2)\n    return lax.cond(x < 1, _then1, _else1)\n",
             "def jitter(key, x):\n    key, _k2 = _rt.split(key)\n    return x + 0.1 * _b.std_normal_rng(_k2, _b.rows(x)), key\n",
-            "def here(_cx, _n):\n    _v3, _n = _rt.counted(\"log_density\", _n, _cx.logdensity_fn, _cx.q)\n    return _rt.f64(_v3), _n\n",
+            "def here(_cx, _n):\n    _v3, _n = _rt.counted(\"log_density\", _n, _cx.logdensity_fn, _cx.q)\n    return _rt.real(_v3), _n\n",
             "    _cx = _rt.Context(q, lp, grad, dim, metric, is_warmup, iteration, logdensity_fn)\n",
             "    _r4, key = jitter(key, q)\n    _r5, _n = here(_cx, _n)\n    _t = _rt.propose(_r4, half(_r5))\n",
         ] {
@@ -2763,7 +2768,7 @@ mod tests {
         ))
         .unwrap();
         assert!(
-            py.contains("    lambda_ = _rt.f64(1)\n    u_x = _rt.f64(lambda_)\n"),
+            py.contains("    lambda_ = _rt.real(1)\n    u_x = _rt.real(lambda_)\n"),
             "{py}"
         );
     }
@@ -2815,7 +2820,7 @@ mod tests {
         .unwrap();
         for want in [
             "    _brk1 = jnp.asarray(False)\n    _cnt2 = jnp.asarray(False)\n",
-            "    _hi3 = 10\n    _i3 = _rt.i64(1)\n",
+            "    _hi3 = 10\n    _i3 = _rt.integer(1)\n",
             "        return (_i3 <= _hi3) & ~_brk1\n",
             "    def _body3(_c):\n        _i3, _cnt2, s, _brk1 = _c\n        i = _i3\n        _cnt2 = jnp.asarray(False)\n",
             "        _cnt2, = lax.cond(i == 3, _then4, _else4, (_cnt2,))\n",
@@ -2836,7 +2841,7 @@ mod tests {
         for want in [
             "    hist = _rt.array_empty(cap, jnp.zeros(dim))\n",
             "    def _then1(_c):\n        hist, _err = _c\n        _err = _rt.fail(_err, is_warmup == 0, 100)\n        hist, _over = _rt.array_append(hist, q)\n        _err = _rt.fail(_err, _over, 101)\n",
-            "    n = _rt.i64(_b.size(hist))\n",
+            "    n = _rt.integer(_b.size(hist))\n",
             "        _err = _rt.fail(_err, _rt.out_of_range(hist, n), 102)\n        last = _rt.array_get(hist, n)\n",
             "    _err = _rt.fail(_err, is_warmup == 0, 103)\n",
             "    hist, _over = _rt.array_set(hist, 1, _rt.array_get(hist, 1).at[0].set(0))\n",
@@ -2854,7 +2859,7 @@ mod tests {
     fn branches_of_a_drawing_function_thread_the_key() {
         let src = "kernel k : jax {\n  functions {\n    real pick(real x) {\n      if (x > 0) return normal_rng(x, 1);\n      return x;\n    }\n  }\n  step {\n    propose(q, pick(1));\n  }\n}\n";
         let py = emit_src(src).unwrap();
-        let want = "def pick(key, x):\n    def _then1(_c):\n        key, = _c\n        key, _k2 = _rt.split(key)\n        return _rt.f64(_b.normal_rng(_k2, x, 1)), key\n    def _else1(_c):\n        key, = _c\n        return _rt.f64(x), key\n    return lax.cond(x > 0, _then1, _else1, (key,))\n";
+        let want = "def pick(key, x):\n    def _then1(_c):\n        key, = _c\n        key, _k2 = _rt.split(key)\n        return _rt.real(_b.normal_rng(_k2, x, 1)), key\n    def _else1(_c):\n        key, = _c\n        return _rt.real(x), key\n    return lax.cond(x > 0, _then1, _else1, (key,))\n";
         assert!(py.contains(want), "{py}");
     }
 
@@ -2892,6 +2897,19 @@ mod tests {
             assert!(py.contains(want), "missing {want:?} in\n{py}");
         }
         assert_eq!(py.matches("_rt.counted(").count(), 1, "{py}");
+    }
+
+    /// The precisions a kernel allows, for the runtime to check.
+    #[test]
+    fn the_module_says_which_precisions_the_kernel_allows() {
+        let src = "kernel k : jax {\n  step { propose(q + std_normal_rng(dim), 0); }\n}\n";
+        assert!(emit_src(src)
+            .unwrap()
+            .contains("\nPRECISIONS = (\"float64\",)\n"));
+        let py = emit_src(&src.replace(": jax", ": jax(float32)")).unwrap();
+        assert!(
+            py.contains("\nPRECISIONS = (\"float64\", \"float32\")  # kernel k : jax(float32)\n")
+        );
     }
 
     /// Every lowered built-in exists in the registry.

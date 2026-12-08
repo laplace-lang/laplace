@@ -96,6 +96,12 @@ enum Command {
         /// dimension with PARAM_NAMES = [...] (the CSV columns) or DIM = n
         #[arg(long, value_name = "FILE.py:FUNCTION")]
         target: Option<String>,
+        /// JAX backend: float64 (the default) or float32, for a kernel that
+        /// declares it tolerates single precision (`kernel k : jax(float32)`).
+        /// Much faster on consumer GPUs, which run float64 at 1/32 to 1/64
+        /// of their float32 rate. Recorded in the CSV header
+        #[arg(long, value_parser = ["float64", "float32"])]
+        precision: Option<String>,
     },
     /// Work with .lapsampler files and kernels
     Sampler {
@@ -325,7 +331,12 @@ fn main() -> ExitCode {
             hessian,
             backend,
             target,
+            precision,
         } => {
+            if backend != "jax" && precision.is_some() {
+                eprintln!("error: --precision is for --backend jax; the CPU backend is float64");
+                return ExitCode::FAILURE;
+            }
             let model = match (backend.as_str(), model, &target) {
                 ("jax", None, Some(_)) => PathBuf::new(),
                 ("jax", Some(_), _) => {
@@ -365,7 +376,11 @@ fn main() -> ExitCode {
                 hessian: hessian.map(|h| HessianMode::parse(&h).expect("clap checked it")),
             };
             if let Some(target) = target {
-                return match laplace_sample::jax::sample(&args, &target) {
+                return match laplace_sample::jax::sample(
+                    &args,
+                    &target,
+                    precision.as_deref().unwrap_or("float64"),
+                ) {
                     Ok(paths) => {
                         for p in paths {
                             println!("{}", display(&p));

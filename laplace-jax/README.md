@@ -75,6 +75,16 @@ kernel language's `real` is a double.
 - `laplace_jax.run`: `sample`, the chain runner (`vmap` over chains,
   `lax.scan` over iterations, one compiled program).
 
+## Precision
+
+float64 by default. A kernel that tolerates single precision says so,
+`kernel rwm : jax(float32) { ... }`, and a run asks for it:
+`laplace sample ... --precision float32`, or in Python
+`laplace_jax.use_precision("float32")` before the target is built (its
+arrays then become float32 as well). Consumer GPUs run float64 at 1/32 to
+1/64 of their float32 rate, so this is where they pay off. HMC-style
+kernels stay float64.
+
 Not yet: `@adapt(trajectory_length)`, Stan models, and targets from a
 `.lapsampler`. See the laplace
 CHANGELOG.

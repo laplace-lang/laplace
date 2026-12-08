@@ -137,14 +137,14 @@ class TuningSpec(NamedTuple):
 # ---- values -------------------------------------------------------------------
 
 
-def f64(x):
+def real(x):
     """A real (or a vector or matrix of reals)."""
-    return jnp.asarray(x, dtype=jnp.float64)
+    return jnp.asarray(x, dtype=float)
 
 
-def i64(x):
+def integer(x):
     """An int."""
-    return jnp.asarray(x, dtype=jnp.int64)
+    return jnp.asarray(x, dtype=int)
 
 
 def static_int(x) -> int:
@@ -154,7 +154,7 @@ def static_int(x) -> int:
 
 def i(b):
     """A comparison or logical result as an int, 1 or 0."""
-    return jnp.asarray(b, dtype=jnp.int64)
+    return jnp.asarray(b, dtype=int)
 
 
 def truthy(x):
@@ -180,14 +180,14 @@ def idiv(a, b):
     if isinstance(a, int) and isinstance(b, int):
         q = abs(a) // abs(b)
         return q if (a >= 0) == (b >= 0) else -q
-    return lax.div(i64(a), i64(b))
+    return lax.div(integer(a), integer(b))
 
 
 def imod(a, b):
     """The remainder of `idiv`: it has the sign of `a`."""
     if isinstance(a, int) and isinstance(b, int):
         return a - b * idiv(a, b)
-    return lax.rem(i64(a), i64(b))
+    return lax.rem(integer(a), integer(b))
 
 
 def split(key):
@@ -220,7 +220,7 @@ _COUNTED = {
 
 
 def no_counts():
-    return jnp.zeros(3, jnp.int64)
+    return jnp.zeros(3, int)
 
 
 def counted(name: str, n, logdensity_fn, *args, **known):
@@ -245,7 +245,7 @@ def no_hess(like):
 
 
 def no_terminal(q, hess=None):
-    return Terminal(i64(0), q, f64(0.0), f64(NAN), jnp.zeros_like(q),
+    return Terminal(integer(0), q, real(0.0), real(NAN), jnp.zeros_like(q),
                     None if hess is None else no_hess(hess))
 
 
@@ -253,31 +253,31 @@ def propose(q_new, log_correction, lp=None, grad=None, hess=None):
     """`propose(q_new, log_correction)`; `lp`/`grad` (and `hess`) when the
     kernel already evaluated the target at `q_new`."""
     return Terminal(
-        i64(1),
-        f64(q_new),
-        f64(log_correction),
-        f64(NAN) if lp is None else f64(lp),
-        jnp.zeros_like(q_new) if grad is None else f64(grad),
-        None if hess is None else f64(hess),
+        integer(1),
+        real(q_new),
+        real(log_correction),
+        real(NAN) if lp is None else real(lp),
+        jnp.zeros_like(q_new) if grad is None else real(grad),
+        None if hess is None else real(hess),
     )
 
 
 def move(q_new, lp=None, grad=None, hess=None):
     """`move(q_new)`."""
     return Terminal(
-        i64(2),
-        f64(q_new),
-        f64(0.0),
-        f64(NAN) if lp is None else f64(lp),
-        jnp.zeros_like(q_new) if grad is None else f64(grad),
-        None if hess is None else f64(hess),
+        integer(2),
+        real(q_new),
+        real(0.0),
+        real(NAN) if lp is None else real(lp),
+        jnp.zeros_like(q_new) if grad is None else real(grad),
+        None if hess is None else real(hess),
     )
 
 
 def mh_accept(key, log_alpha):
     """Accept with probability min(1, exp(log_alpha)); one uniform, always.
     NaN never accepts. As laplace-sample's `mh_accept`."""
-    u = jax.random.uniform(key, dtype=jnp.float64)
+    u = jax.random.uniform(key, dtype=float)
     nan = jnp.isnan(log_alpha)
     accepted = (~nan) & (jnp.log(u) < log_alpha)
     p = jnp.where(nan, 0.0, jnp.exp(jnp.minimum(log_alpha, 0.0)))
@@ -315,7 +315,7 @@ def finish(
     accepted_mh, p_mh = mh_accept(key, log_alpha)
     accepted = jnp.where(is_propose, accepted_mh, True)
     reported = {k: jnp.asarray(v) != 0 for k, v in (reported or {}).items()}
-    accept_prob = jnp.where(is_propose, p_mh, stats.get("accept", f64(NAN)))
+    accept_prob = jnp.where(is_propose, p_mh, stats.get("accept", real(NAN)))
     accept_reported = is_propose | reported.get("accept", jnp.asarray(False))
     # An error earlier in the step wins: Rust stops there.
     bad_move = (~is_propose) & (~jnp.isfinite(lp_new))
@@ -344,12 +344,12 @@ def finish(
 
 
 def no_error():
-    return i64(0)
+    return integer(0)
 
 
 def fail(err, cond, code: int):
     """`err`, or `code` if `cond` holds and nothing failed before."""
-    return jnp.where((err == 0) & jnp.asarray(cond), code, err).astype(jnp.int64)
+    return jnp.where((err == 0) & jnp.asarray(cond), code, err).astype(int)
 
 
 # ---- growable arrays ---------------------------------------------------------------
@@ -367,7 +367,7 @@ def array_empty(cap: int, elem) -> GrowArray:
     """An empty array of capacity `cap` whose elements look like `elem`."""
     cap = int(cap)
     buf = _tree_map(lambda z: jnp.zeros((cap,) + jnp.shape(z), jnp.result_type(z)), elem)
-    return GrowArray(buf, i64(0))
+    return GrowArray(buf, integer(0))
 
 
 def _conform(template, x):
@@ -428,9 +428,9 @@ def array_assign(dst: GrowArray, src: GrowArray):
     cd, cs = capacity(dst), capacity(src)
     if cs <= cd:
         buf = _tree_map(lambda d, s_: jnp.zeros_like(d).at[:cs].set(s_), dst.buf, src.buf)
-        return GrowArray(buf, i64(src.n)), jnp.asarray(False)
+        return GrowArray(buf, integer(src.n)), jnp.asarray(False)
     buf = _tree_map(lambda d, s_: s_[:cd].astype(d.dtype), dst.buf, src.buf)
-    return GrowArray(buf, jnp.minimum(i64(src.n), cd)), src.n > cd
+    return GrowArray(buf, jnp.minimum(integer(src.n), cd)), src.n > cd
 
 
 def array_fit(cap: int, src: GrowArray):

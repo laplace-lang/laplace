@@ -167,6 +167,12 @@ fn read_frame(r: &mut impl Read) -> anyhow::Result<Option<Frame>> {
     }))
 }
 
+/// A float32 value, as the shortest decimal that is that float32: `0.1`,
+/// not the `0.10000000149011612` its float64 widening would print.
+fn shortest_f32(x: f64) -> f64 {
+    (x as f32).to_string().parse().unwrap_or(x)
+}
+
 fn tuning_of(a: &Adapted, chain: usize) -> anyhow::Result<Tuning> {
     let inv_metric = match &a.metric {
         None => None,
@@ -188,7 +194,8 @@ fn tuning_of(a: &Adapted, chain: usize) -> anyhow::Result<Tuning> {
 }
 
 /// Run `--backend jax`; returns the CSV paths, in chain order.
-pub fn sample(args: &SampleArgs, target: &str) -> anyhow::Result<Vec<PathBuf>> {
+/// `precision`: "float64" or "float32" (the kernel must declare it).
+pub fn sample(args: &SampleArgs, target: &str, precision: &str) -> anyhow::Result<Vec<PathBuf>> {
     anyhow::ensure!(
         args.data.is_none(),
         "--data does not apply to a Python target: it loads its own data"
@@ -242,6 +249,13 @@ pub fn sample(args: &SampleArgs, target: &str) -> anyhow::Result<Vec<PathBuf>> {
         checked.kernel.name,
         checked.kernel.name
     );
+    anyhow::ensure!(
+        precision == "float64" || checked.jax_float32,
+        "kernel `{k}` runs in float64 only: it does not declare that it tolerates float32. \
+         help: drop --precision, or, if the kernel does tolerate it, write \
+         `kernel {k} : jax(float32) {{` (not for HMC-style kernels)",
+        k = checked.kernel.name
+    );
     let label = if args.sampler.ends_with(".lapkernel") {
         fs.file.path.clone()
     } else {
@@ -284,6 +298,7 @@ pub fn sample(args: &SampleArgs, target: &str) -> anyhow::Result<Vec<PathBuf>> {
         "tuning": tuning,
         "adapt": fs.adapt,
         "target_accept": fs.target_accept,
+        "precision": precision,
     });
 
     let py = python();
@@ -350,6 +365,7 @@ fn consume(
     let mut started = false;
     let mut adapted_seen = false;
     let mut dim = 0;
+    let mut single = false;
     loop {
         let Some(frame) = read_frame(out)? else {
             if !started {
@@ -367,6 +383,7 @@ fn consume(
                     h.dim
                 );
                 dim = h.dim;
+                single = h.precision == "float32";
                 // The Rust kernel's own view: its name, version and source
                 // for the provenance lines, and the --set values checked.
                 let k = InterpretedKernel::new(fs.file.clone(), h.dim, &fs.sets)?;
@@ -425,7 +442,19 @@ fn consume(
             Frame::Adapted(a) => {
                 adapted_seen = true;
                 for (c, w) in writers.iter_mut().enumerate() {
-                    let t = tuning_of(&a, c)?;
+                    let mut t = tuning_of(&a, c)?;
+                    if single {
+                        t.step_size = t.step_size.map(shortest_f32);
+                        match &mut t.inv_metric {
+                            Some(InvMetric::Diag(v)) => {
+                                v.iter_mut().for_each(|x| *x = shortest_f32(*x))
+                            }
+                            Some(InvMetric::Dense(m)) => {
+                                m.iter_mut().for_each(|x| *x = shortest_f32(*x))
+                            }
+                            None => {}
+                        }
+                    }
                     step_sizes[c] = t.step_size.unwrap_or(f64::NAN);
                     if spec.adapts() && run.warmup > 0 {
                         w.comment_lines(&adaptation_lines(&t))?;
@@ -436,8 +465,11 @@ fn consume(
                 chains: n,
                 rows,
                 cols,
-                values,
+                mut values,
             } => {
+                if single {
+                    values.iter_mut().for_each(|x| *x = shortest_f32(*x));
+                }
                 anyhow::ensure!(
                     adapted_seen && n == writers.len(),
                     "laplace-jax sent draws out of order"
@@ -531,8 +563,11 @@ mod tests {
     /// The built-in twins are marked, so they run on JAX.
     #[test]
     fn the_builtin_twins_are_marked() {
-        for (name, src) in BUILTIN_KERNELS {
-            assert!(src.contains(&format!("kernel {name} : jax {{")), "{name}");
+        // rwm also tolerates float32; mala (gradient-based) stays float64.
+        for (name, marker) in [("rwm", "jax(float32)"), ("mala", "jax")] {
+            let src = BUILTIN_KERNELS.iter().find(|(n, _)| *n == name).unwrap().1;
+            assert!(src.contains(&format!("kernel {name} : {marker} {{")), "{name}");
         }
+        assert_eq!(BUILTIN_KERNELS.len(), 2);
     }
 }

@@ -27,8 +27,8 @@ def test_int_division_rounds_toward_zero(a, b):
     want_r = a - b * want_q
     assert rt.idiv(a, b) == want_q and isinstance(rt.idiv(a, b), int)
     assert rt.imod(a, b) == want_r
-    assert int(rt.idiv(rt.i64(a), rt.i64(b))) == want_q
-    assert int(rt.imod(rt.i64(a), rt.i64(b))) == want_r
+    assert int(rt.idiv(rt.integer(a), rt.integer(b))) == want_q
+    assert int(rt.imod(rt.integer(a), rt.integer(b))) == want_r
 
 
 def test_mh_accept():
@@ -48,15 +48,15 @@ def test_a_move_to_a_non_finite_point_is_an_error_code():
         return jnp.where(x[0] > 10, -jnp.inf, -0.5 * jnp.sum(x * x))
 
     q = jnp.zeros(2)
-    state = rt.KernelState(q, ld(q), jnp.zeros(2), {}, rt.i64(0))
+    state = rt.KernelState(q, ld(q), jnp.zeros(2), {}, rt.integer(0))
     _, info = rt.finish(
         jax.random.key(1), state, rt.move(jnp.array([11.0, 0.0])), ld,
-        iteration=rt.i64(1), fields={}, stats={}, uses_grad=False, evaluated=False,
+        iteration=rt.integer(1), fields={}, stats={}, uses_grad=False, evaluated=False,
     )
     assert int(info.error) == 1
     _, info = rt.finish(
         jax.random.key(1), state, rt.move(jnp.array([1.0, 0.0])), ld,
-        iteration=rt.i64(1), fields={}, stats={}, uses_grad=False, evaluated=False,
+        iteration=rt.integer(1), fields={}, stats={}, uses_grad=False, evaluated=False,
     )
     assert int(info.error) == 0 and bool(info.accepted)
 
@@ -108,14 +108,14 @@ def test_growable_arrays():
 
 
 def test_nested_arrays_take_the_element_capacity():
-    outer = rt.array_empty(2, rt.array_empty(4, rt.f64(0)))
-    inner = rt.array_empty(1, rt.f64(0))
+    outer = rt.array_empty(2, rt.array_empty(4, rt.real(0)))
+    inner = rt.array_empty(1, rt.real(0))
     inner, _ = rt.array_append(inner, 5.0)
     outer, over = rt.array_append(outer, inner)
     assert not over
     got = rt.array_get(outer, 1)
     assert int(got.n) == 1 and got.buf.shape == (4,) and float(rt.array_get(got, 1)) == 5.0
-    too_long = rt.array_empty(6, rt.f64(0))
+    too_long = rt.array_empty(6, rt.real(0))
     for _ in range(5):
         too_long, _ = rt.array_append(too_long, 1.0)
     _, over = rt.array_append(outer, too_long)
@@ -156,16 +156,16 @@ def test_counted_evaluations():
 def test_the_hessian_at_q_follows_acceptance():
     ld = lambda x: -0.5 * jnp.sum(x * x)
     q = jnp.zeros(2)
-    state = rt.KernelState(q, ld(q), jnp.zeros(2), {"_hess": jnp.eye(2)}, rt.i64(0))
+    state = rt.KernelState(q, ld(q), jnp.zeros(2), {"_hess": jnp.eye(2)}, rt.integer(0))
     h1 = 2 * jnp.eye(2)
     for corr, want in ((0.0, h1), (-jnp.inf, jnp.eye(2))):
         t = rt.propose(q + 0.1, corr, lp=ld(q + 0.1), grad=-(q + 0.1), hess=h1)
-        new, info = rt.finish(jax.random.key(0), state, t, ld, iteration=rt.i64(1), fields={},
+        new, info = rt.finish(jax.random.key(0), state, t, ld, iteration=rt.integer(1), fields={},
                               stats={}, uses_grad=True, evaluated=True, hess_evaluated=True)
         assert jnp.allclose(new.fields["_hess"], want) and info.counts.tolist() == [0, 0, 0]
     # Not known at the proposal: evaluated there, and counted.
     t = rt.propose(q + 0.1, 0.0, lp=ld(q + 0.1), grad=-(q + 0.1), hess=rt.no_hess(jnp.eye(2)))
-    new, info = rt.finish(jax.random.key(0), state, t, ld, iteration=rt.i64(1), fields={},
+    new, info = rt.finish(jax.random.key(0), state, t, ld, iteration=rt.integer(1), fields={},
                           stats={}, uses_grad=True, evaluated=True)
     assert info.counts.tolist() == [0, 0, 1]
     assert jnp.allclose(new.fields["_hess"], -jnp.eye(2))

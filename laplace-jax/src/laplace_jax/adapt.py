@@ -23,7 +23,7 @@ from typing import Any, NamedTuple, Optional
 import jax.numpy as jnp
 import numpy as np
 
-from .runtime import Objective, f64, i64
+from .runtime import Objective, integer, real
 
 GAMMA, KAPPA, T0 = 0.05, 0.75, 10.0
 
@@ -83,7 +83,7 @@ class DualAveraging(NamedTuple):
 
 
 def da_start(step) -> DualAveraging:
-    return DualAveraging(jnp.log(10.0 * f64(step)), f64(0.0), f64(0.0), f64(0.0))
+    return DualAveraging(jnp.log(10.0 * real(step)), real(0.0), real(0.0), real(0.0))
 
 
 def da_update(da: DualAveraging, error):
@@ -105,7 +105,7 @@ class Welford(NamedTuple):
 
 def welford_start(dim: int, dense: bool) -> Welford:
     m2 = jnp.zeros((dim, dim)) if dense else jnp.zeros(dim)
-    return Welford(f64(0.0), jnp.zeros(dim), m2)
+    return Welford(real(0.0), jnp.zeros(dim), m2)
 
 
 def welford_add(w: Welford, x, dense: bool) -> Welford:
@@ -171,9 +171,9 @@ def adapter_for(kernel, target_accept: Optional[float] = None) -> Adapter:
 def start(a: Adapter, tuning: dict, dim: int) -> AdaptState:
     values = {}
     if a.step_size is not None:
-        values[a.step_size] = f64(tuning[a.step_size])
+        values[a.step_size] = real(tuning[a.step_size])
     if a.metric is not None:
-        values[a.metric] = f64(tuning[a.metric])
+        values[a.metric] = real(tuning[a.metric])
     step = tuning[a.step_size] if a.step_size is not None else 1.0
     return AdaptState(da_start(step), welford_start(dim, a.dense), values)
 
@@ -188,7 +188,7 @@ def update(a: Adapter, s: AdaptState, flags: dict, q, info):
     """After one step: `(next AdaptState, error code)`. Does nothing (and
     reports nothing) outside warmup."""
     da, w, values = s.da, s.welford, dict(s.values)
-    error = i64(0)
+    error = integer(0)
     if a.step_size is not None:
         o = a.objective
         if o.stat == "accept":
@@ -216,4 +216,4 @@ def update(a: Adapter, s: AdaptState, flags: dict, q, info):
         values[a.step_size] = jnp.where(flags["last"], jnp.exp(da.x_bar), values[a.step_size])
     new = AdaptState(da, w, values)
     active = flags["active"]
-    return _select(active, new, s), jnp.where(active, error, 0).astype(jnp.int64)
+    return _select(active, new, s), jnp.where(active, error, 0).astype(int)

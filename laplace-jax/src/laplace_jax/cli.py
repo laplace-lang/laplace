@@ -112,6 +112,8 @@ def run(cfg: dict, frames: Frames) -> None:
     import laplace_jax
     from .run import Runner, random_inits
 
+    # Before the target is loaded: its arrays take the run's precision.
+    laplace_jax.use_precision(cfg.get("precision", "float64"))
     fn, names = load_target(cfg["target"])
     dim = len(names)
     kernel = _load(cfg["kernel"], "laplace_kernel")
@@ -122,7 +124,7 @@ def run(cfg: dict, frames: Frames) -> None:
         "jax_version": jax.__version__,
         "runtime_version": laplace_jax.__version__,
         "device": f"{device.platform} ({device.device_kind})",
-        "precision": "float64",
+        "precision": laplace_jax.precision(),
     })
 
     chains, warmup, draws = cfg["chains"], cfg["warmup"], cfg["draws"]
@@ -207,9 +209,9 @@ def main() -> int:
         run(cfg, frames)
         return 0
     except Exception as e:  # noqa: BLE001 - reported to laplace-sample
-        from .run import ChainError
+        from .run import ChainError, PrecisionError
 
-        if isinstance(e, (ChainError, TargetError)):
+        if isinstance(e, (ChainError, TargetError, PrecisionError)):
             message = str(e)
         else:
             traceback.print_exc()

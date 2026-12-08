@@ -89,7 +89,7 @@ def _leapfrog_steps(logdensity_fn, q, p, eps, steps, metric, lp0=None, g0=None):
         p = jnp.where(bad, p, p + 0.5 * eps * g)
         return k + 1, q, p, lp, g, bad
 
-    init = (jnp.asarray(0, jnp.int64), q, p, lp, g, jnp.asarray(False))
+    init = (jnp.asarray(0, int), q, p, lp, g, jnp.asarray(False))
     k, q, p, lp, g, _ = lax.while_loop(cond, body, init)
     return (q, p, lp, g), k
 
@@ -99,8 +99,8 @@ def _leapfrog_steps(logdensity_fn, q, p, eps, steps, metric, lp0=None, g0=None):
 
 def std_normal_rng(key, n=None):
     if n is None:
-        return jax.random.normal(key, dtype=jnp.float64)
-    return jax.random.normal(key, (n,), dtype=jnp.float64)
+        return jax.random.normal(key, dtype=float)
+    return jax.random.normal(key, (n,), dtype=float)
 
 
 def _shape(*xs):
@@ -108,17 +108,17 @@ def _shape(*xs):
 
 
 def normal_rng(key, mu, sigma):
-    z = jax.random.normal(key, _shape(mu, sigma), dtype=jnp.float64)
+    z = jax.random.normal(key, _shape(mu, sigma), dtype=float)
     return mu + sigma * z
 
 
 def uniform_rng(key, a, b):
-    u = jax.random.uniform(key, _shape(a, b), dtype=jnp.float64)
+    u = jax.random.uniform(key, _shape(a, b), dtype=float)
     return a + (b - a) * u
 
 
 def discrete_range_rng(key, lower, upper):
-    return jax.random.randint(key, (), lower, upper + 1, dtype=jnp.int64)
+    return jax.random.randint(key, (), lower, upper + 1, dtype=int)
 
 
 # ---- densities -------------------------------------------------------------------
@@ -230,11 +230,11 @@ def inv_cloglog(x):
 
 
 def is_inf(x):
-    return jnp.isinf(x).astype(jnp.int64)
+    return jnp.isinf(x).astype(int)
 
 
 def is_nan(x):
-    return jnp.isnan(x).astype(jnp.int64)
+    return jnp.isnan(x).astype(int)
 
 
 # ---- two arguments -----------------------------------------------------------------
@@ -247,7 +247,7 @@ fmod = jnp.fmod
 
 
 def pow(x, y):  # noqa: A001
-    return jnp.power(jnp.asarray(x, jnp.float64), y)
+    return jnp.power(jnp.asarray(x, float), y)
 
 
 def fdim(x, y):
@@ -271,16 +271,16 @@ def log_mix(theta, lp1, lp2):
 
 
 def to_int(x):
-    return jnp.trunc(x).astype(jnp.int64)
+    return jnp.trunc(x).astype(int)
 
 
 def int_step(x):
-    return (jnp.asarray(x) > 0).astype(jnp.int64)
+    return (jnp.asarray(x) > 0).astype(int)
 
 
 def choose(n, k):
-    r = jnp.round(jnp.exp(lchoose(jnp.asarray(n, jnp.float64), k)))
-    return jnp.where((k < 0) | (k > n), 0, r).astype(jnp.int64)
+    r = jnp.round(jnp.exp(lchoose(jnp.asarray(n, float), k)))
+    return jnp.where((k < 0) | (k > n), 0, r).astype(int)
 
 
 # ---- reductions ----------------------------------------------------------------------
@@ -358,50 +358,50 @@ def log_softmax(x):
 
 
 def pi():
-    return jnp.asarray(jnp.pi, jnp.float64)
+    return jnp.asarray(jnp.pi, float)
 
 
 def e():
-    return jnp.asarray(jnp.e, jnp.float64)
+    return jnp.asarray(jnp.e, float)
 
 
 def negative_infinity():
-    return jnp.asarray(-jnp.inf, jnp.float64)
+    return jnp.asarray(-jnp.inf, float)
 
 
 def positive_infinity():
-    return jnp.asarray(jnp.inf, jnp.float64)
+    return jnp.asarray(jnp.inf, float)
 
 
 # ---- building and reading vectors and matrices -------------------------------------------
 
 
 def rep_vector(x, n):
-    return jnp.full((n,), x, dtype=jnp.float64)
+    return jnp.full((n,), x, dtype=float)
 
 
 def rep_matrix(x, r, c):
-    return jnp.full((r, c), x, dtype=jnp.float64)
+    return jnp.full((r, c), x, dtype=float)
 
 
 def zeros_vector(n):
-    return jnp.zeros((n,), jnp.float64)
+    return jnp.zeros((n,), float)
 
 
 def ones_vector(n):
-    return jnp.ones((n,), jnp.float64)
+    return jnp.ones((n,), float)
 
 
 def linspaced_vector(n, lo, hi):
-    return jnp.linspace(lo, hi, n, dtype=jnp.float64)
+    return jnp.linspace(lo, hi, n, dtype=float)
 
 
 def one_hot_vector(n, k):
-    return jnp.zeros((n,), jnp.float64).at[k - 1].set(1.0)
+    return jnp.zeros((n,), float).at[k - 1].set(1.0)
 
 
 def identity_matrix(n):
-    return jnp.eye(n, dtype=jnp.float64)
+    return jnp.eye(n, dtype=float)
 
 
 def rows(x) -> int:
@@ -481,12 +481,12 @@ def cumulative_sum(v):
 
 def to_vector(x):
     """Column-major for a matrix, as in Stan."""
-    return jnp.ravel(jnp.atleast_1d(jnp.asarray(x, jnp.float64)), order="F")
+    return jnp.ravel(jnp.atleast_1d(jnp.asarray(x, float)), order="F")
 
 
 def to_matrix(x, r=None, c=None):
     """Column-major, as in Stan. `to_matrix(v)` is a one-column matrix."""
-    x = jnp.asarray(x, jnp.float64)
+    x = jnp.asarray(x, float)
     if r is None:
         return x[:, None] if jnp.ndim(x) == 1 else x
     return jnp.reshape(jnp.ravel(x, order="F"), (r, c), order="F")

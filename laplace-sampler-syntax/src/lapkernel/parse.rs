@@ -132,6 +132,7 @@ pub fn parse(file: &str, src: &str) -> Result<KernelFile, LapError> {
         shared: vec![],
         uses_population: false,
         backend: None,
+        backend_option: None,
     });
     k.shared = shared;
     k.docs = doc_comments(src);
@@ -184,6 +185,7 @@ fn build_kernel(p: Pair<Rule>) -> KernelFile {
         shared: vec![],
         uses_population: false,
         backend: None,
+        backend_option: None,
     };
     for s in it {
         let sec_span = span(&s);
@@ -206,8 +208,10 @@ fn build_kernel(p: Pair<Rule>) -> KernelFile {
             }
             Rule::uses_population => k.uses_population = true,
             Rule::backend_marker => {
-                let word = s.into_inner().next().expect("backend word");
+                let mut words = s.into_inner();
+                let word = words.next().expect("backend word");
                 k.backend = Some((word.as_str().to_string(), span(&word)));
+                k.backend_option = words.next().map(|w| (w.as_str().to_string(), span(&w)));
             }
             Rule::step_block => {
                 k.sections.push((Section::Step, sec_span));

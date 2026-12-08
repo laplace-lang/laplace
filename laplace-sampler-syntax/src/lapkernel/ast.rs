@@ -48,6 +48,8 @@ pub struct KernelFile {
     /// `kernel name : jax { ... }` (JAX step 1): the word after the colon
     /// and where it is written. The checker accepts only `jax`.
     pub backend: Option<(String, Span)>,
+    /// `: jax(float32)`: the word in parentheses and where it is written.
+    pub backend_option: Option<(String, Span)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

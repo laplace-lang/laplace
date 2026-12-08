@@ -67,6 +67,19 @@ own versions are its business, tagged with `laplace release`.
   ...)`). Every test kernel now costs on JAX what it costs on the CPU
   backend, or less: a step-by-step leapfrog loop used to cost twice the
   gradients, and SMMALA two Hessians a step instead of one.
+- JAX backend: float32 as an explicit opt-in. A kernel declares it
+  tolerates single precision with `kernel k : jax(float32) { ... }` (the
+  checker refuses it for HMC-style kernels, which call `leapfrog`, and any
+  other word in the parentheses), and a run asks for it with
+  `--precision float32`; neither alone switches anything. The precision is
+  recorded in the `# laplace_backend` header line, and values are printed
+  as the float32s they are (`0.42078963`). Consumer GPUs run float64 at
+  1/32 to 1/64 of their float32 rate: on a laptop RTX 4050 a vectorized
+  gradient runs about 9x faster in float32. The shipped `rwm` is now
+  `: jax(float32)`; `mala` stays float64 only. In Python:
+  `laplace_jax.use_precision("float32")`, set once before building the
+  target (its arrays then become float32 too). The emitted helpers are
+  `_rt.real` / `_rt.integer` (were `_rt.f64` / `_rt.i64`).
 
 ## [0.4.0] - 2026-12-03
 

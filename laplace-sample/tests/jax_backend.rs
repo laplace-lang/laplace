@@ -615,6 +615,24 @@ fn the_jax_cli_refuses_what_it_cannot_do() {
             ],
             "--data does not apply",
         ),
+        (
+            vec![
+                "sample",
+                "--backend",
+                "jax",
+                "--target",
+                "gauss.py:logdensity",
+                "--sampler",
+                "mala",
+                "--precision",
+                "float32",
+            ],
+            "kernel `mala` runs in float64 only",
+        ),
+        (
+            vec!["sample", "m.stan", "--precision", "float32"],
+            "--precision is for --backend jax",
+        ),
     ] {
         let (ok, _, err) = cli(&d, &args);
         assert!(!ok && err.contains(want), "{args:?}: {err}");
@@ -883,4 +901,60 @@ for name in sys.argv[2:]:
     }
     assert!(!bad, "per-iteration evaluations differ:\n{report}");
     eprintln!("{report}");
+}
+
+/// `--precision float32` with a kernel that allows it: a float32 run,
+/// recorded in the header, values printed as the float32s they are.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn the_jax_cli_runs_float32_when_asked() {
+    let d = cli_dir("f32");
+    let (ok, _, err) = cli(
+        &d,
+        &[
+            "sample",
+            "--backend",
+            "jax",
+            "--target",
+            "gauss.py:logdensity",
+            "--sampler",
+            "rwm",
+            "--chains",
+            "4",
+            "--seed",
+            "5",
+            "--warmup",
+            "200",
+            "--draws",
+            "300",
+            "--precision",
+            "float32",
+            "--output-dir",
+            "o",
+        ],
+    );
+    assert!(ok, "{err}");
+    let text = std::fs::read_to_string(d.join("o/gauss-1.csv")).unwrap();
+    let backend = text
+        .lines()
+        .find(|l| l.starts_with("# laplace_backend"))
+        .unwrap();
+    assert!(backend.ends_with(", float32)"), "{backend}");
+    let rows: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .skip(1)
+        .collect();
+    assert_eq!(rows.len(), 300);
+    for r in &rows {
+        for v in r.split(',').filter(|v| *v != "NaN") {
+            // A float32 has at most 9 significant digits.
+            let digits = v.trim_start_matches('-').split('e').next().unwrap();
+            let sig = digits.replace('.', "").trim_start_matches('0').len();
+            assert!(sig <= 9, "`{v}` in {r}");
+            // ... and is exactly the shortest text of a float32.
+            let x: f32 = v.parse().unwrap();
+            assert_eq!(x.to_string(), *v, "`{v}` is not a float32's shortest text");
+        }
+    }
 }

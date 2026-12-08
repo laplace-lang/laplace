@@ -86,6 +86,9 @@ pub struct Checked {
     /// `kernel name : jax` (JAX step 1): it checked under the marker's
     /// rules. It runs on the Rust backend exactly as an unmarked kernel.
     pub jax: bool,
+    /// `kernel name : jax(float32)`: the kernel also tolerates single
+    /// precision; a run still has to ask for it (`--precision float32`).
+    pub jax_float32: bool,
     /// Warnings (Q33): the kernel checks, but something looks wrong.
     pub warnings: Vec<LapError>,
     /// The kernel reads the built-in `grad` (the gradient at `q`). When it
@@ -206,6 +209,8 @@ struct Checker<'r> {
     reads_shared_archive: bool,
     /// JAX step 1: the kernel is marked `: jax`.
     jax_marked: bool,
+    /// `: jax(float32)`, accepted.
+    jax_float32: bool,
     /// The marker's rules apply to what is being checked now: the kernel's
     /// own sections, and the functions it reaches (`jax::reachable`).
     jax_rules: bool,
@@ -324,6 +329,7 @@ impl<'r> Checker<'r> {
             reads_others: false,
             reads_shared_archive: false,
             jax_marked: false,
+            jax_float32: false,
             jax_rules: false,
             jax_assigned: BTreeSet::new(),
         }
@@ -605,6 +611,7 @@ impl<'r> Checker<'r> {
             uses_hessian: self.uses_hessian,
             uses_population: self.population,
             jax: self.jax_marked,
+            jax_float32: self.jax_float32,
             reads_others: self.reads_others,
             reads_shared_archive: self.reads_shared_archive,
         }
@@ -1078,6 +1085,33 @@ impl<'r> Checker<'r> {
         }
         self.jax_assigned = jax::assigned_names(k);
         let reachable = jax::reachable(k);
+        if let Some((opt, osp)) = &k.backend_option {
+            if opt != jax::FLOAT32 {
+                self.err(
+                    *osp,
+                    format!(
+                        "unknown option `{opt}` in `kernel {} : jax(...)`; the only one is \
+                         `{}` (the kernel tolerates single precision)",
+                        k.name,
+                        jax::FLOAT32
+                    ),
+                );
+            } else {
+                let calls = jax::all_calls(k, &reachable);
+                match jax::FLOAT64_ONLY.iter().find(|f| calls.contains(**f)) {
+                    Some(f) => self.err(
+                        *osp,
+                        format!(
+                            "kernel `{}` calls `{f}()`, so it runs in float64 only: energy \
+                             errors and acceptance ratios of an HMC-style kernel need double \
+                             precision. help: write `: jax`",
+                            k.name
+                        ),
+                    ),
+                    None => self.jax_float32 = true,
+                }
+            }
+        }
         if let Some(cycle) = jax::recursion(k, &reachable) {
             let f = k.functions.iter().find(|f| f.name == cycle[0]);
             let own = self.file.clone();
@@ -2914,6 +2948,31 @@ mod tests {
         assert!(
             errs.iter()
                 .any(|e| e.contains("uses population, which the JAX backend")),
+            "{errs:#?}"
+        );
+    }
+
+    /// `: jax(float32)`: recorded; refused for an HMC-style kernel and for
+    /// any other word.
+    #[test]
+    fn the_float32_option() {
+        let rwm = "kernel rwm : jax(float32) {\n  tuning { real eps = 0.5; }\n  step { propose(q + eps * std_normal_rng(dim), 0); }\n}\n";
+        let c = run(rwm, None).unwrap_or_else(|e| panic!("{e:#?}"));
+        assert!(c.jax && c.jax_float32);
+        let plain = run(&rwm.replace("jax(float32)", "jax"), None).unwrap();
+        assert!(plain.jax && !plain.jax_float32);
+        let errs = jax_errors(&rwm.replace("float32", "float16"));
+        assert_eq!(errs.len(), 1, "{errs:#?}");
+        assert!(
+            errs[0].starts_with("1:18: unknown option `float16`"),
+            "{errs:#?}"
+        );
+        // Through a function, too.
+        let hmc = "kernel h : jax(float32) {\n  functions {\n    vector go(vector p) {\n      (vector[dim] q1, vector[dim] p1, real l1, vector[dim] g1) = leapfrog(q, p, 0.1, 3, metric);\n      return q1;\n    }\n  }\n  step { propose(go(std_normal_rng(dim)), 0); }\n}\n";
+        let errs = jax_errors(hmc);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("calls `leapfrog()`, so it runs in float64 only")),
             "{errs:#?}"
         );
     }

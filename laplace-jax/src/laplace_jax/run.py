@@ -1,7 +1,8 @@
 """Running chains of an emitted kernel: many at once, with `vmap`.
 
 `sample` takes an emitted kernel module, a JAX log density and starting
-points, and returns the draws. Every chain runs `num_warmup + num_draws`
+points, and returns the draws. Runs use the precision `laplace_jax.use_precision` set (float64 unless a
+kernel that allows float32 asks for it). Every chain runs `num_warmup + num_draws`
 steps inside one `lax.scan`; the chains are one `vmap`, so the whole run is
 a single compiled program, which is where a GPU pays off.
 
@@ -40,6 +41,10 @@ class Result(NamedTuple):
     tuning: dict
 
 
+class PrecisionError(ValueError):
+    """The kernel does not allow the precision asked for."""
+
+
 class ChainError(RuntimeError):
     """A step failed in a way the Rust backend reports as an error."""
 
@@ -48,7 +53,7 @@ def random_inits(key, chains: int, dim: int, radius: float = 2.0):
     """Starting points drawn uniformly from (-radius, radius), as Stan does
     on the unconstrained scale."""
     return jax.random.uniform(
-        key, (chains, dim), minval=-radius, maxval=radius, dtype=jnp.float64
+        key, (chains, dim), minval=-radius, maxval=radius, dtype=float
     )
 
 
@@ -62,7 +67,7 @@ def tuning_for(kernel: ModuleType, dim: int, overrides: Optional[dict] = None) -
             known = ", ".join(sorted(tuning)) or "none"
             raise KeyError(f"kernel `{kernel.KERNEL}` has no tuning value `{name}` (it has: {known})")
         old = tuning[name]
-        tuning[name] = int(value) if isinstance(old, int) else jnp.asarray(value, jnp.float64)
+        tuning[name] = int(value) if isinstance(old, int) else jnp.asarray(value, float)
     return tuning
 
 
@@ -91,6 +96,15 @@ class Runner:
         adapt: bool = True,
         target_accept: Optional[float] = None,
     ):
+        from . import precision
+
+        allowed = getattr(kernel, "PRECISIONS", ("float64",))
+        if precision() not in allowed:
+            raise PrecisionError(
+                f"kernel `{kernel.KERNEL}` runs in float64 only; it did not declare that it "
+                f"tolerates {precision()} (`kernel {kernel.KERNEL} : jax(float32)`). "
+                "help: laplace_jax.use_precision(\"float64\")"
+            )
         self.kernel, self.logdensity_fn = kernel, logdensity_fn
         self.chains, self.dim = chains, dim
         self.seed, self.num_warmup, self.num_draws = seed, num_warmup, num_draws
@@ -119,7 +133,7 @@ class Runner:
         def body(c, it):
             state, a_state = c
             fl = {name: v[it] for name, v in self.flags.items()}
-            is_warmup = (it < num_warmup).astype(jnp.int64)
+            is_warmup = (it < num_warmup).astype(int)
             current = {**tun, **a_state.values}
             k = jax.random.fold_in(k_run, it)
             state, info = self.kernel.step(k, state, self.logdensity_fn, current, is_warmup)
@@ -139,7 +153,7 @@ class Runner:
     def start(self, initial_positions):
         """The chains' first states, at `initial_positions` `(chains, dim)`."""
         keys = jax.random.split(jax.random.key(self.seed), self.chains)
-        carry, errors = self._init(keys, jnp.asarray(initial_positions, jnp.float64))
+        carry, errors = self._init(keys, jnp.asarray(initial_positions, float))
         _raise_init_errors(self.kernel, errors)
         return carry
 
@@ -149,7 +163,7 @@ class Runner:
         iteration, `(q, lp, accept_prob, stats, counts, error)` (`record`), else only
         the error codes. Dispatches without waiting: call `check` on the
         output when it is needed."""
-        return self._advance(carry, jnp.int64(start), int(length), bool(record))
+        return self._advance(carry, jnp.asarray(start, int), int(length), bool(record))
 
     def check(self, errors, start: int) -> None:
         """Raise the first error in a stretch that began at `start`."""
@@ -178,7 +192,7 @@ def sample(
     the kernel's acceptance target, as `adapt(k, target_accept = ...)`.
     See `Runner` for the keys.
     """
-    initial_positions = jnp.asarray(initial_positions, jnp.float64)
+    initial_positions = jnp.asarray(initial_positions, float)
     chains, dim = initial_positions.shape
     r = Runner(kernel, logdensity_fn, chains, dim, seed=seed, num_warmup=num_warmup,
                num_draws=num_draws, tuning=tuning, adapt=adapt, target_accept=target_accept)
