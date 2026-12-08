@@ -46,8 +46,7 @@
 //! Not supported yet, each an error naming the construct: a `return`
 //! before the end of a function (other than `if (...) return a; ...
 //! return b;`), writing a growable array inside a function, randomness in
-//! a `while` condition or on the right of `&&` / `||`, and
-//! `@adapt(trajectory_length)`.
+//! a `while` condition or on the right of `&&` / `||`.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -762,9 +761,15 @@ impl<'a> Emitter<'a> {
             ));
         }
         self.line(")");
-        if c.trajectory_length.is_some() {
-            self.err(k.span, "@adapt(trajectory_length)");
-        }
+        // `@adapt(trajectory_length, from = "ess", factor = f)` (E6).
+        self.line(match c.trajectory_length {
+            Some((i, f)) => format!(
+                "TRAJECTORY_LENGTH = (\"{}\", {})",
+                c.tuning[i].name,
+                py_real(f)
+            ),
+            None => "TRAJECTORY_LENGTH = None".into(),
+        });
         self.line(format!(
             "TARGET_ACCEPT = {}",
             c.target_accept.map_or("None".into(), py_real)

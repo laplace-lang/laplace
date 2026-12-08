@@ -109,6 +109,10 @@ struct Adapted {
     /// Per chain: a vector (diagonal) or a matrix (rows).
     metric: Option<Vec<serde_json::Value>>,
     dense: bool,
+    /// `@adapt(trajectory_length)` (E6): per chain. Absent from an older
+    /// runtime, which had none.
+    #[serde(default)]
+    trajectory_length: Option<Vec<f64>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -459,6 +463,14 @@ fn consume(
                     if spec.adapts() && run.warmup > 0 {
                         w.comment_lines(&adaptation_lines(&t))?;
                     }
+                    // E6, as the CPU backend writes it.
+                    if let (Some(ls), true) = (&a.trajectory_length, run.warmup > 0) {
+                        let l = if single { shortest_f32(ls[c]) } else { ls[c] };
+                        w.comment_lines(&[format!(
+                            "# laplace_trajectory_length = {l:?} ({})",
+                            checked.kernel.name
+                        )])?;
+                    }
                 }
             }
             Frame::Draws {
@@ -566,7 +578,10 @@ mod tests {
         // rwm also tolerates float32; mala (gradient-based) stays float64.
         for (name, marker) in [("rwm", "jax(float32)"), ("mala", "jax")] {
             let src = BUILTIN_KERNELS.iter().find(|(n, _)| *n == name).unwrap().1;
-            assert!(src.contains(&format!("kernel {name} : {marker} {{")), "{name}");
+            assert!(
+                src.contains(&format!("kernel {name} : {marker} {{")),
+                "{name}"
+            );
         }
         assert_eq!(BUILTIN_KERNELS.len(), 2);
     }

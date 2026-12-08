@@ -127,3 +127,38 @@ def test_statistic_errors(value, reported, msg):
     with pytest.raises(ChainError, match=msg):
         sample(_stat_kernel(value, reported), _ld, jnp.zeros((2, 2)), seed=1,
                num_warmup=10, num_draws=5)
+
+
+def test_ess_single_matches_blackjax():
+    """BlackJAX's own values (laplace-sample/tests/fixtures/blackjax_ess.json),
+    the ones Rust's `ess_single` is pinned to."""
+    import json
+    import pathlib
+
+    fixture = pathlib.Path(__file__).parents[2] / "laplace-sample/tests/fixtures/blackjax_ess.json"
+    cases = json.loads(fixture.read_text())["cases"]
+    assert len(cases) >= 10
+    for c in cases:
+        got = float(ad.ess_single(jnp.asarray(c["x"])))
+        assert got == pytest.approx(c["ess"], rel=1e-9), (c["phi"], c["n"])
+    assert jnp.isnan(ad.ess_single(jnp.ones(10)))
+    assert jnp.isnan(ad.ess_single(jnp.arange(3.0)))
+
+
+def test_length_from_ess():
+    k = jax.random.key(0)
+    draws = jax.random.normal(k, (200, 3)).at[:, 2].set(1.0)  # a constant column is skipped
+    taus = [200 / float(ad.ess_single(draws[:, j])) for j in range(2)]
+    got = float(ad.length_from_ess(draws, 0.5, 0.4))
+    assert got == pytest.approx(0.4 * 0.5 * sum(taus) / 2, rel=1e-12)
+    assert jnp.isnan(ad.length_from_ess(jnp.ones((50, 2)), 0.5, 0.4))
+
+
+def test_the_length_stage_is_the_last_tenth_of_warmup():
+    assert ad.length_stage(1000, True) == 100 and ad.length_stage(1000, False) == 0
+    assert ad.length_stage(25, True) == 3  # 2.5 rounds away from zero, as in Rust
+    f = ad.schedule_flags(ad.stan_schedule(900), 1100, 100)
+    collect = jnp.flatnonzero(f["collect"])
+    assert collect[0] == 900 and collect[-1] == 999 and int(f["row"][950]) == 50
+    assert jnp.flatnonzero(f["length_end"]).tolist() == [999]
+    assert jnp.flatnonzero(f["last"]).tolist() == [899]

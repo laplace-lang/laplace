@@ -77,6 +77,7 @@ const KERNELS: &[&str] = &[
     "tests/fixtures/hmc_energy",
     "tests/fixtures/hmc_diag",
     "tests/fixtures/hmc_diag_jitter",
+    "tests/fixtures/mclmc",
     "tests/fixtures/smmala_softabs",
 ];
 
@@ -99,8 +100,7 @@ fn the_runtime_has_the_compiler_version() {
     assert!(v.contains(&format!("__version__ = \"{}\"", jax_emit::RUNTIME_VERSION)));
 }
 
-/// Every kernel the repository ships that passes `: jax` lowers, except
-/// those that need adaptation the runtime does not have yet.
+/// Every kernel the repository ships that passes `: jax` lowers.
 #[test]
 fn the_shipped_kernels_lower() {
     for k in KERNELS {
@@ -108,8 +108,8 @@ fn the_shipped_kernels_lower() {
             panic!("{k}: {e}");
         }
     }
-    let e = emit_marked(&kernel_path("tests/fixtures/mclmc")).unwrap_err();
-    assert!(e.contains("@adapt(trajectory_length)"), "{e}");
+    let py = emit_marked(&kernel_path("tests/fixtures/mclmc")).unwrap();
+    assert!(py.contains("\nTRAJECTORY_LENGTH = (\"L\", 0.4)\n"), "{py}");
 }
 
 fn python() -> String {
@@ -957,4 +957,125 @@ fn the_jax_cli_runs_float32_when_asked() {
             assert_eq!(x.to_string(), *v, "`{v}` is not a float32's shortest text");
         }
     }
+}
+
+/// `@adapt(trajectory_length)` (E6) is the same rule on both backends:
+/// Stan's windows over 90% of warmup, then the last 10% sets `L` from the
+/// ESS of its draws. MCLMC's adapted step size and `L`, averaged over
+/// chains, agree (the draws differ; the generators do).
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn the_trajectory_length_matches_the_rust_backend() {
+    use laplace_sample::adapt::Adapt;
+    use laplace_sample::kernel::Kernel;
+    use laplace_sample::lapkernel::kernel::{InterpretedKernel, LapKernelFile as RustFile};
+    use laplace_sample::runner::{chain_rng, run_chain, Init};
+    use laplace_sample::target::analytic::DiagGaussian;
+    use std::sync::Arc;
+
+    const SD: [f64; 4] = [1.0, 3.0, 0.3, 2.0];
+    const WARMUP: u64 = 1000;
+    let target = DiagGaussian {
+        mu: vec![0.0; 4],
+        sd: SD.to_vec(),
+    };
+    let file = Arc::new(RustFile::load(&kernel_path("tests/fixtures/mclmc")).unwrap());
+    let chains = 24;
+    let (mut eps, mut len) = (0.0, 0.0);
+    for c in 0..chains {
+        let inner = InterpretedKernel::new(file.clone(), 4, &[]).unwrap();
+        let mut kern = Adapt::new(Box::new(inner), None, WARMUP).unwrap();
+        run_chain(
+            &target,
+            &mut kern,
+            &Init::Radius(2.0),
+            WARMUP,
+            10,
+            &mut chain_rng(9, c + 1),
+            |_| Ok(()),
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        eps += kern.tuning().step_size.unwrap() / chains as f64;
+        len += kern.trajectory_length().unwrap() / chains as f64;
+    }
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("jax_length");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("l_mclmc.py"),
+        emit_marked(&kernel_path("tests/fixtures/mclmc")).unwrap(),
+    )
+    .unwrap();
+    let script = r#"
+import sys
+import jax, jax.numpy as jnp
+import laplace_jax
+from laplace_jax.run import sample, random_inits
+sys.path.insert(0, sys.argv[1])
+import l_mclmc as k
+sd = jnp.array([1.0, 3.0, 0.3, 2.0])
+r = sample(k, lambda x: -0.5 * jnp.sum((x / sd) ** 2), random_inits(jax.random.key(1), 64, 4),
+           seed=4, num_warmup=1000, num_draws=10)
+print(float(r.tuning["eps"].mean()), float(r.tuning["L"].mean()), float(r.tuning["L"].min()))
+"#;
+    let out = run_python(script, &[dir.to_str().unwrap()]);
+    let x: Vec<f64> = out.split_whitespace().map(|v| v.parse().unwrap()).collect();
+    let report = format!(
+        "rust eps {eps:.4} L {len:.4}; jax eps {} L {} (min {})",
+        x[0], x[1], x[2]
+    );
+    eprintln!("{report}");
+    // L moved off its default, sqrt(dim) = 2, on every chain.
+    assert!(x[2] != 2.0, "{report}");
+    assert!((x[0] / eps - 1.0).abs() < 0.1, "step size: {report}");
+    assert!(
+        (x[1] / len - 1.0).abs() < 0.15,
+        "trajectory length: {report}"
+    );
+}
+
+/// A kernel with `@adapt(trajectory_length)` writes the adapted `L` the way
+/// the CPU backend does: one `laplace_trajectory_length` line after the
+/// adaptation block.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn the_jax_cli_records_the_trajectory_length() {
+    let d = cli_dir("length");
+    let src = std::fs::read_to_string(kernel_path("tests/fixtures/mclmc")).unwrap();
+    std::fs::write(d.join("mclmc.lapkernel"), regex_mark(&src)).unwrap();
+    let (ok, _, err) = cli(
+        &d,
+        &[
+            "sample",
+            "--backend",
+            "jax",
+            "--target",
+            "gauss.py:logdensity",
+            "--sampler",
+            "mclmc.lapkernel",
+            "--chains",
+            "2",
+            "--seed",
+            "1",
+            "--output-dir",
+            "o",
+        ],
+    );
+    assert!(ok, "{err}");
+    let text = std::fs::read_to_string(d.join("o/gauss-2.csv")).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with("# laplace_trajectory_length = "))
+        .unwrap_or_else(|| panic!("no length line in\n{text}"));
+    assert!(lines[at].ends_with(" (mclmc)"), "{}", lines[at]);
+    assert!(lines[at - 2].starts_with("# Diagonal elements of inverse mass matrix:"));
+    let l: f64 = lines[at]["# laplace_trajectory_length = ".len()..]
+        .split(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(l.is_finite() && l > 0.0 && l != 2.0, "{l}");
 }

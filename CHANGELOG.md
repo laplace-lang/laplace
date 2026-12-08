@@ -43,8 +43,8 @@ own versions are its business, tagged with `laplace release`.
   errors (an array full or indexed out of range, a `@warmup` field written
   after warmup) stop a JAX run after it with the same message, the place
   in the kernel, the chain and the iteration. Not lowered yet, each a clear
-  error: an early `return` in a function, writing an array inside a
-  function, and `@adapt(trajectory_length)`.
+  error: an early `return` in a function, and writing an array inside a
+  function.
 - Experimental: `laplace sample --backend jax --target file.py:fn --sampler
   <rwm|mala|kernel.lapkernel>` runs every chain at once in JAX on a JAX log
   density (the module names its parameters with `PARAM_NAMES` or gives
@@ -80,6 +80,13 @@ own versions are its business, tagged with `laplace release`.
   `laplace_jax.use_precision("float32")`, set once before building the
   target (its arrays then become float32 too). The emitted helpers are
   `_rt.real` / `_rt.integer` (were `_rt.f64` / `_rt.i64`).
+- JAX backend: `@adapt(trajectory_length)` (E6), as on the CPU backend:
+  Stan's windows over the first 90% of warmup, then the last 10% sets `L`
+  from the single-chain ESS of its draws (BlackJAX's rule), per chain. The
+  JAX ESS matches BlackJAX's own values to 1e-9, and MCLMC's adapted step
+  size and `L` agree with the CPU backend's. The CSV gets the CPU
+  backend's `# laplace_trajectory_length = ...` line. Every kernel the
+  repository ships now lowers to JAX.
 
 ## [0.4.0] - 2026-12-03
 

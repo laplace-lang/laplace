@@ -20,8 +20,10 @@ from __future__ import annotations
 
 from typing import Any, NamedTuple, Optional
 
+import jax
 import jax.numpy as jnp
 import numpy as np
+from jax import lax
 
 from .runtime import Objective, integer, real
 
@@ -60,15 +62,33 @@ def stan_schedule(warmup: int, init: int = 75, term: int = 50, window: int = 25)
     return Schedule(warmup, init, term, tuple(ends))
 
 
-def schedule_flags(s: Schedule, total: int) -> dict:
+#: BlackJAX's `frac_tune3`: the share of warmup, at its end, whose draws set
+#: the trajectory length (`@adapt(trajectory_length)`, extensions E6).
+LENGTH_STAGE_FRACTION = 0.1
+
+
+def length_stage(warmup: int, adapts_length: bool) -> int:
+    """Iterations at the end of warmup that set the trajectory length, step
+    size and metric frozen: round(0.1 * warmup), halves away from zero (as
+    Rust's `f64::round`); 0 without `@adapt(trajectory_length)`."""
+    return int(np.floor(LENGTH_STAGE_FRACTION * warmup + 0.5)) if adapts_length else 0
+
+
+def schedule_flags(s: Schedule, total: int, stage: int = 0) -> dict:
     """Per iteration `0..total`: adapting at all, collecting positions for the
-    metric, closing a window, and the last warmup iteration."""
+    metric, closing a window, the last iteration of the windows; and for the
+    trajectory length's `stage` after them: collecting (`collect`, at row
+    `row`) and the end of warmup (`length_end`)."""
     it = np.arange(total)
+    warmup = s.warmup + stage
     return {
         "active": jnp.asarray(it < s.warmup),
         "slow": jnp.asarray((it >= s.init_buffer) & (it < s.warmup - s.term_buffer)),
         "ends": jnp.asarray(np.isin(it + 1, np.array(s.window_ends, dtype=np.int64))),
         "last": jnp.asarray(it + 1 == s.warmup),
+        "collect": jnp.asarray((it >= s.warmup) & (it < warmup)),
+        "row": jnp.asarray(np.clip(it - s.warmup, 0, max(stage - 1, 0))),
+        "length_end": jnp.asarray(it + 1 == warmup),
     }
 
 
@@ -132,6 +152,8 @@ class AdaptState(NamedTuple):
     #: The adapted tuning values by name; merged over the fixed ones before
     #: every step.
     values: dict
+    #: The trajectory length stage's positions, `(stage, dim)`.
+    length_draws: Any
 
 
 # ---- the adapter -----------------------------------------------------------------------
@@ -144,10 +166,14 @@ class Adapter(NamedTuple):
     metric: Optional[str]
     dense: bool
     objective: Optional[Objective]
+    #: `@adapt(trajectory_length, from = "ess", factor = f)`: the tuning
+    #: value's name, and `f`.
+    length: Optional[str] = None
+    length_factor: float = 0.0
 
     @property
     def any(self) -> bool:
-        return self.step_size is not None or self.metric is not None
+        return self.step_size is not None or self.metric is not None or self.length is not None
 
 
 def adapter_for(kernel, target_accept: Optional[float] = None) -> Adapter:
@@ -165,17 +191,24 @@ def adapter_for(kernel, target_accept: Optional[float] = None) -> Adapter:
             )
         gain = 1.0 if objective is None else objective.gain
         objective = Objective("accept", float(target_accept), False, gain)
-    return Adapter(kernel.STEP_SIZE, kernel.METRIC, bool(kernel.METRIC_DENSE), objective)
+    length = getattr(kernel, "TRAJECTORY_LENGTH", None)
+    return Adapter(
+        kernel.STEP_SIZE, kernel.METRIC, bool(kernel.METRIC_DENSE), objective,
+        length[0] if length else None, float(length[1]) if length else 0.0,
+    )
 
 
-def start(a: Adapter, tuning: dict, dim: int) -> AdaptState:
+def start(a: Adapter, tuning: dict, dim: int, stage: int = 0) -> AdaptState:
     values = {}
     if a.step_size is not None:
         values[a.step_size] = real(tuning[a.step_size])
     if a.metric is not None:
         values[a.metric] = real(tuning[a.metric])
+    if a.length is not None:
+        values[a.length] = real(tuning[a.length])
     step = tuning[a.step_size] if a.step_size is not None else 1.0
-    return AdaptState(da_start(step), welford_start(dim, a.dense), values)
+    draws = jnp.zeros((stage if a.length is not None else 0, dim), float)
+    return AdaptState(da_start(step), welford_start(dim, a.dense), values, draws)
 
 
 def _select(flag, new, old):
@@ -214,6 +247,98 @@ def update(a: Adapter, s: AdaptState, flags: dict, q, info):
             da = _select(ends, da_start(values[a.step_size]), da)
     if a.step_size is not None:
         values[a.step_size] = jnp.where(flags["last"], jnp.exp(da.x_bar), values[a.step_size])
-    new = AdaptState(da, w, values)
+    new = AdaptState(da, w, values, s.length_draws)
     active = flags["active"]
-    return _select(active, new, s), jnp.where(active, error, 0).astype(int)
+    s = _select(active, new, s)
+    if a.length is not None and s.length_draws.shape[0] > 0:
+        # E6's stage: collect q; at the end of warmup, set L from them.
+        draws = jnp.where(flags["collect"], s.length_draws.at[flags["row"]].set(q),
+                          s.length_draws)
+        values = dict(s.values)
+        step = values[a.step_size] if a.step_size is not None else real(1.0)
+        length = length_from_ess(draws, step, a.length_factor)
+        values[a.length] = jnp.where(flags["length_end"] & jnp.isfinite(length), length,
+                                     values[a.length])
+        s = s._replace(values=values, length_draws=draws)
+    return s, jnp.where(active, error, 0).astype(int)
+
+
+# ---- the trajectory length (extensions E6) ----------------------------------------------
+
+
+def autocov(x):
+    """Autocovariances at every lag, divided by n (Rust's
+    `diagnostics::autocov`)."""
+    n = x.shape[0]
+    d = x - jnp.mean(x)
+    # Zero-padded FFT: exact for every lag, O(n log n).
+    f = jnp.fft.rfft(d, 2 * n)
+    return jnp.fft.irfft(f * jnp.conj(f), 2 * n)[:n] / n
+
+
+def ess_single(x):
+    """The ESS of one chain, not split: Geyer's initial positive sequence
+    made monotone, as Rust's `diagnostics::ess_single` (a port of
+    `posterior:::.ess`, which agrees with BlackJAX's
+    `effective_sample_size` for one chain). NaN under 4 draws or for a
+    constant chain."""
+    n = x.shape[0]
+    if n < 4:
+        return real(jnp.nan)
+    acov = autocov(x)
+    nf = float(n)
+    chain_var = acov[0] * nf / (nf - 1.0)
+    var_plus = chain_var * (nf - 1.0) / nf
+    rho = 1.0 - (chain_var - acov) / var_plus  # rho(t), every lag
+    rho = jnp.concatenate([rho, jnp.zeros(2, rho.dtype)])  # rho(t + 1) at the end
+
+    rho_t = jnp.zeros(n, rho.dtype).at[0].set(1.0).at[1].set(rho[1])
+
+    def cond(c):
+        t, even, odd, _ = c
+        return (t + 5 < n) & ~jnp.isnan(even + odd) & (even + odd > 0)
+
+    def body(c):
+        t, _, _, r = c
+        t = t + 2
+        even, odd = rho[t], rho[t + 1]
+        keep = even + odd >= 0
+        r = jnp.where(keep, r.at[t].set(even).at[t + 1].set(odd), r)
+        return t, even, odd, r
+
+    t, even, _, rho_t = lax.while_loop(
+        cond, body, (jnp.asarray(0, int), real(1.0), rho[1], rho_t)
+    )
+    max_t = t
+    rho_t = jnp.where(even > 0, rho_t.at[max_t].set(even), rho_t)
+
+    def mono_cond(c):
+        t, _ = c
+        return t + 4 <= max_t
+
+    def mono_body(c):
+        t, r = c
+        t = t + 2
+        bigger = r[t] + r[t + 1] > r[t - 2] + r[t - 1]
+        avg = (r[t - 2] + r[t - 1]) / 2.0
+        r = jnp.where(bigger, r.at[t].set(avg).at[t + 1].set(avg), r)
+        return t, r
+
+    _, rho_t = lax.while_loop(mono_cond, mono_body, (jnp.asarray(0, int), rho_t))
+    lags = jnp.arange(n)
+    tau = -1.0 + 2.0 * jnp.sum(jnp.where(lags < max_t, rho_t, 0.0)) + rho_t[max_t]
+    tau = jnp.maximum(tau, 1.0 / np.log10(nf))
+    ess = nf / tau
+    return jnp.where((var_plus > 0) & jnp.isfinite(var_plus), ess, jnp.nan)
+
+
+def length_from_ess(draws, step, factor):
+    """BlackJAX's `make_adaptation_L`, as Rust's `adapt::length_from_ess`:
+    `factor * step * mean(n / ESS)` over the coordinates where it is
+    finite; NaN (L left as it is) when none is."""
+    n = draws.shape[0]
+    taus = n / jax.vmap(ess_single, in_axes=1)(draws)
+    ok = jnp.isfinite(taus)
+    count = jnp.sum(ok)
+    mean = jnp.sum(jnp.where(ok, taus, 0.0)) / jnp.maximum(count, 1)
+    return jnp.where(count > 0, factor * step * mean, jnp.nan)

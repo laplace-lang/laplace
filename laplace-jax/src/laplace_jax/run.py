@@ -111,8 +111,11 @@ class Runner:
         self.tun = tuning_for(kernel, dim, tuning)
         adapter = _adapt.adapter_for(kernel, target_accept)
         self.adapter = adapter if adapt else _adapt.Adapter(None, None, False, None)
+        # E6: the trajectory length takes the last 10% of warmup; Stan's
+        # windows the rest.
+        self.stage = _adapt.length_stage(num_warmup, self.adapter.length is not None)
         self.flags = _adapt.schedule_flags(
-            _adapt.stan_schedule(num_warmup), num_warmup + num_draws
+            _adapt.stan_schedule(num_warmup - self.stage), num_warmup + num_draws, self.stage
         )
         self._init = jax.jit(jax.vmap(self._init_one))
         self._advance = jax.jit(jax.vmap(self._advance_one, in_axes=(0, None, None, None)),
@@ -123,7 +126,7 @@ class Runner:
     def _init_one(self, key, position):
         k_init, k_run = jax.random.split(key)
         state, error = self.kernel.init(k_init, position, self.logdensity_fn, self.tun)
-        a_state = _adapt.start(self.adapter, self.tun, self.dim)
+        a_state = _adapt.start(self.adapter, self.tun, self.dim, self.stage)
         return (state, a_state, k_run), error
 
     def _advance_one(self, carry, start, length: int, record: bool):

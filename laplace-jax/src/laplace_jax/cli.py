@@ -10,7 +10,8 @@ u64, and the payload:
 - `H` (JSON): the target's dimension and column names, and the JAX version,
   device and precision, for the CSV header;
 - `A` (JSON): each chain's tuning after warmup (the adapted step size and
-  metric), for CmdStan's adaptation block;
+  metric, and the trajectory length), for CmdStan's adaptation block and
+  the `laplace_trajectory_length` line;
 - `D` (binary): saved draws: u32 chains, u32 rows, u32 columns, then
   little-endian f64 values in (chain, row, column) order; the columns are
   `lp__`, `accept_stat__`, `n_grad__`, `n_logp__`, `n_hess__`, then the
@@ -152,7 +153,9 @@ def run(cfg: dict, frames: Frames) -> None:
 
     values = carry[1].values  # the adapted ones, with a chains axis
     adapted = {}
-    for role, name in (("step_size", kernel.STEP_SIZE), ("metric", kernel.METRIC)):
+    length = getattr(kernel, "TRAJECTORY_LENGTH", None)
+    for role, name in (("step_size", kernel.STEP_SIZE), ("metric", kernel.METRIC),
+                       ("trajectory_length", length[0] if length else None)):
         if name is None:
             adapted[role] = None
         elif name in values:

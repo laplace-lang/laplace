@@ -85,7 +85,7 @@ arrays then become float32 as well). Consumer GPUs run float64 at 1/32 to
 1/64 of their float32 rate, so this is where they pay off. HMC-style
 kernels stay float64.
 
-Not yet: `@adapt(trajectory_length)`, Stan models, and targets from a
+Not yet: Stan models, and targets from a
 `.lapsampler`. See the laplace
 CHANGELOG.
 
