@@ -215,6 +215,12 @@ own versions are its business, tagged with `laplace release`.
   with a known posterior. A stochastic-gradient kernel anywhere it cannot
   run (the CPU backend, a Stan model, a target without batches, the
   reference suite) is refused before Python starts, saying where it runs.
+- Editor API (`laplace-sampler-syntax::editor`, for laplace-lsp): `sgld`
+  and `sghmc` in `kernel_index` (from their sources: docs, settings,
+  terminals), `jax_kernel_entries`, `target_parts` (the parts of a
+  `target { }` with their docs), `JAX_MARKER_DOC`, `BATCHES_DOC`, a
+  `TARGET_DOC` that covers batched data, and `library_functions` (the
+  functions a target can name as `pkg::f`).
 - `.lapsampler`: a kernel's tuning value outside a literal bound
   (`real<lower=0> eps`) is an error when the file is checked, not when
   the run starts.

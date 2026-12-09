@@ -30,9 +30,10 @@ pub use crate::libraries::Project;
 pub use crate::symbols::{
     adapt_tags, batch_builtins, builtins, combinators, init_items, init_settings, kernel_index,
     population_builtins, population_settings, sampler_sections, sampler_settings,
-    shared_archive_settings, AdaptTag, Builtin, BuiltinKind, Combinator, InitItem, KernelEntry,
-    KernelOrigin, KernelSetting, PopulationSetting, SamplerSetting, ADAPT_DOC, ARRAY_DOC,
-    POPULATION_DOC, SHARED_ARCHIVE_DOC, TARGET_DOC, WARMUP_DOC,
+    shared_archive_settings, target_parts, AdaptTag, Builtin, BuiltinKind, Combinator, InitItem,
+    KernelEntry, KernelOrigin, KernelSetting, PopulationSetting, SamplerSetting, TargetPart,
+    ADAPT_DOC, ARRAY_DOC, BATCHES_DOC, JAX_MARKER_DOC, POPULATION_DOC, SHARED_ARCHIVE_DOC,
+    TARGET_DOC, WARMUP_DOC,
 };
 
 /// How bad a diagnostic is. An [`Severity::Error`] means `laplace sample`
@@ -168,6 +169,33 @@ pub fn shared_functions(path: &str, source: &str) -> Vec<SharedFunction> {
             }
         })
         .collect()
+}
+
+/// The functions a `.lapsampler` target can name as `package::f`: those of
+/// the imported kernel or model package `package` (its `kernels/` or
+/// `models/` directory), as [`shared_functions`] gives them. Empty if the
+/// package does not resolve or has no `.lapkernel` files.
+pub fn library_functions(project: &Project, package: &str) -> Vec<SharedFunction> {
+    let Ok(lib) = crate::libraries::resolve_import(project, package) else {
+        return vec![];
+    };
+    let dir = lib.dir.join(lib.functions_dir());
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "lapkernel"))
+        .collect();
+    files.sort();
+    // Any one file: its package's functions come with it.
+    let Some(first) = files.first() else {
+        return vec![];
+    };
+    let Ok(text) = std::fs::read_to_string(first) else {
+        return vec![];
+    };
+    shared_functions(&first.display().to_string(), &text)
 }
 
 fn signature(f: &FunDef) -> String {

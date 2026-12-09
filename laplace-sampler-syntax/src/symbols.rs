@@ -462,8 +462,123 @@ with its directory's shared functions) or an imported package \
 context, no `while`/`break`/`continue`. A loop is a warning: vectorize.
 - The data is checked against the declarations before anything runs. The \
 CSV columns are Stan's (`beta.1`, `m.1.2`).
+- **Batched data** (step 9): `batch(n) { ... }` inside `data { }` splits \
+data into observations, and the target then names `log_prior` and \
+`log_likelihood` instead of `log_density`; see their hovers.
 - Not on the CPU backend, and on the JAX backend with one kernel line, \
 `rest : <kernel>`, in this release.";
+
+/// One part of a `target { }` (JAX steps 5 and 9), for completion and
+/// hover: `data`, `batch`, `parameters`, and the three density lines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TargetPart {
+    pub name: &'static str,
+    /// Where it is written: `"target"` or `"data"` (for `batch`).
+    pub inside: &'static str,
+    /// What follows the name: `" { }"`, `"(n) { }"` or `" = ...;"`.
+    pub form: &'static str,
+    pub doc: &'static str,
+}
+
+/// The parts of a `target { }`, in the order they are usually written.
+pub fn target_parts() -> &'static [TargetPart] {
+    &[
+        TargetPart {
+            name: "data",
+            inside: "target",
+            form: " { }",
+            doc: "The target's **data**, given with `--data file.json` and checked against \
+these declarations before anything runs: `int`, `real`, `vector`, `matrix`, \
+`array[] T` of those, with `<lower=...>` / `<upper=...>`. Sizes may name an \
+`int` declared above. At most one `batch(n) { }` group inside.",
+        },
+        TargetPart {
+            name: "batch",
+            inside: "data",
+            form: "(n) { }",
+            doc: "*JAX step 9.* **Batched data**, split into observations along its first \
+axis (the rows of a matrix, the elements of a vector or an array). Every \
+variable in it must have the same length N. `n` is the batch size \
+(`--set batch_size=...` overrides it).
+
+```lapsampler
+data {
+  int<lower=1> N;
+  batch(100) { matrix[N, 5] X; vector[N] y; }
+}
+```
+
+A target with batched data names `log_prior` and `log_likelihood` instead \
+of `log_density`. On a batch the density is estimated as \
+`log_prior + N / n * log_likelihood(batch)`; on the whole data it is \
+`log_prior + log_likelihood`, which every kernel can run exactly. Only a \
+`uses batches` kernel (`sgld`, `sghmc`) reads batches.",
+        },
+        TargetPart {
+            name: "parameters",
+            inside: "target",
+            form: " { }",
+            doc: "The constrained **parameters**: `real`, `vector`, `matrix`, with \
+`<lower=...>` and/or `<upper=...>`. Kernels see them unconstrained; the \
+transforms and their Jacobians are Stan's, and the CSV columns are Stan's \
+(`beta.1`, `m.1.2`).",
+        },
+        TargetPart {
+            name: "log_density",
+            inside: "target",
+            form: " = ",
+            doc: "The **log density**: a function in a local file \
+(`./model.lapkernel::f(...)`) or an imported model package \
+(`pkg::f(...)`), given data and parameter names, nothing else. It must be \
+pure and differentiable (no `*_rng`, no sampler context).",
+        },
+        TargetPart {
+            name: "log_prior",
+            inside: "target",
+            form: " = ",
+            doc: "*JAX step 9.* With batched data: the **prior**, everything that is not \
+per observation. It may not take batched data. Written as `log_density` is.",
+        },
+        TargetPart {
+            name: "log_likelihood",
+            inside: "target",
+            form: " = ",
+            doc: "*JAX step 9.* With batched data: the **likelihood**, which takes the \
+batched data and must be a **sum over its observations**. On a batch of n \
+of N it is scaled by N / n, so anything in it that is not per observation \
+(a constant, a term in the parameters alone) is scaled too: put such terms \
+in `log_prior`. From the same file or package as `log_prior`.",
+        },
+    ]
+}
+
+/// Hover text for a kernel's backend marker `: jax` (JAX steps 1 and 8).
+pub const JAX_MARKER_DOC: &str = "\
+*JAX backend.* `kernel k : jax { ... }` declares that the kernel runs on \
+the JAX backend, and the checker enforces what that needs on it and on \
+every function it reaches: static shapes (sizes from `dim`, literals and \
+`int` tuning values without `@adapt`), a capacity on every growable array \
+(`array[<= N] T`), no recursion. A marked kernel stays a valid kernel for \
+the CPU backend.
+
+`: jax(float32)` also declares that the kernel tolerates single precision: \
+a run may then ask for it with `--precision float32` (neither alone \
+switches anything). Kernels that call `leapfrog` are refused: an energy \
+error over a trajectory is where float32 rounding hurts.";
+
+/// Hover text for `uses batches` in a kernel header (JAX step 9).
+pub const BATCHES_DOC: &str = "\
+*JAX step 9.* The kernel reads a **random batch** of the data each step \
+instead of all of it, for a target with batched data (`batch(n) { }` in its \
+`data { }`). It needs the `: jax` marker.
+
+- One batch per step: every call in a step sees the same batch, drawn \
+uniformly with replacement.
+- `lp` and `grad` are the batch estimate at `q`, from the step that moved \
+there.
+- The full-data built-ins (`log_density`, `log_density_grad`, `leapfrog`, \
+the Hessian ones) and `propose` are refused: an accept test on noisy \
+estimates is biased. End a step with `move`.";
 
 /// Hover text for the `population` section (C2).
 pub const POPULATION_DOC: &str = "\
@@ -603,7 +718,8 @@ pub struct SamplerSetting {
 /// Where a kernel comes from.
 #[derive(Clone, Debug, PartialEq)]
 pub enum KernelOrigin {
-    /// `nuts`, `rwm`, `mala`, `hmc`: implemented in laplace-sample.
+    /// `nuts`, `rwm`, `mala`, `hmc`: implemented in laplace-sample; and
+    /// `sgld`, `sghmc`, shipped `.lapkernel` sources run on the JAX backend.
     BuiltIn,
     /// A kernel package in the project's laplace.lock.
     Package { package: String, version: String },
@@ -663,6 +779,7 @@ pub struct KernelEntry {
 /// its path.
 pub fn kernel_index(project: &Project, from: &Path) -> (Vec<KernelEntry>, Vec<String>) {
     let mut kernels: Vec<KernelEntry> = BuiltIn::ALL.into_iter().map(builtin_entry).collect();
+    kernels.extend(jax_kernel_entries());
     let mut problems = vec![];
     for package in installed(project) {
         match package {
@@ -723,6 +840,32 @@ fn builtin_entry(b: BuiltIn) -> KernelEntry {
         doc: b.doc(),
         error: None,
     }
+}
+
+/// JAX step 9: `sgld` and `sghmc`, built-in by name but written as
+/// `.lapkernel` sources (`builtin_kernels::JAX_KERNELS`), so their entries
+/// come from those sources like a file's: docs, tuning values, terminals.
+/// `file` is `None`, as for the other built-ins.
+pub fn jax_kernel_entries() -> Vec<KernelEntry> {
+    crate::builtin_kernels::JAX_KERNELS
+        .iter()
+        .map(|(name, src)| {
+            let file = PathBuf::from(format!("{name}.lapkernel"));
+            match LapKernelFile::from_source(&format!("{name}.lapkernel"), src.to_string()) {
+                Ok(f) => KernelEntry {
+                    file: None,
+                    ..file_entry(
+                        &f,
+                        name.to_string(),
+                        KernelOrigin::BuiltIn,
+                        file,
+                        "built-in, JAX backend",
+                    )
+                },
+                Err(e) => failed(name.to_string(), KernelOrigin::BuiltIn, file, e),
+            }
+        })
+        .collect()
 }
 
 fn package_entry(p: &KernelPackage, name: &str) -> KernelEntry {
