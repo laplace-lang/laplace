@@ -450,43 +450,133 @@ def std_normal_lccdf(y):
     return jnp.sum(_log_phi(-jnp.asarray(y, float)))
 
 
+def _ints(y):
+    """An `int` or `array[] int` outcome as `(values, mask)`: a growable
+    array's elements past its length are masked out (and replaced by 0, so
+    they cannot poison a gradient)."""
+    if isinstance(y, _GrowArray):
+        mask = jnp.arange(y.buf.shape[0]) < y.n
+        return jnp.where(mask, y.buf, 0), mask
+    return jnp.asarray(y), True
+
+
+def _sum_pmf(ok, mask, lp):
+    """Sum of the unmasked terms; NaN if any parameter is invalid."""
+    lp = jnp.where(mask, lp, 0.0)
+    return jnp.where(jnp.all(ok), jnp.sum(lp), jnp.nan)
+
+
 def bernoulli_lpmf(y, theta):
+    y, mask = _ints(y)
     ok = (theta >= 0) & (theta <= 1)
     t = jnp.where(ok, theta, 0.5)
     lp = jnp.where(y == 1, jnp.log(t), jnp.where(y == 0, jnp.log1p(-t), -jnp.inf))
-    return _nan_unless(ok, _real(lp))
+    return _sum_pmf(ok, mask, lp)
 
 
 def bernoulli_logit_lpmf(y, alpha):
-    return _real(jnp.where(y == 1, -log1p_exp(-alpha),
-                           jnp.where(y == 0, -log1p_exp(alpha), -jnp.inf)))
+    y, mask = _ints(y)
+    lp = jnp.where(y == 1, -log1p_exp(-alpha), jnp.where(y == 0, -log1p_exp(alpha), -jnp.inf))
+    return _sum_pmf(True, mask, lp)
 
 
 def poisson_lpmf(n, lam):
+    n, mask = _ints(n)
     ok = lam >= 0  # NaN fails too
     lam = jnp.where(ok, lam, 1.0)
     nf = jnp.asarray(n, float)
     lp = _xlogy(nf, lam) - lam - jss.gammaln(jnp.maximum(nf, 0.0) + 1.0)
-    return _nan_unless(ok, jnp.where(n < 0, -jnp.inf, lp))
+    return _sum_pmf(ok, mask, jnp.where(n < 0, -jnp.inf, lp))
 
 
 def poisson_log_lpmf(n, alpha):
+    n, mask = _ints(n)
     nf = jnp.asarray(n, float)
     a = jnp.where(alpha == -jnp.inf, 0.0, alpha)
     lp = nf * a - jnp.exp(a) - jss.gammaln(jnp.maximum(nf, 0.0) + 1.0)
     lp = jnp.where(alpha == -jnp.inf, jnp.where(n == 0, 0.0, -jnp.inf), lp)
-    return _real(jnp.where(n < 0, -jnp.inf, lp))
+    return _sum_pmf(True, mask, jnp.where(n < 0, -jnp.inf, lp))
+
+
+def _counts(n, big_n):
+    """Outcomes and trial counts: values, mask, and (as reals) n, N with
+    the outcomes outside 0..N set to 0 (the caller makes them -inf)."""
+    n, m1 = _ints(n)
+    big_n, m2 = _ints(big_n)
+    inside = (n >= 0) & (n <= big_n)
+    nf = jnp.where(inside, jnp.asarray(n, float), 0.0)
+    bf = jnp.where(big_n >= 0, jnp.asarray(big_n, float), 0.0)
+    return m1 & m2, big_n >= 0, inside, nf, bf
 
 
 def binomial_lpmf(n, big_n, theta):
-    ok = (big_n >= 0) & (theta >= 0) & (theta <= 1)
+    mask, ok_n, inside, nf, bf = _counts(n, big_n)
+    ok = ok_n & (theta >= 0) & (theta <= 1)
     t = jnp.where(ok, theta, 0.5)
-    nf, bf = jnp.asarray(n, float), jnp.asarray(big_n, float)
-    inside = (n >= 0) & (n <= big_n)
-    nn = jnp.where(inside, nf, 0.0)
-    bb = jnp.where(ok, bf, 0.0)
-    lp = lchoose(bb, nn) + _xlogy(nn, t) + _xlog1my(bb - nn, t)
-    return _nan_unless(ok, jnp.where(inside, lp, -jnp.inf))
+    lp = lchoose(bf, nf) + _xlogy(nf, t) + _xlog1my(bf - nf, t)
+    return _sum_pmf(ok, mask, jnp.where(inside, lp, -jnp.inf))
+
+
+def _xmul(c, x):
+    """c x, 0 when c is 0."""
+    return jnp.where(c == 0, 0.0, c * jnp.where(c == 0, 0.0, x))
+
+
+def binomial_logit_lpmf(n, big_n, alpha):
+    mask, ok_n, inside, nf, bf = _counts(n, big_n)
+    ok = ok_n & ~jnp.isnan(alpha)
+    lp = lchoose(bf, nf) - _xmul(nf, log1p_exp(-alpha)) - _xmul(bf - nf, log1p_exp(alpha))
+    return _sum_pmf(ok, mask, jnp.where(inside, lp, -jnp.inf))
+
+
+def beta_binomial_lpmf(n, big_n, a, b):
+    mask, ok_n, inside, nf, bf = _counts(n, big_n)
+    ok = ok_n & (a > 0) & (b > 0) & jnp.isfinite(a) & jnp.isfinite(b)
+    a, b = jnp.where(ok, a, 1.0), jnp.where(ok, b, 1.0)
+    lp = lchoose(bf, nf) + lbeta(nf + a, bf - nf + b) - lbeta(a, b)
+    return _sum_pmf(ok, mask, jnp.where(inside, lp, -jnp.inf))
+
+
+def _stirling_rest(x):
+    """lgamma(x) - ((x - 1/2) log x - x + log(2 pi) / 2), for x >= 10."""
+    w = 1.0 / (x * x)
+    return (1.0 / 12.0 + w * (-1.0 / 360.0 + w * (1.0 / 1260.0 + w * (
+        -1.0 / 1680.0 + w * (1.0 / 1188.0 - w * 691.0 / 360360.0))))) / x
+
+
+def _lgamma_diff(a, n):
+    """lgamma(a + n) - lgamma(a), without the cancellation a large `a`
+    gives: through the Stirling series above 10 (the CPU backend's rule)."""
+    big = (a >= 10.0) & (n != 0)
+    ab = jnp.where(big, a, 10.0)
+    series = ((ab - 0.5) * jnp.log1p(n / ab) + n * jnp.log(ab + n) - n
+              + _stirling_rest(ab + n) - _stirling_rest(ab))
+    return jnp.where(big, series, jss.gammaln(a + n) - jss.gammaln(a))
+
+
+def _nb2_lchoose(nf, phi):
+    return _lgamma_diff(phi, nf) - jss.gammaln(nf + 1.0)
+
+
+def neg_binomial_2_lpmf(n, mu, phi):
+    n, mask = _ints(n)
+    ok = (mu > 0) & (phi > 0) & jnp.isfinite(mu) & jnp.isfinite(phi)
+    mu, phi = jnp.where(ok, mu, 1.0), jnp.where(ok, phi, 1.0)
+    nf = jnp.where(n >= 0, jnp.asarray(n, float), 0.0)
+    lp = (_nb2_lchoose(nf, phi) + _xlogy(nf, mu) - phi * jnp.log1p(mu / phi)
+          - _xmul(nf, jnp.log(mu + phi)))
+    return _sum_pmf(ok, mask, jnp.where(n < 0, -jnp.inf, lp))
+
+
+def neg_binomial_2_log_lpmf(n, eta, phi):
+    n, mask = _ints(n)
+    ok = jnp.isfinite(eta) & (phi > 0) & jnp.isfinite(phi)
+    eta, phi = jnp.where(ok, eta, 0.0), jnp.where(ok, phi, 1.0)
+    nf = jnp.where(n >= 0, jnp.asarray(n, float), 0.0)
+    log_phi = jnp.log(phi)
+    log_mu_phi = jnp.logaddexp(eta, log_phi)
+    lp = _nb2_lchoose(nf, phi) + nf * eta + phi * (log_phi - log_mu_phi) - nf * log_mu_phi
+    return _sum_pmf(ok, mask, jnp.where(n < 0, -jnp.inf, lp))
 
 
 def _simplex_ok(theta):
@@ -494,18 +584,178 @@ def _simplex_ok(theta):
             & (jnp.abs(jnp.sum(theta) - 1.0) <= 1e-8))
 
 
+def _category(k, n):
+    """1-based categories: (0-based index clipped into range, inside)."""
+    return jnp.clip(k - 1, 0, n - 1), (k >= 1) & (k <= n)
+
+
 def categorical_lpmf(k, theta):
-    n = theta.shape[0]
-    inside = (k >= 1) & (k <= n)
-    lp = jnp.log(theta[jnp.clip(k - 1, 0, n - 1)])
-    return _nan_unless(_simplex_ok(theta), jnp.where(inside, lp, -jnp.inf))
+    k, mask = _ints(k)
+    i, inside = _category(k, theta.shape[0])
+    lp = jnp.where(inside, jnp.log(theta[i]), -jnp.inf)
+    return _sum_pmf(_simplex_ok(theta), mask, lp)
 
 
 def categorical_logit_lpmf(k, beta):
-    n = beta.shape[0]
-    inside = (k >= 1) & (k <= n)
-    lp = beta[jnp.clip(k - 1, 0, n - 1)] - jax.scipy.special.logsumexp(beta)
-    return jnp.where(inside, lp, -jnp.inf)
+    k, mask = _ints(k)
+    i, inside = _category(k, beta.shape[0])
+    lp = jnp.where(inside, beta[i] - jax.scipy.special.logsumexp(beta), -jnp.inf)
+    return _sum_pmf(True, mask, lp)
+
+
+# ---- densities added for targets (JAX step 6) ------------------------------------
+
+
+def inv_gamma_lpdf(y, alpha, beta):
+    shape, (y, alpha, beta) = _bcast(y, alpha, beta)
+    ok = (alpha > 0) & (beta > 0) & jnp.isfinite(alpha) & jnp.isfinite(beta)
+    a, b = jnp.where(ok, alpha, 1.0), jnp.where(ok, beta, 1.0)
+    inside = y > 0
+    yy = jnp.where(inside, y, 1.0)
+    return _sum_where(ok, inside, a * jnp.log(b) - jss.gammaln(a) - (a + 1.0) * jnp.log(yy) - b / yy)
+
+
+def weibull_lpdf(y, alpha, sigma):
+    shape, (y, alpha, sigma) = _bcast(y, alpha, sigma)
+    ok = (alpha > 0) & (sigma > 0) & jnp.isfinite(alpha) & jnp.isfinite(sigma)
+    a, s = jnp.where(ok, alpha, 1.0), jnp.where(ok, sigma, 1.0)
+    inside = y >= 0
+    r = jnp.where(inside, y, 1.0) / s
+    # r ** a with r = 0: 0, and a gradient kept finite.
+    pw = jnp.where(r > 0, jnp.exp(a * jnp.log(jnp.where(r > 0, r, 1.0))), 0.0)
+    return _sum_where(ok, inside, jnp.log(a) - jnp.log(s) + _xlogy(a - 1.0, r) - pw)
+
+
+def chi_square_lpdf(y, nu):
+    shape, (y, nu) = _bcast(y, nu)
+    ok = (nu > 0) & jnp.isfinite(nu)
+    h = jnp.where(ok, nu, 1.0) / 2.0
+    inside = y >= 0
+    yy = jnp.where(inside, y, 1.0)
+    return _sum_where(ok, inside, -h * _LN_2 - jss.gammaln(h) + _xlogy(h - 1.0, yy) - yy / 2.0)
+
+
+def inv_chi_square_lpdf(y, nu):
+    shape, (y, nu) = _bcast(y, nu)
+    ok = (nu > 0) & jnp.isfinite(nu)
+    h = jnp.where(ok, nu, 1.0) / 2.0
+    inside = y > 0
+    yy = jnp.where(inside, y, 1.0)
+    return _sum_where(ok, inside, -h * _LN_2 - jss.gammaln(h) - (h + 1.0) * jnp.log(yy) - 0.5 / yy)
+
+
+def scaled_inv_chi_square_lpdf(y, nu, s):
+    shape, (y, nu, s) = _bcast(y, nu, s)
+    ok = (nu > 0) & (s > 0) & jnp.isfinite(nu) & jnp.isfinite(s)
+    n, s = jnp.where(ok, nu, 1.0), jnp.where(ok, s, 1.0)
+    h = n / 2.0
+    inside = y > 0
+    yy = jnp.where(inside, y, 1.0)
+    return _sum_where(
+        ok, inside,
+        h * jnp.log(h) - jss.gammaln(h) + n * jnp.log(s) - (h + 1.0) * jnp.log(yy) - h * s * s / yy,
+    )
+
+
+def gumbel_lpdf(y, mu, beta):
+    shape, (y, mu, beta) = _bcast(y, mu, beta)
+    ok = (beta > 0) & jnp.isfinite(beta)
+    b = jnp.where(ok, beta, 1.0)
+    z = (y - mu) / b
+    return _sum_where(ok, True, -jnp.log(b) - z - jnp.exp(-z))
+
+
+def pareto_lpdf(y, y_min, alpha):
+    shape, (y, y_min, alpha) = _bcast(y, y_min, alpha)
+    ok = (y_min > 0) & (alpha > 0) & jnp.isfinite(y_min) & jnp.isfinite(alpha)
+    m, a = jnp.where(ok, y_min, 1.0), jnp.where(ok, alpha, 1.0)
+    inside = y >= m
+    yy = jnp.where(inside, y, m)
+    return _sum_where(ok, inside, jnp.log(a) + a * jnp.log(m) - (a + 1.0) * jnp.log(yy))
+
+
+def skew_normal_lpdf(y, xi, omega, alpha):
+    shape, (y, xi, omega, alpha) = _bcast(y, xi, omega, alpha)
+    ok = (omega > 0) & jnp.isfinite(omega) & jnp.isfinite(alpha)
+    w, al = jnp.where(ok, omega, 1.0), jnp.where(ok, alpha, 0.0)
+    z = (y - xi) / w
+    return _sum_where(ok, True, _LN_2 - HALF_LN_2PI - jnp.log(w) - 0.5 * z * z + _log_phi(al * z))
+
+
+# ---- Gaussian-process covariances (JAX step 6) -----------------------------------
+
+
+def _gp_points(x):
+    """The points of a covariance as rows. An `array[] real` or `array[]
+    vector` is a growable array; its length sizes the matrix, so it must be
+    known when compiling (a target's data always is: it is full)."""
+    if not isinstance(x, _GrowArray):
+        raise TypeError("a GP covariance takes an array of points")
+    buf = x.buf
+    if not isinstance(x.n, jax.core.Tracer) and int(x.n) != buf.shape[0]:
+        buf = buf[: int(x.n)]
+    return buf.reshape(buf.shape[0], -1)
+
+
+def _gp_args(args, hypers):
+    n = len(args) - hypers
+    x1 = _gp_points(args[0])
+    x2 = _gp_points(args[1]) if n == 2 else x1
+    h = args[n:]
+    d2 = jnp.sum((x1[:, None, :] - x2[None, :, :]) ** 2, axis=-1)
+    ok = jnp.all(~jnp.isnan(x1)) & jnp.all(~jnp.isnan(x2))
+    return d2, h, ok
+
+
+def _distance(d2):
+    """sqrt(d2) with a finite gradient at 0 (the diagonal)."""
+    pos = d2 > 0
+    return jnp.where(pos, jnp.sqrt(jnp.where(pos, d2, 1.0)), 0.0)
+
+
+def _gp(args, hypers, k):
+    d2, h, ok = _gp_args(args, hypers)
+    for x in h:
+        ok = ok & (x > 0) & jnp.isfinite(x)
+    return jnp.where(ok, k(d2, *h), jnp.nan)
+
+
+def gp_exp_quad_cov(*args):
+    return _gp(args, 2, lambda d2, s, l: s * s * jnp.exp(-d2 / (2.0 * l * l)))
+
+
+def gp_matern32_cov(*args):
+    def k(d2, s, l):
+        r = jnp.sqrt(3.0) * _distance(d2) / l
+        return s * s * (1.0 + r) * jnp.exp(-r)
+    return _gp(args, 2, k)
+
+
+def gp_matern52_cov(*args):
+    def k(d2, s, l):
+        r = jnp.sqrt(5.0) * _distance(d2) / l
+        return s * s * (1.0 + r + r * r / 3.0) * jnp.exp(-r)
+    return _gp(args, 2, k)
+
+
+def gp_exponential_cov(*args):
+    return _gp(args, 2, lambda d2, s, l: s * s * jnp.exp(-_distance(d2) / l))
+
+
+def gp_periodic_cov(*args):
+    def k(d2, s, l, p):
+        sn = jnp.sin(jnp.pi * _distance(d2) / p)
+        return s * s * jnp.exp(-2.0 * sn * sn / (l * l))
+    return _gp(args, 3, k)
+
+
+def gp_dot_prod_cov(*args):
+    n = len(args) - 1
+    x1 = _gp_points(args[0])
+    x2 = _gp_points(args[1]) if n == 2 else x1
+    s = args[n]
+    ok = (s >= 0) & jnp.isfinite(s) & jnp.all(~jnp.isnan(x1)) & jnp.all(~jnp.isnan(x2))
+    return jnp.where(ok, s * s + x1 @ x2.T, jnp.nan)
 
 
 def _real(x):
@@ -960,6 +1210,88 @@ def mdivide_left_tri_low(lo, b):
 def mdivide_left_spd(a, b):
     return jsl.cho_solve(jsl.cho_factor(a, lower=True), b)
 
+
+
+# ---- more linear algebra (JAX step 6) ---------------------------------------------
+
+
+def add_diag(m, d):
+    n = m.shape[0] if m.shape[0] < m.shape[1] else m.shape[1]  # (`min` is the built-in here)
+    i = jnp.arange(n)
+    return m.at[i, i].add(d)
+
+
+def diag_pre_multiply(v, m):
+    return v[:, None] * m
+
+
+def diag_post_multiply(m, v):
+    return m * v[None, :]
+
+
+def quad_form_diag(m, v):
+    return v[:, None] * m * v[None, :]
+
+
+def _symmetric_ok(m):
+    gap = jnp.abs(m - m.T)
+    return jnp.all(gap <= 1e-8 * jnp.maximum(jnp.maximum(jnp.abs(m), jnp.abs(m.T)), 1.0))
+
+
+def quad_form_sym(a, v):
+    """NaN unless A is symmetric (the CPU backend's error)."""
+    return _nan_unless(_symmetric_ok(a), v @ a @ v)
+
+
+def trace_quad_form(a, b):
+    return jnp.sum(b * (a @ b))
+
+
+def mdivide_right(b, a):
+    return jnp.linalg.solve(a.T, b.T).T
+
+
+def mdivide_right_tri_low(b, lo):
+    return jsl.solve_triangular(jnp.tril(lo).T, b.T, lower=False).T
+
+
+# The `_spd` functions: NaN unless the matrix is symmetric (the CPU
+# backend's error; JAX's Cholesky reads one triangle only) and positive
+# definite (JAX's Cholesky gives NaN).
+
+
+def mdivide_right_spd(b, a):
+    x = jsl.cho_solve(jsl.cho_factor(a, lower=True), b.T).T
+    return _nan_unless(_symmetric_ok(a), x)
+
+
+def log_determinant_spd(a):
+    ld = 2.0 * jnp.sum(jnp.log(jnp.diagonal(jnp.linalg.cholesky(a))))
+    return _nan_unless(_symmetric_ok(a), ld)
+
+
+def inverse_spd(a):
+    c = jsl.cho_factor(a, lower=True)
+    x = jsl.cho_solve(c, jnp.eye(a.shape[0], dtype=a.dtype))
+    return _nan_unless(_symmetric_ok(a), x)
+
+
+def chol2inv(lo):
+    li = jsl.solve_triangular(jnp.tril(lo), jnp.eye(lo.shape[0], dtype=lo.dtype), lower=True)
+    return li.T @ li
+
+
+def rows_dot_product(a, b):
+    return jnp.sum(a * b, axis=1)
+
+
+def rows_dot_self(m):
+    return jnp.sum(m * m, axis=1)
+
+
+def symmetrize_from_lower_tri(m):
+    lo = jnp.tril(m)
+    return lo + jnp.tril(m, -1).T
 
 __all__ = sorted(
     name

@@ -25,6 +25,25 @@ INTERIOR = [
     (b.std_normal_lccdf, (2.0,), (0,)),
     (b.bernoulli_logit_lpmf, (1, 0.3), (1,)),
     (b.poisson_log_lpmf, (3, 0.5), (1,)),
+    # JAX step 6.
+    (b.poisson_lpmf, (0, 2.5), (1,)),
+    (b.binomial_lpmf, (0, 5, 0.3), (2,)),
+    (b.binomial_logit_lpmf, (0, 5, 0.3), (2,)),
+    (b.binomial_logit_lpmf, (5, 5, -0.3), (2,)),
+    (b.beta_binomial_lpmf, (2, 6, 1.5, 0.5), (2, 3)),
+    (b.neg_binomial_2_lpmf, (0, 3.0, 2.0), (1, 2)),
+    (b.neg_binomial_2_lpmf, (4, 3.0, 2e4), (1, 2)),
+    (b.neg_binomial_2_log_lpmf, (0, 1.1, 2.0), (1, 2)),
+    (b.inv_gamma_lpdf, (0.7, 2.0, 1.5), (0, 1, 2)),
+    (b.weibull_lpdf, (1.3, 2.0, 1.5), (0, 1, 2)),
+    (b.weibull_lpdf, (0.0, 1.0, 1.5), (1, 2)),
+    (b.chi_square_lpdf, (0.0, 2.0), (1,)),
+    (b.chi_square_lpdf, (1.5, 3.0), (0, 1)),
+    (b.inv_chi_square_lpdf, (1.5, 3.0), (0, 1)),
+    (b.scaled_inv_chi_square_lpdf, (1.5, 3.0, 0.7), (0, 1, 2)),
+    (b.gumbel_lpdf, (1.5, 0.3, 0.7), (0, 1, 2)),
+    (b.pareto_lpdf, (1.5, 0.3, 0.7), (0, 1, 2)),
+    (b.skew_normal_lpdf, (-30.0, 0.0, 1.0, 5.0), (0, 1, 2, 3)),
 ]
 
 

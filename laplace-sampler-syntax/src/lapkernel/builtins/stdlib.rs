@@ -289,20 +289,105 @@ pub(super) fn push(entries: &mut Vec<Entry>) {
             "log P(Y > y) for Y ~ N(mu, sigma), summed: accurate far into the upper tail", NONE, dens3_sig),
         ("std_normal_lcdf", &["real std_normal_lcdf(real|vector y)"], "log Phi(y), summed", NONE, dens1_sig),
         ("std_normal_lccdf", &["real std_normal_lccdf(real|vector y)"], "log(1 - Phi(y)), summed", NONE, dens1_sig),
-        ("bernoulli_lpmf", &["real bernoulli_lpmf(int y | real theta)"],
-            "log theta for y = 1, log(1 - theta) for y = 0, -inf otherwise", NONE, int_pmf_sig),
-        ("bernoulli_logit_lpmf", &["real bernoulli_logit_lpmf(int y | real alpha)"],
-            "bernoulli_lpmf(y | inv_logit(alpha)), without overflow", NONE, int_pmf_sig),
-        ("poisson_lpmf", &["real poisson_lpmf(int n | real lambda)"],
-            "n log lambda - lambda - lgamma(n + 1); -inf for n < 0", NONE, int_pmf_sig),
-        ("poisson_log_lpmf", &["real poisson_log_lpmf(int n | real alpha)"],
-            "poisson_lpmf(n | exp(alpha)), without overflow", NONE, int_pmf_sig),
-        ("binomial_lpmf", &["real binomial_lpmf(int n | int N, real theta)"],
-            "binomial log probability; -inf unless 0 <= n <= N", NONE, binomial_lpmf_sig),
-        ("categorical_lpmf", &["real categorical_lpmf(int k | vector theta)"],
-            "log theta[k]; -inf for k outside 1..size(theta)", NONE, categorical_lpmf_sig),
-        ("categorical_logit_lpmf", &["real categorical_logit_lpmf(int k | vector beta)"],
-            "beta[k] - log_sum_exp(beta); -inf for k outside 1..size(beta)", NONE, categorical_lpmf_sig),
+        ("bernoulli_lpmf", &["real bernoulli_lpmf(int|array[] int y | real|vector theta)"],
+            "log theta for y = 1, log(1 - theta) for y = 0, -inf otherwise; summed", NONE, pmf1_sig),
+        ("bernoulli_logit_lpmf", &["real bernoulli_logit_lpmf(int|array[] int y | real|vector alpha)"],
+            "bernoulli_lpmf(y | inv_logit(alpha)), without overflow; summed", NONE, pmf1_sig),
+        ("poisson_lpmf", &["real poisson_lpmf(int|array[] int n | real|vector lambda)"],
+            "n log lambda - lambda - lgamma(n + 1), summed; -inf for n < 0", NONE, pmf1_sig),
+        ("poisson_log_lpmf", &["real poisson_log_lpmf(int|array[] int n | real|vector alpha)"],
+            "poisson_lpmf(n | exp(alpha)), without overflow; summed", NONE, pmf1_sig),
+        ("binomial_lpmf", &["real binomial_lpmf(int|array[] int n | int|array[] int N, real|vector theta)"],
+            "binomial log probability, summed; -inf unless 0 <= n <= N", NONE, pmf2_sig),
+        ("binomial_logit_lpmf", &["real binomial_logit_lpmf(int|array[] int n | int|array[] int N, real|vector alpha)"],
+            "binomial_lpmf(n | N, inv_logit(alpha)), without overflow; summed", NONE, pmf2_sig),
+        ("beta_binomial_lpmf", &["real beta_binomial_lpmf(int|array[] int n | int|array[] int N, real|vector a, real|vector b)"],
+            "lchoose(N, n) + lbeta(n + a, N - n + b) - lbeta(a, b), summed; -inf unless 0 <= n <= N",
+            NONE, pmf3_sig),
+        ("neg_binomial_2_lpmf", &["real neg_binomial_2_lpmf(int|array[] int n | real|vector mu, real|vector phi)"],
+            "negative binomial with mean mu and precision phi (variance mu + mu² / phi), summed; \
+             -inf for n < 0", NONE, pmf1_2_sig),
+        ("neg_binomial_2_log_lpmf", &["real neg_binomial_2_log_lpmf(int|array[] int n | real|vector eta, real|vector phi)"],
+            "neg_binomial_2_lpmf(n | exp(eta), phi), without overflow; summed", NONE, pmf1_2_sig),
+        ("categorical_lpmf", &["real categorical_lpmf(int|array[] int k | vector theta)"],
+            "log theta[k], summed; -inf for k outside 1..size(theta)", NONE, categorical_lpmf_sig),
+        ("categorical_logit_lpmf", &["real categorical_logit_lpmf(int|array[] int k | vector beta)"],
+            "beta[k] - log_sum_exp(beta), summed; -inf for k outside 1..size(beta)", NONE, categorical_lpmf_sig),
+        // ---- densities added for targets (JAX step 6) ------------------------------
+        ("inv_gamma_lpdf", &["real inv_gamma_lpdf(real|vector y | real|vector alpha, real|vector beta)"],
+            "inverse gamma (shape alpha, scale beta) log density, summed; -inf for y <= 0", NONE, dens3_sig),
+        ("weibull_lpdf", &["real weibull_lpdf(real|vector y | real|vector alpha, real|vector sigma)"],
+            "Weibull (shape alpha, scale sigma) log density, summed; -inf for y < 0", NONE, dens3_sig),
+        ("chi_square_lpdf", &["real chi_square_lpdf(real|vector y | real|vector nu)"],
+            "chi-square log density, summed; -inf for y < 0", NONE, dens2_sig),
+        ("inv_chi_square_lpdf", &["real inv_chi_square_lpdf(real|vector y | real|vector nu)"],
+            "inverse chi-square log density, summed; -inf for y <= 0", NONE, dens2_sig),
+        ("scaled_inv_chi_square_lpdf", &["real scaled_inv_chi_square_lpdf(real|vector y | real|vector nu, real|vector s)"],
+            "scaled inverse chi-square log density, summed; -inf for y <= 0", NONE, dens3_sig),
+        ("gumbel_lpdf", &["real gumbel_lpdf(real|vector y | real|vector mu, real|vector beta)"],
+            "Gumbel (location mu, scale beta) log density, summed", NONE, dens3_sig),
+        ("pareto_lpdf", &["real pareto_lpdf(real|vector y | real|vector y_min, real|vector alpha)"],
+            "Pareto log density, summed; -inf for y < y_min", NONE, dens3_sig),
+        ("skew_normal_lpdf", &["real skew_normal_lpdf(real|vector y | real|vector xi, real|vector omega, real|vector alpha)"],
+            "skew normal (location xi, scale omega, shape alpha) log density, summed; the \
+             log Phi term is accurate far into the tail", NONE, dens4_sig),
+        // ---- Gaussian-process covariances (JAX step 6) -----------------------------
+        ("gp_exp_quad_cov", &["matrix gp_exp_quad_cov(array[] real|vector x, real sigma, real l)",
+                              "matrix gp_exp_quad_cov(array[] real x1, array[] real x2, real sigma, real l)",
+                              "matrix gp_exp_quad_cov(array[] vector x1, array[] vector x2, real sigma, real l)"],
+            "squared exponential covariance sigma² exp(-|xi - xj|² / (2 l²)) between the points \
+             (reals or vectors); with two arrays, rows are x1 and columns x2", NONE, gp2_sig),
+        ("gp_matern32_cov", &["matrix gp_matern32_cov(array[] real|vector x, real sigma, real l)",
+                              "matrix gp_matern32_cov(array[] real x1, array[] real x2, real sigma, real l)",
+                              "matrix gp_matern32_cov(array[] vector x1, array[] vector x2, real sigma, real l)"],
+            "Matérn 3/2 covariance sigma² (1 + √3 d / l) exp(-√3 d / l), d the Euclidean distance", NONE, gp2_sig),
+        ("gp_matern52_cov", &["matrix gp_matern52_cov(array[] real|vector x, real sigma, real l)",
+                              "matrix gp_matern52_cov(array[] real x1, array[] real x2, real sigma, real l)",
+                              "matrix gp_matern52_cov(array[] vector x1, array[] vector x2, real sigma, real l)"],
+            "Matérn 5/2 covariance sigma² (1 + √5 d / l + 5 d² / (3 l²)) exp(-√5 d / l)", NONE, gp2_sig),
+        ("gp_exponential_cov", &["matrix gp_exponential_cov(array[] real|vector x, real sigma, real l)",
+                                 "matrix gp_exponential_cov(array[] real x1, array[] real x2, real sigma, real l)",
+                                 "matrix gp_exponential_cov(array[] vector x1, array[] vector x2, real sigma, real l)"],
+            "exponential (Matérn 1/2) covariance sigma² exp(-d / l)", NONE, gp2_sig),
+        ("gp_periodic_cov", &["matrix gp_periodic_cov(array[] real|vector x, real sigma, real l, real p)",
+                              "matrix gp_periodic_cov(array[] real x1, array[] real x2, real sigma, real l, real p)",
+                              "matrix gp_periodic_cov(array[] vector x1, array[] vector x2, real sigma, real l, real p)"],
+            "periodic covariance sigma² exp(-2 sin²(π d / p) / l²), period p", NONE, gp3_sig),
+        ("gp_dot_prod_cov", &["matrix gp_dot_prod_cov(array[] real|vector x, real sigma)",
+                              "matrix gp_dot_prod_cov(array[] real x1, array[] real x2, real sigma)",
+                              "matrix gp_dot_prod_cov(array[] vector x1, array[] vector x2, real sigma)"],
+            "dot-product covariance sigma² + xi · xj (sigma >= 0)", NONE, gp1_sig),
+        // ---- more linear algebra (JAX step 6) ---------------------------------------
+        ("add_diag", &["matrix add_diag(matrix m, real|vector d)"],
+            "m with d added to its diagonal (a real to every diagonal element)", NONE, add_diag_sig),
+        ("diag_pre_multiply", &["matrix diag_pre_multiply(vector v, matrix m)"],
+            "diag_matrix(v) * m, without forming the diagonal matrix", NONE, diag_pre_sig),
+        ("diag_post_multiply", &["matrix diag_post_multiply(matrix m, vector v)"],
+            "m * diag_matrix(v), without forming the diagonal matrix", NONE, diag_post_sig),
+        ("quad_form_diag", &["matrix quad_form_diag(matrix m, vector v)"],
+            "diag_matrix(v) * m * diag_matrix(v): a correlation matrix to a covariance", NONE, quad_form_diag_sig),
+        ("quad_form_sym", &["real quad_form_sym(matrix A, vector v)"],
+            "v' * A * v for a symmetric A. An error unless A is symmetric", NONE, quad_form_sig),
+        ("trace_quad_form", &["real trace_quad_form(matrix A, matrix B)"],
+            "trace(B' * A * B)", NONE, trace_quad_form_sig),
+        ("mdivide_right", &["matrix mdivide_right(matrix B, matrix A)"],
+            "B * inverse(A), through LU. An error if A is singular", NONE, mdivide_right_sig),
+        ("mdivide_right_tri_low", &["matrix mdivide_right_tri_low(matrix B, matrix L)"],
+            "B * inverse(L) for lower-triangular L (only the lower triangle is read)", NONE, mdivide_right_sig),
+        ("mdivide_right_spd", &["matrix mdivide_right_spd(matrix B, matrix A)"],
+            "B * inverse(A) for symmetric positive-definite A (through Cholesky)", NONE, mdivide_right_sig),
+        ("log_determinant_spd", &["real log_determinant_spd(matrix A)"],
+            "log det(A) of a symmetric positive-definite A, through Cholesky", NONE, square_to_real_sig),
+        ("inverse_spd", &["matrix inverse_spd(matrix A)"],
+            "inverse of a symmetric positive-definite A, through Cholesky", NONE, square_sig),
+        ("chol2inv", &["matrix chol2inv(matrix L)"],
+            "inverse(L * L') from its Cholesky factor L (only the lower triangle is read)", NONE, square_sig),
+        ("rows_dot_product", &["vector rows_dot_product(matrix a, matrix b)"],
+            "element i is the dot product of row i of a and row i of b", NONE, rows_dot_product_sig),
+        ("rows_dot_self", &["vector rows_dot_self(matrix m)"],
+            "element i is the sum of squares of row i", NONE, rows_dot_self_sig),
+        ("symmetrize_from_lower_tri", &["matrix symmetrize_from_lower_tri(matrix m)"],
+            "the symmetric matrix with m's lower triangle", NONE, square_sig),
     ];
     for &(name, signatures, doc, rng, sig) in rows {
         entries.push(Entry {
@@ -799,23 +884,207 @@ fn dens4_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
     .map(|_| Ty::Real)
 }
 
-fn int_pmf_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
-    match a {
-        [Ty::Int, t] if t.is_scalar() => Ok(Ty::Real),
-        _ => Err(bad_args("f(int y | real theta)", a)),
-    }
+fn int_or_ints(t: &Ty) -> bool {
+    matches!(t, Ty::Int) || matches!(t, Ty::Array(e, _) if **e == Ty::Int)
 }
 
-fn binomial_lpmf_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
-    match a {
-        [Ty::Int, Ty::Int, t] if t.is_scalar() => Ok(Ty::Real),
-        _ => Err(bad_args("binomial_lpmf(int n | int N, real theta)", a)),
+/// `ints` outcomes (`int` or `array[] int`), then `reals` real-or-vector
+/// parameters of agreeing sizes.
+fn pmf_sig(a: &[Ty], ints: usize, reals: usize, sig: &str) -> Result<Ty, String> {
+    if a.len() != ints + reals
+        || !a[..ints].iter().all(int_or_ints)
+        || !a[ints..].iter().all(scalar_or_vector)
+    {
+        return Err(bad_args(sig, a));
     }
+    broadcast_type(&a[ints..]).map(|_| Ty::Real)
+}
+
+fn pmf1_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    pmf_sig(a, 1, 1, "f(int|array[] int y | real|vector theta)")
+}
+
+fn pmf1_2_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    pmf_sig(
+        a,
+        1,
+        2,
+        "f(int|array[] int n | real|vector a, real|vector b)",
+    )
+}
+
+fn pmf2_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    pmf_sig(
+        a,
+        2,
+        1,
+        "f(int|array[] int n | int|array[] int N, real|vector theta)",
+    )
+}
+
+fn pmf3_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    pmf_sig(
+        a,
+        2,
+        2,
+        "f(int|array[] int n | int|array[] int N, real|vector a, real|vector b)",
+    )
 }
 
 fn categorical_lpmf_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
     match a {
-        [Ty::Int, Ty::Vector(_)] => Ok(Ty::Real),
-        _ => Err(bad_args("f(int k | vector theta)", a)),
+        [k, Ty::Vector(_)] if int_or_ints(k) => Ok(Ty::Real),
+        _ => Err(bad_args("f(int|array[] int k | vector theta)", a)),
+    }
+}
+
+/// `array[] real` or `array[] vector`: the points of a GP covariance.
+fn points(t: &Ty) -> Option<&Ty> {
+    match t {
+        Ty::Array(e, _) if matches!(**e, Ty::Real | Ty::Vector(_)) => Some(e),
+        _ => None,
+    }
+}
+
+/// One or two arrays of points, then `reals` real hyperparameters.
+fn gp_sig(a: &[Ty], reals: usize, sig: &str) -> Result<Ty, String> {
+    let n = a.len();
+    if n < reals + 1 || n > reals + 2 || !a[n - reals..].iter().all(Ty::is_scalar) {
+        return Err(bad_args(sig, a));
+    }
+    match &a[..n - reals] {
+        [x] if points(x).is_some() => {}
+        [x1, x2] => match (points(x1), points(x2)) {
+            (Some(Ty::Real), Some(Ty::Real)) => {}
+            (Some(Ty::Vector(d1)), Some(Ty::Vector(d2))) if d1.agrees(*d2) => {}
+            (Some(Ty::Vector(d1)), Some(Ty::Vector(d2))) => {
+                return Err(format!("the points have {d1} and {d2} dimensions"))
+            }
+            _ => return Err(bad_args(sig, a)),
+        },
+        _ => return Err(bad_args(sig, a)),
+    }
+    Ok(Ty::Matrix(Size::Unknown, Size::Unknown))
+}
+
+fn gp1_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    gp_sig(
+        a,
+        1,
+        "f(array[] real|vector x, real sigma) or f(x1, x2, real sigma)",
+    )
+}
+
+fn gp2_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    gp_sig(
+        a,
+        2,
+        "f(array[] real|vector x, real sigma, real l) or f(x1, x2, real sigma, real l)",
+    )
+}
+
+fn gp3_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    gp_sig(
+        a,
+        3,
+        "f(array[] real|vector x, real sigma, real l, real p) or f(x1, x2, real sigma, real l, real p)",
+    )
+}
+
+fn add_diag_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    match a {
+        [Ty::Matrix(r, c), d] if d.is_scalar() => Ok(Ty::Matrix(*r, *c)),
+        [Ty::Matrix(r, c), Ty::Vector(n)] => {
+            let s = square(*r, *c)?;
+            if !s.agrees(*n) {
+                return Err(format!("a {s} x {s} matrix with a diagonal of {n}"));
+            }
+            Ok(Ty::Matrix(s, s))
+        }
+        _ => Err(bad_args("add_diag(matrix m, real|vector d)", a)),
+    }
+}
+
+fn diag_pre_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    match a {
+        [Ty::Vector(n), Ty::Matrix(r, c)] => {
+            if !n.agrees(*r) {
+                return Err(format!("a vector of {n} with a matrix of {r} rows"));
+            }
+            Ok(Ty::Matrix(r.meet(*n), *c))
+        }
+        _ => Err(bad_args("diag_pre_multiply(vector v, matrix m)", a)),
+    }
+}
+
+fn diag_post_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    match a {
+        [Ty::Matrix(r, c), Ty::Vector(n)] => {
+            if !n.agrees(*c) {
+                return Err(format!("a matrix of {c} columns with a vector of {n}"));
+            }
+            Ok(Ty::Matrix(*r, c.meet(*n)))
+        }
+        _ => Err(bad_args("diag_post_multiply(matrix m, vector v)", a)),
+    }
+}
+
+fn quad_form_diag_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    match a {
+        [Ty::Matrix(r, c), Ty::Vector(n)] => {
+            let s = square(*r, *c)?;
+            if !s.agrees(*n) {
+                return Err(format!("a {s} x {s} matrix with a vector of {n}"));
+            }
+            Ok(Ty::Matrix(s.meet(*n), s.meet(*n)))
+        }
+        _ => Err(bad_args("quad_form_diag(matrix m, vector v)", a)),
+    }
+}
+
+fn trace_quad_form_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    match a {
+        [Ty::Matrix(r, c), Ty::Matrix(n, _)] => {
+            let s = square(*r, *c)?;
+            if !s.agrees(*n) {
+                return Err(format!("a {s} x {s} matrix with one of {n} rows"));
+            }
+            Ok(Ty::Real)
+        }
+        _ => Err(bad_args("trace_quad_form(matrix A, matrix B)", a)),
+    }
+}
+
+fn mdivide_right_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    match a {
+        [Ty::Matrix(br, bc), Ty::Matrix(r, c)] => {
+            let s = square(*r, *c)?;
+            if !s.agrees(*bc) {
+                return Err(format!(
+                    "a left-hand side of {bc} columns with a {s} x {s} matrix"
+                ));
+            }
+            Ok(Ty::Matrix(*br, s.meet(*bc)))
+        }
+        _ => Err(bad_args("f(matrix B, matrix A)", a)),
+    }
+}
+
+fn rows_dot_product_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    match a {
+        [Ty::Matrix(r1, c1), Ty::Matrix(r2, c2)] => {
+            if !r1.agrees(*r2) || !c1.agrees(*c2) {
+                return Err(format!("the matrices are {r1} x {c1} and {r2} x {c2}"));
+            }
+            Ok(Ty::Vector(r1.meet(*r2)))
+        }
+        _ => Err(bad_args("rows_dot_product(matrix a, matrix b)", a)),
+    }
+}
+
+fn rows_dot_self_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    match a {
+        [Ty::Matrix(r, _)] => Ok(Ty::Vector(*r)),
+        _ => Err(bad_args("rows_dot_self(matrix m)", a)),
     }
 }

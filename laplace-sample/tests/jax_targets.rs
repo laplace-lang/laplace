@@ -598,3 +598,215 @@ fn a_lapsampler_kernel_runs_on_a_python_target() {
     assert!(text.contains("# laplace_kernel_rest = rwm "), "{text}");
     assert!(!text.contains("laplace_target"));
 }
+
+// ---- JAX step 6: the target built-ins against Stan's own --------------------------
+
+/// Each term is one expression, written the same in Stan and in a
+/// lapkernel target; `k` in the data picks it. The matrix-valued built-ins
+/// are summed against fixed weights (`.* W`), so a transposed or permuted
+/// result is caught.
+const TERMS: &[&str] = &[
+    "bernoulli_lpmf(b | inv_logit(head(theta, 3)))",
+    "bernoulli_logit_lpmf(b | head(theta, 3))",
+    "poisson_lpmf(n | exp(head(theta, 3)))",
+    "poisson_log_lpmf(n | head(theta, 3))",
+    "binomial_lpmf(n | T, inv_logit(head(theta, 3)))",
+    "binomial_logit_lpmf(n | T, head(theta, 3))",
+    "beta_binomial_lpmf(n | T, exp(theta[1]), exp(head(theta, 3)))",
+    "neg_binomial_2_lpmf(n | exp(head(theta, 3)), exp(theta[4]))",
+    "neg_binomial_2_log_lpmf(n | head(theta, 3), 1000 * exp(theta[4]))",
+    "categorical_lpmf(c | softmax(head(theta, 3)))",
+    "categorical_logit_lpmf(c | head(theta, 3))",
+    "inv_gamma_lpdf(y | exp(theta[1]), exp(theta[2]))",
+    "weibull_lpdf(y | exp(theta[1]), exp(theta[2]))",
+    "chi_square_lpdf(y | exp(theta[1]))",
+    "inv_chi_square_lpdf(y | exp(theta[1]))",
+    "scaled_inv_chi_square_lpdf(y | exp(theta[1]), exp(theta[2]))",
+    "gumbel_lpdf(y | theta[1], exp(theta[2]))",
+    "pareto_lpdf(y | 0.3, exp(theta[1]))",
+    "skew_normal_lpdf(y | theta[1], exp(theta[2]), theta[3])",
+    "sum(gp_exp_quad_cov(x, exp(theta[1]), exp(theta[2])) .* W44)",
+    "sum(gp_exp_quad_cov(p, exp(theta[1]), exp(theta[2])) .* W33)",
+    "sum(gp_exp_quad_cov(x, x2, exp(theta[1]), exp(theta[2])) .* W42)",
+    "sum(gp_exp_quad_cov(p, p2, exp(theta[1]), exp(theta[2])) .* W32)",
+    "sum(gp_matern32_cov(x, exp(theta[1]), exp(theta[2])) .* W44)",
+    "sum(gp_matern32_cov(p, p2, exp(theta[1]), exp(theta[2])) .* W32)",
+    "sum(gp_matern52_cov(x, exp(theta[1]), exp(theta[2])) .* W44)",
+    "sum(gp_matern52_cov(p, exp(theta[1]), exp(theta[2])) .* W33)",
+    "sum(gp_exponential_cov(x, x2, exp(theta[1]), exp(theta[2])) .* W42)",
+    "sum(gp_exponential_cov(p, exp(theta[1]), exp(theta[2])) .* W33)",
+    "sum(gp_periodic_cov(x, exp(theta[1]), exp(theta[2]), exp(theta[3])) .* W44)",
+    "sum(gp_periodic_cov(p, p2, exp(theta[1]), exp(theta[2]), exp(theta[3])) .* W32)",
+    "sum(gp_dot_prod_cov(x, exp(theta[1])) .* W44)",
+    "sum(gp_dot_prod_cov(p, p2, exp(theta[1])) .* W32)",
+    "sum(add_diag(S, exp(theta[1])) .* W33)",
+    "sum(add_diag(S, exp(head(theta, 3))) .* W33)",
+    "sum(diag_pre_multiply(head(theta, 2), B) .* W23)",
+    "sum(diag_post_multiply(B, head(theta, 3)) .* W23)",
+    "sum(quad_form_diag(S, head(theta, 3)) .* W33)",
+    "quad_form_sym(S, head(theta, 3))",
+    "trace_quad_form(add_diag(S, exp(theta[1])), W32)",
+    "sum(mdivide_right(B, add_diag(S, exp(theta[1]))) .* W23)",
+    "sum(mdivide_right_tri_low(B, add_diag(L, exp(theta[1]))) .* W23)",
+    "sum(mdivide_right_spd(B, add_diag(S, exp(theta[1]))) .* W23)",
+    "log_determinant_spd(add_diag(S, exp(theta[1])))",
+    "sum(inverse_spd(add_diag(S, exp(theta[1]))) .* W33)",
+    "sum(chol2inv(add_diag(L, exp(theta[1]))) .* W33)",
+    "dot_product(rows_dot_product(B, diag_post_multiply(B, head(theta, 3))), head(theta, 2))",
+    "sum(rows_dot_self(diag_post_multiply(B, head(theta, 3))))",
+    "sum(symmetrize_from_lower_tri(add_diag(L, theta[1])) .* W33)",
+];
+
+fn builtin_files() -> (String, String, String) {
+    let mut stan = String::from(
+        "data {
+  int k;
+  array[3] int n; array[3] int T; array[3] int b; array[3] int c;
+  vector[3] y;
+  array[4] real x; array[2] real x2;
+  array[3] vector[2] p; array[2] vector[2] p2;
+  matrix[3, 3] S; matrix[3, 3] L; matrix[2, 3] B;
+  matrix[4, 4] W44; matrix[3, 3] W33; matrix[4, 2] W42; matrix[3, 2] W32; matrix[2, 3] W23;
+}
+parameters { vector[4] theta; }
+model {
+",
+    );
+    let mut lap = String::from(
+        "functions {
+  real terms(int k, vector theta, array[] int n, array[] int T, array[] int b,
+             array[] int c, vector y, array[] real x, array[] real x2,
+             array[] vector p, array[] vector p2, matrix S, matrix L, matrix B,
+             matrix W44, matrix W33, matrix W42, matrix W32, matrix W23) {
+    real total = 0;
+",
+    );
+    for (i, t) in TERMS.iter().enumerate() {
+        stan.push_str(&format!("  if (k == {}) target += {t};\n", i + 1));
+        lap.push_str(&format!("    if (k == {}) total = {t};\n", i + 1));
+    }
+    stan.push_str("}\n");
+    lap.push_str("    return total;\n  }\n}\n");
+    let target = "data {
+      int k;
+      array[] int n; array[] int T; array[] int b; array[] int c;
+      vector[3] y;
+      array[] real x; array[] real x2;
+      array[] vector[2] p; array[] vector[2] p2;
+      matrix[3, 3] S; matrix[3, 3] L; matrix[2, 3] B;
+      matrix[4, 4] W44; matrix[3, 3] W33; matrix[4, 2] W42; matrix[3, 2] W32; matrix[2, 3] W23;
+    }
+    parameters { vector[4] theta; }
+    log_density = ./builtins.lapkernel::terms(k, theta, n, T, b, c, y, x, x2, p, p2, S, L, B,
+                                              W44, W33, W42, W32, W23);"
+        .to_string();
+    (stan, lap, target)
+}
+
+fn builtin_data(k: usize) -> serde_json::Value {
+    json!({
+        "k": k,
+        "n": [0, 3, 7], "T": [5, 6, 10], "b": [1, 0, 1], "c": [1, 3, 2],
+        "y": [0.4, 1.3, 2.7],
+        "x": [0.0, 0.4, 1.3, 2.0], "x2": [-0.5, 1.0],
+        "p": [[0.0, 1.0], [0.5, -0.2], [1.5, 0.3]], "p2": [[1.0, 1.0], [-0.4, 0.2]],
+        "S": [[2.0, 0.5, 0.1], [0.5, 1.5, 0.3], [0.1, 0.3, 1.0]],
+        "L": [[1.5, 0.0, 0.0], [0.3, 0.8, 0.0], [-0.2, 0.4, 1.1]],
+        "B": [[1.0, -2.0, 0.5], [0.3, 0.7, -1.2]],
+        "W44": [[0.3, -1.1, 0.7, 0.2], [1.4, 0.5, -0.6, 0.9], [-0.8, 0.1, 1.2, -0.3], [0.6, -0.4, 0.8, 1.5]],
+        "W33": [[0.3, -1.1, 0.7], [1.4, 0.5, -0.6], [-0.8, 0.1, 1.2]],
+        "W42": [[0.3, -1.1], [1.4, 0.5], [-0.8, 0.1], [0.6, -0.4]],
+        "W32": [[0.3, -1.1], [1.4, 0.5], [-0.8, 0.1]],
+        "W23": [[0.3, -1.1, 0.7], [1.4, 0.5, -0.6]],
+    })
+}
+
+/// Every built-in added for targets (JAX step 6), through a lapkernel
+/// target on the JAX backend, against the same expression in Stan:
+/// values (with constants: `target +=` keeps them) and gradients.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax, and BridgeStan"]
+fn target_builtins_agree_with_stan() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("jax_target_builtins");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (stan, lap, target) = builtin_files();
+    std::fs::write(dir.join("builtins.stan"), stan).unwrap();
+    std::fs::write(dir.join("builtins.lapkernel"), lap).unwrap();
+    let sampler = dir.join("builtins.lapsampler");
+    std::fs::write(
+        &sampler,
+        format!("sampler builtins {{\n  target {{\n    {target}\n  }}\n  kernel {{ rest : mala(); }}\n}}\n"),
+    )
+    .unwrap();
+    let f = SamplerFile::load(&sampler).unwrap_or_else(|es| {
+        panic!(
+            "{}",
+            es.iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    });
+    let spec = f.target.as_ref().expect("a target");
+    let built = laplace_sample::model::prepare(&dir.join("builtins.stan")).unwrap();
+    let lib = Arc::new(bridgestan::open_library(&built.library).unwrap());
+
+    let pts = points(4, 3);
+    let mut inputs = vec![];
+    let mut stan_side = vec![];
+    for k in 1..=TERMS.len() {
+        let data = dir.join(format!("data{k}.json"));
+        std::fs::write(&data, builtin_data(k).to_string()).unwrap();
+        let prepared = jax_target::prepare(spec, Some(&data)).unwrap();
+        let model = bridgestan::Model::new(
+            lib.clone(),
+            Some(std::ffi::CString::new(data.to_str().unwrap()).unwrap()),
+            1,
+        )
+        .unwrap();
+        let mut lps = vec![];
+        let mut grads = vec![];
+        for x in &pts {
+            let mut g = vec![0.0; 4];
+            lps.push(model.log_density_gradient(x, false, true, &mut g).unwrap());
+            grads.push(g);
+        }
+        inputs.push(json!({"config": prepared.config, "points": pts}));
+        stan_side.push((lps, grads));
+    }
+    let file = dir.join("cases.json");
+    std::fs::write(&file, serde_json::Value::Array(inputs).to_string()).unwrap();
+    let python = std::env::var("LAPLACE_PYTHON").unwrap_or_else(|_| "python3".into());
+    let out = Command::new(python)
+        .args(["-c", EVAL, file.to_str().unwrap()])
+        .env("PYTHONPATH", repo().join("laplace-jax/src"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    let mut wrong = vec![];
+    let mut worst: f64 = 0.0;
+    for ((term, (lps, grads)), g) in TERMS.iter().zip(&stan_side).zip(&got) {
+        let jlp: Vec<f64> = serde_json::from_value(g["lp"].clone()).unwrap();
+        let jg: Vec<Vec<f64>> = serde_json::from_value(g["grad"].clone()).unwrap();
+        for i in 0..lps.len() {
+            let mut check = |what: String, a: f64, b: f64| {
+                worst = worst.max((a - b).abs() / (1.0 + a.abs().max(b.abs())));
+                if !close(a, b, 1e-10) {
+                    wrong.push(format!("{term}: point {i}: {what} {a} vs Stan's {b}"));
+                }
+            };
+            check("value".into(), jlp[i], lps[i]);
+            for (j, (a, b)) in jg[i].iter().zip(&grads[i]).enumerate() {
+                check(format!("gradient[{}]", j + 1), *a, *b);
+            }
+        }
+    }
+    eprintln!("{} terms; worst relative difference {worst:e}", TERMS.len());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

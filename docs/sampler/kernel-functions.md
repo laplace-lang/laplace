@@ -222,6 +222,38 @@ transpose operator (`'`) in a kernel; `crossprod`, `tcrossprod` and the
 | `mdivide_left(A, b)` | A⁻¹ b | through LU; b a vector or matrix |
 | `mdivide_left_tri_low(L, b)` | L⁻¹ b | forward substitution |
 | `mdivide_left_spd(A, b)` | A⁻¹ b, A symmetric positive definite | through Cholesky |
+| `add_diag(m, d)` | m with d added to the diagonal | d a real or a vector |
+| `diag_pre_multiply(v, m)`, `diag_post_multiply(m, v)` | diag(v) m, m diag(v) | without forming diag(v) |
+| `quad_form_diag(m, v)` | diag(v) m diag(v) | a correlation matrix to a covariance |
+| `quad_form_sym(A, v)` | v' A v | an error unless A is symmetric |
+| `trace_quad_form(A, B)` | trace(B' A B) | |
+| `mdivide_right(B, A)` | B A⁻¹ | through LU |
+| `mdivide_right_tri_low(B, L)` | B L⁻¹ | reads the lower triangle only |
+| `mdivide_right_spd(B, A)` | B A⁻¹, A symmetric positive definite | through Cholesky |
+| `log_determinant_spd(A)`, `inverse_spd(A)` | ln det A, A⁻¹ | through Cholesky; an error unless symmetric positive definite |
+| `chol2inv(L)` | (L L')⁻¹ | from the Cholesky factor |
+| `rows_dot_product(a, b)`, `rows_dot_self(m)` | per-row dot products, as a vector | |
+| `symmetrize_from_lower_tri(m)` | the symmetric matrix with m's lower triangle | |
+
+## Gaussian-process covariances
+
+Stan's names and formulas. The points are an `array[] real` or an
+`array[] vector`; with two arrays the result is the cross-covariance,
+rows from `x1`, columns from `x2`. d is the Euclidean distance. Every
+hyperparameter must be positive (`sigma` may be 0 in `gp_dot_prod_cov`).
+
+| Function | Covariance |
+| --- | --- |
+| `gp_exp_quad_cov(x, sigma, l)` | σ² exp(-d² / (2 l²)) |
+| `gp_matern32_cov(x, sigma, l)` | σ² (1 + √3 d / l) exp(-√3 d / l) |
+| `gp_matern52_cov(x, sigma, l)` | σ² (1 + √5 d / l + 5 d² / (3 l²)) exp(-√5 d / l) |
+| `gp_exponential_cov(x, sigma, l)` | σ² exp(-d / l) |
+| `gp_periodic_cov(x, sigma, l, p)` | σ² exp(-2 sin²(π d / p) / l²) |
+| `gp_dot_prod_cov(x, sigma)` | σ² + xᵢ · xⱼ |
+
+On the JAX backend the array's length sizes the matrix, so it must be
+known when compiling. A target's data always is. A growable array that is
+only partly filled inside a `: jax` kernel is not: use one that is full.
 
 ## Random numbers
 
@@ -253,8 +285,9 @@ All draw from the chain's stream and are allowed only in `init { }` and
 
 ## Densities, mass functions and log CDFs
 
-Written `f(y | ...)`. Real arguments may be vectors (summed); `int`
-outcomes are single values.
+Written `f(y | ...)`. Real arguments may be vectors and `int` outcomes
+may be `array[] int`: the terms are summed, and a single value broadcasts.
+Vectors and arrays must have the same length.
 
 | Function | Notes |
 | --- | --- |
@@ -271,9 +304,18 @@ outcomes are single values.
 | `multi_normal_lpdf(y \| mu, Sigma)`, `multi_normal_cholesky_lpdf(y \| mu, L)` | vector y |
 | `normal_lcdf(y \| mu, sigma)`, `normal_lccdf(y \| mu, sigma)` | accurate far into the tails |
 | `std_normal_lcdf(y)`, `std_normal_lccdf(y)` | |
+| `inv_gamma_lpdf(y \| alpha, beta)` | shape, scale |
+| `weibull_lpdf(y \| alpha, sigma)` | shape, scale |
+| `chi_square_lpdf(y \| nu)`, `inv_chi_square_lpdf(y \| nu)` | |
+| `scaled_inv_chi_square_lpdf(y \| nu, s)` | |
+| `gumbel_lpdf(y \| mu, beta)` | |
+| `pareto_lpdf(y \| y_min, alpha)` | |
+| `skew_normal_lpdf(y \| xi, omega, alpha)` | accurate far into the tail |
 | `bernoulli_lpmf(y \| theta)`, `bernoulli_logit_lpmf(y \| alpha)` | |
-| `binomial_lpmf(n \| N, theta)` | |
+| `binomial_lpmf(n \| N, theta)`, `binomial_logit_lpmf(n \| N, alpha)` | N an int or an array |
+| `beta_binomial_lpmf(n \| N, a, b)` | |
 | `poisson_lpmf(n \| lambda)`, `poisson_log_lpmf(n \| alpha)` | |
+| `neg_binomial_2_lpmf(n \| mu, phi)`, `neg_binomial_2_log_lpmf(n \| eta, phi)` | mean mu (or exp(eta)), precision phi; accurate for large phi |
 | `categorical_lpmf(k \| theta)`, `categorical_logit_lpmf(k \| beta)` | |
 
 ## Checks and constants
@@ -324,8 +366,9 @@ which lets the SoftAbs map be one vector expression, 32% faster), not a
   columns of a matrix, or (*experimental*, A4) a growable `array[] T`.
 - **Integer `min`/`max`/`abs`**: they return `real` today, and changing
   that would change what existing kernels compute.
-- **More distributions** as needed: `weibull`, `frechet`, `inv_gamma`,
-  `wishart`, `lkj_corr_cholesky`, `neg_binomial`. Each is one row in each
-  stdlib file.
+- **More distributions** as needed: `frechet`, `wishart`,
+  `lkj_corr_cholesky` (with the `cholesky_factor_corr` parameter type),
+  `neg_binomial`. Each is one row in each stdlib file, and one term in
+  the Stan check (`laplace-sample/tests/jax_targets.rs`).
 - From the original list, all shipped: the Hessian and Hessian-vector
   product (A2), `is_warmup` and `iteration` (A4).

@@ -143,6 +143,25 @@ own versions are its business, tagged with `laplace release`.
   `rest : <kernel>` or `rest : adapt(<kernel>, ...)`. That form of
   `.lapsampler` also gives the kernel for a `--target file.py:fn` or a Stan
   model on the JAX backend.
+- JAX backend, step 6: **built-ins for models**, on both backends and
+  checked against Stan's own functions. The mass functions take
+  `array[] int` outcomes (`bernoulli_logit_lpmf(y | X * beta)`), and
+  there are new ones: `binomial_logit`, `beta_binomial`,
+  `neg_binomial_2`, `neg_binomial_2_log` (accurate for a large
+  precision phi). New densities: `inv_gamma`, `weibull`, `chi_square`,
+  `inv_chi_square`, `scaled_inv_chi_square`, `gumbel`, `pareto`,
+  `skew_normal`. Gaussian-process covariances `gp_exp_quad_cov`,
+  `gp_matern32_cov`, `gp_matern52_cov`, `gp_exponential_cov`,
+  `gp_periodic_cov` and `gp_dot_prod_cov`, over an `array[] real` or an
+  `array[] vector` of points, and their cross-covariance forms. Linear
+  algebra: `add_diag`, `diag_pre_multiply`, `diag_post_multiply`,
+  `quad_form_diag`, `quad_form_sym`, `trace_quad_form`, `mdivide_right`,
+  `mdivide_right_tri_low`, `mdivide_right_spd`, `log_determinant_spd`,
+  `inverse_spd`, `chol2inv`, `rows_dot_product`, `rows_dot_self`,
+  `symmetrize_from_lower_tri`. Each is checked in a lapkernel target on
+  the JAX backend against the same expression in Stan through BridgeStan,
+  values (with constants) and gradients (2.5e-12 at worst), and the CPU
+  natives against the JAX versions (2.7e-15).
 
 ### Changed
 

@@ -20,7 +20,7 @@ use std::process::Command;
 
 use laplace_sample::lapkernel::natives::{Ctx, Native, Natives};
 use laplace_sample::runner::chain_rng;
-use laplace_sampler_syntax::lapkernel::types::Value;
+use laplace_sampler_syntax::lapkernel::types::{Size, Ty, Value};
 use nalgebra::{DMatrix, DVector};
 use serde_json::{json, Value as Json};
 
@@ -78,6 +78,50 @@ fn arg(a: &Value) -> Json {
                 .map(|i| (0..x.ncols()).map(|j| num(x[(i, j)])).collect::<Vec<_>>())
                 .collect::<Vec<_>>()
         }),
+        Value::Array { elem, items, .. } => {
+            let key = match elem {
+                Ty::Int => "ai",
+                Ty::Real => "ar",
+                _ => "av",
+            };
+            json!({ key: items.iter().map(|x| match x {
+                Value::Int(n) => json!(n),
+                Value::Real(x) => num(*x),
+                Value::Vector(x) => json!(x.iter().map(|x| num(*x)).collect::<Vec<_>>()),
+                other => panic!("{other:?}"),
+            }).collect::<Vec<_>>() })
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+fn array(elem: Ty, items: Vec<Value>) -> Value {
+    Value::Array {
+        elem,
+        items,
+        capacity: None,
+    }
+}
+fn ints(xs: &[i64]) -> Value {
+    array(Ty::Int, xs.iter().map(|x| Value::Int(*x)).collect())
+}
+fn reals(xs: &[f64]) -> Value {
+    array(Ty::Real, xs.iter().map(|x| Value::Real(*x)).collect())
+}
+fn points(xs: &[&[f64]]) -> Value {
+    array(
+        Ty::Vector(Size::Known(xs[0].len())),
+        xs.iter().map(|x| v(x)).collect(),
+    )
+}
+
+/// A result's numbers: a real, or a vector's or matrix's elements
+/// (column by column).
+fn values(x: &Value) -> Vec<f64> {
+    match x {
+        Value::Real(x) => vec![*x],
+        Value::Vector(x) => x.iter().copied().collect(),
+        Value::Matrix(x) => x.iter().copied().collect(),
         other => panic!("{other:?}"),
     }
 }
@@ -113,7 +157,12 @@ def arg(a):
     if "i" in a: return jnp.asarray(a["i"], int)
     if "r" in a: return jnp.asarray(num(a["r"]), float)
     if "v" in a: return jnp.asarray([num(x) for x in a["v"]], float)
-    return jnp.asarray([[num(x) for x in row] for row in a["m"]], float)
+    if "m" in a: return jnp.asarray([[num(x) for x in row] for row in a["m"]], float)
+    from laplace_jax.runtime import GrowArray
+    if "ai" in a: buf = jnp.asarray(a["ai"], int)
+    elif "ar" in a: buf = jnp.asarray([num(x) for x in a["ar"]], float)
+    else: buf = jnp.asarray([[num(x) for x in p] for p in a["av"]], float)
+    return GrowArray(buf, jnp.asarray(buf.shape[0], int))
 "#;
 
 /// The densities: the Rust native's value (or `None`: an error) on fixed
@@ -263,58 +312,64 @@ fn density_cases() -> Vec<(&'static str, Vec<Value>)> {
 #[test]
 #[ignore = "needs LAPLACE_PYTHON with jax"]
 fn densities_match_the_rust_natives() {
-    let cases = density_cases();
-    let mut rows = vec![];
-    for (name, args) in &cases {
-        let want = match native(name)(&mut ctx(None), args) {
-            Ok(Value::Real(x)) => Some(x),
-            Ok(other) => panic!("{name}: {other:?}"),
-            Err(_) => None,
-        };
-        rows.push(json!({
-            "name": name,
-            "args": args.iter().map(arg).collect::<Vec<_>>(),
-            "want": want.map(num),
-        }));
-    }
+    let cases: Vec<_> = density_cases().into_iter().chain(target_cases()).collect();
+    let want: Vec<Option<Vec<f64>>> = cases
+        .iter()
+        .map(|(name, args)| native(name)(&mut ctx(None), args).ok().map(|x| values(&x)))
+        .collect();
+    let rows: Vec<Json> = cases
+        .iter()
+        .map(|(name, args)| {
+            json!({ "name": name, "args": args.iter().map(arg).collect::<Vec<_>>() })
+        })
+        .collect();
     let script = format!(
         "{DECODE}
-cases = json.loads(sys.stdin.read() if len(sys.argv) < 2 else open(sys.argv[1]).read())
+import numpy as np
+cases = json.loads(open(sys.argv[1]).read())
 for c in cases:
-    got = float(getattr(b, c['name'])(*[arg(a) for a in c['args']]))
-    print(repr(got))
+    got = np.asarray(getattr(b, c['name'])(*[arg(a) for a in c['args']]), float)
+    print(json.dumps([repr(float(x)) for x in got.flatten(order='F')]))
 "
     );
     let file = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("jax_densities.json");
     std::fs::write(&file, Json::Array(rows).to_string()).unwrap();
     let out = run_python(&script, &[file.to_str().unwrap()]);
-    let got: Vec<f64> = out.lines().map(|l| l.parse().unwrap()).collect();
+    let got: Vec<Vec<f64>> = out
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Vec<String>>(l)
+                .unwrap()
+                .iter()
+                .map(|x| x.parse().unwrap())
+                .collect()
+        })
+        .collect();
     assert_eq!(got.len(), cases.len());
     let mut worst: f64 = 0.0;
     let mut wrong = vec![];
-    for ((name, args), got) in cases.iter().zip(got) {
-        let want = match native(name)(&mut ctx(None), args) {
-            Ok(Value::Real(x)) => Some(x),
-            _ => None,
-        };
+    for (((name, args), got), want) in cases.iter().zip(&got).zip(&want) {
         let ok = match want {
-            None => got.is_nan(),
-            Some(w) if w.is_infinite() || w.is_nan() => got == w || (got.is_nan() && w.is_nan()),
-            Some(w) => {
-                worst = worst.max((got - w).abs() / w.abs().max(1.0));
-                (got - w).abs() <= 1e-12 * w.abs().max(1.0)
-            }
+            // An error on the CPU backend: NaN here (all of it, for a
+            // matrix).
+            None => got.iter().all(|x| x.is_nan()),
+            Some(w) if w.len() != got.len() => false,
+            Some(w) => w.iter().zip(got).all(|(w, g)| {
+                if w.is_infinite() || w.is_nan() {
+                    g == w || (g.is_nan() && w.is_nan())
+                } else {
+                    worst = worst.max((g - w).abs() / w.abs().max(1.0));
+                    (g - w).abs() <= 1e-12 * w.abs().max(1.0)
+                }
+            }),
         };
         if !ok {
-            wrong.push(format!("{name}{args:?}: jax {got:e}, rust {want:?}"));
+            wrong.push(format!("{name}{args:?}: jax {got:?}, rust {want:?}"));
         }
     }
-    let errors = cases
-        .iter()
-        .filter(|(n, a)| native(n)(&mut ctx(None), a).is_err())
-        .count();
+    let errors = want.iter().filter(|w| w.is_none()).count();
     eprintln!(
-        "{} density cases ({errors} errors on the CPU backend, NaN here); worst relative \
+        "{} cases ({errors} errors on the CPU backend, NaN here); worst relative \
          difference {worst:e}",
         cases.len()
     );
@@ -325,6 +380,192 @@ for c in cases:
         cases.len(),
         wrong.join("\n")
     );
+}
+
+/// JAX step 6: the built-ins added for targets, and the mass functions'
+/// new `array[] int` forms.
+fn target_cases() -> Vec<(&'static str, Vec<Value>)> {
+    let ninf = f64::NEG_INFINITY;
+    let spd = m(&[&[2.0, 0.5, 0.1], &[0.5, 1.5, 0.3], &[0.1, 0.3, 1.0]]);
+    let low = m(&[&[1.5, 9.0, 9.0], &[0.3, 0.8, 9.0], &[-0.2, 0.4, 1.1]]); // 9s ignored
+    let b23 = m(&[&[1.0, -2.0, 0.5], &[0.3, 0.7, -1.2]]);
+    let xs = reals(&[0.0, 0.4, 1.3, 2.0]);
+    let ys = reals(&[-0.5, 1.0]);
+    let ps = points(&[&[0.0, 1.0], &[0.5, -0.2], &[1.5, 0.3]]);
+    let qs = points(&[&[1.0, 1.0], &[-0.4, 0.2]]);
+    vec![
+        (
+            "bernoulli_lpmf",
+            vec![ints(&[1, 0, 1]), v(&[0.2, 0.6, 0.9])],
+        ),
+        ("bernoulli_lpmf", vec![ints(&[1, 0, 2]), r(0.3)]),
+        ("bernoulli_lpmf", vec![i(1), v(&[0.2, 0.6])]),
+        ("bernoulli_lpmf", vec![ints(&[1, 0]), v(&[0.2, 1.6])]),
+        (
+            "bernoulli_logit_lpmf",
+            vec![ints(&[1, 0, 1, 0]), v(&[2.0, -1.0, -800.0, 800.0])],
+        ),
+        ("bernoulli_logit_lpmf", vec![ints(&[]), r(0.3)]),
+        ("poisson_lpmf", vec![ints(&[0, 3, 10]), v(&[0.5, 2.5, 9.0])]),
+        ("poisson_lpmf", vec![ints(&[0, 2]), r(0.0)]),
+        (
+            "poisson_log_lpmf",
+            vec![ints(&[0, 3, 10]), v(&[-1.0, 0.5, 2.0])],
+        ),
+        (
+            "binomial_lpmf",
+            vec![ints(&[3, 0, 5]), ints(&[10, 4, 5]), v(&[0.4, 0.1, 0.9])],
+        ),
+        ("binomial_lpmf", vec![ints(&[3, 7]), i(6), r(0.5)]),
+        ("binomial_logit_lpmf", vec![i(3), i(10), r(0.4)]),
+        (
+            "binomial_logit_lpmf",
+            vec![ints(&[0, 5, 10]), i(10), v(&[-30.0, 0.2, 30.0])],
+        ),
+        ("binomial_logit_lpmf", vec![i(11), i(10), r(0.0)]),
+        ("binomial_logit_lpmf", vec![i(1), i(-1), r(0.0)]),
+        ("beta_binomial_lpmf", vec![i(3), i(10), r(2.0), r(3.0)]),
+        (
+            "beta_binomial_lpmf",
+            vec![
+                ints(&[0, 4, 6]),
+                ints(&[6, 6, 6]),
+                v(&[0.5, 1.0, 4.0]),
+                r(2.0),
+            ],
+        ),
+        ("beta_binomial_lpmf", vec![i(7), i(6), r(1.0), r(1.0)]),
+        ("beta_binomial_lpmf", vec![i(2), i(6), r(0.0), r(1.0)]),
+        ("neg_binomial_2_lpmf", vec![i(4), r(3.0), r(2.0)]),
+        (
+            "neg_binomial_2_lpmf",
+            vec![ints(&[0, 1, 25]), v(&[0.5, 3.0, 20.0]), r(1e4)],
+        ),
+        ("neg_binomial_2_lpmf", vec![i(-1), r(3.0), r(2.0)]),
+        ("neg_binomial_2_lpmf", vec![i(1), r(0.0), r(2.0)]),
+        ("neg_binomial_2_log_lpmf", vec![i(4), r(1.1), r(2.0)]),
+        (
+            "neg_binomial_2_log_lpmf",
+            vec![
+                ints(&[0, 1, 25]),
+                v(&[-2.0, 1.0, 3.0]),
+                v(&[0.5, 5.0, 50.0]),
+            ],
+        ),
+        ("neg_binomial_2_log_lpmf", vec![i(0), r(800.0), r(2.0)]),
+        ("neg_binomial_2_log_lpmf", vec![i(1), r(0.0), r(-2.0)]),
+        (
+            "categorical_lpmf",
+            vec![ints(&[1, 3, 3]), v(&[0.2, 0.5, 0.3])],
+        ),
+        ("categorical_lpmf", vec![ints(&[1, 4]), v(&[0.2, 0.5, 0.3])]),
+        (
+            "categorical_logit_lpmf",
+            vec![ints(&[2, 1]), v(&[1.0, 2.0, -1.0])],
+        ),
+        ("categorical_logit_lpmf", vec![ints(&[0]), v(&[1.0, 2.0])]),
+        ("inv_gamma_lpdf", vec![r(0.7), r(2.0), r(1.5)]),
+        ("inv_gamma_lpdf", vec![v(&[0.0, -1.0]), r(2.0), r(1.5)]),
+        (
+            "inv_gamma_lpdf",
+            vec![v(&[0.3, 4.0]), v(&[1.0, 3.0]), r(0.5)],
+        ),
+        ("inv_gamma_lpdf", vec![r(1.0), r(-2.0), r(1.5)]),
+        ("weibull_lpdf", vec![r(1.3), r(2.0), r(1.5)]),
+        ("weibull_lpdf", vec![v(&[0.0, 2.0]), r(1.0), r(3.0)]),
+        ("weibull_lpdf", vec![r(0.0), r(0.5), r(3.0)]),
+        ("weibull_lpdf", vec![r(-1.0), r(2.0), r(3.0)]),
+        ("weibull_lpdf", vec![r(1.0), r(2.0), r(0.0)]),
+        ("chi_square_lpdf", vec![v(&[0.5, 3.0, 9.0]), r(3.0)]),
+        ("chi_square_lpdf", vec![r(0.0), r(2.0)]),
+        ("chi_square_lpdf", vec![r(-0.1), r(2.0)]),
+        ("chi_square_lpdf", vec![r(1.0), r(0.0)]),
+        (
+            "inv_chi_square_lpdf",
+            vec![v(&[0.1, 1.0, 5.0]), v(&[1.0, 2.5, 7.0])],
+        ),
+        ("inv_chi_square_lpdf", vec![r(0.0), r(2.0)]),
+        (
+            "scaled_inv_chi_square_lpdf",
+            vec![v(&[0.2, 1.5]), r(4.0), r(0.8)],
+        ),
+        ("scaled_inv_chi_square_lpdf", vec![r(-1.0), r(4.0), r(0.8)]),
+        ("scaled_inv_chi_square_lpdf", vec![r(1.0), r(4.0), r(0.0)]),
+        ("gumbel_lpdf", vec![v(&[-2.0, 0.5, 30.0]), r(0.5), r(2.0)]),
+        ("gumbel_lpdf", vec![r(1.0), r(0.0), r(-1.0)]),
+        ("pareto_lpdf", vec![v(&[1.0, 2.5, 100.0]), r(1.0), r(1.5)]),
+        ("pareto_lpdf", vec![r(0.5), r(1.0), r(1.5)]),
+        ("pareto_lpdf", vec![r(2.0), r(0.0), r(1.5)]),
+        ("skew_normal_lpdf", vec![r(0.3), r(0.0), r(1.5), r(2.0)]),
+        (
+            "skew_normal_lpdf",
+            vec![v(&[-3.0, 0.0, 4.0]), r(1.0), v(&[0.5, 1.0, 2.0]), r(-4.0)],
+        ),
+        ("skew_normal_lpdf", vec![r(-30.0), r(0.0), r(1.0), r(5.0)]),
+        ("skew_normal_lpdf", vec![r(1.0), r(0.0), r(0.0), r(1.0)]),
+        ("gp_exp_quad_cov", vec![xs.clone(), r(1.3), r(0.7)]),
+        ("gp_exp_quad_cov", vec![ps.clone(), r(0.9), r(1.4)]),
+        (
+            "gp_exp_quad_cov",
+            vec![xs.clone(), ys.clone(), r(1.3), r(0.7)],
+        ),
+        (
+            "gp_exp_quad_cov",
+            vec![ps.clone(), qs.clone(), r(1.3), r(0.7)],
+        ),
+        ("gp_exp_quad_cov", vec![xs.clone(), r(1.3), r(0.0)]),
+        ("gp_matern32_cov", vec![xs.clone(), r(1.3), r(0.7)]),
+        (
+            "gp_matern32_cov",
+            vec![ps.clone(), qs.clone(), r(0.5), r(2.0)],
+        ),
+        ("gp_matern52_cov", vec![xs.clone(), r(1.3), r(0.7)]),
+        ("gp_matern52_cov", vec![ps.clone(), r(0.5), r(2.0)]),
+        (
+            "gp_exponential_cov",
+            vec![xs.clone(), ys.clone(), r(1.3), r(0.7)],
+        ),
+        ("gp_exponential_cov", vec![ps.clone(), r(0.5), r(2.0)]),
+        ("gp_periodic_cov", vec![xs.clone(), r(1.3), r(0.7), r(1.1)]),
+        (
+            "gp_periodic_cov",
+            vec![ps.clone(), qs.clone(), r(0.8), r(1.2), r(2.5)],
+        ),
+        ("gp_periodic_cov", vec![xs.clone(), r(1.3), r(0.7), r(-1.0)]),
+        ("gp_dot_prod_cov", vec![xs.clone(), r(0.5)]),
+        ("gp_dot_prod_cov", vec![ps.clone(), qs.clone(), r(0.0)]),
+        ("gp_dot_prod_cov", vec![xs.clone(), r(-0.5)]),
+        ("add_diag", vec![spd.clone(), r(0.25)]),
+        ("add_diag", vec![spd.clone(), v(&[1.0, 2.0, 3.0])]),
+        ("add_diag", vec![b23.clone(), r(1.0)]),
+        ("diag_pre_multiply", vec![v(&[2.0, -1.0]), b23.clone()]),
+        (
+            "diag_post_multiply",
+            vec![b23.clone(), v(&[2.0, -1.0, 0.5])],
+        ),
+        ("quad_form_diag", vec![spd.clone(), v(&[2.0, -1.0, 0.5])]),
+        ("quad_form_sym", vec![spd.clone(), v(&[2.0, -1.0, 0.5])]),
+        ("quad_form_sym", vec![low.clone(), v(&[2.0, -1.0, 0.5])]),
+        (
+            "trace_quad_form",
+            vec![spd.clone(), m(&[&[1.0, 2.0], &[0.0, -1.0], &[0.5, 0.3]])],
+        ),
+        ("mdivide_right", vec![b23.clone(), spd.clone()]),
+        ("mdivide_right_tri_low", vec![b23.clone(), low.clone()]),
+        ("mdivide_right_spd", vec![b23.clone(), spd.clone()]),
+        ("mdivide_right_spd", vec![b23.clone(), low.clone()]),
+        ("log_determinant_spd", vec![spd.clone()]),
+        ("log_determinant_spd", vec![m(&[&[1.0, 2.0], &[2.0, 1.0]])]),
+        ("inverse_spd", vec![spd.clone()]),
+        ("chol2inv", vec![low.clone()]),
+        (
+            "rows_dot_product",
+            vec![b23.clone(), m(&[&[0.5, 1.0, 2.0], &[-1.0, 0.0, 3.0]])],
+        ),
+        ("rows_dot_self", vec![b23.clone()]),
+        ("symmetrize_from_lower_tri", vec![low.clone()]),
+        ("normal_lpdf", vec![r(ninf), r(0.0), r(1.0)]),
+    ]
 }
 
 /// The random numbers, each with arguments that exercise it.

@@ -1157,6 +1157,12 @@ mod tests {
                 .map(|t| Ty::Array(Box::new(t), None))
                 .collect();
         }
+        // `int|array[] int`: an alternative may itself be an array.
+        if let Some((first, rest)) = ty.split_once("|array[] ") {
+            let mut alts = alternatives(&format!("{first} _"));
+            alts.extend(alternatives(&format!("array[] {rest} _")));
+            return alts;
+        }
         ty.split('|')
             .map(|t| match t.split('[').next().unwrap() {
                 "int" => Ty::Int,
