@@ -219,8 +219,10 @@ fn read_frame(r: &mut impl Read) -> anyhow::Result<Option<Frame>> {
             let u = |i: usize| u32::from_le_bytes(payload[i..i + 4].try_into().unwrap()) as usize;
             let (chains, rows, cols) = (u(0), u(4), u(8));
             let values: Vec<f64> = payload[12..]
-                .chunks_exact(8)
-                .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| f64::from_le_bytes(*b))
                 .collect();
             anyhow::ensure!(
                 values.len() == chains * rows * cols,
