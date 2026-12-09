@@ -834,7 +834,7 @@ pub fn collect(cfg: &serde_json::Value) -> anyhow::Result<Collected> {
     })
 }
 
-fn install_help() -> String {
+pub(crate) fn install_help() -> String {
     format!(
         "the JAX backend runs `$LAPLACE_PYTHON -m laplace_jax.cli` (else python3); that \
          Python needs jax and laplace-jax {v}: `pip install laplace-jax=={v}` (add \

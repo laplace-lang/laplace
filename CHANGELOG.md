@@ -7,7 +7,7 @@ project uses [Semantic Versioning](https://semver.org/).
 This file tracks *compiler* releases (the `laplace` binary). A Stan library's
 own versions are its business, tagged with `laplace release`.
 
-## [Unreleased]
+## [Unreleased] - 0.5.0
 
 ### Added
 
@@ -162,6 +162,35 @@ own versions are its business, tagged with `laplace release`.
   the JAX backend against the same expression in Stan through BridgeStan,
   values (with constants) and gradients (2.5e-12 at worst), and the CPU
   natives against the JAX versions (2.7e-15).
+- JAX step 7: **model packages**, `kind = "models"`: functions-only
+  `.lapkernel` files under `models/`, the log densities a `.lapsampler`'s
+  `target { }` names as `log_density = pkg::f(...)` after `library {
+  import pkg; }`. Installed, locked, checksummed and published like any
+  package, and shown as `models` by `laplace info`. A model package must
+  declare `laplace = ">=0.5"` (0.3 and 0.4 reject the kind, older
+  compilers would install it as an empty library); a kernel in
+  `models/`, function sources, `exports` or `[dependencies]` are refused
+  when it is copied, as are a Stan model importing it and a function
+  library depending on it. `laplace new model <name>` scaffolds one, with
+  a test whose expected values come from SciPy. `laplace doc pkg` lists a
+  model or kernel package's functions or kernels (forwarded to
+  laplace-sample), and `laplace doc pkg::f` shows a model function's
+  signature and doc comment.
+- **`laplace test` in model and kernel packages.** A model package's
+  `tests/*.test.toml` cases call a function with given arguments on the
+  JAX backend and compare its value with an independently computed one
+  (relative tolerance, default 1e-8; `-inf` accepts NaN); where the value
+  is finite, JAX's gradient must be finite and agree with central finite
+  differences. Every function is checked under the target rules first.
+  Coverage counts a function reached from a tested one; `laplace release`
+  and `laplace publish` require passing tests and full coverage (in
+  `laplace sampler test-models`, which `laplace test` forwards to). In a
+  kernel package, `laplace test` runs each kernel's must-pass sampler
+  tests. The registry template's CI installs laplace-jax for them.
+- Docs: "Level 4: run on JAX", the JAX backend for users: installing,
+  `target { }`, the target rules, model packages and their tests,
+  precision, limits, and measured performance (`benchmarks/jax/`: the
+  same models on both backends, ESS per second).
 
 ### Changed
 

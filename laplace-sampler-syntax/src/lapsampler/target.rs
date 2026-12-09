@@ -23,7 +23,9 @@
 //!
 //! `log_density` names a function in a local `.lapkernel` file (with the
 //! shared functions of its directory, as for kernels) or in an imported
-//! package's `kernels/` files, and passes it data and parameter names. The
+//! package: a model package's `models/` files, or a kernel package's
+//! `kernels/` shared functions. It passes the function data and parameter
+//! names. The
 //! function is checked as the JAX backend runs it (`check::check_target`).
 
 use std::collections::HashMap;
@@ -460,11 +462,11 @@ pub fn check(
                 return Err(c.errors);
             };
             let name = lib.name.clone();
-            let (funs, sources, _skipped) = package_functions(
-                &lib.dir.join(laplace::package::KERNELS_DIR),
-                None,
-                &move |f: &str| format!("{name}/{}/{f}", laplace::package::KERNELS_DIR),
-            );
+            let sub = lib.functions_dir();
+            let (funs, sources, _skipped) =
+                package_functions(&lib.dir.join(sub), None, &move |f: &str| {
+                    format!("{name}/{sub}/{f}")
+                });
             (
                 funs,
                 sources,

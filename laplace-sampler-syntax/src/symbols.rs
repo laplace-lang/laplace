@@ -13,7 +13,9 @@ use laplace::package::{KERNELS_DIR, LAPKERNEL_EXTENSION};
 
 use crate::builtin_kernels::BuiltIn;
 use crate::lapkernel::builtins::{Kind, Registry};
-use crate::lapkernel::doc::{kernel_doc, render, KernelDoc};
+use crate::lapkernel::doc::{
+    brief, function_text, kernel_doc, render, render_function, FunctionDoc, KernelDoc,
+};
 use crate::lapkernel::file::LapKernelFile;
 use crate::libraries::{installed, resolve_import, KernelPackage, Project};
 
@@ -851,11 +853,89 @@ fn package_origin(p: &KernelPackage, name: &str) -> String {
     )
 }
 
+/// A model package's functions, in file then source order, each with the
+/// file it is in (`models/<file>`) and that file's text. Files that do not
+/// parse are skipped (`laplace test` reports them).
+fn model_functions(p: &KernelPackage) -> Vec<(crate::lapkernel::ast::FunDef, String, String)> {
+    let dir = p.dir.join(p.functions_dir());
+    let mut out = vec![];
+    for stem in laplace::package::model_files(&p.dir).unwrap_or_default() {
+        let file = format!("{stem}.{LAPKERNEL_EXTENSION}");
+        let shown = format!("{}/{file}", p.functions_dir());
+        let Ok(src) = std::fs::read_to_string(dir.join(&file)) else {
+            continue;
+        };
+        if let Ok(k) = crate::lapkernel::parse::parse(&shown, &src) {
+            for f in k.shared {
+                out.push((f, shown.clone(), src.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// `laplace doc pkg::f` for a model package.
+fn model_function_doc(p: &KernelPackage, name: &str) -> anyhow::Result<String> {
+    let funs = model_functions(p);
+    let Some((f, file, src)) = funs.iter().find(|(f, _, _)| f.name == name) else {
+        let mut names: Vec<&str> = funs.iter().map(|(f, _, _)| f.name.as_str()).collect();
+        names.sort();
+        anyhow::bail!(
+            "`{}` {} has no function `{name}`; its functions are: {}",
+            p.name,
+            p.version,
+            names.join(", ")
+        );
+    };
+    let (signature, doc) = function_text(src, f.span);
+    Ok(render_function(&FunctionDoc {
+        title: format!("{}::{name}", p.name),
+        origin: format!("{} {}, {file}:{}", p.name, p.version, f.span.line),
+        signature,
+        doc,
+        params: f.params.iter().map(|(_, n)| n.clone()).collect(),
+    }))
+}
+
+/// `laplace doc pkg` for a kernel or model package: the compiler's
+/// overview (description, license, authors), listing the kernels or the
+/// model functions.
+fn package_doc(project: &Project, p: &KernelPackage) -> anyhow::Result<String> {
+    let mut o = laplace::docs::package_overview(&project.lockfile(), &project.cache_root, &p.name)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if p.kind == laplace::manifest::PackageKind::Models {
+        o.section = "model functions";
+        o.functions = model_functions(p)
+            .iter()
+            .map(|(f, _, src)| (f.name.clone(), brief(&function_text(src, f.span).1)))
+            .collect();
+    } else {
+        o.section = "kernels";
+        o.functions = p
+            .kernels()
+            .into_iter()
+            .map(|k| {
+                let b = p
+                    .load_kernel(&k)
+                    .ok()
+                    .and_then(|f| kernel_doc(&f, &k, "").brief);
+                (k, b)
+            })
+            .collect();
+    }
+    o.functions.sort();
+    Ok(laplace::docs::render_overview(&o))
+}
+
 /// `laplace sampler doc <spec>`: `pkg::kernel` (a kernel package of
-/// `project`), a `.lapkernel` path, or a built-in.
+/// `project`), `pkg::function` (a model package), `pkg` (either), a
+/// `.lapkernel` path, or a built-in.
 pub fn doc(spec: &str, project: &Project) -> anyhow::Result<String> {
     if let Some((package, name)) = spec.split_once("::") {
         let p = resolve_import(project, package).map_err(anyhow::Error::msg)?;
+        if p.kind == laplace::manifest::PackageKind::Models {
+            return model_function_doc(&p, name);
+        }
         let file = load_package_kernel(&p, name)?;
         return Ok(render(&kernel_doc(&file, spec, &package_origin(&p, name))));
     }
@@ -866,7 +946,15 @@ pub fn doc(spec: &str, project: &Project) -> anyhow::Result<String> {
     if let Ok(b) = BuiltIn::parse(spec) {
         return Ok(b.doc());
     }
-    anyhow::bail!("expected `<package>::<kernel>` or a .lapkernel file, got `{spec}`")
+    if laplace::manifest::is_valid_package_name(spec) {
+        if let Ok(p) = resolve_import(project, spec) {
+            return package_doc(project, &p);
+        }
+    }
+    anyhow::bail!(
+        "expected `<package>::<kernel>`, `<package>::<function>`, `<package>` or a .lapkernel \
+         file, got `{spec}`"
+    )
 }
 
 #[cfg(test)]

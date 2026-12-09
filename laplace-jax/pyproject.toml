@@ -3,7 +3,7 @@ name = "laplace-jax"
 # Released together with the laplace compiler, at the same version: emitted
 # kernel modules check it at import (laplace_jax.require). A test in the
 # compiler pins this line to the workspace version.
-version = "0.4.0"
+version = "0.5.0"
 description = "The JAX runtime for laplace sampler kernels (.lapkernel compiled with --backend jax)"
 readme = "README.md"
 license = "MIT"

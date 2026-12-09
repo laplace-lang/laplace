@@ -1,0 +1,233 @@
+[
+ {
+  "model": "gp",
+  "config": "CPU backend, nuts",
+  "chains": 4,
+  "draws": 1000,
+  "wall_s": 4.3,
+  "overhead_s": 2.78,
+  "min_ess": 1522.2,
+  "max_rhat": 1.0003,
+  "ess_per_s": 354.1
+ },
+ {
+  "model": "gp",
+  "config": "CPU backend, mala",
+  "chains": 4,
+  "draws": 1000,
+  "wall_s": 0.87,
+  "overhead_s": 0.02,
+  "min_ess": 392.5,
+  "max_rhat": 1.0135,
+  "ess_per_s": 449.1
+ },
+ {
+  "model": "gp",
+  "config": "JAX on the CPU, mala",
+  "chains": 4,
+  "draws": 1000,
+  "wall_s": 6.84,
+  "overhead_s": 2.86,
+  "min_ess": 423.5,
+  "max_rhat": 1.013,
+  "ess_per_s": 62.0
+ },
+ {
+  "model": "gp",
+  "config": "JAX on the CPU, mala",
+  "chains": 64,
+  "draws": 1000,
+  "wall_s": 65.44,
+  "overhead_s": 3.67,
+  "min_ess": 7518.8,
+  "max_rhat": 1.0093,
+  "ess_per_s": 114.9
+ },
+ {
+  "model": "gp",
+  "config": "JAX on the GPU, mala",
+  "chains": 4,
+  "draws": 1000,
+  "wall_s": 7.69,
+  "overhead_s": 5.79,
+  "min_ess": 375.1,
+  "max_rhat": 1.006,
+  "ess_per_s": 48.8
+ },
+ {
+  "model": "gp",
+  "config": "JAX on the GPU, mala",
+  "chains": 64,
+  "draws": 1000,
+  "wall_s": 15.67,
+  "overhead_s": 6.2,
+  "min_ess": 7842.2,
+  "max_rhat": 1.0091,
+  "ess_per_s": 500.4
+ },
+ {
+  "model": "gp",
+  "config": "JAX on the GPU, mala",
+  "chains": 1024,
+  "draws": 200,
+  "wall_s": 93.08,
+  "overhead_s": 7.92,
+  "min_ess": 17612.5,
+  "max_rhat": 1.0454,
+  "ess_per_s": 189.2
+ },
+ {
+  "model": "logistic",
+  "config": "CPU backend, nuts",
+  "chains": 4,
+  "draws": 1000,
+  "wall_s": 3.17,
+  "overhead_s": 0.68,
+  "min_ess": 4778.7,
+  "max_rhat": 0.9999,
+  "ess_per_s": 1508.3
+ },
+ {
+  "model": "logistic",
+  "config": "CPU backend, mala",
+  "chains": 4,
+  "draws": 1000,
+  "wall_s": 0.48,
+  "overhead_s": 0.04,
+  "min_ess": 225.9,
+  "max_rhat": 1.015,
+  "ess_per_s": 472.4
+ },
+ {
+  "model": "logistic",
+  "config": "JAX on the CPU, mala",
+  "chains": 4,
+  "draws": 1000,
+  "wall_s": 3.35,
+  "overhead_s": 2.62,
+  "min_ess": 226.7,
+  "max_rhat": 1.0239,
+  "ess_per_s": 67.8
+ },
+ {
+  "model": "logistic",
+  "config": "JAX on the CPU, mala",
+  "chains": 64,
+  "draws": 1000,
+  "wall_s": 5.61,
+  "overhead_s": 2.47,
+  "min_ess": 4157.6,
+  "max_rhat": 1.0145,
+  "ess_per_s": 741.7
+ },
+ {
+  "model": "logistic",
+  "config": "JAX on the GPU, mala",
+  "chains": 4,
+  "draws": 1000,
+  "wall_s": 4.87,
+  "overhead_s": 4.7,
+  "min_ess": 222.4,
+  "max_rhat": 1.0301,
+  "ess_per_s": 45.7
+ },
+ {
+  "model": "logistic",
+  "config": "JAX on the GPU, mala",
+  "chains": 64,
+  "draws": 1000,
+  "wall_s": 8.42,
+  "overhead_s": 5.86,
+  "min_ess": 4116.4,
+  "max_rhat": 1.0148,
+  "ess_per_s": 488.6
+ },
+ {
+  "model": "logistic",
+  "config": "JAX on the GPU, mala",
+  "chains": 1024,
+  "draws": 200,
+  "wall_s": 26.95,
+  "overhead_s": 6.38,
+  "min_ess": 9976.0,
+  "max_rhat": 1.0715,
+  "ess_per_s": 370.1
+ },
+ {
+  "model": "schools",
+  "config": "CPU backend, nuts",
+  "chains": 4,
+  "draws": 1000,
+  "wall_s": 0.02,
+  "overhead_s": 0.01,
+  "min_ess": 1797.5,
+  "max_rhat": 1.0015,
+  "ess_per_s": 73630.0
+ },
+ {
+  "model": "schools",
+  "config": "CPU backend, mala",
+  "chains": 4,
+  "draws": 1000,
+  "wall_s": 0.02,
+  "overhead_s": 0.01,
+  "min_ess": 531.5,
+  "max_rhat": 1.0135,
+  "ess_per_s": 34681.7
+ },
+ {
+  "model": "schools",
+  "config": "JAX on the CPU, mala",
+  "chains": 4,
+  "draws": 1000,
+  "wall_s": 4.45,
+  "overhead_s": 4.11,
+  "min_ess": 287.7,
+  "max_rhat": 1.0135,
+  "ess_per_s": 64.7
+ },
+ {
+  "model": "schools",
+  "config": "JAX on the CPU, mala",
+  "chains": 64,
+  "draws": 1000,
+  "wall_s": 5.75,
+  "overhead_s": 5.35,
+  "min_ess": 4897.9,
+  "max_rhat": 1.0108,
+  "ess_per_s": 852.3
+ },
+ {
+  "model": "schools",
+  "config": "JAX on the GPU, mala",
+  "chains": 4,
+  "draws": 1000,
+  "wall_s": 2.96,
+  "overhead_s": 2.88,
+  "min_ess": 302.9,
+  "max_rhat": 1.0081,
+  "ess_per_s": 102.2
+ },
+ {
+  "model": "schools",
+  "config": "JAX on the GPU, mala",
+  "chains": 64,
+  "draws": 1000,
+  "wall_s": 3.38,
+  "overhead_s": 3.16,
+  "min_ess": 4975.0,
+  "max_rhat": 1.0113,
+  "ess_per_s": 1473.0
+ },
+ {
+  "model": "schools",
+  "config": "JAX on the GPU, mala",
+  "chains": 1024,
+  "draws": 200,
+  "wall_s": 4.26,
+  "overhead_s": 3.07,
+  "min_ess": 11032.6,
+  "max_rhat": 1.0641,
+  "ess_per_s": 2587.9
+ }
+]

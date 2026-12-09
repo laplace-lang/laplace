@@ -54,11 +54,15 @@ pub enum ResolveError {
     },
 
     #[error(
-        "`{package}` is a function library and depends on `{dependency}`, which is a kernel \
-         package -- kernels are used from a .lapsampler, never from functions\n  help: remove \
-         `{dependency}` from `{package}`'s [dependencies]"
+        "`{package}` is a function library and depends on `{dependency}`, which is a {what} \
+         package -- kernels and model functions are used from a .lapsampler, never from Stan \
+         functions\n  help: remove `{dependency}` from `{package}`'s [dependencies]"
     )]
-    FunctionLibraryDependsOnKernels { package: String, dependency: String },
+    FunctionLibraryDependsOnKernels {
+        package: String,
+        dependency: String,
+        what: &'static str,
+    },
 
     #[error("failed to access {path}: {source}")]
     Io {
@@ -1071,10 +1075,11 @@ fn resolve_install_and_lock(
     for pkg in &packages {
         for dep in &pkg.dependencies {
             let dep_kind = packages.iter().find(|p| &p.name == dep).map(|p| p.kind);
-            if pkg.kind.is_functions() && dep_kind == Some(manifest::PackageKind::Kernels) {
+            if let Some(k) = dep_kind.filter(|k| pkg.kind.is_functions() && !k.is_functions()) {
                 return Err(ResolveError::FunctionLibraryDependsOnKernels {
                     package: pkg.name.clone(),
                     dependency: dep.clone(),
+                    what: if k.is_models() { "model" } else { "kernel" },
                 });
             }
         }
@@ -1842,8 +1847,8 @@ fn install_into(
     // anywhere: parsing its sources for docs.json would otherwise fail on
     // syntax this compiler does not know, with a far less useful message.
     let pkg_manifest = manifest::read_package_manifest(&package_dir.join("laplace.toml"))?;
-    if pkg_manifest.kind.is_kernels() {
-        crate::package::check_kernel_package(package_dir, &pkg_manifest).map_err(|problem| {
+    if !pkg_manifest.kind.is_functions() {
+        crate::package::check_package_kind(package_dir, &pkg_manifest).map_err(|problem| {
             ResolveError::KernelPackage {
                 name: pkg.name.clone(),
                 path: package_dir.to_path_buf(),

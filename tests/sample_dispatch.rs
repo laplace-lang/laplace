@@ -127,6 +127,12 @@ fn doc_of_a_kernel_package_is_forwarded() {
     let out = run(&["doc", "langevin::mala", "--html", "-o", "x.html"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--html is for function libraries"));
+    // So is the package itself: laplace-sample lists its kernels.
+    let out = run(&["doc", "langevin"]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "args:sampler doc langevin"
+    );
     // A function library is looked up by the compiler itself.
     let out = run(&["doc", "gps::rbf"]);
     assert!(!String::from_utf8_lossy(&out.stdout).contains("args:"));

@@ -256,6 +256,10 @@ pub struct PackageOverview {
     /// Public functions, one entry per name (overloads collapsed), sorted,
     /// with the first brief any overload documents.
     pub functions: Vec<(String, Option<String>)>,
+    /// The heading over `functions`: `functions`; `laplace-sample` fills
+    /// in a kernel package's `kernels` or a model package's
+    /// `model functions`.
+    pub section: &'static str,
 }
 
 pub fn package_overview(
@@ -298,6 +302,7 @@ pub fn package_overview(
         repository: manifest.repository,
         credits: manifest.credits,
         functions,
+        section: "functions",
     })
 }
 
@@ -334,7 +339,7 @@ pub fn render_overview(o: &PackageOverview) -> String {
         field(&mut out, if i == 0 { "credits" } else { "" }, credit);
     }
 
-    out.push_str("\nfunctions\n");
+    out.push_str(&format!("\n{}\n", o.section));
     if o.functions.is_empty() {
         out.push_str("  (none)\n");
     }

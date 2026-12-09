@@ -135,6 +135,18 @@ enum NewWhat {
         #[arg(long)]
         package: Option<String>,
     },
+    /// A model: a log density for a .lapsampler's target { }, run on the
+    /// JAX backend. Outside a model package: a new package `<name>/` with
+    /// laplace.toml (`kind = "models"`), models/<name>.lapkernel,
+    /// tests/<name>.test.toml and README.md. Inside one: only the model
+    /// and its tests.
+    Model {
+        name: String,
+        /// The new package's name, when creating one (default: the
+        /// model's name). Inside a model package it must be that package.
+        #[arg(long)]
+        package: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -170,6 +182,22 @@ enum SamplerAction {
     /// The built-in kernels and the kernels of this project's kernel
     /// packages, with their settings and tuning values
     List,
+    /// Run a model package's tests (`laplace test` there forwards here):
+    /// each case in tests/*.test.toml calls a function of the package on
+    /// the JAX backend and compares its value with the expected one, and
+    /// its gradient with finite differences
+    TestModels {
+        /// The package directory (default: the current directory)
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Run only the cases whose name contains this text
+        #[arg(long)]
+        filter: Option<String>,
+        /// Fail when a function is not reached by any case (the registry
+        /// requires it)
+        #[arg(long)]
+        require_coverage: bool,
+    },
     /// Run a kernel or sampler on the reference suite: standard normal,
     /// correlated Gaussian and non-centred eight schools must pass; Neal's
     /// funnel, a banana and a bimodal mixture are reported. Prints a table
@@ -252,6 +280,33 @@ fn main() -> ExitCode {
         } => report(Ok(authoring::list(&project()))),
         Command::Sampler {
             action:
+                SamplerAction::TestModels {
+                    dir,
+                    filter,
+                    require_coverage,
+                },
+        } => {
+            let options = laplace_sample::model_tests::Options {
+                filter: filter.as_deref(),
+                require_coverage,
+            };
+            match laplace_sample::model_tests::run(&dir, options) {
+                Ok(o) => {
+                    print!("{}", o.report);
+                    if o.passed {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::Sampler {
+            action:
                 SamplerAction::Test {
                     sampler,
                     config,
@@ -325,6 +380,26 @@ fn main() -> ExitCode {
                             .find(|f| f.extension().and_then(|e| e.to_str()) == Some("lapkernel"))
                             .map(|f| f.strip_prefix(&cwd).unwrap_or(f).display().to_string())
                             .unwrap_or_default()
+                    )
+                }),
+            )
+        }
+        Command::New {
+            what: NewWhat::Model { name, package },
+        } => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            report(
+                authoring::new_model(&name, &cwd, package.as_deref()).map(|files| {
+                    let shown: Vec<String> = files
+                        .iter()
+                        .map(|f| {
+                            format!("  created {}", f.strip_prefix(&cwd).unwrap_or(f).display())
+                        })
+                        .collect();
+                    format!(
+                        "{}
+test it with `laplace test` in the package directory",
+                        shown.join("\n")
                     )
                 }),
             )

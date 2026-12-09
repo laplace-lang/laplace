@@ -504,6 +504,9 @@ pub enum TestsRun {
     Passed { tests: usize },
     /// A kernel package's must-pass sampler tests passed.
     KernelsPassed { kernels: usize },
+    /// A model package's tests passed on the JAX backend, every function
+    /// covered.
+    ModelsPassed,
     /// Not run locally (`--skip-tests`).
     Skipped,
 }
@@ -520,8 +523,8 @@ pub fn publish_submission(p: &Publish, tests: &TestsRun) -> Submission {
         "- tag: `{}`\n- commit: `{}`\n- checksum: `{}`\n",
         r.tag, r.commit, r.checksum
     ));
-    if p.kind.is_kernels() {
-        body.push_str("- kind: kernels\n");
+    if !p.kind.is_functions() {
+        body.push_str(&format!("- kind: {}\n", p.kind.as_str()));
     }
     if let Some(laplace) = &r.laplace {
         body.push_str(&format!("- requires laplace `{laplace}`\n"));
@@ -545,6 +548,9 @@ pub fn publish_submission(p: &Publish, tests: &TestsRun) -> Submission {
             "must-pass sampler tests passed ({kernels} kernel{})",
             if *kernels == 1 { "" } else { "s" }
         ),
+        TestsRun::ModelsPassed => {
+            "model tests passed on the JAX backend, every function covered".to_string()
+        }
         TestsRun::Skipped => "not run locally (--skip-tests); index CI runs them".to_string(),
     };
     body.push_str(&format!(

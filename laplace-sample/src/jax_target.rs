@@ -438,21 +438,27 @@ fn param_layout(p: &TargetVar, env: &HashMap<String, Num>) -> anyhow::Result<Par
 
 /// Emit the target's functions into `<cache>/targets/<hash>/target.py`.
 pub fn compile(spec: &TargetSpec) -> anyhow::Result<PathBuf> {
-    let module = jax_emit::emit_target(
-        &spec.checked,
-        &Registry::standard(),
-        &spec.label,
-        &spec.entry,
-    )
-    .map_err(|es| {
-        anyhow::anyhow!(
-            "{}",
-            es.iter()
-                .map(|e| e.to_string())
-                .collect::<Vec<_>>()
-                .join("\n")
-        )
-    })?;
+    compile_function(&spec.checked, &spec.label, &spec.entry)
+}
+
+/// Emit `entry` and the functions it reaches (checked by
+/// `check::check_target`) into `<cache>/targets/<hash>/target.py`, with
+/// `TARGET` its Python name. `label` names where they came from.
+pub fn compile_function(
+    checked: &laplace_sampler_syntax::lapkernel::check::Checked,
+    label: &str,
+    entry: &str,
+) -> anyhow::Result<PathBuf> {
+    let module =
+        jax_emit::emit_target(checked, &Registry::standard(), label, entry).map_err(|es| {
+            anyhow::anyhow!(
+                "{}",
+                es.iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        })?;
     let key = &crate::sha256_hex(module.as_bytes())[..16];
     let path = crate::jax::cache_root()?
         .join("targets")

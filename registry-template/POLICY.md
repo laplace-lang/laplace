@@ -6,9 +6,10 @@ exact commit and a checksum. No source code is stored here.
 
 ## What review covers
 
-A registered package ships a test suite (`tests/*.laplacetest`, or the
-sampler test suite for a kernel package) that shows its functions do what
-they claim, numerically.
+A registered package ships a test suite (`tests/*.laplacetest`, the
+sampler test suite for a kernel package, or `tests/*.test.toml` value cases
+run on the JAX backend for a model package) that shows its functions do
+what they claim, numerically.
 
 - **CI checks the mechanical part on every registration and every version:**
   the tests exist and pass, and every public function is called by at least

@@ -114,8 +114,8 @@ pub fn render_info(entry: &IndexEntry, index_url: &str) -> String {
     // Newest first, as a reader scans for it.
     for v in versions.iter().rev() {
         let mut line = format!("    {:width$}  tag {}", v.version.to_string(), v.tag);
-        if v.kind.is_kernels() {
-            line.push_str("  kernels");
+        if !v.kind.is_functions() {
+            line.push_str(&format!("  {}", v.kind.as_str()));
         }
         if let Some(laplace) = &v.laplace {
             line.push_str(&format!("  requires laplace {laplace}"));

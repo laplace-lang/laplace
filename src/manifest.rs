@@ -259,12 +259,17 @@ impl PackageManifest {
 ///   `.lapsampler`'s `library { }` block by `laplace-sample` (Phase 4). The
 ///   compiler installs, locks and checksums them like any package, and never
 ///   compiles them.
+/// - `models` (JAX step 7): functions-only `.lapkernel` files under
+///   `models/`, the log densities a `.lapsampler`'s `target { }` names as
+///   `package::function`. Handled like `kernels`: installed, locked and
+///   checksummed, never compiled by this crate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PackageKind {
     #[default]
     Functions,
     Kernels,
+    Models,
 }
 
 impl PackageKind {
@@ -273,6 +278,26 @@ impl PackageKind {
     }
     pub fn is_kernels(&self) -> bool {
         *self == PackageKind::Kernels
+    }
+    pub fn is_models(&self) -> bool {
+        *self == PackageKind::Models
+    }
+    /// What `kind = "..."` says, as written.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PackageKind::Functions => "functions",
+            PackageKind::Kernels => "kernels",
+            PackageKind::Models => "models",
+        }
+    }
+    /// The first compiler that understands this kind, and the requirement
+    /// a package of it must declare; `None` for function libraries.
+    pub fn since(&self) -> Option<(semver::Version, &'static str)> {
+        match self {
+            PackageKind::Functions => None,
+            PackageKind::Kernels => Some((KERNEL_PACKAGES_SINCE, KERNEL_PACKAGES_REQUIREMENT)),
+            PackageKind::Models => Some((MODEL_PACKAGES_SINCE, MODEL_PACKAGES_REQUIREMENT)),
+        }
     }
 }
 
@@ -287,7 +312,17 @@ pub const KERNEL_PACKAGES_SINCE: semver::Version = semver::Version::new(0, 3, 0)
 /// The requirement `laplace new kernel` writes.
 pub const KERNEL_PACKAGES_REQUIREMENT: &str = ">=0.3";
 
+/// The first compiler that understands model packages (`kind = "models"`).
+/// Compilers from 0.3 reject the value as an unknown `kind`, those before
+/// ignore it; a model package's `laplace` requirement stops both at the
+/// compiler gate, with "self-update", before either.
+pub const MODEL_PACKAGES_SINCE: semver::Version = semver::Version::new(0, 5, 0);
+
+/// The requirement `laplace new model` writes.
+pub const MODEL_PACKAGES_REQUIREMENT: &str = ">=0.5";
+
 /// Does `req` admit only versions at or above [`KERNEL_PACKAGES_SINCE`]?
+#[cfg(test)]
 fn excludes_pre_kernel_compilers(req: &semver::VersionReq) -> bool {
     excludes_compilers_before(req, &KERNEL_PACKAGES_SINCE)
 }
@@ -371,12 +406,13 @@ pub enum ManifestError {
     },
 
     #[error(
-        "{path}: a kernel package (`kind = \"kernels\"`) must require laplace {since} or newer, \
+        "{path}: a package with `kind = \"{kind}\"` must require laplace {since} or newer, \
          or older compilers would install it as an empty function library\n  help: add `laplace = \
          \"{requirement}\"` to it{found}"
     )]
     KernelPackageNeedsCompilerRequirement {
         path: PathBuf,
+        kind: &'static str,
         since: String,
         requirement: &'static str,
         found: String,
@@ -600,24 +636,25 @@ pub fn read_package_manifest(path: &Path) -> Result<PackageManifest, ManifestErr
     Ok(manifest)
 }
 
-/// A kernel package must keep pre-kernel compilers out (see
-/// [`KERNEL_PACKAGES_SINCE`]).
+/// A kernel or model package must keep the compilers that do not know its
+/// kind out (see [`KERNEL_PACKAGES_SINCE`], [`MODEL_PACKAGES_SINCE`]).
 fn check_kernel_package_gate(path: &Path, m: &PackageManifest) -> Result<(), ManifestError> {
-    if !m.kind.is_kernels() {
+    let Some((since, requirement)) = m.kind.since() else {
         return Ok(());
-    }
+    };
     let ok = m
         .laplace
         .as_deref()
         .and_then(|r| semver::VersionReq::parse(r).ok())
-        .is_some_and(|r| excludes_pre_kernel_compilers(&r));
+        .is_some_and(|r| excludes_compilers_before(&r, &since));
     if ok {
         return Ok(());
     }
     Err(ManifestError::KernelPackageNeedsCompilerRequirement {
         path: path.to_path_buf(),
-        since: KERNEL_PACKAGES_SINCE.to_string(),
-        requirement: KERNEL_PACKAGES_REQUIREMENT,
+        kind: m.kind.as_str(),
+        since: since.to_string(),
+        requirement,
         found: match &m.laplace {
             Some(r) => format!(" (it has `laplace = \"{r}\"`)"),
             None => String::new(),
@@ -1096,6 +1133,32 @@ mod tests {
             );
             assert!(err.to_string().contains("laplace = \">=0.3\""), "{err}");
         }
+    }
+
+    #[test]
+    fn a_model_package_must_keep_compilers_before_models_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("laplace.toml");
+        let text =
+            |req: &str| format!("name = \"gp\"\nversion = \"0.1.0\"\nkind = \"models\"\n{req}");
+        // A kernel package's requirement is not enough: 0.3 and 0.4 know
+        // `kind` but not `models`.
+        for bad in ["", "laplace = \">=0.3\"\n", "laplace = \">=0.4\"\n"] {
+            fs::write(&path, text(bad)).unwrap();
+            let err = read_package_manifest(&path).unwrap_err().to_string();
+            assert!(
+                err.contains("a package with `kind = \"models\"` must require laplace 0.5.0"),
+                "{err}"
+            );
+            assert!(err.contains("laplace = \">=0.5\""), "{err}");
+        }
+        fs::write(&path, text("laplace = \">=0.5\"\n")).unwrap();
+        let m = read_package_manifest(&path).unwrap();
+        assert_eq!(m.kind, PackageKind::Models);
+        write_package_manifest(&path, &m).unwrap();
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("kind = \"models\""));
     }
 
     #[test]

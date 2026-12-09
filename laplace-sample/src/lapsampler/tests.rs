@@ -691,3 +691,69 @@ fn hessian_setting_and_precedence() {
         "3:23: `hessian = ...;` is given twice"
     );
 }
+
+/// JAX step 7: a project depending on the model package `gp` (and the
+/// kernel package of [`project`]).
+fn model_project() -> (tempfile::TempDir, Project) {
+    use laplace::manifest::PackageKind;
+    use laplace::resolve::lockfile::{write_lockfile, LockedPackage, Lockfile};
+    let (tmp, project) = project();
+    let pkg = tmp.path().join("gp");
+    std::fs::create_dir_all(pkg.join("models")).unwrap();
+    std::fs::write(
+        pkg.join("laplace.toml"),
+        "name = \"gp\"\nversion = \"0.2.0\"\nkind = \"models\"\nlaplace = \">=0.5\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("models/normal.lapkernel"),
+        "functions {\n  real centre(real mu) { return normal_lpdf(mu | 0, 10); }\n  \
+         real normal_model(vector y, real mu, real sigma) {\n    \
+         return normal_lpdf(y | mu, sigma) + centre(mu);\n  }\n}\n",
+    )
+    .unwrap();
+    let lock_path = project.dir.join("laplace.lock");
+    let mut lock = laplace::resolve::lockfile::read_lockfile(&lock_path).unwrap();
+    lock.root.push("gp".into());
+    lock.packages.push(LockedPackage {
+        kind: PackageKind::Models,
+        ..LockedPackage::leaf("gp", "0.2.0", "sha256:0", "path+../gp")
+    });
+    write_lockfile(&lock_path, &Lockfile { ..lock }).unwrap();
+    (tmp, project)
+}
+
+const MODEL_TARGET: &str = "  target {\n    data { int N; vector[N] y; }\n    \
+    parameters { real mu; real<lower=0> sigma; }\n    \
+    log_density = gp::normal_model(y, mu, sigma);\n  }\n";
+
+#[test]
+fn a_target_names_a_function_of_a_model_package() {
+    let (_tmp, p) = model_project();
+    let f = load_in(
+        &format!("sampler s {{\n  library {{ import gp; }}\n{MODEL_TARGET}  kernel {{ rest : mala(); }}\n}}\n"),
+        &p,
+    )
+    .unwrap_or_else(|e| panic!("{e:#?}"));
+    let t = f.target.as_ref().expect("a target");
+    assert_eq!(t.entry, "normal_model");
+    assert_eq!(t.label, "package gp 0.2.0");
+    // The package's file is part of what runs (provenance hashes it).
+    assert_eq!(t.sources.len(), 1);
+    assert_eq!(t.sources[0].0, "gp/models/normal.lapkernel");
+}
+
+#[test]
+fn a_model_package_has_no_kernels() {
+    let (_tmp, p) = model_project();
+    let e = one_error_in(
+        &format!(
+            "sampler s {{\n  library {{ import gp; }}\n{MODEL_TARGET}  kernel {{ rest : gp::normal_model(); }}\n}}\n"
+        ),
+        &p,
+    );
+    assert!(
+        e.contains("`gp` is a model package: it has no kernels"),
+        "{e}"
+    );
+}

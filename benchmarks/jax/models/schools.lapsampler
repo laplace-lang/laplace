@@ -1,0 +1,8 @@
+sampler schools {
+  target {
+    data { int<lower=1> J; vector[J] y; vector[J] sigma; }
+    parameters { real mu; real<lower=0> tau; vector[J] theta_tilde; }
+    log_density = ./schools.lapkernel::schools(y, sigma, mu, tau, theta_tilde);
+  }
+  kernel { rest : mala(); }
+}

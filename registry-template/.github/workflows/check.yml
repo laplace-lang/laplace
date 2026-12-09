@@ -59,8 +59,9 @@ jobs:
           install "laplace-${LAPLACE_TARGET}/laplace" "$HOME/.local/bin/laplace"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      # Kernel packages are tested by `laplace sampler test`, which is in the
-      # optional laplace-sample binary (not in the release tarball).
+      # Kernel packages are tested by `laplace sampler test`, and model
+      # packages by `laplace sampler test-models`, both in the optional
+      # laplace-sample binary (not in the release tarball).
       - name: Cache laplace-sample
         id: sampler-cache
         uses: actions/cache@v4
@@ -73,6 +74,19 @@ jobs:
           cargo install --locked --root "$HOME/.cargo-sampler" \
             --git https://github.com/laplace-lang/laplace --tag "${LAPLACE_VERSION}" laplace-sample
       - run: echo "$HOME/.cargo-sampler/bin" >> "$GITHUB_PATH"
+
+      # Model packages (`kind = "models"`, laplace 0.5 and later) run their
+      # tests on the JAX backend: the laplace-jax runtime at the compiler's
+      # version, with JAX for the CPU.
+      - name: Set up Python with JAX
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install laplace-jax
+        run: |
+          python -m pip install --quiet jax \
+            "laplace-jax @ git+https://github.com/laplace-lang/laplace@${LAPLACE_VERSION}#subdirectory=laplace-jax"
+          echo "LAPLACE_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
 
       - name: Cache CmdStan
         id: cmdstan-cache

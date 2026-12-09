@@ -4,9 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
-use laplace::manifest::{self, PackageKind, KERNEL_PACKAGES_REQUIREMENT};
+use laplace::manifest::{self, PackageKind};
 use laplace::metadata::{self, Detected};
-use laplace::package::{KERNELS_DIR, LAPKERNEL_EXTENSION};
+use laplace::package::{KERNELS_DIR, LAPKERNEL_EXTENSION, MODELS_DIR};
 
 use crate::lapkernel::doc::kernel_doc;
 use crate::lapkernel::kernel::LapKernelFile;
@@ -284,6 +284,11 @@ fn detect_metadata(dir: &Path) -> Detected {
 /// `description`, `authors` from git, `license` and `repository` only
 /// when detected), then the kernel-package keys.
 fn kernel_package_manifest(pkg_name: &str, detected: &Detected) -> String {
+    package_manifest(pkg_name, detected, PackageKind::Kernels)
+}
+
+/// A new kernel or model package's `laplace.toml`.
+fn package_manifest(pkg_name: &str, detected: &Detected, kind: PackageKind) -> String {
     let quote = |s: &str| toml::Value::String(s.to_string()).to_string();
     let authors = detected
         .authors
@@ -300,12 +305,163 @@ fn kernel_package_manifest(pkg_name: &str, detected: &Detected) -> String {
     if let Some(repository) = &detected.repository {
         text.push_str(&format!("repository = {}\n", quote(repository)));
     }
+    let (_, requirement) = kind.since().expect("a kernel or model package");
+    let what = if kind == PackageKind::Models {
+        "Model"
+    } else {
+        "Kernel"
+    };
     text.push_str(&format!(
-        "kind = \"kernels\"\n\
-         # Kernel packages need a compiler that knows them (older ones refuse it).\n\
-         laplace = \"{KERNEL_PACKAGES_REQUIREMENT}\"\n"
+        "kind = \"{}\"\n\
+         # {what} packages need a compiler that knows them (older ones refuse it).\n\
+         laplace = \"{requirement}\"\n",
+        kind.as_str()
     ));
     text
+}
+
+/// A new model's file: one log density, a normal model to replace.
+fn model_skeleton(name: &str) -> String {
+    format!(
+        "functions {{
+  /// The log density of `{name}`: a normal model for y with an unknown mean
+  /// and scale. Replace it with your own; `laplace test` checks it against
+  /// tests/{name}.test.toml.
+  real {name}(vector y, real mu, real sigma) {{
+    return normal_lpdf(y | mu, sigma) + normal_lpdf(mu | 0, 10) + exponential_lpdf(sigma | 1);
+  }}
+}}
+"
+    )
+}
+
+/// A new model's tests. The expected values are the skeleton's, from SciPy.
+fn model_test_skeleton(name: &str) -> String {
+    format!(
+        "# Cases for `laplace test`: each calls a function of the package with `args`
+# and compares its value with `expected`, which must come from an independent
+# implementation (Stan, SciPy, a derivation by hand). Where the value is
+# finite, the gradient is checked against finite differences too.
+#
+# The values below are the skeleton's, from scipy.stats: replace them with
+# your model's.
+
+[[case]]
+name = \"{name}: matches scipy\"
+function = \"{name}\"
+expected = -9.846295661248341
+args = {{ y = [0.5, -1.2, 2.0], mu = 0.3, sigma = 1.5 }}
+
+[[case]]
+name = \"{name}: a negative scale is outside the support\"
+function = \"{name}\"
+expected = -inf
+args = {{ y = [0.5], mu = 0.0, sigma = -1.0 }}
+"
+    )
+}
+
+fn model_readme(package: &str, model: &str) -> String {
+    format!(
+        "# {package}
+
+Log densities for laplace's JAX backend, used from a `.lapsampler`'s
+`target {{ }}`.
+
+```text
+sampler fit {{
+  library {{ import {package}; }}
+  target {{
+    data       {{ int<lower=0> N; vector[N] y; }}
+    parameters {{ real mu; real<lower=0> sigma; }}
+    log_density = {package}::{model}(y, mu, sigma);
+  }}
+  kernel {{ rest : adapt(mala()); }}
+}}
+```
+
+Add it to a project with `laplace add {package} --path <dir>` (or `--git <url>
+--tag <tag>` once released); `laplace doc {package}::{model}` shows a
+function. `laplace test` runs `tests/*.test.toml` on the JAX backend.
+
+## Functions
+
+- `{model}` -- describe it here.
+"
+    )
+}
+
+/// `laplace new model <name> [--package <pkg>]`: as [`new_kernel`], for a
+/// model package (`kind = "models"`): `models/<name>.lapkernel` holding a
+/// function `<name>`, and `tests/<name>.test.toml`.
+pub fn new_model(name: &str, dir: &Path, package: Option<&str>) -> anyhow::Result<Vec<PathBuf>> {
+    anyhow::ensure!(
+        manifest::is_valid_package_name(name),
+        "`{name}` cannot be a model name (it is used as `package::{name}`): {}",
+        manifest::PACKAGE_NAME_RULE
+    );
+    if let Some(p) = package {
+        anyhow::ensure!(
+            manifest::is_valid_package_name(p),
+            "`{p}` cannot be a package name: {}",
+            manifest::PACKAGE_NAME_RULE
+        );
+    }
+    let mut created = vec![];
+    let here = dir.join("laplace.toml");
+    let package_dir = match manifest::read_package_manifest(&here) {
+        Ok(m) if m.kind == PackageKind::Models => {
+            if let Some(p) = package.filter(|p| *p != m.name) {
+                anyhow::bail!(
+                    "this is the model package `{}`; --package {p} names another one (run it outside \
+                     a package to create `{p}`, or drop --package to add `{name}` here)",
+                    m.name
+                );
+            }
+            dir.to_path_buf()
+        }
+        Ok(m) => anyhow::bail!(
+            "{} is the {} `{}`; a model lives in a model package (`kind = \"models\"`). Run \
+             `laplace new model {name}` outside it to create one",
+            here.display(),
+            if m.kind == PackageKind::Kernels {
+                "kernel package"
+            } else {
+                "function library"
+            },
+            m.name
+        ),
+        Err(_) => {
+            let pkg_name = package.unwrap_or(name);
+            let pkg = dir.join(pkg_name);
+            anyhow::ensure!(!pkg.exists(), "{} already exists", pkg.display());
+            write_new(
+                &pkg.join("laplace.toml"),
+                &package_manifest(pkg_name, &detect_metadata(dir), PackageKind::Models),
+                &mut created,
+            )?;
+            write_new(
+                &pkg.join("README.md"),
+                &model_readme(pkg_name, name),
+                &mut created,
+            )?;
+            pkg
+        }
+    };
+    write_new(
+        &package_dir
+            .join(MODELS_DIR)
+            .join(format!("{name}.{LAPKERNEL_EXTENSION}")),
+        &model_skeleton(name),
+        &mut created,
+    )?;
+    write_new(
+        &package_dir.join("tests").join(format!("{name}.test.toml")),
+        &model_test_skeleton(name),
+        &mut created,
+    )?;
+    created.sort();
+    Ok(created)
 }
 
 /// `laplace new kernel <name> [--package <pkg>]`. Inside a kernel package

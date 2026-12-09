@@ -2936,3 +2936,219 @@ fn a_function_library_release_runs_no_sampler_tests() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!stdout(&out).contains("release gate"));
 }
+
+// -- JAX step 7: model packages -----------------------------------------------------
+
+const MODEL_MANIFEST: &str =
+    "name = \"gp\"\nversion = \"0.1.0\"\nkind = \"models\"\nlaplace = \">=0.5\"\n";
+const MODEL_FILE: &str = "functions {\n  real normal_model(vector y, real mu) {\n    \
+     return normal_lpdf(y | mu, 1);\n  }\n}\n";
+
+fn model_package(env: &Env, dir: &str, manifest: &str) -> PathBuf {
+    let pkg = env.dir(dir);
+    write(&pkg.join("laplace.toml"), manifest);
+    write(&pkg.join("models").join("normal.lapkernel"), MODEL_FILE);
+    pkg
+}
+
+#[test]
+fn a_model_package_installs_and_stays_out_of_stan_code() {
+    let env = setup();
+    let pkg = model_package(&env, "gp", MODEL_MANIFEST);
+    let project = env.dir("project");
+    let out = env.run_in(&project, &["add", "gp", "--path", "../gp"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let lock = read(&project.join("laplace.lock"));
+    let entry = lock_entry(&lock, "gp");
+    assert!(entry.contains("kind = \"models\""), "{entry}");
+    assert!(entry.contains("checksum = \"sha256:"), "{entry}");
+
+    // A Stan model cannot import it...
+    write(
+        &project.join("model.laplace"),
+        "library {\n  import gp\n}\nparameters { real x; }\nmodel { x ~ normal(0, 1); }\n",
+    );
+    let out = env.run_in(&project, &["build", "model.laplace"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("`gp` is a model package"), "{err}");
+    assert!(err.contains("log_density = gp::<function>(...)"), "{err}");
+
+    // ...nor can a function library depend on it.
+    let lib = env.dir("fns");
+    write(
+        &lib.join("laplace.toml"),
+        "name = \"fns\"\nversion = \"1.0.0\"\n\n[dependencies]\ngp = { path = \"../gp\" }\n",
+    );
+    write(
+        &lib.join("fns.laplacelib"),
+        "pub real one() { return 1; }\n",
+    );
+    let other = env.dir("other");
+    let out = env.run_in(&other, &["add", "fns", "--path", "../fns"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out)
+            .contains("`fns` is a function library and depends on `gp`, which is a model package"),
+        "{}",
+        stderr(&out)
+    );
+
+    // A kernel in a model package's place is refused when it is copied.
+    write(&pkg.join("kernels").join("mala.lapkernel"), MALA_KERNEL);
+    let out = env.run_in(&project, &["install"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("is a model package but has kernels/*.lapkernel files"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// Compilers 0.3 and 0.4 know `kind` but not `models`; those before it
+/// ignore `kind`. `laplace = ">=0.5"` stops both at the compiler gate.
+#[test]
+fn a_model_package_must_require_a_model_aware_compiler() {
+    let env = setup();
+    model_package(
+        &env,
+        "gp",
+        &MODEL_MANIFEST.replace("laplace = \">=0.5\"", "laplace = \">=0.3\""),
+    );
+    let project = env.dir("project");
+    let out = env.run_in(&project, &["add", "gp", "--path", "../gp"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("must require laplace 0.5.0 or newer"), "{err}");
+    assert!(err.contains("laplace = \">=0.5\""), "{err}");
+}
+
+/// A package in a git repo with an upstream, plus a fake `laplace-sample`
+/// that logs its arguments and exits with `code`, on a PATH with git.
+fn sampler_package_env(name: &str, files: &[(&str, &str)], code: i32) -> (Env, PathBuf, PathBuf) {
+    let mut env = setup();
+    let (work, _bare) = git_repo(&env, name, files);
+    let bin = env.dir("bin");
+    let log = env.root.join("sampler-calls.log");
+    let script = bin.join("laplace-sample");
+    write(
+        &script,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo \"laplace-sample {}\"; exit 0; fi\n\
+             echo \"$*\" >> {}\nexit {code}\n",
+            env!("CARGO_PKG_VERSION"),
+            log.display()
+        ),
+    );
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    let git_dir = Path::new(&git(&env.root, &["--exec-path"])).to_path_buf();
+    let path = format!("{}:/usr/bin:/bin:{}", bin.display(), git_dir.display());
+    env.extra_env.push(("PATH".into(), path));
+    (env, work, log)
+}
+
+fn model_files() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("laplace.toml", MODEL_MANIFEST),
+        ("models/normal.lapkernel", MODEL_FILE),
+    ]
+}
+
+#[test]
+fn laplace_test_in_a_model_package_runs_its_cases_on_the_jax_backend() {
+    let (env, work, log) = sampler_package_env("gp", &model_files(), 0);
+    let out = env.run_in(&work, &["test", "--filter", "scipy", "--require-coverage"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let calls = read(&log);
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    assert!(
+        calls.starts_with("sampler test-models ")
+            && calls
+                .trim_end()
+                .ends_with(" --filter scipy --require-coverage"),
+        "{calls}"
+    );
+    let out = env.run_in(&work, &["test", "--no-run"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("a model package's tests run on the JAX backend"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn releasing_a_model_package_runs_its_tests_with_full_coverage() {
+    let (env, work, log) = sampler_package_env("gp", &model_files(), 0);
+    let out = env.run_in(&work, &["release", "patch", "--dry-run"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let calls = read(&log);
+    assert!(
+        calls.starts_with("sampler test-models ")
+            && calls.trim_end().ends_with("--require-coverage"),
+        "{calls}"
+    );
+    assert!(
+        stdout(&out).contains("releasing gp 0.1.0 -> 0.1.1"),
+        "{}",
+        stdout(&out)
+    );
+
+    let (env, work, _log) = sampler_package_env("gp", &model_files(), 1);
+    let head = git(&work, &["rev-parse", "HEAD"]);
+    let out = env.run_in(&work, &["release", "patch"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("not released: the tests of `gp` failed"),
+        "{err}"
+    );
+    assert_eq!(
+        git(&work, &["rev-parse", "HEAD"]),
+        head,
+        "nothing committed"
+    );
+    let out = env.run_in(&work, &["release", "patch", "--dry-run", "--skip-tests"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("released without running its tests"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn laplace_test_in_a_kernel_package_runs_the_must_pass_tier() {
+    let barker = MALA_KERNEL.replace("mala", "barker");
+    let files = [
+        ("laplace.toml", KERNEL_MANIFEST),
+        ("kernels/mala.lapkernel", MALA_KERNEL),
+        ("kernels/barker.lapkernel", barker.as_str()),
+    ];
+    let (env, work, log) = sampler_package_env("langevin", &files, 0);
+    let out = env.run_in(&work, &["test", "--filter", "mal"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let calls = read(&log);
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    assert!(
+        calls
+            .trim_end()
+            .ends_with("kernels/mala.lapkernel --tier must-pass"),
+        "{calls}"
+    );
+
+    let (env, work, _log) = sampler_package_env("langevin", &files, 1);
+    let out = env.run_in(&work, &["test"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("barker.lapkernel") && err.contains("mala.lapkernel"),
+        "{err}"
+    );
+    assert!(
+        err.contains("did not pass the must-pass sampler tests"),
+        "{err}"
+    );
+}

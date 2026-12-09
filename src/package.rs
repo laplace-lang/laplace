@@ -230,11 +230,24 @@ pub const LAPKERNEL_EXTENSION: &str = "lapkernel";
 /// The kernels a kernel package provides: the stems of `kernels/*.lapkernel`,
 /// sorted. Each is used as `package::stem` from a `.lapsampler`.
 pub fn kernel_names(package_dir: &Path) -> std::io::Result<Vec<String>> {
-    let dir = package_dir.join(KERNELS_DIR);
+    lapkernel_stems(&package_dir.join(KERNELS_DIR))
+}
+
+/// Where a model package keeps its model functions (JAX step 7).
+pub const MODELS_DIR: &str = "models";
+
+/// The `.lapkernel` files of a model package: the stems of
+/// `models/*.lapkernel`, sorted. A file's name is not part of any
+/// `package::name`: a target names the function.
+pub fn model_files(package_dir: &Path) -> std::io::Result<Vec<String>> {
+    lapkernel_stems(&package_dir.join(MODELS_DIR))
+}
+
+fn lapkernel_stems(dir: &Path) -> std::io::Result<Vec<String>> {
     if !dir.is_dir() {
         return Ok(vec![]);
     }
-    let mut names: Vec<String> = fs::read_dir(&dir)?
+    let mut names: Vec<String> = fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| {
@@ -244,6 +257,63 @@ pub fn kernel_names(package_dir: &Path) -> std::io::Result<Vec<String>> {
         .collect();
     names.sort();
     Ok(names)
+}
+
+/// The shape a package's `kind` asks for, checked wherever the package
+/// manager copies one. Nothing for a function library.
+pub fn check_package_kind(package_dir: &Path, m: &PackageManifest) -> Result<(), String> {
+    match m.kind {
+        manifest::PackageKind::Functions => Ok(()),
+        manifest::PackageKind::Kernels => check_kernel_package(package_dir, m),
+        manifest::PackageKind::Models => check_model_package(package_dir, m),
+    }
+}
+
+/// What kernel and model packages share: no function sources, no
+/// `exports`, no dependencies (a `.lapkernel` imports nothing).
+fn check_lapkernel_package(
+    package_dir: &Path,
+    m: &PackageManifest,
+    what: &str,
+) -> Result<(), String> {
+    let sources = read_package_sources(package_dir).map_err(|e| e.to_string())?;
+    if sources.files > 0 {
+        return Err(format!(
+            "is a {what} package but has function sources (.stan / .laplacelib); keep \
+             functions in a separate function library"
+        ));
+    }
+    if !m.exports.is_empty() {
+        return Err(format!(
+            "is a {what} package but lists `exports`, which only function libraries have"
+        ));
+    }
+    if !m.dependencies.is_empty() {
+        return Err(format!(
+            "is a {what} package with [dependencies]; a .lapkernel cannot import anything yet"
+        ));
+    }
+    Ok(())
+}
+
+/// The shape of a model package (`kind = "models"`): `models/*.lapkernel`,
+/// and nothing a function library or a kernel package would have. That
+/// the files hold functions only is checked by `laplace-sample`, which can
+/// parse them.
+pub fn check_model_package(package_dir: &Path, m: &PackageManifest) -> Result<(), String> {
+    let io = |e: std::io::Error| format!("cannot be read: {e}");
+    if model_files(package_dir).map_err(io)?.is_empty() {
+        return Err(format!(
+            "is a model package with no {MODELS_DIR}/*.{LAPKERNEL_EXTENSION} files"
+        ));
+    }
+    if !kernel_names(package_dir).map_err(io)?.is_empty() {
+        return Err(format!(
+            "is a model package but has {KERNELS_DIR}/*.{LAPKERNEL_EXTENSION} files; kernels \
+             belong in a kernel package (`kind = \"kernels\"`)"
+        ));
+    }
+    check_lapkernel_package(package_dir, m, "model")
 }
 
 /// The shape of a kernel package (`kind = "kernels"`), checked wherever the
@@ -267,26 +337,7 @@ pub fn check_kernel_package(package_dir: &Path, m: &PackageManifest) -> Result<(
             manifest::PACKAGE_NAME_RULE
         ));
     }
-    let sources = read_package_sources(package_dir).map_err(|e| e.to_string())?;
-    if sources.files > 0 {
-        return Err(
-            "is a kernel package but has function sources (.stan / .laplacelib); keep \
-             functions in a separate function library"
-                .into(),
-        );
-    }
-    if !m.exports.is_empty() {
-        return Err(
-            "is a kernel package but lists `exports`, which only function libraries have".into(),
-        );
-    }
-    if !m.dependencies.is_empty() {
-        return Err(
-            "is a kernel package with [dependencies]; a .lapkernel cannot import anything yet"
-                .into(),
-        );
-    }
-    Ok(())
+    check_lapkernel_package(package_dir, m, "kernel")
 }
 
 /// Load `package_dir` into an [`InstalledPackage`] ready for codegen.

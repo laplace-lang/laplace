@@ -254,9 +254,9 @@ kernel smmala {
 
 ## Preparing a kernel for the JAX backend (experimental)
 
-A JAX backend is planned: kernels compiled to JAX, for GPUs and for
-running many chains at once. It is not built yet, but a kernel can already
-be marked for it:
+The JAX backend compiles kernels to JAX, for GPUs and for running many
+chains at once ([Level 4](Level-4-Run-on-JAX.md)). A kernel runs there
+once it is marked for it:
 
 ```lapkernel
 kernel mala : jax {
@@ -266,7 +266,7 @@ kernel mala : jax {
 
 The marker asks the checker to hold the kernel to the rules that let it
 compile under JAX. It changes nothing else: a marked kernel runs on the
-current backend exactly as before, draw for draw. The rules apply to the
+CPU backend exactly as before, draw for draw. The rules apply to the
 kernel and to every function it calls, directly or through other functions
 (a shared function that only other kernels call is not affected):
 

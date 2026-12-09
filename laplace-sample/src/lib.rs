@@ -23,6 +23,7 @@ pub mod kernels;
 pub mod lapkernel;
 pub mod lapsampler;
 pub mod model;
+pub mod model_tests;
 pub mod optimize;
 pub mod population;
 pub mod profile;

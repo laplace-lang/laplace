@@ -1,0 +1,8 @@
+functions {
+  /// Gaussian-process regression: squared-exponential covariance plus noise.
+  real gp(array[] real x, vector y, real rho, real alpha, real sigma) {
+    matrix[rows(y), rows(y)] L = cholesky_decompose(add_diag(gp_exp_quad_cov(x, alpha, rho), sigma * sigma));
+    return multi_normal_cholesky_lpdf(y | zeros_vector(rows(y)), L)
+           + inv_gamma_lpdf(rho | 5, 5) + normal_lpdf(alpha | 0, 2) + normal_lpdf(sigma | 0, 1);
+  }
+}
