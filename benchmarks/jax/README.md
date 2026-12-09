@@ -1,6 +1,6 @@
 # JAX backend benchmarks
 
-The same three models on laplace's CPU backend and on the JAX backend, so
+The same four models on laplace's CPU backend and on the JAX backend, so
 the performance claims in
 [Level 4: run on JAX](../../docs/sampler/wiki/Level-4-Run-on-JAX.md) are
 measured, not guessed.
@@ -9,6 +9,7 @@ measured, not guessed.
 | --- | --- | --- |
 | `gp` | a Gaussian process on 100 points: a 100 x 100 Cholesky per evaluation | 3 |
 | `logistic` | logistic regression, 5,000 observations, 25 predictors: a matrix-vector product | 26 |
+| `logistic_big` | the same model, 50,000 observations, 50 predictors (it uses `logistic`'s model files) | 51 |
 | `schools` | eight schools, non-centred: tiny | 10 |
 
 Each model is written twice, as the same log density: `models/<m>.stan`
@@ -36,6 +37,8 @@ What is measured, per model and configuration:
   (rank-normalized, split chains, Vehtari et al. 2021), over all chains;
   **R-hat** the largest.
 - **ESS/s** = ESS / wall.
+- Each configuration has a precision: float64, or float32 for a kernel
+  declaring `: jax(float32)` (`--precision float32`).
 
 One run each, on one machine: the numbers vary by tens of percent between
 runs, and a different GPU changes them far more.

@@ -13,7 +13,7 @@
 // normal_lpdf(q | mu_bwd, sd) - normal_lpdf(q_new | mu_fwd, sd) is the same
 // mathematics, but its constants cancel only to rounding (~1e-16), and
 // during warmup dual averaging amplifies that until the chains part.
-kernel mala : jax {
+kernel mala : jax(float32) {
   tuning {
     real<lower=0> eps = 1 @adapt(step_size, target_accept = 0.574);
     vector<lower=0>[dim] m = rep_vector(1, dim) @adapt(metric);

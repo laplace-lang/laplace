@@ -431,7 +431,7 @@ pub fn run_sbc_jax(kernel: &crate::jax::JaxKernel, s: SbcSettings) -> anyhow::Re
             seed: s.seed,
         },
         2.0,
-        "float64",
+        &kernel.precision,
     );
     let c = crate::jax::collect(&cfg)?;
     anyhow::ensure!(

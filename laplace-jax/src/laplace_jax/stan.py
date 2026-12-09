@@ -166,10 +166,16 @@ def _jax_function(models: list[StanModel], per_chain: bool):
 
     lpg_host, lpgh_host = host(False), host(True)
 
+    def cast(outs, dt):
+        # In float32, a double beyond float32's range (a gradient far out
+        # in early warmup) becomes inf, as float32 arithmetic would give.
+        with np.errstate(over="ignore"):
+            return tuple(np.asarray(o, dtype=dt) for o in outs)
+
     def call(run, x, c, shapes):
         dt = x.dtype
         return jax.pure_callback(
-            lambda x, c: tuple(np.asarray(o, dtype=dt) for o in run(x, c)),
+            lambda x, c: cast(run(x, c), dt),
             tuple(jax.ShapeDtypeStruct(x.shape[:-1] + s, dt) for s in shapes),
             x, c, vmap_method="broadcast_all",
         )

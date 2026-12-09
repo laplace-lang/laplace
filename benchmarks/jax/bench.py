@@ -40,16 +40,21 @@ BIN = REPO / "target" / "release" / "laplace-sample"
 CPU_PY = os.environ.get("LAPLACE_JAX_CPU_PYTHON", str(REPO / "laplace-jax/.venv/bin/python"))
 GPU_PY = os.environ.get("LAPLACE_JAX_GPU_PYTHON", str(REPO / "laplace-jax/.venv-cuda/bin/python"))
 
-# (label, backend, kernel, chains, python, draws)
+# (label, backend, kernel, chains, python, draws, precision)
 CONFIGS = [
-    ("CPU backend, nuts", "cpu", "nuts", 4, None, 1000),
-    ("CPU backend, mala", "cpu", "mala", 4, None, 1000),
-    ("JAX on the CPU, mala", "jax", "mala", 4, CPU_PY, 1000),
-    ("JAX on the CPU, mala", "jax", "mala", 64, CPU_PY, 1000),
-    ("JAX on the GPU, mala", "jax", "mala", 4, GPU_PY, 1000),
-    ("JAX on the GPU, mala", "jax", "mala", 64, GPU_PY, 1000),
-    ("JAX on the GPU, mala", "jax", "mala", 1024, GPU_PY, 200),
+    ("CPU backend, nuts", "cpu", "nuts", 4, None, 1000, "float64"),
+    ("CPU backend, mala", "cpu", "mala", 4, None, 1000, "float64"),
+    ("JAX on the CPU, mala", "jax", "mala", 4, CPU_PY, 1000, "float64"),
+    ("JAX on the CPU, mala", "jax", "mala", 64, CPU_PY, 1000, "float64"),
+    ("JAX on the GPU, mala", "jax", "mala", 4, GPU_PY, 1000, "float64"),
+    ("JAX on the GPU, mala", "jax", "mala", 64, GPU_PY, 1000, "float64"),
+    ("JAX on the GPU, mala", "jax", "mala", 1024, GPU_PY, 200, "float64"),
+    ("JAX on the GPU, mala, float32", "jax", "mala", 64, GPU_PY, 1000, "float32"),
+    ("JAX on the GPU, mala, float32", "jax", "mala", 1024, GPU_PY, 200, "float32"),
 ]
+
+# Data sets that reuse another model's files.
+FILES = {"logistic_big": "logistic"}
 
 
 # ---- diagnostics ---------------------------------------------------------------
@@ -130,21 +135,24 @@ def read_draws(out_dir: Path):
 # ---- runs ----------------------------------------------------------------------
 
 
-def command(model, backend, kernel, chains, warmup, draws, out_dir):
+def command(model, backend, kernel, chains, warmup, draws, out_dir, precision):
     m = HERE / "models"
+    files = FILES.get(model, model)
     cmd = [str(BIN), "sample", "--data", str(HERE / "data" / f"{model}.json")]
     if backend == "cpu":
-        cmd += [str(m / f"{model}.stan"), "--sampler", kernel]
+        cmd += [str(m / f"{files}.stan"), "--sampler", kernel]
     else:
-        cmd += ["--backend", "jax", "--sampler", str(m / f"{model}.lapsampler")]
+        cmd += ["--backend", "jax", "--sampler", str(m / f"{files}.lapsampler")]
+        cmd += ["--precision", precision]
     cmd += ["--chains", str(chains), "--warmup", str(warmup), "--draws", str(draws)]
     cmd += ["--seed", "20261209", "--output-dir", str(out_dir)]
     return cmd
 
 
 def run(model, cfg, warmup, draws, work: Path):
-    label, backend, kernel, chains, py, _ = cfg
-    out = work / f"{model}-{backend}-{kernel}-{chains}-{abs(hash(py)) % 1000}"
+    label, backend, kernel, chains, py, _, precision = cfg
+    device = "gpu" if py == GPU_PY else "cpu"
+    out = work / f"{model}-{backend}-{kernel}-{chains}-{device}-{precision}"
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
     env = dict(os.environ)
@@ -154,7 +162,7 @@ def run(model, cfg, warmup, draws, work: Path):
         env["LAPLACE_PYTHON"] = py
     t0 = time.perf_counter()
     p = subprocess.run(
-        command(model, backend, kernel, chains, warmup, draws, out),
+        command(model, backend, kernel, chains, warmup, draws, out, precision),
         env=env,
         capture_output=True,
         text=True,
@@ -167,7 +175,7 @@ def run(model, cfg, warmup, draws, work: Path):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--models", default="gp,logistic,schools")
+    ap.add_argument("--models", default="gp,logistic,logistic_big,schools")
     ap.add_argument("--out", default=str(HERE / "results.json"))
     ap.add_argument("--work", default=str(HERE / "work"))
     args = ap.parse_args()
@@ -179,7 +187,7 @@ def main() -> int:
         # Build (and cache) the Stan model first: its compile is not counted.
         run(model, CONFIGS[1], 10, 10, work)
         for cfg in CONFIGS:
-            label, backend, kernel, chains, py, draws = cfg
+            label, backend, kernel, chains, py, draws, precision = cfg
             overhead, _ = run(model, cfg, 10, 10, work)
             wall, out = run(model, cfg, 1000, draws, work)
             ess, rhat = diagnostics(read_draws(out))
@@ -187,6 +195,7 @@ def main() -> int:
             r = {
                 "model": model,
                 "config": label,
+                "precision": precision,
                 "chains": chains,
                 "draws": draws,
                 "wall_s": round(wall, 2),

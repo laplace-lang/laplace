@@ -507,7 +507,7 @@ pub fn run_jax(
             seed,
         },
         2.0,
-        "float64",
+        &kernel.precision,
     );
     let c = crate::jax::collect(&cfg)?;
     let data = crate::sample::data_arg(&m.data)?;

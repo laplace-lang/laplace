@@ -616,6 +616,9 @@ pub struct JaxKernel {
     pub checked: laplace_sampler_syntax::lapkernel::check::Checked,
     /// The emitted module.
     pub module: PathBuf,
+    /// What the suite and SBC run it in: `float64` unless asked for
+    /// `float32` (which the kernel must declare; [`JaxKernel::with_precision`]).
+    pub precision: String,
 }
 
 /// How long and how many chains a run is.
@@ -628,6 +631,20 @@ pub struct RunCounts {
 }
 
 impl JaxKernel {
+    /// Run it in `precision`; float32 only for a kernel declaring
+    /// `: jax(float32)`.
+    pub fn with_precision(mut self, precision: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            precision == "float64" || self.checked.jax_float32,
+            "kernel `{k}` runs in float64 only: it does not declare that it tolerates float32. \
+             help: drop --precision, or, if the kernel does tolerate it, write \
+             `kernel {k} : jax(float32) {{` (not for HMC-style kernels)",
+            k = self.checked.kernel.name
+        );
+        self.precision = precision.to_string();
+        Ok(self)
+    }
+
     pub fn file(&self) -> &crate::runner::FileSampler {
         match &self.spec {
             Sampler::File(fs) => fs,
@@ -706,6 +723,7 @@ pub fn compile(spec: Sampler, label: Option<String>) -> anyhow::Result<JaxKernel
         spec,
         checked,
         module: module_path,
+        precision: "float64".to_string(),
     })
 }
 
@@ -1135,8 +1153,8 @@ mod tests {
     /// The built-in twins are marked, so they run on JAX.
     #[test]
     fn the_builtin_twins_are_marked() {
-        // rwm also tolerates float32; mala (gradient-based) stays float64.
-        for (name, marker) in [("rwm", "jax(float32)"), ("mala", "jax")] {
+        // Both tolerate float32 (mala since JAX step 8, measured).
+        for (name, marker) in [("rwm", "jax(float32)"), ("mala", "jax(float32)")] {
             let src = BUILTIN_KERNELS.iter().find(|(n, _)| *n == name).unwrap().1;
             assert!(
                 src.contains(&format!("kernel {name} : {marker} {{")),

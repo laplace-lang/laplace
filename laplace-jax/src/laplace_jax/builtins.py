@@ -575,7 +575,11 @@ def neg_binomial_2_log_lpmf(n, eta, phi):
     nf = jnp.where(n >= 0, jnp.asarray(n, float), 0.0)
     log_phi = jnp.log(phi)
     log_mu_phi = jnp.logaddexp(eta, log_phi)
-    lp = _nb2_lchoose(nf, phi) + nf * eta + phi * (log_phi - log_mu_phi) - nf * log_mu_phi
+    # phi * log(phi / (mu + phi)) as -phi * softplus(eta - log(phi)): the
+    # difference of two close logarithms loses digits when phi is large
+    # (1.5e-4 relative in float32 at phi ~ 3000).
+    lp = (_nb2_lchoose(nf, phi) + nf * eta - phi * jax.nn.softplus(eta - log_phi)
+          - nf * log_mu_phi)
     return _sum_pmf(ok, mask, jnp.where(n < 0, -jnp.inf, lp))
 
 

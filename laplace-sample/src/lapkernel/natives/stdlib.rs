@@ -704,7 +704,9 @@ pub(super) fn push(entries: &mut Vec<(&'static str, Native)>) {
                     let n = n as f64;
                     // log(mu + phi), with mu = exp(eta), without overflow.
                     let log_mu_phi = log_sum_exp(&[eta, phi.ln()]);
-                    nb2_lchoose(n, phi) + n * eta + phi * (phi.ln() - log_mu_phi) - n * log_mu_phi
+                    // phi * log(phi / (mu + phi)), without the cancellation
+                    // of two close logarithms when phi is large.
+                    nb2_lchoose(n, phi) + n * eta - phi * log1p_exp(eta - phi.ln()) - n * log_mu_phi
                 })
             })
         }),

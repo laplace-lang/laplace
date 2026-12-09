@@ -76,7 +76,7 @@ own versions are its business, tagged with `laplace release`.
   as the float32s they are (`0.42078963`). Consumer GPUs run float64 at
   1/32 to 1/64 of their float32 rate: on a laptop RTX 4050 a vectorized
   gradient runs about 9x faster in float32. The shipped `rwm` is now
-  `: jax(float32)`; `mala` stays float64 only. In Python:
+  `: jax(float32)`; `mala` stayed float64 only until step 8 (below). In Python:
   `laplace_jax.use_precision("float32")`, set once before building the
   target (its arrays then become float32 too). The emitted helpers are
   `_rt.real` / `_rt.integer` (were `_rt.f64` / `_rt.i64`).
@@ -191,8 +191,21 @@ own versions are its business, tagged with `laplace release`.
   `target { }`, the target rules, model packages and their tests,
   precision, limits, and measured performance (`benchmarks/jax/`: the
   same models on both backends, ESS per second).
+- JAX step 8: **float32 that pays.** The shipped `mala` is now
+  `: jax(float32)`: in float32 it passes the reference suite's must-pass
+  tier and simulation-based calibration, as in float64.
+  `laplace sampler test --backend jax --precision float32` runs those
+  checks in float32. Every target built-in is checked in float32 against
+  Stan: all of them keep about 1e-7 relative, except the gradient of the
+  negative binomial in a large `phi` (1.5e-4, where the likelihood is
+  nearly flat in `phi`). The benchmarks gain float32 configurations and a
+  larger logistic regression (50,000 x 50).
 
 ### Changed
+
+- `neg_binomial_2_log_lpmf` computes `phi * log(phi / (mu + phi))` as
+  `-phi * log1p_exp(eta - log(phi))`, on both backends: the old
+  difference of two close logarithms lost digits for a large `phi`.
 
 - `eigenvectors_sym` and `eigendecompose_sym` sign each eigenvector so
   that its largest-magnitude component (the first, on a tie) is positive.

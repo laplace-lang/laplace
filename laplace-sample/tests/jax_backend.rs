@@ -522,6 +522,11 @@ fn cli(dir: &Path, args: &[&str]) -> (bool, String, String) {
 #[test]
 fn the_jax_cli_refuses_what_it_cannot_do() {
     let d = cli_dir("refuse");
+    // A kernel that does not declare float32 (the shipped mala does).
+    let mala = std::fs::read_to_string(repo().join("laplace-sample/kernels/mala.lapkernel"))
+        .unwrap()
+        .replace("kernel mala : jax(float32) {", "kernel mala : jax {");
+    std::fs::write(d.join("mala64.lapkernel"), mala).unwrap();
     let fixture = kernel_path("tests/fixtures/hmc_diag");
     let fixture = fixture.to_str().unwrap();
     for (args, want) in [
@@ -623,7 +628,7 @@ fn the_jax_cli_refuses_what_it_cannot_do() {
                 "--target",
                 "gauss.py:logdensity",
                 "--sampler",
-                "mala",
+                "mala64.lapkernel",
                 "--precision",
                 "float32",
             ],

@@ -28,6 +28,13 @@ def main():
     p = 1 / (1 + np.exp(-(0.3 + X @ beta)))
     y = (rng.uniform(size=n) < p).astype(int)
     write("logistic", {"N": n, "D": d, "X": X.tolist(), "y": y.tolist()})
+    # A larger logistic regression: 50,000 observations, 50 predictors.
+    n, d = 50000, 50
+    X = rng.normal(0, 1, (n, d))
+    beta = rng.normal(0, 0.3, d)
+    p = 1 / (1 + np.exp(-(0.3 + X @ beta)))
+    y = (rng.uniform(size=n) < p).astype(int)
+    write("logistic_big", {"N": n, "D": d, "X": np.round(X, 6).tolist(), "y": y.tolist()})
     # Eight schools.
     write(
         "schools",

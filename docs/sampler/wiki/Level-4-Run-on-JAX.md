@@ -219,89 +219,140 @@ Consumer GPUs run float64 at 1/32 to 1/64 of their float32 rate, so a
 kernel can declare that it tolerates single precision,
 `kernel k : jax(float32) { ... }`, and a run can ask for it with
 `--precision float32`. Neither alone switches anything; the precision is
-recorded in the CSV header. The shipped `rwm` tolerates float32; `mala`
-and HMC-style kernels (which call `leapfrog`) do not.
+recorded in the CSV header.
+
+```sh
+laplace sample --sampler fit.lapsampler --backend jax --data d.json --chains 1024 --precision float32
+```
+
+- **Which kernels.** The shipped `rwm` and `mala` tolerate float32: both
+  end in a Metropolis-Hastings step, which keeps the chain exact for the
+  log density it is given, and float32 rounding changes that log density
+  by about 1e-7 of its size. HMC-style kernels (which call `leapfrog`)
+  are refused: their acceptance depends on the energy error along a whole
+  trajectory, which float32 rounding swamps.
+- **What was checked.** `mala` in float32 passes the reference suite's
+  must-pass tier and simulation-based calibration, as in float64
+  (`laplace sampler test mala --backend jax --precision float32`). On the
+  four benchmark models its posterior means agree with float64's within
+  0.035 posterior sd and its sds within 3%, which is Monte Carlo noise.
+- **What the model keeps.** Every target built-in keeps float32's
+  precision (about 1e-7 relative, value and gradient, checked against
+  Stan), with one exception: the gradient of `neg_binomial_2_lpmf` /
+  `neg_binomial_2_log_lpmf` with respect to a large `phi` (about 1e-4
+  absolute), where the likelihood is nearly flat in `phi`.
+- **What it cannot fix.** A model whose log density needs more than 7
+  digits: a Cholesky of a nearly singular matrix (a GP with tiny noise),
+  sums of millions of terms where small differences matter, or a sharp
+  posterior far from the origin. Compare a short float32 run with a
+  float64 one before relying on it.
 
 ## Performance
 
 Measured on a laptop: an AMD Ryzen 7 7435HS (8 cores) and an NVIDIA
-GeForce RTX 4050 Laptop GPU (6 GB), laplace 0.5.0, JAX 0.12.1, float64.
-Each model is written once in Stan (run by the CPU backend through
-BridgeStan) and once as a `target { }` (the JAX backend); step 6 checks
-the two give the same log density. 1,000 warmup iterations and 1,000
-draws per chain (200 draws for 1,024 chains). **Wall** is the whole
-command: start-up, compilation, warmup, sampling and the CSVs. **ESS** is
-the smallest bulk effective sample size over the parameters, pooled over
-the chains; **ESS/s** is ESS over wall time, the number that matters.
-**ESS/s after start-up** leaves out a fixed cost (the same command with 10
-iterations), so it shows the rate of a long run. One run each; expect tens
-of percent between runs. The scripts are in `benchmarks/jax/`.
+GeForce RTX 4050 Laptop GPU (6 GB), laplace 0.5.0, JAX 0.12.1. Float64
+unless a row says float32. Each model is written once in Stan (run by the
+CPU backend through BridgeStan) and once as a `target { }` (the JAX
+backend); step 6 checks the two give the same log density. 1,000 warmup
+iterations and 1,000 draws per chain (200 draws for 1,024 chains).
+**Wall** is the whole command: start-up, compilation, warmup, sampling and
+the CSVs. **ESS** is the smallest bulk effective sample size over the
+parameters, pooled over the chains; **ESS/s** is ESS over wall time, the
+number that matters. **ESS/s after start-up** leaves out a fixed cost (the
+same command with 10 iterations), so it shows the rate of a long run. One
+run each; expect tens of percent between runs. The scripts are in
+`benchmarks/jax/`.
 
 **Gaussian-process regression, 100 points, 3 parameters**
 
 | Backend, kernel | Chains | Wall (s) | Start-up + compile (s) | Min ESS | Max R-hat | ESS/s | ESS/s after start-up |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| CPU backend, nuts | 4 | 4.30 | 2.78 | 1,522 | 1.000 | 354 | -- |
-| CPU backend, mala | 4 | 0.87 | 0.02 | 392 | 1.014 | 449 | -- |
-| JAX on the CPU, mala | 4 | 6.84 | 2.86 | 424 | 1.013 | 62 | 106 |
-| JAX on the CPU, mala | 64 | 65.44 | 3.67 | 7,519 | 1.009 | 115 | 122 |
-| JAX on the GPU, mala | 4 | 7.69 | 5.79 | 375 | 1.006 | 49 | 197 |
-| JAX on the GPU, mala | 64 | 15.67 | 6.20 | 7,842 | 1.009 | 500 | 828 |
-| JAX on the GPU, mala | 1024 x 200 | 93.08 | 7.92 | 17,612 | 1.045 | 189 | 207 |
+| CPU backend, nuts | 4 | 4.31 | 2.81 | 1,522 | 1.000 | 353 | -- |
+| CPU backend, mala | 4 | 0.87 | 0.02 | 392 | 1.014 | 450 | -- |
+| JAX on the CPU, mala | 4 | 7.88 | 3.04 | 424 | 1.013 | 54 | 88 |
+| JAX on the CPU, mala | 64 | 50.70 | 3.41 | 7,519 | 1.009 | 148 | 159 |
+| JAX on the GPU, mala | 4 | 7.15 | 5.39 | 387 | 1.009 | 54 | 220 |
+| JAX on the GPU, mala | 64 | 14.61 | 5.56 | 7,842 | 1.009 | 537 | 867 |
+| JAX on the GPU, mala | 1024 x 200 | 91.25 | 7.40 | 17,612 | 1.045 | 193 | 210 |
+| JAX on the GPU, mala, float32 | 64 | 9.38 | 8.00 | 6,950 | 1.009 | 741 | 5,036 |
+| JAX on the GPU, mala, float32 | 1024 x 200 | 23.09 | 8.38 | 16,794 | 1.047 | 727 | 1,142 |
 
 **Logistic regression, 5,000 observations, 26 parameters**
 
 | Backend, kernel | Chains | Wall (s) | Start-up + compile (s) | Min ESS | Max R-hat | ESS/s | ESS/s after start-up |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| CPU backend, nuts | 4 | 3.17 | 0.68 | 4,779 | 1.000 | 1,508 | -- |
-| CPU backend, mala | 4 | 0.48 | 0.04 | 226 | 1.015 | 472 | -- |
-| JAX on the CPU, mala | 4 | 3.35 | 2.62 | 227 | 1.024 | 68 | 311 |
-| JAX on the CPU, mala | 64 | 5.61 | 2.47 | 4,158 | 1.014 | 742 | 1,324 |
-| JAX on the GPU, mala | 4 | 4.87 | 4.70 | 222 | 1.030 | 46 | 1,308 |
-| JAX on the GPU, mala | 64 | 8.42 | 5.86 | 4,116 | 1.015 | 489 | 1,608 |
-| JAX on the GPU, mala | 1024 x 200 | 26.95 | 6.38 | 9,976 | 1.071 | 370 | 485 |
+| CPU backend, nuts | 4 | 3.11 | 0.68 | 4,779 | 1.000 | 1,538 | -- |
+| CPU backend, mala | 4 | 0.46 | 0.04 | 226 | 1.015 | 492 | -- |
+| JAX on the CPU, mala | 4 | 3.21 | 2.51 | 227 | 1.024 | 71 | 324 |
+| JAX on the CPU, mala | 64 | 5.34 | 2.39 | 4,158 | 1.014 | 779 | 1,409 |
+| JAX on the GPU, mala | 4 | 4.72 | 4.37 | 240 | 1.026 | 51 | 686 |
+| JAX on the GPU, mala | 64 | 8.19 | 5.54 | 4,116 | 1.015 | 502 | 1,553 |
+| JAX on the GPU, mala | 1024 x 200 | 26.45 | 6.13 | 9,976 | 1.071 | 377 | 491 |
+| JAX on the GPU, mala, float32 | 64 | 5.20 | 4.26 | 3,886 | 1.015 | 747 | 4,134 |
+| JAX on the GPU, mala, float32 | 1024 x 200 | 6.47 | 4.09 | 9,329 | 1.074 | 1,443 | 3,920 |
+
+**Logistic regression, 50,000 observations, 51 parameters**
+
+| Backend, kernel | Chains | Wall (s) | Start-up + compile (s) | Min ESS | Max R-hat | ESS/s | ESS/s after start-up |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| CPU backend, nuts | 4 | 109.36 | 10.91 | 9,772 | 1.000 | 89 | -- |
+| CPU backend, mala | 4 | 14.78 | 0.44 | 288 | 1.024 | 20 | -- |
+| JAX on the CPU, mala | 4 | 14.69 | 6.14 | 345 | 1.029 | 24 | 40 |
+| JAX on the CPU, mala | 64 | 42.55 | 7.38 | 6,158 | 1.012 | 145 | 175 |
+| JAX on the GPU, mala | 4 | 11.01 | 8.36 | 337 | 1.031 | 31 | 127 |
+| JAX on the GPU, mala | 64 | 31.10 | 11.16 | 6,417 | 1.013 | 206 | 322 |
+| JAX on the GPU, mala | 1024 x 200 | 219.75 | 14.37 | 14,277 | 1.053 | 65 | 70 |
+| JAX on the GPU, mala, float32 | 64 | 8.86 | 7.93 | 5,938 | 1.013 | 670 | 6,385 |
+| JAX on the GPU, mala, float32 | 1024 x 200 | 18.05 | 7.91 | 15,319 | 1.048 | 849 | 1,511 |
 
 **Eight schools, non-centred, 10 parameters**
 
 | Backend, kernel | Chains | Wall (s) | Start-up + compile (s) | Min ESS | Max R-hat | ESS/s | ESS/s after start-up |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| CPU backend, nuts | 4 | 0.02 | 0.01 | 1,798 | 1.002 | 73,630 | -- |
-| CPU backend, mala | 4 | 0.02 | 0.01 | 532 | 1.014 | 34,682 | -- |
-| JAX on the CPU, mala | 4 | 4.45 | 4.11 | 288 | 1.014 | 65 | 846 |
-| JAX on the CPU, mala | 64 | 5.75 | 5.35 | 4,898 | 1.011 | 852 | 12,245 |
-| JAX on the GPU, mala | 4 | 2.96 | 2.88 | 303 | 1.008 | 102 | 3,786 |
-| JAX on the GPU, mala | 64 | 3.38 | 3.16 | 4,975 | 1.011 | 1,473 | 22,614 |
-| JAX on the GPU, mala | 1024 x 200 | 4.26 | 3.07 | 11,033 | 1.064 | 2,588 | 9,271 |
+| CPU backend, nuts | 4 | 0.02 | 0.01 | 1,798 | 1.002 | 80,813 | -- |
+| CPU backend, mala | 4 | 0.01 | 0.01 | 532 | 1.014 | 44,931 | -- |
+| JAX on the CPU, mala | 4 | 4.12 | 3.83 | 288 | 1.014 | 70 | 992 |
+| JAX on the CPU, mala | 64 | 5.36 | 4.99 | 4,898 | 1.011 | 914 | 13,238 |
+| JAX on the GPU, mala | 4 | 2.80 | 2.74 | 303 | 1.008 | 108 | 5,048 |
+| JAX on the GPU, mala | 64 | 3.14 | 3.00 | 4,975 | 1.011 | 1,583 | 35,536 |
+| JAX on the GPU, mala | 1024 x 200 | 3.91 | 2.87 | 11,033 | 1.064 | 2,824 | 10,608 |
+| JAX on the GPU, mala, float32 | 64 | 3.12 | 2.96 | 4,626 | 1.016 | 1,481 | 28,913 |
+| JAX on the GPU, mala, float32 | 1024 x 200 | 3.81 | 2.68 | 11,688 | 1.062 | 3,068 | 10,344 |
 
 What this says, on this machine:
 
-- **The CPU backend is faster here, in ESS per second, for every model.**
-  Its NUTS is the best choice for all three: 354, 1,508 and 73,630 ESS/s.
-  The best JAX configuration reaches 500 (the GP, 64 chains on the GPU),
-  742 (logistic, 64 chains of JAX on the *CPU*) and 2,588.
-- **Start-up and compilation cost 3-8 s** on every JAX run (Python, JAX,
-  XLA compiling the program). A small model, like eight schools, finishes
-  on the CPU backend before JAX has started.
+- **In float32, the GPU wins as soon as the model is not small.** Best
+  ESS/s against the CPU backend's NUTS: the GP 741 against 353 (2.1x), the
+  large logistic regression 849 against 89 (9.5x), the small logistic
+  regression 1,443 against 1,538 (a tie). The larger the data, the wider
+  the gap: the CPU's cost per gradient grows with it, the GPU's barely.
+- **In float64 the CPU backend wins every model but the largest.** A
+  consumer GPU runs float64 at 1/64 of its float32 rate: the RTX 4050's
+  best float64 configuration reaches 537, 502 and 2,824 ESS/s on the GP,
+  the small logistic regression and eight schools, against NUTS's 353,
+  1,538 and 80,813. Data-centre GPUs (A100, H100) run float64 at half
+  rate, so they should do far better; we have not measured one.
+- **Float32 gives the same answers here.** The posterior means agree with
+  float64's within 0.035 posterior sd and the sds within 3% on all four
+  models (64 chains each, Monte Carlo noise); see "Precision" above for which models need more digits.
+- **Start-up and compilation cost 3-14 s** on every JAX run (Python, JAX,
+  XLA compiling the program; more with more data to load). A small model,
+  like eight schools, finishes on the CPU backend before JAX has started.
 - **Many chains are nearly free, up to a point.** On the GPU, 64 chains
-  take about twice as long as 4 and give about 20 times the ESS. At 1,024
-  chains the GP's 100 x 100 Cholesky per chain and step saturates the GPU:
-  more ESS, but at a lower rate. Short chains also need their warmup:
-  with 200 draws each, R-hat is 1.05-1.07.
-- **A consumer GPU is slow in float64**: the RTX 4050 runs it at 1/64 of
-  its float32 rate. Data-centre GPUs (A100, H100) run float64 at half
-  rate, so they should do far better on the same programs; we have not
-  measured one. A kernel that tolerates float32 (`--precision float32`)
-  is the other way out on a consumer GPU.
-- **Kernel for kernel, JAX catches up as the model grows.** For the same
-  `mala`, the GPU's long-run rate is 828 ESS/s against the CPU backend's
-  462 on the GP, and 1,608 against 513 on the logistic regression. The gap
-  to the CPU backend is the CPU's NUTS, which does not run on JAX yet.
+  take about twice as long as 4 and give about 20 times the ESS. In
+  float64, 1,024 chains saturate the GPU: more ESS, at a lower rate. In
+  float32 they do not, yet. Short chains still need their warmup: with 200
+  draws each, R-hat is 1.05-1.07.
+- **The gap left is NUTS.** Kernel for kernel (`mala` against `mala`), the
+  GPU in float32 beats the CPU backend on everything but eight schools;
+  NUTS's longer trajectories are what keep the CPU ahead on small models.
+  NUTS-class kernels do not run on JAX yet.
 
-So, today: use the JAX backend for many chains of a large model, on a
-data-centre GPU or with a float32 kernel, or to run a model written in
-laplace's language; keep small and medium models, and few chains, on the
-CPU backend. Quote ESS per second, never draws per second: draws are cheap
-on a GPU, effective draws are not.
+So, today: use the JAX backend with a float32 kernel and many chains for a
+model with a lot of data or heavy linear algebra; keep small models, and
+few chains, on the CPU backend. Check a float32 run against a short
+float64 one once. Quote ESS per second, never draws per second: draws are
+cheap on a GPU, effective draws are not.
 
 ## Limits in this release
 

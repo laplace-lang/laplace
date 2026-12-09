@@ -148,7 +148,7 @@ model {
 const EVAL: &str = r#"
 import json, sys
 import laplace_jax
-laplace_jax.use_precision("float64")
+laplace_jax.use_precision(sys.argv[2] if len(sys.argv) > 2 else "float64")
 import jax, jax.numpy as jnp
 from laplace_jax.target import build
 out = []
@@ -724,10 +724,12 @@ fn builtin_data(k: usize) -> serde_json::Value {
 /// Every built-in added for targets (JAX step 6), through a lapkernel
 /// target on the JAX backend, against the same expression in Stan:
 /// values (with constants: `target +=` keeps them) and gradients.
-#[test]
-#[ignore = "needs LAPLACE_PYTHON with jax, and BridgeStan"]
-fn target_builtins_agree_with_stan() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("jax_target_builtins");
+/// The Stan side's values and gradients per term, and the JAX side's
+/// output, at `precision`.
+#[allow(clippy::type_complexity)]
+fn builtin_runs(precision: &str) -> (Vec<(Vec<f64>, Vec<Vec<f64>>)>, Vec<serde_json::Value>) {
+    let dir =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("jax_target_builtins_{precision}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let (stan, lap, target) = builtin_files();
@@ -779,7 +781,7 @@ fn target_builtins_agree_with_stan() {
     std::fs::write(&file, serde_json::Value::Array(inputs).to_string()).unwrap();
     let python = std::env::var("LAPLACE_PYTHON").unwrap_or_else(|_| "python3".into());
     let out = Command::new(python)
-        .args(["-c", EVAL, file.to_str().unwrap()])
+        .args(["-c", EVAL, file.to_str().unwrap(), precision])
         .env("PYTHONPATH", repo().join("laplace-jax/src"))
         .output()
         .unwrap();
@@ -789,6 +791,13 @@ fn target_builtins_agree_with_stan() {
         String::from_utf8_lossy(&out.stderr)
     );
     let got: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    (stan_side, got)
+}
+
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax, and BridgeStan"]
+fn target_builtins_agree_with_stan() {
+    let (stan_side, got) = builtin_runs("float64");
     let mut wrong = vec![];
     let mut worst: f64 = 0.0;
     for ((term, (lps, grads)), g) in TERMS.iter().zip(&stan_side).zip(&got) {
@@ -809,4 +818,59 @@ fn target_builtins_agree_with_stan() {
     }
     eprintln!("{} terms; worst relative difference {worst:e}", TERMS.len());
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// JAX step 8: the same terms with the target in float32, against Stan in
+/// float64. Prints each term's worst relative difference (value and
+/// gradient, relative to 1 + |value|), so the docs can say which built-ins
+/// keep how many digits. Every term must keep float32's precision to
+/// `FLOAT32_TOLERANCE` (float32 rounding is 6e-8), except those listed in
+/// `LOOSER`, each with its reason.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax, and BridgeStan"]
+fn target_builtins_in_float32() {
+    const FLOAT32_TOLERANCE: f64 = 1e-5;
+    // The derivative with respect to a large phi is a difference of terms
+    // of size n that cancel to about n * mu / phi (the likelihood is nearly
+    // flat in phi: the Poisson limit), so float32 keeps only an absolute
+    // ~1e-4 of it. The value itself keeps float32's precision.
+    const LOOSER: &[(&str, f64)] = &[(
+        "neg_binomial_2_log_lpmf(n | head(theta, 3), 1000 * exp(theta[4]))",
+        5e-4,
+    )];
+    let (stan_side, got) = builtin_runs("float32");
+    let mut wrong = vec![];
+    let mut report = vec![];
+    for ((term, (lps, grads)), g) in TERMS.iter().zip(&stan_side).zip(&got) {
+        let jlp: Vec<f64> = serde_json::from_value(g["lp"].clone()).unwrap();
+        let jg: Vec<Vec<f64>> = serde_json::from_value(g["grad"].clone()).unwrap();
+        let mut worst: f64 = 0.0;
+        for i in 0..lps.len() {
+            let mut d = |a: f64, b: f64| {
+                let e = (a - b).abs() / (1.0 + a.abs().max(b.abs()));
+                worst = worst.max(if e.is_nan() { f64::INFINITY } else { e });
+            };
+            d(jlp[i], lps[i]);
+            for (a, b) in jg[i].iter().zip(&grads[i]) {
+                d(*a, *b);
+            }
+        }
+        report.push(format!("{worst:9.1e}  {term}"));
+        let tol = LOOSER
+            .iter()
+            .find(|(t, _)| t == term)
+            .map_or(FLOAT32_TOLERANCE, |(_, tol)| *tol);
+        if worst > tol {
+            wrong.push(format!("{term}: {worst:e}"));
+        }
+    }
+    eprintln!(
+        "float32 vs Stan (float64), worst relative difference per term:\n{}",
+        report.join("\n")
+    );
+    assert!(
+        wrong.is_empty(),
+        "past {FLOAT32_TOLERANCE:e}:\n{}",
+        wrong.join("\n")
+    );
 }

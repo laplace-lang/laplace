@@ -244,6 +244,12 @@ enum SamplerAction {
         /// pass exactly where the CPU backend does
         #[arg(long, default_value = "cpu", value_parser = ["cpu", "jax"])]
         backend: String,
+        /// `--backend jax`: float64 (the default) or float32, for a kernel
+        /// declaring `: jax(float32)`. The suite's models are Stan models
+        /// (BridgeStan, double precision): this tests the kernel's own
+        /// arithmetic in float32
+        #[arg(long, value_parser = ["float64", "float32"])]
+        precision: Option<String>,
     },
 }
 
@@ -319,10 +325,15 @@ fn main() -> ExitCode {
                     sbc_thin,
                     hessian,
                     backend,
+                    precision,
                 },
         } => {
             let hessian = hessian.map(|h| HessianMode::parse(&h).expect("clap checked it"));
-            let jax = backend == "jax";
+            if backend != "jax" && precision.is_some() {
+                eprintln!("error: --precision is for --backend jax; the CPU backend is float64");
+                return ExitCode::FAILURE;
+            }
+            let jax = (backend == "jax").then(|| precision.unwrap_or_else(|| "float64".into()));
             match sbc {
                 Some(n) => sampler_sbc(
                     &sampler,
@@ -526,7 +537,7 @@ fn sampler_test(
     seed: u64,
     compare: bool,
     hessian: Option<HessianMode>,
-    jax: bool,
+    jax: Option<String>,
 ) -> ExitCode {
     use laplace_sample::suite;
     // A5: a file of shared functions has nothing to test on its own; its
@@ -560,7 +571,7 @@ fn sampler_test(
         }
     };
     eprintln!("settings: {}; seed {seed}", prepared.config_source);
-    let kernel = match jax_kernel(jax, &prepared, sets) {
+    let kernel = match jax_kernel(jax.as_deref(), &prepared, sets) {
         Ok(k) => k,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -612,16 +623,16 @@ fn sampler_test(
 /// `--backend jax`: the sampler's JAX twin, with the test file's settings
 /// and `--set`, and the note that the models go through BridgeStan.
 fn jax_kernel(
-    jax: bool,
+    jax: Option<&str>,
     prepared: &laplace_sample::suite::Prepared,
     sets: &[String],
 ) -> anyhow::Result<Option<laplace_sample::jax::JaxKernel>> {
-    if !jax {
+    let Some(precision) = jax else {
         return Ok(None);
-    }
+    };
     let mut all = prepared.config.sets();
     all.extend(sets.iter().cloned());
-    let k = laplace_sample::jax::for_test(&prepared.sampler, &all)?;
+    let k = laplace_sample::jax::for_test(&prepared.sampler, &all)?.with_precision(precision)?;
     eprintln!(
         "JAX backend: kernel `{}`; the models run through BridgeStan, on the CPU (conformance \
          testing: the times say nothing about the GPU)",
@@ -634,7 +645,7 @@ fn sampler_sbc(
     spec: &str,
     config: Option<&std::path::Path>,
     sets: &[String],
-    jax: bool,
+    jax: Option<String>,
     settings: laplace_sample::sbc::SbcSettings,
 ) -> ExitCode {
     let replicates = settings.replicates;
@@ -651,7 +662,7 @@ fn sampler_sbc(
         eprintln!("error: --sbc needs at least 10 replicates and --sbc-thin at least 1");
         return ExitCode::FAILURE;
     }
-    let kernel = match jax_kernel(jax, &prepared, sets) {
+    let kernel = match jax_kernel(jax.as_deref(), &prepared, sets) {
         Ok(k) => k,
         Err(e) => {
             eprintln!("error: {e:#}");
