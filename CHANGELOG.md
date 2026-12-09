@@ -7,7 +7,12 @@ project uses [Semantic Versioning](https://semver.org/).
 This file tracks *compiler* releases (the `laplace` binary). A Stan library's
 own versions are its business, tagged with `laplace release`.
 
-## [Unreleased] - 0.5.0
+## [0.5.0] - 2026-12-09
+
+The JAX backend: kernels marked `: jax` run on JAX (`laplace sample
+--backend jax`), against a model written as lapkernel functions and bound
+by a `target { }` in the `.lapsampler`, including model packages, float32
+and minibatch targets with the SGLD and SGHMC kernels.
 
 ### Added
 
