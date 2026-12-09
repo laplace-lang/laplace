@@ -67,6 +67,17 @@ pub fn population_builtins() -> Vec<Builtin> {
         .collect()
 }
 
+/// JAX step 9: the batch context of a kernel that `uses batches`
+/// (`log_density_grad_batch`, `data_size`, `batch_size`). Offer them
+/// **only** in such a kernel: elsewhere they are ordinary identifiers.
+pub fn batch_builtins() -> Vec<Builtin> {
+    Registry::standard()
+        .batch_entries()
+        .iter()
+        .map(to_builtin)
+        .collect()
+}
+
 fn to_builtin(e: &crate::lapkernel::builtins::Entry) -> Builtin {
     {
         Builtin {

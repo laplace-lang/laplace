@@ -131,6 +131,7 @@ pub fn parse(file: &str, src: &str) -> Result<KernelFile, LapError> {
         has_kernel: false,
         shared: vec![],
         uses_population: false,
+        uses_batches: false,
         backend: None,
         backend_option: None,
     });
@@ -219,6 +220,7 @@ fn build_kernel(p: Pair<Rule>) -> KernelFile {
         has_kernel: true,
         shared: vec![],
         uses_population: false,
+        uses_batches: false,
         backend: None,
         backend_option: None,
     };
@@ -242,6 +244,7 @@ fn build_kernel(p: Pair<Rule>) -> KernelFile {
                 k.functions.extend(s.into_inner().skip(1).map(build_fundef));
             }
             Rule::uses_population => k.uses_population = true,
+            Rule::uses_batches => k.uses_batches = true,
             Rule::backend_marker => {
                 let mut words = s.into_inner();
                 let word = words.next().expect("backend word");

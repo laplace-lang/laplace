@@ -28,7 +28,7 @@ use crate::lapkernel::{check, parse, LapError};
 use crate::lapsampler::SamplerFile;
 pub use crate::libraries::Project;
 pub use crate::symbols::{
-    adapt_tags, builtins, combinators, init_items, init_settings, kernel_index,
+    adapt_tags, batch_builtins, builtins, combinators, init_items, init_settings, kernel_index,
     population_builtins, population_settings, sampler_sections, sampler_settings,
     shared_archive_settings, AdaptTag, Builtin, BuiltinKind, Combinator, InitItem, KernelEntry,
     KernelOrigin, KernelSetting, PopulationSetting, SamplerSetting, ADAPT_DOC, ARRAY_DOC,

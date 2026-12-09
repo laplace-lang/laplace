@@ -18,6 +18,12 @@ So the unconstrained scale, and the log density on it, are the equivalent
 Stan model's (up to a constant: neither keeps the `~` constants). JAX
 differentiates the whole thing. A NaN log density is -inf, as for every
 target.
+
+A batched target (JAX step 9: `batch(n) { }` data, `log_prior` and
+`log_likelihood`) is a `BatchedTarget`: called on `q` it is the full log
+density, `prior + likelihood(all data)`; `on_batch(key)` is the estimate on
+one batch, `prior + (N / n) * likelihood(batch)`, which `uses batches`
+kernels step with (`laplace_jax.run`).
 """
 
 from __future__ import annotations
@@ -90,17 +96,53 @@ def constrain(u, lower, upper):
     return x, jnp.sum(lj)
 
 
+def take(value, idx):
+    """The observations `idx` of batched data: elements of a vector or an
+    array, rows of a matrix."""
+    if isinstance(value, _rt.GrowArray):
+        buf = jax.tree_util.tree_map(lambda b: b[idx], value.buf)
+        return _rt.GrowArray(buf, _rt.integer(idx.shape[0]))
+    return value[idx]
+
+
+class BatchedTarget:
+    """A batched target: `self(q)` is the full log density; `on_batch(key)`
+    the estimate on a batch of `batch_size` of `data_size` observations,
+    drawn uniformly with replacement from `key` (the whole data, in order,
+    when `batch_size == data_size`, so the estimate is then exact)."""
+
+    def __init__(self, full, estimate, data_size: int, batch_size: int):
+        self._full, self._estimate = full, estimate
+        self.data_size, self.batch_size = int(data_size), int(batch_size)
+
+    def __call__(self, q):
+        return self._full(q)
+
+    def indices(self, key):
+        if self.batch_size == self.data_size:
+            return jnp.arange(self.data_size)
+        return jax.random.randint(key, (self.batch_size,), 0, self.data_size)
+
+    def on_batch(self, key):
+        """The log density estimated on the batch `key` selects: a function
+        of `q` with `data_size` and `batch_size`, as the target has."""
+        idx = self.indices(key)
+        fn = lambda q: self._estimate(q, idx)  # noqa: E731
+        fn.data_size, fn.batch_size = self.data_size, self.batch_size
+        return fn
+
+
 def build(cfg: dict):
-    """`cfg` (laplace's `lapkernel_target`) -> `(logdensity_fn, names)`."""
+    """`cfg` (laplace's `lapkernel_target`) -> `(logdensity_fn, names)`;
+    the function is a `BatchedTarget` when `cfg` has a `batch`."""
     module = _load_module(cfg["module"])
-    fn = module.TARGET
     data = {n: _value(d["kind"], d["value"]) for n, d in cfg["data"].items()}
     params = cfg["parameters"]
     sizes = [math.prod(p["shape"]) for p in params]
     starts = np.concatenate([[0], np.cumsum(sizes)]).astype(int).tolist()
     args = cfg["args"]
 
-    def logdensity(q):
+    def unpack(q):
         q = jnp.asarray(q)
         values, lj = [], jnp.zeros((), q.dtype)
         for p, a, n in zip(params, starts, sizes):
@@ -114,11 +156,43 @@ def build(cfg: dict):
                 x = x.reshape(shape[1], shape[0]).T
             values.append(x)
             lj = lj + j
-        call = [values[a["param"]] if "param" in a else data[a["data"]] for a in args]
-        lp = fn(*call) + lj
+        return values, lj
+
+    def call(fn, fn_args, values, d):
+        return fn(*[values[a["param"]] if "param" in a else d[a["data"]] for a in fn_args])
+
+    def finite(lp):
         return jnp.where(jnp.isnan(lp), -jnp.inf, lp)
 
     names = list(cfg["names"])
     if len(names) != starts[-1]:
         raise ValueError(f"{len(names)} names for {starts[-1]} parameters")
-    return logdensity, names
+
+    batch = cfg.get("batch")
+    if batch is None:
+        fn = module.TARGET
+
+        def logdensity(q):
+            values, lj = unpack(q)
+            return finite(call(fn, args, values, data) + lj)
+
+        return logdensity, names
+
+    prior, likelihood = module.PRIOR, module.LIKELIHOOD
+    lik_args = batch["likelihood_args"]
+    batched = batch["vars"]
+    n_all, n = int(batch["data_size"]), int(batch["size"])
+    scale = n_all / n
+
+    def full(q):
+        values, lj = unpack(q)
+        return finite(call(prior, args, values, data) + call(likelihood, lik_args, values, data)
+                      + lj)
+
+    def estimate(q, idx):
+        values, lj = unpack(q)
+        d = {k: (take(v, idx) if k in batched else v) for k, v in data.items()}
+        lik = call(likelihood, lik_args, values, d)
+        return finite(call(prior, args, values, data) + scale * lik + lj)
+
+    return BatchedTarget(full, estimate, n_all, n), names

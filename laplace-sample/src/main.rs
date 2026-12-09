@@ -547,6 +547,17 @@ fn sampler_test(
         if let Ok(f) =
             laplace_sample::lapkernel::kernel::LapKernelFile::load(std::path::Path::new(spec))
         {
+            if f.uses_batches() {
+                eprintln!(
+                    "error: {spec}: kernel `{}` uses batches, and the reference suite's models are \
+                     Stan models, which have no batched data: there is no suite for \
+                     stochastic-gradient kernels yet. help: check it on a batched target whose \
+                     posterior is known (laplace's own tests run sgld and sghmc on a linear \
+                     regression)",
+                    f.name()
+                );
+                return ExitCode::FAILURE;
+            }
             if !f.has_kernel() {
                 println!(
                     "{spec}: shared functions only ({}), no kernel to test; the package's kernels \

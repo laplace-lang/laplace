@@ -1,0 +1,80 @@
+//@laplace
+//@brief Stochastic-gradient Langevin dynamics, preconditioned (batched targets, JAX)
+//@param noise The gradient noise's share of the step's noise while sampling: the posterior variance comes out about (1 + noise) times too large
+//
+// Welling and Teh (2011), with a diagonal preconditioner m:
+//
+//   q_new = q + h2 / 2 * m .* g + sqrt(h2 * m) .* z,   z ~ N(0, I)
+//
+// g is the gradient estimated on a batch of the data; while sampling it is
+// the one the last step passed on, so a step costs one batch gradient.
+// There is no accept test: the chain is approximate, and `noise` sets its
+// error.
+//
+// - Sampling step. In m's units the batch noise of g has variance about
+//   N/n (N observations, batches of n), and it widens the chain's variance
+//   by h2 (N/n) / 4. So h2 = 4 noise n / N, at most 0.25 (which keeps the
+//   discretization error near 6%). A smaller noise is more accurate and
+//   mixes more slowly: about 2 / h2 steps per independent draw.
+// - Preconditioner: m = 1 / diag(H), the curvature of the log density,
+//   measured during warmup with a pure-noise probe on each step's batch:
+//   g(q + sd .* z) - g(q) is H (sd .* z) for a quadratic, so
+//   -(g_probe - g)_j z_j / sd_j averages to H_jj (cross terms average to
+//   0, and the batch noise mostly cancels: the same batch at both points).
+//   It averages the last ~200 warmup steps, in curvature units, so the
+//   first, badly scaled probes are soon forgotten.
+// - Warmup: 10 steps that only probe (nothing moves before the curvature
+//   is known), then Langevin steps from q (the probe's noise plus the
+//   drift) with h2 = 0.25 up to step 50, decaying as 12.5 / iteration down
+//   to the sampling step, so warmup ends near the sampling distribution.
+//   Three batch gradients per step; at least 1000 warmup steps are
+//   advised.
+// - A step whose estimate is not finite stays where it is.
+kernel sgld : jax(float32) uses batches {
+  tuning {
+    real<lower=0> noise = 0.1;
+  }
+  state {
+    vector[dim] m = rep_vector(1, dim);
+    vector[dim] curv = rep_vector(0, dim);
+    vector[dim] zz = rep_vector(0, dim);
+  }
+  step {
+    real r = 1.0 * data_size / batch_size;
+    real h2 = fmin(0.25, 4 * noise / r);
+    vector[dim] z = std_normal_rng(dim);
+    if (is_warmup) {
+      h2 = fmax(h2, fmin(0.25, 12.5 / iteration));
+      (real lp0, vector[dim] g0) = log_density_grad_batch(q);
+      vector[dim] sd = sqrt(h2 * m);
+      (real lpp, vector[dim] gp) = log_density_grad_batch(q + sd .* z);
+      if (is_inf(lpp) == 0 && is_nan(lpp) == 0) {
+        real w = 1.0 / fmin(iteration, 200);
+        curv = curv + w * (-(gp - g0) .* z ./ sd - curv);
+        zz = zz + w * (square(z) - zz);
+        for (j in 1:dim) {
+          if (curv[j] > 0) m[j] = zz[j] / curv[j];
+        }
+      }
+      if (iteration <= 10) {
+        move(q);
+      } else {
+        vector[dim] q_new = q + 0.5 * h2 * m .* g0 + sd .* z;
+        (real lp1, vector[dim] g1) = log_density_grad_batch(q_new);
+        if (is_inf(lp1) || is_nan(lp1)) {
+          move(q);
+        } else {
+          move(q_new);
+        }
+      }
+    } else {
+      vector[dim] q_new = q + 0.5 * h2 * m .* grad + sqrt(h2 * m) .* z;
+      (real lp1, vector[dim] g1) = log_density_grad_batch(q_new);
+      if (is_inf(lp1) || is_nan(lp1)) {
+        move(q);
+      } else {
+        move(q_new);
+      }
+    }
+  }
+}

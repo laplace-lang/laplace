@@ -200,6 +200,24 @@ own versions are its business, tagged with `laplace release`.
   negative binomial in a large `phi` (1.5e-4, where the likelihood is
   nearly flat in `phi`). The benchmarks gain float32 configurations and a
   larger logistic regression (50,000 x 50).
+- JAX step 9: **batched targets and stochastic-gradient MCMC.** A
+  `target { }` can split data into observations, `batch(n) { ... }`
+  inside its `data { }`, and then names `log_prior` and `log_likelihood`
+  instead of `log_density` (the likelihood a sum over observations,
+  scaled by N / n on a batch; `--set batch_size=...` overrides n). Every
+  kernel runs on such a target exactly, on the whole data. A kernel that
+  declares `kernel k : jax uses batches` reads one random batch per step
+  through `log_density_grad_batch(x)`, `data_size` and `batch_size`; the
+  full-data built-ins and `propose` are refused in it. Two ship with the
+  JAX backend: `sgld` and `sghmc`, preconditioned by the curvature warmup
+  measures, `: jax(float32)`, with a `noise` setting that bounds how much
+  the batch noise widens the posterior. Checked on a linear regression
+  with a known posterior. A stochastic-gradient kernel anywhere it cannot
+  run (the CPU backend, a Stan model, a target without batches, the
+  reference suite) is refused before Python starts, saying where it runs.
+- `.lapsampler`: a kernel's tuning value outside a literal bound
+  (`real<lower=0> eps`) is an error when the file is checked, not when
+  the run starts.
 
 ### Changed
 

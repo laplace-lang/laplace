@@ -42,9 +42,26 @@ pub struct TargetBlock {
     /// `parameters { }`'s declarations.
     pub parameters: Vec<Decl>,
     pub density: Option<Density>,
-    /// `data`, `parameters`, `log_density`, in source order (duplicates are
+    /// `log_prior = ...;` and `log_likelihood = ...;` (JAX step 9).
+    pub prior: Option<Density>,
+    pub likelihood: Option<Density>,
+    /// `batch(n) { }` in `data { }` (JAX step 9): its declarations are in
+    /// `data`, in order, and named here.
+    pub batch: Option<BatchGroup>,
+    /// `data`, `parameters`, `log_density`, `log_prior`,
+    /// `log_likelihood` and `batch(n)`, in source order (duplicates are
     /// reported by the checker; only the first of each counts).
     pub parts: Vec<(&'static str, Span)>,
+}
+
+/// `batch(n) { vector[N] y; matrix[N, D] X; }` in a target's `data { }`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchGroup {
+    /// `n`, as written (0 is the checker's error).
+    pub size: u64,
+    /// The variables declared in it.
+    pub names: Vec<String>,
+    pub span: Span,
 }
 
 /// `log_density = source::name(a, b, c);`
@@ -257,6 +274,7 @@ fn rule_name(r: &Rule) -> String {
         Rule::target_data => "`data {`".into(),
         Rule::target_params => "`parameters {`".into(),
         Rule::target_density => "`log_density = ...;`".into(),
+        Rule::batch_group => "`batch(n) {`".into(),
         Rule::density_fn => "a function (`package::name` or `./file.lapkernel::name`)".into(),
         other => format!("{other:?}"),
     }
@@ -290,31 +308,72 @@ fn build_target(file: &str, src: &str, p: Pair<Rule>) -> Result<TargetBlock, Lap
         data: vec![],
         parameters: vec![],
         density: None,
+        prior: None,
+        likelihood: None,
+        batch: None,
         parts: vec![],
     };
     for part in p.into_inner() {
         let psp = span(&part);
         match part.as_rule() {
-            Rule::target_data | Rule::target_params => {
-                let data = part.as_rule() == Rule::target_data;
-                t.parts
-                    .push((if data { "data" } else { "parameters" }, psp));
+            Rule::target_data => {
+                t.parts.push(("data", psp));
+                let first = !t.parts[..t.parts.len() - 1]
+                    .iter()
+                    .any(|(p, _)| *p == "data");
+                let mut decls = vec![];
+                for x in part.into_inner() {
+                    match x.as_rule() {
+                        Rule::data_text => {
+                            let (a, b) = (x.as_span().start(), x.as_span().end());
+                            decls.extend(crate::lapkernel::parse::parse_decls(file, src, a, b)?);
+                        }
+                        Rule::batch_group => {
+                            let bsp = span(&x);
+                            t.parts.push(("batch(n)", bsp));
+                            let mut it = x.into_inner().filter(|y| y.as_rule() != Rule::kw_batch);
+                            let n = it.next().unwrap();
+                            let size = n.as_str().parse().unwrap_or(u64::MAX);
+                            let text = it.next().unwrap();
+                            let (a, b) = (text.as_span().start(), text.as_span().end());
+                            let group = crate::lapkernel::parse::parse_decls(file, src, a, b)?;
+                            if first && t.batch.is_none() {
+                                t.batch = Some(BatchGroup {
+                                    size,
+                                    names: group.iter().map(|d| d.name.clone()).collect(),
+                                    span: bsp,
+                                });
+                            }
+                            decls.extend(group);
+                        }
+                        _ => {}
+                    }
+                }
+                if first {
+                    t.data = decls;
+                }
+            }
+            Rule::target_params => {
+                t.parts.push(("parameters", psp));
                 let text = part
                     .into_inner()
                     .find(|x| x.as_rule() == Rule::decl_text)
                     .unwrap();
                 let (a, b) = (text.as_span().start(), text.as_span().end());
                 let decls = crate::lapkernel::parse::parse_decls(file, src, a, b)?;
-                let list = if data { &mut t.data } else { &mut t.parameters };
-                if list.is_empty() {
-                    *list = decls;
+                if t.parameters.is_empty() {
+                    t.parameters = decls;
                 }
             }
             Rule::target_density => {
-                t.parts.push(("log_density", psp));
-                let mut it = part
-                    .into_inner()
-                    .filter(|x| x.as_rule() != Rule::kw_log_density);
+                let mut it = part.into_inner();
+                let role = it.next().unwrap().into_inner().next().unwrap().as_rule();
+                let role = match role {
+                    Rule::kw_log_prior => "log_prior",
+                    Rule::kw_log_likelihood => "log_likelihood",
+                    _ => "log_density",
+                };
+                t.parts.push((role, psp));
                 let f = it.next().unwrap();
                 let mut fi = f.into_inner();
                 let first = fi.next().unwrap();
@@ -330,8 +389,13 @@ fn build_target(file: &str, src: &str, p: Pair<Rule>) -> Result<TargetBlock, Lap
                     ),
                 };
                 let args = it.map(|a| (a.as_str().to_string(), span(&a))).collect();
-                if t.density.is_none() {
-                    t.density = Some(Density {
+                let slot = match role {
+                    "log_prior" => &mut t.prior,
+                    "log_likelihood" => &mut t.likelihood,
+                    _ => &mut t.density,
+                };
+                if slot.is_none() {
+                    *slot = Some(Density {
                         source,
                         name,
                         args,

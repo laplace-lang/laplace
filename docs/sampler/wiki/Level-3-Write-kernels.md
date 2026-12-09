@@ -286,6 +286,31 @@ kernel and to every function it calls, directly or through other functions
 - **No population kernels yet.** `kernel k : jax uses population` is an
   error for now; population mode on JAX comes later.
 
+### Kernels that read batches
+
+`kernel k : jax uses batches { ... }` reads a random batch of the data
+each step instead of all of it, for a `.lapsampler` whose `target { }`
+has batched data (Level 4, "Big data"). It needs the `: jax` marker:
+only the JAX backend has batched targets.
+
+| Name | Type | What |
+| --- | --- | --- |
+| `log_density_grad_batch(x)` | `(real, vector)` | the log density and its gradient at `x`, estimated on this step's batch and scaled to the whole data (`prior + N / n * likelihood(batch)`); counted in `n_grad__` |
+| `data_size` | `int` | N, the number of observations |
+| `batch_size` | `int` | n, the batch size |
+
+- **One batch per step.** Every call in a step sees the same batch, so
+  two points can be compared on the same data. The next step draws a new
+  one (uniformly, with replacement).
+- **`lp` and `grad` are the batch estimate** at `q`, from the step that
+  moved there (on its batch, not this step's; on the first step, the
+  full density at the initial point).
+- **Nothing reads the full data.** `log_density`, `log_density_grad`,
+  `leapfrog`, the Hessian built-ins and `propose` are refused: an accept
+  test on noisy estimates is biased. End a step with `move`.
+- The shipped `sgld` and `sghmc` are written this way
+  (`laplace-sampler-syntax/kernels/`).
+
 `while`, `break`, `continue` and early `return` are all fine: a kernel is
 never differentiated, so they compile to JAX loops. `laplace sampler check`
 reports a marked kernel as such.

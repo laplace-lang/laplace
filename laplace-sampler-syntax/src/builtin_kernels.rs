@@ -31,6 +31,14 @@ impl BuiltIn {
             .into_iter()
             .find(|b| b.name() == s)
             .ok_or_else(|| {
+                if jax_kernel(s).is_some() {
+                    return anyhow::anyhow!(
+                        "`{s}` is a stochastic-gradient kernel: it runs on the JAX backend, on \
+                         a `.lapsampler` whose `target {{ }}` has batched data (`batch(n) {{ }}`). \
+                         help: laplace-sample sample --backend jax --sampler model.lapsampler \
+                         with `kernel {{ rest : {s}(); }}`"
+                    );
+                }
                 anyhow::anyhow!(
                     "unknown sampler `{s}`; built-in samplers are: {}",
                     Self::ALL.map(|b| b.name()).join(", ")
@@ -238,4 +246,20 @@ impl SamplerSpec {
             .collect::<Vec<_>>()
             .join(" ")
     }
+}
+
+/// JAX step 9: kernels that exist only as `.lapkernel` sources, for the JAX
+/// backend, named like built-ins in a `.lapsampler` (`rest : sgld();`).
+/// Both are `uses batches` kernels, so they need a batched `target { }`.
+pub const JAX_KERNELS: [(&str, &str); 2] = [
+    ("sgld", include_str!("../kernels/sgld.lapkernel")),
+    ("sghmc", include_str!("../kernels/sghmc.lapkernel")),
+];
+
+/// The source of a JAX-only kernel named `name`, if there is one.
+pub fn jax_kernel(name: &str) -> Option<&'static str> {
+    JAX_KERNELS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, src)| *src)
 }

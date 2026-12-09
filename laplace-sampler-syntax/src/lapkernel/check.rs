@@ -99,6 +99,8 @@ pub struct Checked {
     pub uses_hessian: bool,
     /// `kernel name uses population` (extensions C2, E7).
     pub uses_population: bool,
+    /// `kernel name : jax uses batches` (JAX step 9).
+    pub uses_batches: bool,
     /// The kernel reads `others`, `others_lp` or `n_others`.
     pub reads_others: bool,
     /// The kernel reads `shared_archive` or `n_shared_archive`.
@@ -142,6 +144,16 @@ pub const ACCEPT_STAT: &str = "accept";
 
 /// The context functions that evaluate the Hessian (E2).
 pub const HESSIAN_FUNCTIONS: [&str; 2] = ["log_density_hessian", "hessian_vector"];
+
+/// The built-ins that evaluate the whole target; a `uses batches` kernel
+/// reads it through `log_density_grad_batch` instead (JAX step 9).
+pub const FULL_DENSITY_FUNCTIONS: [&str; 5] = [
+    "log_density",
+    "log_density_grad",
+    "log_density_hessian",
+    "hessian_vector",
+    "leapfrog",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ctx {
@@ -204,6 +216,9 @@ struct Checker<'r> {
     /// `kernel name uses population` (C2, E7): the population context is
     /// defined. `kernel_name` names the kernel in messages.
     population: bool,
+    /// `kernel name : jax uses batches` (JAX step 9): the batch context is
+    /// defined and the full-data target is not.
+    batches: bool,
     kernel_name: String,
     reads_others: bool,
     reads_shared_archive: bool,
@@ -308,6 +323,7 @@ pub fn check_target(
         has_kernel: false,
         shared: functions.to_vec(),
         uses_population: false,
+        uses_batches: false,
         backend: Some((jax::BACKEND.to_string(), call_span)),
         backend_option: None,
     };
@@ -431,6 +447,7 @@ impl<'r> Checker<'r> {
             in_shared: false,
             warmup_guards: 0,
             population: false,
+            batches: false,
             kernel_name: String::new(),
             reads_others: false,
             reads_shared_archive: false,
@@ -496,6 +513,7 @@ impl<'r> Checker<'r> {
 
     fn kernel(&mut self, k: &KernelFile) -> Checked {
         self.population = k.uses_population;
+        self.batches = k.uses_batches;
         self.kernel_name = k.name.clone();
         let jax_reachable = self.backend_marker(k);
         let mut seen: Vec<Section> = vec![];
@@ -529,6 +547,7 @@ impl<'r> Checker<'r> {
             self.file = f.origin.clone().unwrap_or_else(|| own_file.clone());
             if self.reg.reserved(&f.name)
                 || (self.population && self.reg.get_population(&f.name).is_some())
+                || (self.batches && self.reg.get_batches(&f.name).is_some())
             {
                 self.err(
                     f.span,
@@ -741,6 +760,7 @@ impl<'r> Checker<'r> {
             uses_grad: self.uses_grad,
             uses_hessian: self.uses_hessian,
             uses_population: self.population,
+            uses_batches: self.batches,
             jax: self.jax_marked,
             jax_float32: self.jax_float32,
             reads_others: self.reads_others,
@@ -1123,6 +1143,16 @@ impl<'r> Checker<'r> {
             );
             return;
         }
+        if self.batches && self.reg.get_batches(name).is_some() {
+            self.err(
+                span,
+                format!(
+                    "`{name}` is the batch context's in a `uses batches` kernel and cannot be \
+                     redeclared; rename this one"
+                ),
+            );
+            return;
+        }
         if self.funs.contains_key(name) {
             self.err(
                 span,
@@ -1190,6 +1220,17 @@ impl<'r> Checker<'r> {
     /// and to the kernel's own sections, not to the rest of its package.
     fn backend_marker(&mut self, k: &KernelFile) -> BTreeSet<String> {
         let Some((word, sp)) = &k.backend else {
+            if k.uses_batches {
+                self.err(
+                    k.span,
+                    format!(
+                        "kernel `{}` uses batches, which only the JAX backend runs (its target \
+                         is a `target {{ }}` with `batch(n) {{ }}` data). help: write `kernel {} \
+                         : jax uses batches {{`",
+                        k.name, k.name
+                    ),
+                );
+            }
             return BTreeSet::new();
         };
         if word != jax::BACKEND {
@@ -1279,7 +1320,9 @@ impl<'r> Checker<'r> {
             ExprKind::Int(_) => true,
             ExprKind::Var(n) => match self.lookup(n) {
                 Some(v) => v.static_int,
-                None => n == "dim",
+                None => {
+                    n == "dim" || (self.batches && matches!(n.as_str(), "data_size" | "batch_size"))
+                }
             },
             ExprKind::Binary(_, a, b) => self.is_static(a) && self.is_static(b),
             ExprKind::Unary(_, a) => self.is_static(a),
@@ -1721,6 +1764,7 @@ impl<'r> Checker<'r> {
         let Some(v) = self.lookup(&lv.name).cloned() else {
             if self.reg.get(&lv.name).is_some()
                 || (self.population && self.reg.get_population(&lv.name).is_some())
+                || (self.batches && self.reg.get_batches(&lv.name).is_some())
             {
                 self.err(
                     lv.span,
@@ -1902,8 +1946,43 @@ impl<'r> Checker<'r> {
         }
     }
 
+    /// JAX step 9: a batch context value (`data_size`, `batch_size`), only
+    /// in a `uses batches` kernel.
+    fn batch_value(&mut self, name: &str, span: Span) -> Option<Ty> {
+        let en = self.reg.get_batches(name).expect("a batch name");
+        if !self.batches {
+            self.err(span, self.batch_only(name));
+            return None;
+        }
+        match &en.kind {
+            Kind::Value { ty } => Some(ty(self.dim)),
+            Kind::Function { .. } => {
+                self.err(
+                    span,
+                    format!("`{name}` is a function; call it as {name}(...)"),
+                );
+                None
+            }
+        }
+    }
+
+    fn batch_only(&self, name: &str) -> String {
+        let k = if self.kernel_name.is_empty() {
+            "name"
+        } else {
+            &self.kernel_name
+        };
+        format!(
+            "`{name}` is only defined in a kernel that `uses batches` (kernel {k} : jax uses \
+             batches {{ ... }}), on a target with `batch(n) {{ }}` data"
+        )
+    }
+
     /// C2 (E7): a population context name, or an unknown name.
     fn population_value(&mut self, name: &str, span: Span) -> Option<Ty> {
+        if self.reg.get_batches(name).is_some() {
+            return self.batch_value(name, span);
+        }
         let Some(en) = self.reg.get_population(name) else {
             self.err(span, format!("unknown name `{name}`"));
             return None;
@@ -2003,7 +2082,8 @@ impl<'r> Checker<'r> {
             }
             return Some(f.ret);
         }
-        let Some(entry) = self.reg.get(name) else {
+        let batch_fn = self.reg.get(name).is_none() && self.reg.get_batches(name).is_some();
+        let Some(entry) = self.reg.get(name).or_else(|| self.reg.get_batches(name)) else {
             self.err(span, format!("unknown function `{name}`"));
             return None;
         };
@@ -2030,6 +2110,27 @@ impl<'r> Checker<'r> {
                      density",
                 );
             }
+            return None;
+        }
+        if batch_fn && !self.batches {
+            self.err(span, self.batch_only(name));
+            return None;
+        }
+        if self.batches && (FULL_DENSITY_FUNCTIONS.contains(&name) || name == "propose") {
+            self.err(
+                span,
+                if name == "propose" {
+                    "`propose()` in a `uses batches` kernel: its accept test would compare \
+                     noisy batch estimates, which is not a valid Metropolis-Hastings step. \
+                     help: end the step with move()"
+                        .to_string()
+                } else {
+                    format!(
+                        "`{name}()` reads the full data; a `uses batches` kernel reads the \
+                         target through log_density_grad_batch(x)"
+                    )
+                },
+            );
             return None;
         }
         if HESSIAN_FUNCTIONS.contains(&name) {
@@ -2319,6 +2420,59 @@ mod tests {
     fn branches_that_each_propose_are_fine() {
         let src = kernel("    if (lp > 0) {\n      propose(q, 0);\n    } else if (lp < -5) {\n      move(q);\n    } else {\n      { propose(q + eps, 1); }\n    }");
         run(&src, Some(3)).unwrap_or_else(|e| panic!("{e:#?}"));
+    }
+
+    // ---- uses batches (JAX step 9) -------------------------------------------
+
+    fn batch_kernel(step: &str) -> String {
+        format!("kernel k : jax uses batches {{\n  step {{\n{step}\n  }}\n}}\n")
+    }
+
+    #[test]
+    fn the_built_in_sg_kernels_check() {
+        for (name, src) in crate::builtin_kernels::JAX_KERNELS {
+            let k = parse(&format!("{name}.lapkernel"), src).unwrap();
+            let c = check(name, &k, Some(4), &Registry::standard())
+                .unwrap_or_else(|e| panic!("{name}: {e:#?}"));
+            assert!(c.uses_batches, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_batch_kernel_reads_its_batch() {
+        let src = batch_kernel(
+            "    real r = 1.0 * data_size / batch_size;\n    (real l, vector[dim] g) = log_density_grad_batch(q + r * grad);\n    move(q);",
+        );
+        assert!(run(&src, Some(3)).unwrap().uses_batches);
+    }
+
+    #[test]
+    fn batch_rules() {
+        for (src, want) in [
+            (
+                kernel("    (real l, vector[dim] g) = log_density_grad_batch(q);\n    move(q);"),
+                "`log_density_grad_batch` is only defined in a kernel that `uses batches`",
+            ),
+            (
+                batch_kernel("    real l = log_density(q);\n    move(q);"),
+                "`log_density()` reads the full data",
+            ),
+            (
+                batch_kernel("    propose(q, 0);"),
+                "`propose()` in a `uses batches` kernel",
+            ),
+            (
+                batch_kernel("    int batch_size = 3;\n    move(q);"),
+                "`batch_size` is the batch context's",
+            ),
+            (
+                "kernel k uses batches {\n  step {\n    move(q);\n  }\n}\n".to_string(),
+                "uses batches, which only the JAX backend runs",
+            ),
+        ] {
+            let es = run(&src, Some(3)).expect_err(&src);
+            assert!(es.iter().any(|e| e.contains(want)), "{src}: {es:#?}");
+        }
     }
 
     // ---- types and sizes ---------------------------------------------------

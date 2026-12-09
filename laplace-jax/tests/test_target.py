@@ -107,3 +107,88 @@ def test_the_names_must_match_the_layout(tmp_path):
     cfg["names"] = cfg["names"][:-1]
     with pytest.raises(ValueError, match="8 names for 9 parameters"):
         build(cfg)
+
+
+BATCHED = '''
+import jax.numpy as jnp
+
+def prior(mu):
+    return -0.5 * mu ** 2
+
+def lik(X, y, k, mu):
+    # Uses the rows of X, the elements of y and the unbatched k, in a sum
+    # over the observations: what the N / n scaling assumes.
+    return jnp.sum(-0.5 * (y - X[:, 0] * mu) ** 2 + k)
+
+PRIOR = prior
+LIKELIHOOD = lik
+'''
+
+
+def _batched(tmp_path, size, n=6):
+    p = tmp_path / "batched.py"
+    p.write_text(BATCHED)
+    rng = np.random.default_rng(0)
+    return {
+        "module": str(p),
+        "data": {
+            "N": {"kind": "int", "value": n},
+            "k": {"kind": "real", "value": 0.25},
+            "X": {"kind": "matrix", "value": rng.normal(size=(n, 2)).tolist()},
+            "y": {"kind": "vector", "value": rng.normal(size=n).tolist()},
+        },
+        "parameters": [{"name": "mu", "shape": [], "lower": 0.0, "upper": None}],
+        "args": [{"param": 0}],
+        "names": ["mu"],
+        "batch": {"size": size, "data_size": n, "vars": ["X", "y"],
+                  "likelihood_args": [{"data": "X"}, {"data": "y"}, {"data": "k"}, {"param": 0}]},
+    }
+
+
+def _by_hand(cfg, q, rows):
+    X = np.array(cfg["data"]["X"]["value"])[rows]
+    y = np.array(cfg["data"]["y"]["value"])[rows]
+    mu = np.exp(q)
+    lik = np.sum(-0.5 * (y - X[:, 0] * mu) ** 2 + 0.25)
+    return -0.5 * mu ** 2, lik, q  # prior, likelihood, log Jacobian
+
+
+def test_a_batched_target_is_prior_plus_likelihood(tmp_path):
+    from laplace_jax.target import BatchedTarget
+    cfg = _batched(tmp_path, 2)
+    t, names = build(cfg)
+    assert isinstance(t, BatchedTarget) and names == ["mu"]
+    assert (t.data_size, t.batch_size) == (6, 2)
+    q = jnp.array([0.3])
+    pr, lik, lj = _by_hand(cfg, 0.3, np.arange(6))
+    np.testing.assert_allclose(t(q), pr + lik + lj, rtol=1e-12)
+    # The estimate on the batch the key picks: the prior and the Jacobian
+    # once, the likelihood scaled by N / n.
+    key = jax.random.key(3)
+    rows = np.asarray(t.indices(key))
+    assert rows.shape == (2,)
+    pr, lik, lj = _by_hand(cfg, 0.3, rows)
+    fn = t.on_batch(key)
+    assert (fn.data_size, fn.batch_size) == (6, 2)
+    np.testing.assert_allclose(fn(q), pr + 3 * lik + lj, rtol=1e-12)
+    # Differentiable.
+    assert np.isfinite(float(jax.grad(fn)(q)[0]))
+
+
+def test_the_whole_data_as_a_batch_is_exact(tmp_path):
+    t, _ = build(_batched(tmp_path, 6))
+    q = jnp.array([-0.4])
+    for seed in range(3):
+        fn = t.on_batch(jax.random.key(seed))
+        np.testing.assert_allclose(fn(q), t(q), rtol=1e-14)
+
+
+def test_the_estimate_is_unbiased(tmp_path):
+    # With replacement, each row is drawn n times out of N on average:
+    # the mean of the estimate over many batches is the full density.
+    t, _ = build(_batched(tmp_path, 2))
+    q = jnp.array([0.1])
+    keys = jax.random.split(jax.random.key(0), 20000)
+    est = jax.vmap(lambda k: t._estimate(q, t.indices(k)))(keys)
+    se = float(jnp.std(est)) / np.sqrt(len(keys))
+    assert abs(float(jnp.mean(est)) - float(t(q))) < 4 * se

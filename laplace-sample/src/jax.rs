@@ -120,7 +120,11 @@ fn kernel_path(sampler: &str) -> anyhow::Result<String> {
         "a .lapsampler does not run on the JAX backend yet: give --sampler a kernel \
          (rwm, mala, or a .lapkernel marked `: jax`)"
     );
-    let Some((name, src)) = BUILTIN_KERNELS.iter().find(|(n, _)| *n == sampler) else {
+    let found = BUILTIN_KERNELS
+        .iter()
+        .chain(laplace_sampler_syntax::builtin_kernels::JAX_KERNELS.iter())
+        .find(|(n, _)| *n == sampler);
+    let Some((name, src)) = found else {
         anyhow::ensure!(
             sampler != "nuts",
             "the default sampler, nuts, does not run on the JAX backend yet. help: give \
@@ -308,13 +312,27 @@ pub fn sample(
         );
     }
 
+    // JAX step 9: `--set batch_size=n` is the target's, not the kernel's.
+    let mut batch_size = None;
+    let mut sets = vec![];
+    for s in &args.set {
+        match s.split_once('=') {
+            Some(("batch_size", v)) => {
+                batch_size = Some(v.trim().parse::<u64>().map_err(|_| {
+                    anyhow::anyhow!("--set batch_size: `{v}` is not a whole number")
+                })?)
+            }
+            _ => sets.push(s.clone()),
+        }
+    }
+
     // The kernel: checked, marked, compiled. A .lapsampler gives it (one
     // line, `rest : <kernel>`), its run lengths and maybe the target.
     let (kernel_spec, label, file) = if args.sampler.ends_with(".lapsampler") {
         anyhow::ensure!(
-            args.set.is_empty(),
-            "--set does not apply to a .lapsampler: kernel settings go in the file, e.g. \
-             mala(step_size = 0.1)"
+            sets.is_empty(),
+            "--set does not apply to a .lapsampler (other than batch_size): kernel settings \
+             go in the file, e.g. mala(step_size = 0.1)"
         );
         let f = crate::lapsampler::SamplerFile::load(Path::new(&args.sampler))
             .map_err(crate::lapsampler::errors)?;
@@ -330,7 +348,7 @@ pub fn sample(
             Some(format!("{} (built-in)", args.sampler))
         };
         (
-            Sampler::from_arg(&kernel_path(&args.sampler)?, &args.set)?,
+            Sampler::from_arg(&kernel_path(&args.sampler)?, &sets)?,
             label,
             None,
         )
@@ -353,6 +371,30 @@ pub fn sample(
     let kernel = compile(kernel_spec, label)?;
     let (spec, checked) = (&kernel.spec, &kernel.checked);
     let fs = kernel.file();
+    let batched =
+        matches!(target, JaxTarget::Sampler) && file_target.is_some_and(|t| t.batch.is_some());
+    if checked.uses_batches && !matches!(target, JaxTarget::Python(_)) && !batched {
+        anyhow::bail!(
+            "kernel `{}` uses batches: it needs a target with batched data (`batch(n) {{ }}` in \
+             its `target {{ data {{ }} }}`, with `log_prior` and `log_likelihood`); {}",
+            checked.kernel.name,
+            match target {
+                JaxTarget::Stan => "a Stan model has none",
+                _ => "this target has none",
+            }
+        );
+    }
+    anyhow::ensure!(
+        batch_size.is_none() || batched,
+        "--set batch_size is for a target with batched data (`batch(n) {{ }}`)"
+    );
+    if batch_size.is_some() && !checked.uses_batches {
+        eprintln!(
+            "warning: --set batch_size has no effect: kernel `{}` does not use batches (it \
+             reads the whole data every step)",
+            checked.kernel.name
+        );
+    }
     anyhow::ensure!(
         precision == "float64" || checked.jax_float32,
         "kernel `{k}` runs in float64 only: it does not declare that it tolerates float32. \
@@ -405,7 +447,7 @@ pub fn sample(
                 args.hessian.is_none(),
                 "--hessian does not apply to a target {{ }}: its Hessians are exact (autodiff)"
             );
-            let prepared = crate::jax_target::prepare(t, args.data.as_deref())?;
+            let prepared = crate::jax_target::prepare_with(t, args.data.as_deref(), batch_size)?;
             let stem = Path::new(&args.sampler)
                 .file_stem()
                 .map_or("target".into(), |s| s.to_string_lossy().into_owned());

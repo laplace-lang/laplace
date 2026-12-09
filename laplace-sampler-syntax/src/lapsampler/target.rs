@@ -39,7 +39,7 @@ use crate::lapkernel::types::{Size, Ty};
 use crate::lapkernel::LapError;
 use crate::libraries::KernelPackage;
 
-use super::parse::{DensitySource, TargetBlock};
+use super::parse::{Density, DensitySource, TargetBlock};
 
 /// What a declared variable holds.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,9 +82,12 @@ pub struct TargetVar {
 pub struct TargetSpec {
     pub data: Vec<TargetVar>,
     pub parameters: Vec<TargetVar>,
-    /// The log density's function, and the names passed to it.
+    /// The log density's function, and the names passed to it: the
+    /// `log_density`, or for a batched target the `log_prior`.
     pub entry: String,
     pub args: Vec<String>,
+    /// JAX step 9: `batch(n) { }` data, and the likelihood.
+    pub batch: Option<BatchSpec>,
     /// Its functions, checked (`kernel.functions`: every function in scope).
     pub checked: Checked,
     /// Where the functions come from, for provenance: `./model.lapkernel`
@@ -93,6 +96,19 @@ pub struct TargetSpec {
     /// The files the functions come from, `(name, source)`: hashed into
     /// the compiled module's cache key and the CSV provenance.
     pub sources: Vec<(String, String)>,
+    pub span: Span,
+}
+
+/// A batched target (JAX step 9): the log density on a batch of `size`
+/// of N observations is `prior + (N / size) * likelihood(batch)`, and on
+/// the full data `prior + likelihood(all)`.
+#[derive(Clone, Debug)]
+pub struct BatchSpec {
+    pub size: u64,
+    /// The batched data, in declaration order.
+    pub vars: Vec<String>,
+    pub likelihood: String,
+    pub likelihood_args: Vec<String>,
     pub span: Span,
 }
 
@@ -365,28 +381,125 @@ pub fn check(
         );
     }
 
-    let Some(den) = &t.density else {
-        c.err(
-            t.span,
-            "the target has no `log_density = <function>(<data and parameter names>);`",
-        );
-        return Err(c.errors);
-    };
-    // The names passed.
-    let mut args = vec![];
-    for (n, sp) in &den.args {
-        let v = data.iter().chain(&parameters).find(|v| &v.name == n);
-        match v {
-            Some(v) => args.push((n.clone(), v.shape.ty())),
-            None if names.contains_key(n) => {} // declared, but in error
-            None => c.err(
-                *sp,
-                format!("`{n}` is not declared in the target's `data {{ }}` or `parameters {{ }}`"),
-            ),
+    // JAX step 9: batched data, and which functions the target names.
+    let batch_names: Vec<String> = t.batch.as_ref().map_or(vec![], |b| b.names.clone());
+    if let Some(b) = &t.batch {
+        if b.size == 0 {
+            c.err(b.span, "batch(0): a batch needs at least one observation");
+        }
+        for v in data.iter().filter(|v| batch_names.contains(&v.name)) {
+            if matches!(v.shape, Shape::Int | Shape::Real) {
+                c.err(
+                    v.span,
+                    format!(
+                        "`{}` in batch(n) {{ }} is a single number, with no axis to split: \
+                         batched data is vectors (elements), matrices (rows) or arrays \
+                         (elements), all of the same length. help: declare it before the \
+                         batch(n) {{ }} group",
+                        v.name
+                    ),
+                );
+            }
+        }
+        if batch_names.is_empty() {
+            c.err(b.span, "batch(n) { } declares no data");
         }
     }
+    let roles: Vec<(&str, &Density)> = match (&t.batch, &t.density, &t.prior, &t.likelihood) {
+        (None, Some(d), None, None) => vec![("log_density", d)],
+        (None, None, None, None) => {
+            c.err(
+                t.span,
+                "the target has no `log_density = <function>(<data and parameter names>);`",
+            );
+            return Err(c.errors);
+        }
+        (None, _, p, l) => {
+            let sp = p.as_ref().or(l.as_ref()).map_or(t.span, |d| d.span);
+            c.err(
+                sp,
+                "`log_prior` and `log_likelihood` are for a target with batched data \
+                 (`batch(n) { }` in its `data { }`). help: write `log_density = ...;`, or \
+                 batch the data",
+            );
+            return Err(c.errors);
+        }
+        (Some(b), d, p, l) => {
+            if let Some(d) = d {
+                c.err(
+                    d.span,
+                    "a target with `batch(n) { }` data names `log_prior = ...;` (no batched \
+                     data) and `log_likelihood = ...;` (the batched data), not `log_density`: \
+                     a batch scales the likelihood, not the prior",
+                );
+            }
+            match (p, l) {
+                (Some(p), Some(l)) => vec![("log_prior", p), ("log_likelihood", l)],
+                _ => {
+                    c.err(
+                        b.span,
+                        format!(
+                            "a target with `batch(n) {{ }}` data needs {}",
+                            match (p, l) {
+                                (None, None) => "`log_prior = ...;` and `log_likelihood = ...;`",
+                                (None, _) => "`log_prior = ...;` too",
+                                _ => "`log_likelihood = ...;` too",
+                            }
+                        ),
+                    );
+                    return Err(c.errors);
+                }
+            }
+        }
+    };
+
+    // The names passed.
+    let mut all_args: Vec<Vec<(String, Ty)>> = vec![];
+    for (role, den) in &roles {
+        let mut args = vec![];
+        let mut batched = false;
+        for (n, sp) in &den.args {
+            let v = data.iter().chain(&parameters).find(|v| &v.name == n);
+            match v {
+                Some(v) => args.push((n.clone(), v.shape.ty())),
+                None if names.contains_key(n) => {} // declared, but in error
+                None => c.err(
+                    *sp,
+                    format!(
+                        "`{n}` is not declared in the target's `data {{ }}` or `parameters {{ }}`"
+                    ),
+                ),
+            }
+            if batch_names.contains(n) {
+                batched = true;
+                if *role == "log_prior" {
+                    c.err(
+                        *sp,
+                        format!(
+                            "`{n}` is batched data: the prior is computed once per step, not per \
+                             batch. help: pass it to `log_likelihood`"
+                        ),
+                    );
+                }
+            }
+        }
+        if *role == "log_likelihood" && !batched {
+            c.err(
+                den.span,
+                format!(
+                    "`log_likelihood` takes none of the batched data ({}): it is the part of \
+                     the target a batch estimates",
+                    batch_names.join(", ")
+                ),
+            );
+        }
+        all_args.push(args);
+    }
     for p in &parameters {
-        if !den.args.iter().any(|(n, _)| n == &p.name) {
+        if !roles
+            .iter()
+            .any(|(_, d)| d.args.iter().any(|(n, _)| n == &p.name))
+        {
             c.warnings.push(LapError::new(
                 file,
                 p.span,
@@ -398,34 +511,108 @@ pub fn check(
             ));
         }
     }
+    if let [(_, p), (_, l)] = &roles[..] {
+        if p.source != l.source {
+            c.err(
+                l.span,
+                "`log_prior` and `log_likelihood` must come from the same file or package in \
+                 this release",
+            );
+            return Err(c.errors);
+        }
+    }
 
     // The functions.
-    let (functions, sources, label): (Vec<FunDef>, Vec<(String, String)>, String) = match &den
-        .source
-    {
+    let den = roles[0].1;
+    let Some((functions, sources, label)) =
+        density_functions(&mut c, den, dir, imported, libraries)
+    else {
+        return Err(c.errors);
+    };
+    let mut checked = None;
+    for ((_, den), args) in roles.iter().zip(&all_args) {
+        match check_target(
+            &functions,
+            &den.name,
+            args,
+            (file, den.span),
+            &Registry::standard(),
+        ) {
+            Ok(k) => {
+                if checked.is_none() {
+                    checked = Some(k);
+                } else if let Some(first) = checked.as_mut() {
+                    first.warnings.extend(k.warnings);
+                }
+            }
+            Err(es) => c.errors.extend(es),
+        }
+    }
+    if !c.errors.is_empty() {
+        c.errors.dedup();
+        return Err(c.errors);
+    }
+    let mut checked = checked.expect("no errors");
+    checked.warnings.dedup();
+    checked.warnings.extend(c.warnings);
+    let names_of = |d: &Density| d.args.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+    let batch = match (&t.batch, roles.get(1)) {
+        (Some(b), Some((_, l))) => Some(BatchSpec {
+            size: b.size,
+            vars: batch_names.clone(),
+            likelihood: l.name.clone(),
+            likelihood_args: names_of(l),
+            span: b.span,
+        }),
+        _ => None,
+    };
+    Ok(TargetSpec {
+        data,
+        parameters,
+        entry: den.name.clone(),
+        args: names_of(den),
+        batch,
+        checked,
+        label,
+        sources,
+        span: t.span,
+    })
+}
+
+/// The functions `den` names, from its file or package: `(functions,
+/// sources, label)`, or `None` after recording why not.
+#[allow(clippy::type_complexity)]
+fn density_functions(
+    c: &mut Ctx,
+    den: &Density,
+    dir: &Path,
+    imported: &[String],
+    libraries: &[KernelPackage],
+) -> Option<(Vec<FunDef>, Vec<(String, String)>, String)> {
+    match &den.source {
         DensitySource::None => {
             c.err(
                 den.span,
                 format!(
                     "say where `{}` is defined: `./file.lapkernel::{0}(...)` for a local \
-                         file, or `package::{0}(...)` for an imported package",
+                     file, or `package::{0}(...)` for an imported package",
                     den.name
                 ),
             );
-            return Err(c.errors);
+            None
         }
         DensitySource::Path(p) => {
             let path = dir.join(p.strip_prefix("./").unwrap_or(p));
             let shown = path.display().to_string();
             if !path.is_file() {
                 c.err(den.span, format!("{shown} does not exist"));
-                return Err(c.errors);
+                return None;
             }
             let src = match std::fs::read_to_string(&path) {
                 Ok(s) => s,
                 Err(e) => {
                     c.err(den.span, format!("cannot read {shown}: {e}"));
-                    return Err(c.errors);
+                    return None;
                 }
             };
             // Parsed here, checked by check_target: an error in the
@@ -433,7 +620,7 @@ pub fn check(
             match crate::lapkernel::parse::parse(&shown, &src) {
                 Err(e) => {
                     c.errors.push(e);
-                    return Err(c.errors);
+                    None
                 }
                 Ok(k) => {
                     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
@@ -447,7 +634,7 @@ pub fn check(
                     funs.extend(k.shared.iter().cloned());
                     let mut sources = vec![(shown.clone(), src)];
                     sources.extend(package_sources);
-                    (funs, sources, p.clone())
+                    Some((funs, sources, p.clone()))
                 }
             }
         }
@@ -459,7 +646,7 @@ pub fn check(
                         format!("`{pkg}` is not imported: add `library {{ import {pkg}; }}`"),
                     );
                 }
-                return Err(c.errors);
+                return None;
             };
             let name = lib.name.clone();
             let sub = lib.functions_dir();
@@ -467,41 +654,13 @@ pub fn check(
                 package_functions(&lib.dir.join(sub), None, &move |f: &str| {
                     format!("{name}/{sub}/{f}")
                 });
-            (
+            Some((
                 funs,
                 sources,
                 format!("package {} {}", lib.name, lib.version),
-            )
+            ))
         }
-    };
-    let checked = match check_target(
-        &functions,
-        &den.name,
-        &args,
-        (file, den.span),
-        &Registry::standard(),
-    ) {
-        Ok(k) => Some(k),
-        Err(es) => {
-            c.errors.extend(es);
-            None
-        }
-    };
-    if !c.errors.is_empty() {
-        return Err(c.errors);
     }
-    let mut checked = checked.expect("no errors");
-    checked.warnings.extend(c.warnings);
-    Ok(TargetSpec {
-        data,
-        parameters,
-        entry: den.name.clone(),
-        args: den.args.iter().map(|(n, _)| n.clone()).collect(),
-        checked,
-        label,
-        sources,
-        span: t.span,
-    })
 }
 
 #[cfg(test)]
@@ -699,5 +858,127 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.message.contains("parameter `nu` is not passed")));
+    }
+
+    const BATCHED: &str = "functions {
+  real prior(vector beta) { return normal_lpdf(beta | 0, 10); }
+  real lik(matrix X, vector y, vector beta) { return normal_lpdf(y | X * beta, 1); }
+}
+";
+
+    const BATCHED_BODY: &str = "    data {
+      int<lower=1> N;
+      int<lower=1> D;
+      batch(100) { matrix[N, D] X; vector[N] y; }
+      real mybatch_scale;
+    }
+    parameters { vector[D] beta; }
+    log_prior = ./model.lapkernel::prior(beta);
+    log_likelihood = ./model.lapkernel::lik(X, y, beta);";
+
+    /// JAX step 9: `batch(n) { }` data, `log_prior` and `log_likelihood`;
+    /// the batched declarations stay in `data`, in order, and a name like
+    /// `mybatch_scale` is not taken for a batch group.
+    #[test]
+    fn a_batched_target_parses_and_checks() {
+        let d = dir("batched", BATCHED);
+        let f = load(&d, BATCHED_BODY).unwrap();
+        let t = f.target.as_ref().unwrap();
+        assert_eq!(
+            t.data.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(),
+            ["N", "D", "X", "y", "mybatch_scale"]
+        );
+        assert_eq!(
+            (t.entry.as_str(), &t.args[..]),
+            ("prior", &["beta".to_string()][..])
+        );
+        let b = t.batch.as_ref().unwrap();
+        assert_eq!(b.size, 100);
+        assert_eq!(b.vars, ["X", "y"]);
+        assert_eq!(b.likelihood, "lik");
+        assert_eq!(b.likelihood_args, ["X", "y", "beta"]);
+        // Both functions are emitted, once each.
+        let py = crate::lapkernel::jax_emit::emit_target_entries(
+            &t.checked,
+            &Registry::standard(),
+            &t.label,
+            &[("PRIOR", "prior"), ("LIKELIHOOD", "lik")],
+        )
+        .unwrap();
+        assert!(py.contains("\nPRIOR = prior\nLIKELIHOOD = lik\n"), "{py}");
+        assert_eq!(py.matches("\ndef prior(").count(), 1);
+    }
+
+    #[test]
+    fn batched_targets_are_checked() {
+        let d = dir("batched_errors", BATCHED);
+        let data = "    data { int<lower=1> N; int<lower=1> D; batch(100) { matrix[N, D] X; vector[N] y; } }\n    parameters { vector[D] beta; }\n";
+        for (body, want) in [
+            (
+                format!("{data}    log_density = ./model.lapkernel::prior(beta);"),
+                "names `log_prior = ...;` (no batched",
+            ),
+            (
+                format!("{data}    log_prior = ./model.lapkernel::prior(beta);"),
+                "needs `log_likelihood = ...;` too",
+            ),
+            (
+                "    data { int<lower=1> N; vector[N] y; }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapkernel::prior(beta);\n    log_likelihood = ./model.lapkernel::prior(beta);".to_string(),
+                "are for a target with batched data",
+            ),
+            (
+                format!("{data}    log_prior = ./model.lapkernel::lik(X, y, beta);\n    log_likelihood = ./model.lapkernel::lik(X, y, beta);"),
+                "`X` is batched data: the prior",
+            ),
+            (
+                format!("{data}    log_prior = ./model.lapkernel::prior(beta);\n    log_likelihood = ./model.lapkernel::prior(beta);"),
+                "takes none of the batched data (X, y)",
+            ),
+            (
+                "    data { int N; batch(10) { int k; vector[N] y; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapkernel::prior(beta);\n    log_likelihood = ./model.lapkernel::lik(y, y, beta);".to_string(),
+                "`k` in batch(n) { } is a single number",
+            ),
+            (
+                "    data { int N; batch(0) { vector[N] y; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapkernel::prior(beta);\n    log_likelihood = ./model.lapkernel::prior(beta);".to_string(),
+                "batch(0)",
+            ),
+            (
+                "    data { int N; batch(5) { vector[N] y; } batch(5) { vector[N] z; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapkernel::prior(beta);\n    log_likelihood = ./model.lapkernel::prior(beta);".to_string(),
+                "`batch(n)` is given twice",
+            ),
+        ] {
+            let errs = load(&d, &body).unwrap_err();
+            assert!(errs.iter().any(|e| e.contains(want)), "{body}: {errs:?}");
+        }
+    }
+
+    /// A `uses batches` kernel needs a batched target; sgld and sghmc
+    /// are found by name and take no `step_size`.
+    #[test]
+    fn sg_kernels_need_a_batched_target() {
+        let d = dir("sg", BATCHED);
+        let with = |kernel: &str, body: &str| {
+            let src = format!(
+                "sampler s {{\n  target {{\n{body}\n  }}\n  kernel {{ rest : {kernel}; }}\n}}\n"
+            );
+            SamplerFile::from_source("s.lapsampler", src, &d)
+                .map_err(|es| es.iter().map(|e| e.to_string()).collect::<Vec<_>>())
+        };
+        for k in ["sgld()", "sghmc(noise = 0.05, friction = 2)"] {
+            with(k, BATCHED_BODY).unwrap_or_else(|e| panic!("{k}: {e:#?}"));
+        }
+        let unbatched = "    data { int<lower=1> N; vector[N] y; }\n    parameters { vector[1] beta; }\n    log_density = ./model.lapkernel::prior(beta);";
+        for (k, body, want) in [
+            (
+                "sgld()",
+                unbatched,
+                "sgld uses batches: it needs a `target { }` with batched data",
+            ),
+            ("sgld(step_size = 0.1)", BATCHED_BODY, "step_size"),
+            ("sgld(noise = -1)", BATCHED_BODY, "noise"),
+        ] {
+            let errs = with(k, body).unwrap_err();
+            assert!(errs.iter().any(|e| e.contains(want)), "{k}: {errs:?}");
+        }
     }
 }

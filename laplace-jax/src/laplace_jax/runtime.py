@@ -102,6 +102,15 @@ class Context(NamedTuple):
     iteration: Any
     logdensity_fn: Callable
 
+    # JAX step 9: a `uses batches` kernel's batch context.
+    @property
+    def data_size(self) -> int:
+        return self.logdensity_fn.data_size
+
+    @property
+    def batch_size(self) -> int:
+        return self.logdensity_fn.batch_size
+
 
 class GrowArray(NamedTuple):
     """A growable array, `array[<= N] T`: a buffer of `N` elements (every

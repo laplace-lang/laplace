@@ -324,6 +324,22 @@ pub struct Prepared {
 /// Read `data` (a CmdStan JSON file), check it against `spec`, work out
 /// the layout, and compile the functions into the cache.
 pub fn prepare(spec: &TargetSpec, data: Option<&Path>) -> anyhow::Result<Prepared> {
+    prepare_with(spec, data, None)
+}
+
+/// [`prepare`], with the batch size of a batched target (JAX step 9)
+/// overridden by `--set batch_size=...`.
+pub fn prepare_with(
+    spec: &TargetSpec,
+    data: Option<&Path>,
+    batch_size: Option<u64>,
+) -> anyhow::Result<Prepared> {
+    if batch_size.is_some() && spec.batch.is_none() {
+        anyhow::bail!(
+            "--set batch_size: the target has no batched data (`batch(n) {{ }}` in its \
+             data {{ }})"
+        );
+    }
     let json: Value = match data {
         Some(p) => {
             let text = std::fs::read_to_string(p)
@@ -346,6 +362,8 @@ pub fn prepare(spec: &TargetSpec, data: Option<&Path>) -> anyhow::Result<Prepare
         .ok_or_else(|| anyhow::anyhow!("--data must be a JSON object of name: value"))?;
     let mut env: HashMap<String, Num> = HashMap::new();
     let mut values = serde_json::Map::new();
+    // Batched data: every variable's first axis, which must agree.
+    let mut lengths: Vec<(&str, usize)> = vec![];
     for d in &spec.data {
         let v = obj.get(&d.name).ok_or_else(|| {
             anyhow::anyhow!(
@@ -359,6 +377,13 @@ pub fn prepare(spec: &TargetSpec, data: Option<&Path>) -> anyhow::Result<Prepare
             upper: bound(d.upper.as_ref(), &env, false)?,
         };
         let value = check.value(&d.shape, v, &env, "")?;
+        if spec
+            .batch
+            .as_ref()
+            .is_some_and(|b| b.vars.contains(&d.name))
+        {
+            lengths.push((&d.name, value.as_array().map_or(0, |a| a.len())));
+        }
         match &d.shape {
             Shape::Int => {
                 env.insert(d.name.clone(), Num::Int(value.as_i64().unwrap()));
@@ -392,16 +417,47 @@ pub fn prepare(spec: &TargetSpec, data: Option<&Path>) -> anyhow::Result<Prepare
         "the target's parameters have no elements (every size is 0)"
     );
     let module = compile(spec)?;
-    let args: Vec<Value> = spec
-        .args
-        .iter()
-        .map(
-            |n| match spec.parameters.iter().position(|p| &p.name == n) {
-                Some(i) => json!({"param": i}),
-                None => json!({"data": n}),
-            },
-        )
-        .collect();
+    let arg_refs = |names: &[String]| -> Vec<Value> {
+        names
+            .iter()
+            .map(
+                |n| match spec.parameters.iter().position(|p| &p.name == n) {
+                    Some(i) => json!({"param": i}),
+                    None => json!({"data": n}),
+                },
+            )
+            .collect()
+    };
+    let args = arg_refs(&spec.args);
+    let batch = match &spec.batch {
+        None => Value::Null,
+        Some(b) => {
+            let (first, n_all) = lengths[0];
+            if let Some((other, len)) = lengths.iter().find(|(_, l)| *l != n_all) {
+                anyhow::bail!(
+                    "--data: the batched data must all have the same length (their \
+                     observations): `{first}` has {n_all}, `{other}` has {len}"
+                );
+            }
+            anyhow::ensure!(
+                n_all > 0,
+                "--data: the batched data (`{first}`, ...) has no observations"
+            );
+            let size = batch_size.unwrap_or(b.size);
+            anyhow::ensure!(size >= 1, "batch_size must be at least 1");
+            anyhow::ensure!(
+                size as usize <= n_all,
+                "the batch size {size} is larger than the data ({n_all} observations). help: \
+                 --set batch_size=<at most {n_all}>, or batch({n_all}) for the whole data"
+            );
+            json!({
+                "size": size,
+                "data_size": n_all,
+                "vars": b.vars,
+                "likelihood_args": arg_refs(&b.likelihood_args),
+            })
+        }
+    };
     let config = json!({
         "module": module,
         "data": values,
@@ -413,6 +469,7 @@ pub fn prepare(spec: &TargetSpec, data: Option<&Path>) -> anyhow::Result<Prepare
         })).collect::<Vec<_>>(),
         "args": args,
         "names": layout.columns(),
+        "batch": batch,
     });
     Ok(Prepared { config, layout })
 }
@@ -438,7 +495,14 @@ fn param_layout(p: &TargetVar, env: &HashMap<String, Num>) -> anyhow::Result<Par
 
 /// Emit the target's functions into `<cache>/targets/<hash>/target.py`.
 pub fn compile(spec: &TargetSpec) -> anyhow::Result<PathBuf> {
-    compile_function(&spec.checked, &spec.label, &spec.entry)
+    match &spec.batch {
+        None => compile_function(&spec.checked, &spec.label, &spec.entry),
+        Some(b) => compile_entries(
+            &spec.checked,
+            &spec.label,
+            &[("PRIOR", &spec.entry), ("LIKELIHOOD", &b.likelihood)],
+        ),
+    }
 }
 
 /// Emit `entry` and the functions it reaches (checked by
@@ -449,8 +513,18 @@ pub fn compile_function(
     label: &str,
     entry: &str,
 ) -> anyhow::Result<PathBuf> {
-    let module =
-        jax_emit::emit_target(checked, &Registry::standard(), label, entry).map_err(|es| {
+    compile_entries(checked, label, &[("TARGET", entry)])
+}
+
+/// [`compile_function`] with several entry points, each bound to a module
+/// constant (`jax_emit::emit_target_entries`).
+pub fn compile_entries(
+    checked: &laplace_sampler_syntax::lapkernel::check::Checked,
+    label: &str,
+    entries: &[(&str, &str)],
+) -> anyhow::Result<PathBuf> {
+    let module = jax_emit::emit_target_entries(checked, &Registry::standard(), label, entries)
+        .map_err(|es| {
             anyhow::anyhow!(
                 "{}",
                 es.iter()
@@ -515,5 +589,78 @@ mod tests {
             ["a", "v.1", "v.2", "m.1.1", "m.2.1", "m.1.2", "m.2.2", "m.1.3", "m.2.3"]
         );
         assert_eq!(l.dim(), 9);
+    }
+
+    /// JAX step 9: what `prepare_with` checks on a batched target's data,
+    /// and the batch it records.
+    #[test]
+    fn batched_data_is_checked() {
+        let d = std::env::temp_dir().join(format!("laplace_prepare_batch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("m.lapkernel"),
+            "functions {\n  real prior(real mu) { return normal_lpdf(mu | 0, 1); }\n  \
+             real lik(vector y, vector w, real mu) { return normal_lpdf(y | mu, 1) + sum(w); }\n}\n",
+        )
+        .unwrap();
+        let src = "sampler s {\n  target {\n    data { int N; int M; batch(2) { vector[N] y; vector[M] w; } }\n    \
+                   parameters { real mu; }\n    log_prior = ./m.lapkernel::prior(mu);\n    \
+                   log_likelihood = ./m.lapkernel::lik(y, w, mu);\n  }\n  kernel { rest : sgld(); }\n}\n";
+        let f = laplace_sampler_syntax::lapsampler::SamplerFile::from_source(
+            "s.lapsampler",
+            src.into(),
+            &d,
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let spec = f.target.as_ref().unwrap();
+        let with = |data: Value, size: Option<u64>| {
+            let p = d.join("data.json");
+            std::fs::write(&p, data.to_string()).unwrap();
+            prepare_with(spec, Some(&p), size)
+        };
+        let ok = with(
+            json!({"N": 3, "M": 3, "y": [1, 2, 3], "w": [0, 0, 0]}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.config["batch"]["size"], 2);
+        assert_eq!(ok.config["batch"]["data_size"], 3);
+        assert_eq!(ok.config["batch"]["vars"], json!(["y", "w"]));
+        assert_eq!(
+            ok.config["batch"]["likelihood_args"],
+            json!([{"data": "y"}, {"data": "w"}, {"param": 0}])
+        );
+        let all = with(
+            json!({"N": 3, "M": 3, "y": [1, 2, 3], "w": [0, 0, 0]}),
+            Some(3),
+        )
+        .unwrap();
+        assert_eq!(all.config["batch"]["size"], 3);
+        for (data, size, want) in [
+            (
+                json!({"N": 3, "M": 2, "y": [1, 2, 3], "w": [0, 0]}),
+                None,
+                "the same length",
+            ),
+            (
+                json!({"N": 0, "M": 0, "y": [], "w": []}),
+                None,
+                "has no observations",
+            ),
+            (
+                json!({"N": 3, "M": 3, "y": [1, 2, 3], "w": [0, 0, 0]}),
+                Some(4),
+                "larger than the data (3",
+            ),
+            (
+                json!({"N": 3, "M": 3, "y": [1, 2, 3], "w": [0, 0, 0]}),
+                Some(0),
+                "at least 1",
+            ),
+        ] {
+            let e = with(data, size).err().expect(want).to_string();
+            assert!(e.contains(want), "{want}: {e}");
+        }
     }
 }

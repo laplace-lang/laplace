@@ -41,6 +41,10 @@ class Result(NamedTuple):
     tuning: dict
 
 
+#: Folded into a step's key for its batch (`uses batches` kernels).
+BATCH_KEY = 0xBA7C
+
+
 class PrecisionError(ValueError):
     """The kernel does not allow the precision asked for."""
 
@@ -112,6 +116,14 @@ class Runner:
             )
         self.kernel, self.logdensity_fn = kernel, logdensity_fn
         self.per_chain = bool(getattr(logdensity_fn, "laplace_per_chain", False))
+        # JAX step 9: a `uses batches` kernel steps on a batch estimate.
+        self.batches = bool(getattr(kernel, "USES_BATCHES", False))
+        if self.batches and not hasattr(logdensity_fn, "on_batch"):
+            raise ValueError(
+                f"kernel `{kernel.KERNEL}` uses batches: it needs a batched target (a "
+                "`target { }` with `batch(n) { }` data, or a `laplace_jax.target."
+                "BatchedTarget`)"
+            )
         self.chains, self.dim = chains, dim
         self.seed, self.num_warmup, self.num_draws = seed, num_warmup, num_draws
         self.tun = tuning_for(kernel, dim, tuning)
@@ -153,7 +165,11 @@ class Runner:
             is_warmup = (it < num_warmup).astype(int)
             current = {**tun, **a_state.values}
             k = jax.random.fold_in(k_run, it)
-            state, info = self.kernel.step(k, state, target, current, is_warmup)
+            # A batch kernel's target for this step: one batch, from its
+            # own key (the kernel's random numbers keep their order).
+            step_target = target.on_batch(jax.random.fold_in(k, BATCH_KEY)) if self.batches \
+                else target
+            state, info = self.kernel.step(k, state, step_target, current, is_warmup)
             a_state, a_error = _adapt.update(self.adapter, a_state, fl, state.q, info)
             error = jnp.where(info.error != 0, info.error, a_error)
             if record:

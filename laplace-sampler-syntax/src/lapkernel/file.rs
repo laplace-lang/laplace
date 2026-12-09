@@ -200,6 +200,11 @@ impl LapKernelFile {
         self.parsed.uses_population
     }
 
+    /// `kernel name : jax uses batches` (JAX step 9).
+    pub fn uses_batches(&self) -> bool {
+        self.parsed.uses_batches
+    }
+
     /// The kernel reads `shared_archive` or `n_shared_archive` (C2).
     pub fn reads_shared_archive(&self) -> bool {
         self.check(None)

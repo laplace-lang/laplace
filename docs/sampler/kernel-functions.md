@@ -50,6 +50,7 @@ These are unchanged. See `docs/sampler/wiki/Level-3-Write-kernels.md`.
 | --- | --- |
 | `q`, `lp`, `grad`, `dim`, `metric` | chain state and the adapted metric |
 | `log_density(x)`, `log_density_grad(x)`, `leapfrog(q, p, eps, steps, m)` | the target |
+| `log_density_grad_batch(x)`, `data_size`, `batch_size` | *JAX only, in a `uses batches` kernel (step 9)*: the log density and gradient estimated on the step's batch; the number of observations and the batch size |
 | `log_density_hessian(x)`, `hessian_vector(x, v)` | *experimental (extensions A2)*: `(lp, grad, H)` and `(lp, H v)`; counted in `n_hess__` |
 | `std_normal_rng()`, `std_normal_rng(n)`, `normal_rng(mu, sigma)`, `uniform_rng(a, b)` | random numbers |
 | `normal_lpdf(y \| mu, sigma)`, `std_normal_lpdf(y)` | log densities |

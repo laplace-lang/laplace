@@ -212,6 +212,86 @@ name contains it.
 In a kernel package, `laplace test` runs each kernel's must-pass sampler
 tests (`laplace sampler test <kernel> --tier must-pass`).
 
+## Big data: batched targets and stochastic gradients
+
+A model with very many observations can let a kernel read a random batch
+of them each step instead of all of them. The target says which data is
+split into observations, and names its density in two parts:
+
+```
+sampler lr {
+  target {
+    data {
+      int<lower=1> N;
+      int<lower=1> D;
+      batch(100) { matrix[N, D] X; vector[N] y; }
+    }
+    parameters { vector[D] beta; }
+    log_prior = ./model.lapkernel::prior(beta);
+    log_likelihood = ./model.lapkernel::lik(X, y, beta);
+  }
+  kernel { rest : sgld(); }
+}
+```
+
+- **`batch(n) { ... }`** inside `data { }` declares the batched data, split
+  along its first axis: the rows of a matrix, the elements of a vector or
+  an array. Every variable in it must have the same length (the number of
+  observations, N). `n` is the batch size; `--set batch_size=...`
+  overrides it.
+- **`log_prior`** takes no batched data. **`log_likelihood`** takes some,
+  and must be a *sum over the observations*: on a batch of n it is scaled
+  by N / n, and anything in it that is not per observation (a constant, a
+  term in the parameters alone) is scaled too. Put such terms in the prior.
+- The density on the whole data is `log_prior + log_likelihood`, so every
+  other kernel (`mala`, `rwm`, your own) runs on a batched target exactly,
+  reading all the data each step.
+- Batches are drawn uniformly **with replacement**, a new one each step
+  (one per step, shared by every evaluation in it). With n = N the batch
+  is the whole data in order, and the estimate is exact.
+
+### `sgld` and `sghmc`
+
+Two stochastic-gradient kernels ship with the JAX backend: `sgld`
+(Welling and Teh 2011) and `sghmc` (Chen, Fox and Guestrin 2014), both
+with a diagonal preconditioner and both `: jax(float32)`. They have no
+accept test while sampling: each step costs one batch gradient, and the
+chain is *approximate*.
+
+- **`noise`** (default 0.1) sets the error: the batch gradient's noise
+  widens the posterior variance by about `1 + noise`. The step size follows
+  from it and from N / n, so a smaller `noise`, or a smaller batch, means
+  smaller steps and slower mixing: `sgld` needs about `N / (2 n noise)`
+  steps per independent draw along each well-preconditioned direction, and
+  more along correlated ones (the preconditioner is diagonal).
+- **`friction`** (`sghmc` only, default 1).
+- **Warmup** learns the preconditioner (the log density's curvature, from
+  probes on each step's batch) and moves the chains to the posterior with
+  steps that shrink to the sampling step. It costs three batch gradients
+  per step. Give it at least 1,000 iterations.
+- **`lp__`** in the CSV is the log density estimated on that step's batch,
+  not the exact one. `stepsize__` is empty: nothing is adapted by name.
+
+```sh
+laplace sample --sampler lr.lapsampler --backend jax --data lr.json \
+  --chains 8 --warmup 2000 --draws 200000 --thin 50
+```
+
+When does it pay? Each step reads n observations instead of N, but needs
+about N / n times more steps for the same effective draws, so the cost
+per effective draw is roughly that of a full-data method. What changes is
+memory and the time to a first usable answer: a model whose data does
+not fit the device, or so many observations that one full gradient takes
+seconds. For data that fits, `mala` or an HMC kernel on the full data is
+exact and usually as fast. laplace's own test runs both kernels on a
+linear regression with a known posterior (2,000 observations, batches of
+50, correlations down to -0.7): 200,000 steps per chain, 8 chains, about
+6 s on a laptop CPU for both; means within 0.02 posterior sd and sds
+within 3% of the exact ones.
+
+A kernel of your own reads batches by declaring
+`kernel k : jax uses batches { ... }` ([Level 3](Level-3-Write-kernels.md)).
+
 ## Precision
 
 The JAX backend computes in float64 by default, like the CPU backend.
@@ -365,5 +445,8 @@ cheap on a GPU, effective draws are not.
   the covariance types come later.
 - NUTS does not run on the JAX backend yet; `rwm`, `mala` and `: jax`
   `.lapkernel` kernels (HMC, MCLMC, ...) do.
+- Stochastic-gradient kernels run only on a batched `target { }`, and
+  the reference suite cannot test them (its models are Stan models, with
+  no batched data); they are checked on a known posterior instead.
 - Shapes are fixed when the program compiles. New data with new shapes
   compiles again, automatically.

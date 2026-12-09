@@ -45,6 +45,8 @@ pub struct KernelFile {
     pub shared: Vec<FunDef>,
     /// `kernel name uses population { ... }` (extensions C2, E7).
     pub uses_population: bool,
+    /// `kernel name : jax uses batches { ... }` (JAX step 9).
+    pub uses_batches: bool,
     /// `kernel name : jax { ... }` (JAX step 1): the word after the colon
     /// and where it is written. The checker accepts only `jax`.
     pub backend: Option<(String, Span)>,
