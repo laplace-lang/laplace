@@ -116,6 +116,7 @@ fn two_kernels_share_a_helper() {
     let p = KernelPackage {
         name: "walks".into(),
         version: "0.1.0".into(),
+        kind: laplace::manifest::PackageKind::Kernels,
         dir: root.clone(),
         source_dir: None,
     };

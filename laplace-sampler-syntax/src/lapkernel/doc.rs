@@ -252,3 +252,86 @@ mod tests {
         assert!(render(&kernel_doc(&only_move, "m", "m")).contains("ends in move(): a direct move"));
     }
 }
+
+/// JAX step 7: a model package's function, for `laplace doc pkg::f`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FunctionDoc {
+    /// `gp::gp_regression`.
+    pub title: String,
+    /// `gp 0.1.0, models/regression.lapkernel:8`.
+    pub origin: String,
+    /// The signature as written: `real gp_regression(vector y, real mu)`.
+    pub signature: String,
+    /// The comment lines right above the definition, without their `//`.
+    pub doc: Vec<String>,
+    pub params: Vec<String>,
+}
+
+/// The signature of the function defined at `span` in `source` (its text
+/// up to the body's `{`), and the `//` comment lines right above it.
+pub fn function_text(source: &str, span: Span) -> (String, Vec<String>) {
+    let lines: Vec<&str> = source.lines().collect();
+    let start: usize = source
+        .split_inclusive('\n')
+        .take(span.line.saturating_sub(1))
+        .map(str::len)
+        .sum::<usize>()
+        + span.col.saturating_sub(1);
+    let rest = &source[start.min(source.len())..];
+    let signature = rest.split('{').next().unwrap_or(rest);
+    let signature = signature.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut doc = vec![];
+    for line in lines[..span.line.saturating_sub(1).min(lines.len())]
+        .iter()
+        .rev()
+    {
+        let t = line.trim();
+        let Some(text) = t.strip_prefix("//") else {
+            break;
+        };
+        let text = text.trim_start_matches('/');
+        let text = text.strip_prefix("@brief").unwrap_or(text);
+        doc.push(text.trim().to_string());
+    }
+    doc.reverse();
+    (signature, doc)
+}
+
+/// The first doc line, for a package overview.
+pub fn brief(doc: &[String]) -> Option<String> {
+    doc.iter().find(|l| !l.is_empty()).cloned()
+}
+
+pub fn render_function(d: &FunctionDoc) -> String {
+    let mut out = format!("{}  ({})\n\n  {}\n", d.title, d.origin, d.signature);
+    if d.doc.is_empty() {
+        out.push_str("\n(no doc comment)\n");
+    } else {
+        out.push('\n');
+        for l in &d.doc {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    out.push_str(&format!(
+        "\nUse it in a .lapsampler's target {{ }}, passing data and parameter names:\n  \
+         log_density = {}({});\n",
+        d.title,
+        d.params.join(", ")
+    ));
+    out
+}
+
+#[cfg(test)]
+mod function_tests {
+    use super::*;
+
+    #[test]
+    fn a_function_keeps_its_signature_and_the_comments_above_it() {
+        let src = "functions {\n  // unrelated\n\n  /// The density.\n  //@brief Second line.\n  real f(vector y,\n         real mu) {\n    return 0;\n  }\n}\n";
+        let (sig, doc) = function_text(src, Span { line: 6, col: 3 });
+        assert_eq!(sig, "real f(vector y, real mu)");
+        assert_eq!(doc, ["The density.", "Second line."]);
+        assert_eq!(brief(&doc).as_deref(), Some("The density."));
+    }
+}

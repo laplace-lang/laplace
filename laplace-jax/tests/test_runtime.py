@@ -1,0 +1,171 @@
+"""The runtime's semantics, where they differ from plain Python/NumPy."""
+
+import jax
+import jax.numpy as jnp
+import pytest
+
+import laplace_jax
+import laplace_jax.builtins as b
+import laplace_jax.runtime as rt
+
+
+def test_x64_is_on():
+    assert jnp.asarray(1.0).dtype == jnp.float64
+
+
+def test_require_checks_major_minor():
+    laplace_jax.require(laplace_jax.__version__)
+    major, minor, _ = laplace_jax.__version__.split(".")
+    laplace_jax.require(f"{major}.{minor}.99")
+    with pytest.raises(ImportError, match="pip install"):
+        laplace_jax.require(f"{major}.{int(minor) + 1}.0")
+
+
+@pytest.mark.parametrize("a,b", [(7, 2), (-7, 2), (7, -2), (-7, -2), (6, 3)])
+def test_int_division_rounds_toward_zero(a, b):
+    want_q = int(a / b)
+    want_r = a - b * want_q
+    assert rt.idiv(a, b) == want_q and isinstance(rt.idiv(a, b), int)
+    assert rt.imod(a, b) == want_r
+    assert int(rt.idiv(rt.integer(a), rt.integer(b))) == want_q
+    assert int(rt.imod(rt.integer(a), rt.integer(b))) == want_r
+
+
+def test_mh_accept():
+    key = jax.random.key(0)
+    acc, p = rt.mh_accept(key, jnp.nan)
+    assert not acc and p == 0.0
+    acc, p = rt.mh_accept(key, 2.0)
+    assert acc and p == 1.0
+    acc, p = rt.mh_accept(key, -jnp.inf)
+    assert not acc and p == 0.0
+    _, p = rt.mh_accept(key, jnp.log(0.25))
+    assert abs(p - 0.25) < 1e-15
+
+
+def test_a_move_to_a_non_finite_point_is_an_error_code():
+    def ld(x):
+        return jnp.where(x[0] > 10, -jnp.inf, -0.5 * jnp.sum(x * x))
+
+    q = jnp.zeros(2)
+    state = rt.KernelState(q, ld(q), jnp.zeros(2), {}, rt.integer(0))
+    _, info = rt.finish(
+        jax.random.key(1), state, rt.move(jnp.array([11.0, 0.0])), ld,
+        iteration=rt.integer(1), fields={}, stats={}, uses_grad=False, evaluated=False,
+    )
+    assert int(info.error) == 1
+    _, info = rt.finish(
+        jax.random.key(1), state, rt.move(jnp.array([1.0, 0.0])), ld,
+        iteration=rt.integer(1), fields={}, stats={}, uses_grad=False, evaluated=False,
+    )
+    assert int(info.error) == 0 and bool(info.accepted)
+
+
+def test_builtins_follow_the_kernel_language():
+    v = jnp.array([1.0, 2.0, 3.0, 4.0])
+    assert list(b.segment(v, 2, 2)) == [2.0, 3.0]
+    assert list(b.head(v, 1)) == [1.0] and list(b.tail(v, 1)) == [4.0]
+    assert list(b.one_hot_vector(3, 2)) == [0.0, 1.0, 0.0]
+    assert list(b.round(jnp.array([0.5, 1.5, -0.5, 2.4]))) == [1.0, 2.0, -1.0, 2.0]
+    m = b.to_matrix(v, 2, 2)  # column-major
+    assert m.tolist() == [[1.0, 3.0], [2.0, 4.0]]
+    assert list(b.to_vector(m)) == [1.0, 2.0, 3.0, 4.0]
+    assert float(b.variance(v)) == pytest.approx(5.0 / 3.0)
+    assert b.rows(m) == 2 and isinstance(b.rows(m), int) and b.cols(v) == 1
+    assert int(b.to_int(-2.7)) == -2
+    assert list(b.col(m, 2)) == [3.0, 4.0] and list(b.row(m, 2)) == [2.0, 4.0]
+    w, vec = b.eigendecompose_sym(jnp.array([[2.0, 0.0], [0.0, 1.0]]))
+    assert list(vec) == [1.0, 2.0] and w.shape == (2, 2)
+
+
+def test_leapfrog_stops_where_the_density_is_not_finite():
+    def ld(x):
+        return jnp.where(x[0] > 1.0, -jnp.inf, -0.5 * jnp.sum(x * x))
+
+    q, p, lp, _ = b.leapfrog(ld, jnp.zeros(2), jnp.array([10.0, 0.0]), 0.1, 20, jnp.ones(2))
+    assert lp == -jnp.inf
+    assert q[0] < 3.0  # it stopped after crossing, not 20 steps later
+
+
+def test_growable_arrays():
+    a = rt.array_empty(3, jnp.zeros(2))
+    for v in range(3):
+        a, over = rt.array_append(a, jnp.full(2, float(v)))
+        assert not over
+    assert int(b.size(a)) == 3
+    full, over = rt.array_append(a, jnp.ones(2))
+    assert over and int(full.n) == 3 and list(rt.array_get(full, 3)) == [2.0, 2.0]
+    assert list(rt.array_get(a, 2)) == [1.0, 1.0]
+    assert bool(rt.out_of_range(a, 0)) and bool(rt.out_of_range(a, 4))
+    assert not bool(rt.out_of_range(a, 3))
+    a, _ = rt.array_set(a, 1, jnp.array([7.0, 8.0]))
+    assert list(rt.array_get(a, 1)) == [7.0, 8.0]
+    # Assignment keeps the destination's capacity.
+    small, over = rt.array_assign(rt.array_empty(2, jnp.zeros(2)), a)
+    assert over and int(small.n) == 2
+    big, over = rt.array_assign(rt.array_empty(5, jnp.zeros(2)), a)
+    assert not over and int(big.n) == 3 and big.buf.shape == (5, 2)
+
+
+def test_nested_arrays_take_the_element_capacity():
+    outer = rt.array_empty(2, rt.array_empty(4, rt.real(0)))
+    inner = rt.array_empty(1, rt.real(0))
+    inner, _ = rt.array_append(inner, 5.0)
+    outer, over = rt.array_append(outer, inner)
+    assert not over
+    got = rt.array_get(outer, 1)
+    assert int(got.n) == 1 and got.buf.shape == (4,) and float(rt.array_get(got, 1)) == 5.0
+    too_long = rt.array_empty(6, rt.real(0))
+    for _ in range(5):
+        too_long, _ = rt.array_append(too_long, 1.0)
+    _, over = rt.array_append(outer, too_long)
+    assert over
+
+
+def test_the_first_error_is_kept():
+    err = rt.no_error()
+    err = rt.fail(err, False, 101)
+    err = rt.fail(err, True, 102)
+    err = rt.fail(err, True, 103)
+    assert int(err) == 102
+
+
+def test_counted_evaluations():
+    ld = lambda x: -0.5 * jnp.sum(x * x)
+    n = rt.no_counts()
+    _, n = rt.counted("log_density", n, ld, jnp.ones(2))
+    _, n = rt.counted("log_density_grad", n, ld, jnp.ones(2))
+    _, n = rt.counted("log_density_hessian", n, ld, jnp.ones(2))
+    assert n.tolist() == [1, 1, 1]
+    # leapfrog: one gradient per step, plus one at the start unless given.
+    args = (jnp.ones(2), jnp.ones(2), 0.1, 5, jnp.ones(2))
+    _, n = rt.counted("leapfrog", rt.no_counts(), ld, *args)
+    assert n.tolist() == [6, 0, 0]
+    lp0, g0 = jax.value_and_grad(ld)(jnp.ones(2))
+    out, n = rt.counted("leapfrog", rt.no_counts(), ld, *args, lp0=lp0, g0=g0)
+    assert n.tolist() == [5, 0, 0]
+    # The same trajectory either way.
+    ref, _ = rt.counted("leapfrog", rt.no_counts(), ld, *args)
+    assert all(jnp.allclose(a, b) for a, b in zip(out, ref))
+    # Stops where the density stops being finite: fewer steps, fewer counted.
+    wall = lambda x: jnp.where(x[0] > 1.15, -jnp.inf, ld(x))
+    _, n = rt.counted("leapfrog", rt.no_counts(), wall, *args)
+    assert 1 < int(n[0]) < 6
+
+
+def test_the_hessian_at_q_follows_acceptance():
+    ld = lambda x: -0.5 * jnp.sum(x * x)
+    q = jnp.zeros(2)
+    state = rt.KernelState(q, ld(q), jnp.zeros(2), {"_hess": jnp.eye(2)}, rt.integer(0))
+    h1 = 2 * jnp.eye(2)
+    for corr, want in ((0.0, h1), (-jnp.inf, jnp.eye(2))):
+        t = rt.propose(q + 0.1, corr, lp=ld(q + 0.1), grad=-(q + 0.1), hess=h1)
+        new, info = rt.finish(jax.random.key(0), state, t, ld, iteration=rt.integer(1), fields={},
+                              stats={}, uses_grad=True, evaluated=True, hess_evaluated=True)
+        assert jnp.allclose(new.fields["_hess"], want) and info.counts.tolist() == [0, 0, 0]
+    # Not known at the proposal: evaluated there, and counted.
+    t = rt.propose(q + 0.1, 0.0, lp=ld(q + 0.1), grad=-(q + 0.1), hess=rt.no_hess(jnp.eye(2)))
+    new, info = rt.finish(jax.random.key(0), state, t, ld, iteration=rt.integer(1), fields={},
+                          stats={}, uses_grad=True, evaluated=True)
+    assert info.counts.tolist() == [0, 0, 1]
+    assert jnp.allclose(new.fields["_hess"], -jnp.eye(2))

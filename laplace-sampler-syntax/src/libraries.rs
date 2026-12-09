@@ -1,5 +1,7 @@
-//! Installed kernel packages (Phase 4.2): what `library { import langevin }`
-//! in a `.lapsampler` refers to.
+//! Installed kernel and model packages (Phase 4.2, JAX step 7): what
+//! `library { import langevin }` in a `.lapsampler` refers to. A kernel
+//! package's kernels are named on kernel lines; a model package's
+//! functions (and a kernel package's shared functions) by `target { }`.
 //!
 //! Versions come only from the project's `laplace.toml` and `laplace.lock`,
 //! through the compiler's own lockfile and installed-package code: an import
@@ -10,7 +12,7 @@
 use std::path::PathBuf;
 
 use laplace::manifest::PackageKind;
-use laplace::package::{kernel_names, KERNELS_DIR, LAPKERNEL_EXTENSION};
+use laplace::package::{kernel_names, KERNELS_DIR, LAPKERNEL_EXTENSION, MODELS_DIR};
 use laplace::resolve::{self, lockfile};
 
 /// The project a `.lapsampler` is used in: the current directory, as for
@@ -34,11 +36,13 @@ impl Project {
     }
 }
 
-/// One imported kernel package, as locked and installed.
+/// One imported kernel or model package, as locked and installed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KernelPackage {
     pub name: String,
     pub version: String,
+    /// `Kernels` or `Models`.
+    pub kind: PackageKind,
     /// Where its files are read from: the installed copy (for a path
     /// dependency, the cache entry it is synced into on every resolve).
     pub dir: PathBuf,
@@ -48,9 +52,22 @@ pub struct KernelPackage {
 }
 
 impl KernelPackage {
+    /// Where a target finds its functions: `models/` for a model package,
+    /// `kernels/` (the shared functions) for a kernel package.
+    pub fn functions_dir(&self) -> &'static str {
+        if self.kind == PackageKind::Models {
+            MODELS_DIR
+        } else {
+            KERNELS_DIR
+        }
+    }
+
     /// Its kernels: the stems of `kernels/*.lapkernel`, without the files
-    /// that hold only shared functions (A5).
+    /// that hold only shared functions (A5). None for a model package.
     pub fn kernels(&self) -> Vec<String> {
+        if self.kind == PackageKind::Models {
+            return vec![];
+        }
         kernel_names(&self.dir)
             .unwrap_or_default()
             .into_iter()
@@ -91,6 +108,13 @@ impl KernelPackage {
 
     /// The file of `name`, or the reason there is none.
     pub fn kernel_file(&self, name: &str) -> Result<PathBuf, String> {
+        if self.kind == PackageKind::Models {
+            return Err(format!(
+                "`{}` is a model package: it has no kernels; its functions are log densities, \
+                 named by `target {{ }}` as `log_density = {}::<function>(...)`",
+                self.name, self.name
+            ));
+        }
         let file = self
             .dir
             .join(KERNELS_DIR)
@@ -131,10 +155,11 @@ pub fn resolve_import(project: &Project, name: &str) -> Result<KernelPackage, St
     let Some(locked) = lock.get(name) else {
         return Err(format!("`{name}` is not in laplace.lock -- {add_hint}"));
     };
-    if locked.kind != PackageKind::Kernels {
+    if locked.kind == PackageKind::Functions {
         return Err(format!(
             "`{name}` is a function library: its functions are used from a model's library {{ }} \
-             block; a .lapsampler imports kernel packages (kind = \"kernels\")"
+             block; a .lapsampler imports kernel packages (kind = \"kernels\") and model \
+             packages (kind = \"models\")"
         ));
     }
     if !lock.root_names().iter().any(|r| r == name) {
@@ -155,6 +180,7 @@ pub fn resolve_import(project: &Project, name: &str) -> Result<KernelPackage, St
     Ok(KernelPackage {
         name: name.to_string(),
         version: locked.version.clone(),
+        kind: locked.kind,
         dir,
         source_dir,
     })

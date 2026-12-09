@@ -11,6 +11,11 @@
 //     draws  { iterations = 1000; thin = 1; }
 //     init   { optimize(starts = 4); }        // extensions E5 (experimental)
 //     population { size = 32; adapt = shared; }  // extensions C2 (experimental)
+//     target {                                    // JAX step 5: the model as
+//       data       { int N; vector[N] y; }        // lapkernel functions
+//       parameters { real mu; real<lower=0> sigma; }
+//       log_density = ./model.lapkernel::normal_model(y, mu, sigma);
+//     }
 //   }
 //
 // A kernel line is `<block> : <kernel expression>`; `kernel { }` is sugar
@@ -26,7 +31,7 @@ COMMENT    = _{ ("//" ~ (!"\n" ~ ANY)*) | ("/*" ~ (!"*/" ~ ANY)* ~ "*/") }
 file    = { SOI ~ sampler ~ EOI }
 sampler = { kw_sampler ~ ident ~ "{" ~ section* ~ "}" }
 
-section       = _{ library_block | kernel_block | warmup_block | draws_block | init_block | population_block | hessian_setting }
+section       = _{ library_block | kernel_block | warmup_block | draws_block | init_block | population_block | hessian_setting | target_block }
 library_block =  { kw_library ~ "{" ~ import* ~ "}" }
 import        =  { kw_import ~ ident ~ ("@" ~ version)? ~ ";"? }
 version       = @{ (ASCII_ALPHANUMERIC | "." | "-" | "+")+ }
@@ -52,6 +57,33 @@ shared_archive   = { kw_shared_archive ~ "{" ~ setting* ~ "}" }
 // `--hessian` overrides it, finite-diff is the default.
 hessian_setting = { kw_hessian ~ "=" ~ hessian_mode ~ ";" }
 hessian_mode    = @{ ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "_" | "-")* }
+
+// JAX step 5: the target, written as lapkernel functions. `data { }` and
+// `parameters { }` hold lapkernel declarations (`int<lower=0> N;`,
+// `vector<lower=0>[K] tau;`); their text is parsed with the .lapkernel
+// grammar, so the two languages share types and bounds. `log_density`
+// names a function and passes it data and parameter names only: no
+// expressions here. The function is `package::name` (an imported package)
+// or `./file.lapkernel::name` (a local file and its directory's shared
+// functions).
+//
+// JAX step 9: `data { }` may hold one `batch(n) { ... }` group: data split
+// along its first axis into random batches of n (SG-MCMC). Such a target
+// names `log_prior = f(...)` and `log_likelihood = g(...)` instead of
+// `log_density`. The data text is read a whole identifier at a time, so
+// `mybatch(` is never taken for `batch(`.
+target_block   = { kw_target ~ "{" ~ (target_data | target_params | target_density)* ~ "}" }
+target_data    = { kw_data ~ "{" ~ (batch_group | data_text)* ~ "}" }
+data_text      = { (!("}" | batch_start) ~ (ident | ANY))+ }
+batch_start    = _{ kw_batch ~ "(" }
+batch_group    = { kw_batch ~ "(" ~ batch_size ~ ")" ~ "{" ~ decl_text ~ "}" }
+batch_size     = @{ ASCII_DIGIT+ }
+target_params  = { kw_parameters ~ "{" ~ decl_text ~ "}" }
+decl_text      = { (!"}" ~ ANY)* }
+target_density = { density_role ~ "=" ~ density_fn ~ "(" ~ (ident ~ ("," ~ ident)*)? ~ ")" ~ ";" }
+density_role   = { kw_log_density | kw_log_prior | kw_log_likelihood }
+density_fn     = { (fn_path | ident) ~ "::" ~ ident | ident }
+fn_path        = @{ ("./" | "../" | "/") ~ (!(".lapkernel" | "(" | ")" | "," | ";" | ":" | " " | "\t" | "\r" | "\n") ~ ANY)* ~ ".lapkernel" }
 
 kernel_line = { line_target ~ ":" ~ kexpr ~ ";"? }
 line_target = { kw_rest | block_ref ~ (kw_as ~ ident)? }
@@ -97,3 +129,10 @@ kw_mix     = @{ "mix" ~ !ident_char }
 kw_repeat  = @{ "repeat" ~ !ident_char }
 kw_adapt   = @{ "adapt" ~ !ident_char }
 kw_on      = @{ "on" ~ !ident_char }
+kw_target      = @{ "target" ~ !ident_char }
+kw_data        = @{ "data" ~ !ident_char }
+kw_parameters  = @{ "parameters" ~ !ident_char }
+kw_log_density = @{ "log_density" ~ !ident_char }
+kw_log_prior      = @{ "log_prior" ~ !ident_char }
+kw_log_likelihood = @{ "log_likelihood" ~ !ident_char }
+kw_batch          = @{ "batch" ~ !ident_char }

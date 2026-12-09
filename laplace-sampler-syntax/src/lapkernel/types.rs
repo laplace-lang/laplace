@@ -49,8 +49,12 @@ pub enum Ty {
     /// A string literal (E3): only a statistic's name in `stat()`. No
     /// variable, parameter or return value can have this type.
     Str,
-    /// `array[] T` (E4): growable; its length is a run-time matter.
-    Array(Box<Ty>),
+    /// `array[] T` (E4): growable; its length is a run-time matter. The
+    /// second field is the capacity (`array[<= N] T`, JAX step 0), also a
+    /// run-time matter: the checker always writes `None`, the interpreter
+    /// fills it in for a declared capacity so that nested arrays keep
+    /// theirs. It never affects which values a type accepts.
+    Array(Box<Ty>, Option<usize>),
 }
 
 impl Ty {
@@ -70,7 +74,7 @@ impl Ty {
             }
             // No promotion inside an array: an array[] int is not an
             // array[] real.
-            (Ty::Array(a), Ty::Array(b)) => match (a.as_ref(), b.as_ref()) {
+            (Ty::Array(a, _), Ty::Array(b, _)) => match (a.as_ref(), b.as_ref()) {
                 (Ty::Real, Ty::Int) => false,
                 (a, b) => a.accepts(b),
             },
@@ -86,7 +90,7 @@ impl fmt::Display for Ty {
             Ty::Int => f.write_str("int"),
             Ty::Real => f.write_str("real"),
             Ty::Str => f.write_str("string"),
-            Ty::Array(t) => write!(f, "array[] {t}"),
+            Ty::Array(t, _) => write!(f, "array[] {t}"),
             Ty::Vector(Size::Unknown) => f.write_str("vector"),
             Ty::Vector(n) => write!(f, "vector[{n}]"),
             Ty::Matrix(Size::Unknown, Size::Unknown) => f.write_str("matrix"),
@@ -115,10 +119,12 @@ pub enum Value {
     Matrix(DMatrix<f64>),
     Tuple(Vec<Value>),
     /// `array[] T` (E4): the declared element type (sizes as evaluated
-    /// when declared), so an empty array still knows what it holds.
+    /// when declared), so an empty array still knows what it holds, and the
+    /// declared capacity (`array[<= N] T`), `None` when there is none.
     Array {
         elem: Ty,
         items: Vec<Value>,
+        capacity: Option<usize>,
     },
 }
 
@@ -143,7 +149,7 @@ impl Value {
             Value::Vector(v) => Ty::Vector(Size::Known(v.len())),
             Value::Matrix(m) => Ty::Matrix(Size::Known(m.nrows()), Size::Known(m.ncols())),
             Value::Tuple(vs) => Ty::Tuple(vs.iter().map(Value::ty).collect()),
-            Value::Array { elem, .. } => Ty::Array(Box::new(elem.clone())),
+            Value::Array { elem, capacity, .. } => Ty::Array(Box::new(elem.clone()), *capacity),
         }
     }
 

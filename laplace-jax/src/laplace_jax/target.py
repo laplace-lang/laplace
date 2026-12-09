@@ -1,0 +1,198 @@
+"""A `.lapsampler`'s `target { }` as a JAX log density (JAX step 5).
+
+laplace checks the data against the target's declarations and compiles its
+functions to a module (`TARGET` is the log density's function); this
+module builds, around it, the log density of the unconstrained vector the
+kernels see:
+
+1. split `q` into the parameters, in declaration order (a matrix column by
+   column, as Stan holds it);
+2. constrain each with Stan's transform and add the log Jacobian:
+   `lower`: `a + exp(u)`, Jacobian `u`; `upper`: `b - exp(u)`, Jacobian
+   `u`; both: `a + (b - a) inv_logit(u)`, Jacobian
+   `log(b - a) + log_inv_logit(u) + log1m_inv_logit(u)`;
+3. call the function with the data and the constrained parameters, in the
+   order `log_density = f(...)` names them.
+
+So the unconstrained scale, and the log density on it, are the equivalent
+Stan model's (up to a constant: neither keeps the `~` constants). JAX
+differentiates the whole thing. A NaN log density is -inf, as for every
+target.
+
+A batched target (JAX step 9: `batch(n) { }` data, `log_prior` and
+`log_likelihood`) is a `BatchedTarget`: called on `q` it is the full log
+density, `prior + likelihood(all data)`; `on_batch(key)` is the estimate on
+one batch, `prior + (N / n) * likelihood(batch)`, which `uses batches`
+kernels step with (`laplace_jax.run`).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import math
+import sys
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from . import runtime as _rt
+
+
+def _real(x) -> float:
+    if isinstance(x, str):
+        return float({"inf": "inf", "-inf": "-inf", "nan": "nan"}[x.lower()])
+    return float(x)
+
+
+def _value(kind, v):
+    """A data value as the compiled functions take it: an int stays a
+    Python int (it may size things or bound a loop), reals are arrays of
+    the run's precision, `array[] T` is a full growable array."""
+    if kind == "int":
+        return int(v)
+    if kind == "real":
+        return _rt.real(_real(v))
+    if kind == "vector":
+        return _rt.real(np.array([_real(x) for x in v], dtype=float).reshape(len(v)))
+    if kind == "matrix":
+        rows = [[_real(x) for x in r] for r in v]
+        cols = len(rows[0]) if rows else 0
+        return _rt.real(np.array(rows, dtype=float).reshape(len(rows), cols))
+    if isinstance(kind, list) and kind[0] == "array":
+        elem = kind[1]
+        items = [_value(elem, x) for x in v]
+        if elem == "int":
+            buf = jnp.asarray(np.array(items, dtype=np.int64), dtype=int)
+        elif items:
+            buf = jnp.stack(items)
+        else:  # an empty array: its elements' shape is unknown, and unused
+            buf = jnp.zeros((0,), dtype=float)
+        return _rt.GrowArray(buf, _rt.integer(len(items)))
+    raise ValueError(f"unknown data kind {kind!r}")
+
+
+def _load_module(path: str):
+    p = Path(path)
+    spec = importlib.util.spec_from_file_location(f"laplace_target_{p.parent.name}", p)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def constrain(u, lower, upper):
+    """`(x, log_jacobian)`: Stan's transform of `u` (elementwise; the
+    Jacobian summed)."""
+    if lower is None and upper is None:
+        return u, jnp.zeros((), u.dtype)
+    if upper is None:
+        return lower + jnp.exp(u), jnp.sum(u)
+    if lower is None:
+        return upper - jnp.exp(u), jnp.sum(u)
+    x = lower + (upper - lower) * jax.nn.sigmoid(u)
+    lj = math.log(upper - lower) - jax.nn.softplus(-u) - jax.nn.softplus(u)
+    return x, jnp.sum(lj)
+
+
+def take(value, idx):
+    """The observations `idx` of batched data: elements of a vector or an
+    array, rows of a matrix."""
+    if isinstance(value, _rt.GrowArray):
+        buf = jax.tree_util.tree_map(lambda b: b[idx], value.buf)
+        return _rt.GrowArray(buf, _rt.integer(idx.shape[0]))
+    return value[idx]
+
+
+class BatchedTarget:
+    """A batched target: `self(q)` is the full log density; `on_batch(key)`
+    the estimate on a batch of `batch_size` of `data_size` observations,
+    drawn uniformly with replacement from `key` (the whole data, in order,
+    when `batch_size == data_size`, so the estimate is then exact)."""
+
+    def __init__(self, full, estimate, data_size: int, batch_size: int):
+        self._full, self._estimate = full, estimate
+        self.data_size, self.batch_size = int(data_size), int(batch_size)
+
+    def __call__(self, q):
+        return self._full(q)
+
+    def indices(self, key):
+        if self.batch_size == self.data_size:
+            return jnp.arange(self.data_size)
+        return jax.random.randint(key, (self.batch_size,), 0, self.data_size)
+
+    def on_batch(self, key):
+        """The log density estimated on the batch `key` selects: a function
+        of `q` with `data_size` and `batch_size`, as the target has."""
+        idx = self.indices(key)
+        fn = lambda q: self._estimate(q, idx)  # noqa: E731
+        fn.data_size, fn.batch_size = self.data_size, self.batch_size
+        return fn
+
+
+def build(cfg: dict):
+    """`cfg` (laplace's `lapkernel_target`) -> `(logdensity_fn, names)`;
+    the function is a `BatchedTarget` when `cfg` has a `batch`."""
+    module = _load_module(cfg["module"])
+    data = {n: _value(d["kind"], d["value"]) for n, d in cfg["data"].items()}
+    params = cfg["parameters"]
+    sizes = [math.prod(p["shape"]) for p in params]
+    starts = np.concatenate([[0], np.cumsum(sizes)]).astype(int).tolist()
+    args = cfg["args"]
+
+    def unpack(q):
+        q = jnp.asarray(q)
+        values, lj = [], jnp.zeros((), q.dtype)
+        for p, a, n in zip(params, starts, sizes):
+            u = q[a : a + n]
+            x, j = constrain(u, p["lower"], p["upper"])
+            shape = p["shape"]
+            if len(shape) == 0:
+                x = x[0]
+            elif len(shape) == 2:
+                # Column by column: Stan's order.
+                x = x.reshape(shape[1], shape[0]).T
+            values.append(x)
+            lj = lj + j
+        return values, lj
+
+    def call(fn, fn_args, values, d):
+        return fn(*[values[a["param"]] if "param" in a else d[a["data"]] for a in fn_args])
+
+    def finite(lp):
+        return jnp.where(jnp.isnan(lp), -jnp.inf, lp)
+
+    names = list(cfg["names"])
+    if len(names) != starts[-1]:
+        raise ValueError(f"{len(names)} names for {starts[-1]} parameters")
+
+    batch = cfg.get("batch")
+    if batch is None:
+        fn = module.TARGET
+
+        def logdensity(q):
+            values, lj = unpack(q)
+            return finite(call(fn, args, values, data) + lj)
+
+        return logdensity, names
+
+    prior, likelihood = module.PRIOR, module.LIKELIHOOD
+    lik_args = batch["likelihood_args"]
+    batched = batch["vars"]
+    n_all, n = int(batch["data_size"]), int(batch["size"])
+    scale = n_all / n
+
+    def full(q):
+        values, lj = unpack(q)
+        return finite(call(prior, args, values, data) + call(likelihood, lik_args, values, data)
+                      + lj)
+
+    def estimate(q, idx):
+        values, lj = unpack(q)
+        d = {k: (take(v, idx) if k in batched else v) for k, v in data.items()}
+        lik = call(likelihood, lik_args, values, d)
+        return finite(call(prior, args, values, data) + scale * lik + lj)
+
+    return BatchedTarget(full, estimate, n_all, n), names

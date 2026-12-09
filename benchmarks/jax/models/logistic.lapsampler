@@ -1,0 +1,8 @@
+sampler logistic {
+  target {
+    data { int<lower=1> N; int<lower=1> D; matrix[N, D] X; array[] int y; }
+    parameters { real alpha; vector[D] beta; }
+    log_density = ./logistic.lapkernel::logistic(X, y, alpha, beta);
+  }
+  kernel { rest : mala(); }
+}

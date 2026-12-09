@@ -7,6 +7,238 @@ project uses [Semantic Versioning](https://semver.org/).
 This file tracks *compiler* releases (the `laplace` binary). A Stan library's
 own versions are its business, tagged with `laplace release`.
 
+## [Unreleased] - 0.5.0
+
+### Added
+
+- `.lapkernel`: a growable array can declare a **capacity**,
+  `array[<= N] T`: the most elements it may ever hold. `N` is an `int`
+  evaluated when the array is declared, so it may name a tuning value and be
+  raised with `--set`. Appending past it, or assigning an array with more
+  elements, stops the run with an error naming the kernel, the array and the
+  capacity. Nested arrays take one at each level. This is step 0 of the
+  planned JAX backend, which needs fixed-size buffers; the meaning is the
+  same on both backends.
+- `laplace sampler check` and the editor warn about a growable array
+  declared without a capacity. It keeps working on the current backend; the
+  JAX backend will require one.
+- `.lapkernel`: `kernel name : jax { ... }` marks a kernel for the planned
+  JAX backend (step 1). The checker then holds the kernel, and every
+  function it reaches, to the rules that let it compile under JAX: every
+  shape fixed for the run (sizes, array capacities, and the shape-giving
+  arguments of built-ins such as `rep_vector(x, n)`), a capacity on every
+  growable array, no recursion, and no population kernels yet. A marked
+  kernel runs on the current backend exactly as an unmarked one.
+- Experimental (JAX step 2): `laplace-sample sampler emit-jax <kernel>`
+  compiles a kernel marked `: jax` to a readable Python module, and the new
+  Python package `laplace-jax` (in `laplace-jax/`, released at the
+  compiler's version) runs it: many chains at once under `jit` and `vmap`,
+  on a log density written in JAX. Control flow becomes `lax.cond` /
+  `fori_loop` / `while_loop`, every random call gets its own key in source
+  order. Warmup adapts `@adapt(step_size)` (toward the acceptance rate or a
+  reported statistic) and `@adapt(metric)` (diagonal or dense) with the Rust
+  backend's algorithm, per chain: Stan's dual averaging and windows; the
+  two backends' adapted step sizes agree within a few percent. `break` /
+  `continue` and growable arrays lower too; the Rust backend's run-time
+  errors (an array full or indexed out of range, a `@warmup` field written
+  after warmup) stop a JAX run after it with the same message, the place
+  in the kernel, the chain and the iteration. Not lowered yet, each a clear
+  error: an early `return` in a function, and writing an array inside a
+  function.
+- Experimental: `laplace sample --backend jax --target file.py:fn --sampler
+  <rwm|mala|kernel.lapkernel>` runs every chain at once in JAX on a JAX log
+  density (the module names its parameters with `PARAM_NAMES` or gives
+  `DIM`), and writes the same CmdStan-style CSVs as the CPU backend, plus
+  a `# laplace_backend = jax (...)` line with the JAX version, device and
+  precision. Same seed, device type and JAX version: byte-identical files.
+  The draws stream off the device in stretches while the next stretch
+  runs. Python: `$LAPLACE_PYTHON`, else `python3`, with `laplace-jax` at
+  the compiler's version. The shipped `rwm` and `mala` twin kernels are now
+  marked `: jax` (no change on the CPU backend). Stan models and
+  `.lapsampler` files came in later steps (below).
+- JAX backend: `n_grad__`, `n_logp__` and `n_hess__` count the evaluations
+  JAX really made, with the CPU backend's rule under `--thin` (a kept row
+  carries the dropped iterations' cost). The CPU backend gets repeated
+  evaluations free from its cache; the JAX emitter instead reuses what it
+  can prove it already has: the target at `q` (the state now keeps the
+  gradient when the step evaluates one at `q`, and the Hessian when it
+  evaluates `log_density_hessian(q)`), at an evaluated proposal, and at
+  the point a stepping loop carries (`(q1, p1, lp1, g1) = leapfrog(q1,
+  ...)`). Every test kernel now costs on JAX what it costs on the CPU
+  backend, or less: a step-by-step leapfrog loop used to cost twice the
+  gradients, and SMMALA two Hessians a step instead of one.
+- JAX backend: float32 as an explicit opt-in. A kernel declares it
+  tolerates single precision with `kernel k : jax(float32) { ... }` (the
+  checker refuses it for HMC-style kernels, which call `leapfrog`, and any
+  other word in the parentheses), and a run asks for it with
+  `--precision float32`; neither alone switches anything. The precision is
+  recorded in the `# laplace_backend` header line, and values are printed
+  as the float32s they are (`0.42078963`). Consumer GPUs run float64 at
+  1/32 to 1/64 of their float32 rate: on a laptop RTX 4050 a vectorized
+  gradient runs about 9x faster in float32. The shipped `rwm` is now
+  `: jax(float32)`; `mala` stayed float64 only until step 8 (below). In Python:
+  `laplace_jax.use_precision("float32")`, set once before building the
+  target (its arrays then become float32 too). The emitted helpers are
+  `_rt.real` / `_rt.integer` (were `_rt.f64` / `_rt.i64`).
+- JAX backend: `@adapt(trajectory_length)` (E6), as on the CPU backend:
+  Stan's windows over the first 90% of warmup, then the last 10% sets `L`
+  from the single-chain ESS of its draws (BlackJAX's rule), per chain. The
+  JAX ESS matches BlackJAX's own values to 1e-9, and MCLMC's adapted step
+  size and `L` agree with the CPU backend's. The CSV gets the CPU
+  backend's `# laplace_trajectory_length = ...` line. Every kernel the
+  repository ships now lowers to JAX.
+- JAX backend: every kernel-language built-in now lowers, the 40
+  distribution built-ins included (18 `_rng`, the `_lpdf` / `_lpmf` /
+  `_lcdf` / `_lccdf` functions). Densities agree with the CPU backend to
+  about 1e-15 on fixed inputs, support boundaries included; random numbers
+  come from JAX's generators and agree in distribution (20,000-draw CDF
+  comparisons). As documented for the JAX backend, an invalid parameter,
+  an error on the CPU backend, gives NaN.
+- JAX backend, conformance (step 4). **Stan models** run on `laplace
+  sample model.stan --backend jax`, through BridgeStan on the CPU, with a
+  warning that there is no speedup: the path exists to test kernels.
+  `laplace_jax.stan` loads the library laplace compiled (`ctypes`, no
+  Python package needed) and evaluates exactly what the CPU backend does
+  (bit for bit); a gradient is one BridgeStan call. The draws come back
+  unconstrained and laplace constrains them, transformed parameters and
+  generated quantities included, with the CPU backend's gq streams. A
+  model's `print` can no longer corrupt the frame stream: the runtime
+  moves its frames off file descriptor 1.
+- `laplace sampler test <kernel> --backend jax`: the reference suite on the
+  kernel's JAX twin (rwm, mala, or a `.lapkernel` marked `: jax`), every
+  chain at once, the models through BridgeStan; with `--sbc N`, one run
+  where chain *r* is replicate *r* (`laplace_jax.per_chain`: a target can
+  take the chain's index). Both pass and fail exactly where the CPU backend
+  does: mala passes both; rwm's SBC needs `--sbc-thin 40` on either
+  backend; a kernel without its Metropolis-Hastings correction fails both.
+  Evaluation counts equal the CPU backend's.
+- Injected-randomness conformance test: the CPU backend's interpreter
+  records every random number a step draws, and `laplace_jax.replay` runs
+  the compiled step on the same numbers. All 16 kernels the repository
+  tests on JAX reach the same state after each of 40 steps (to 1e-9),
+  with the same draw counts, acceptance probabilities and statistics; a
+  compiled step with a 0.5 changed to 0.45 is caught at its second step.
+- JAX backend, step 5: **the model in laplace's own language.** A
+  `.lapsampler` can hold a `target { }`: `data { }` and `parameters { }`
+  declarations (lapkernel syntax) and `log_density = <function>(<names>);`,
+  a function in a local `.lapkernel` file (`./model.lapkernel::f`, with its
+  directory's shared functions) or an imported package (`pkg::f`).
+  `laplace sample --sampler fit.lapsampler --backend jax --data d.json`
+  compiles the function to JAX as well, so the kernel and the target are
+  one program on the GPU; JAX differentiates it. Parameters are `real`,
+  `vector` and `matrix`, with `<lower=...>` and/or `<upper=...>`; the
+  transforms and the unconstrained layout are Stan's, so the log density
+  agrees with the same model written in Stan (checked: differences and
+  gradients equal BridgeStan's to 1e-10 on three models), and the CSV
+  columns and values are Stan's (`beta.1`, `m.1.2`). Data: `int`, `real`,
+  `vector`, `matrix`, and `array[] T` of those, read from CmdStan-style
+  JSON and checked against the declarations (presence, shapes, ints,
+  bounds) before anything compiles. The function is held to the JAX
+  rules plus the target rules: no `*_rng`, no sampler context (`q`, `lp`,
+  `log_density()`, ...), no `while`, `break` or `continue`; a `for` loop
+  over the data is a warning (vectorize it). A `# laplace_target` header
+  line records the function and a hash of its files. In this release a
+  target runs only on `--backend jax` (the CPU backend has no automatic
+  differentiation; JAX also runs on a CPU), with one kernel line,
+  `rest : <kernel>` or `rest : adapt(<kernel>, ...)`. That form of
+  `.lapsampler` also gives the kernel for a `--target file.py:fn` or a Stan
+  model on the JAX backend.
+- JAX backend, step 6: **built-ins for models**, on both backends and
+  checked against Stan's own functions. The mass functions take
+  `array[] int` outcomes (`bernoulli_logit_lpmf(y | X * beta)`), and
+  there are new ones: `binomial_logit`, `beta_binomial`,
+  `neg_binomial_2`, `neg_binomial_2_log` (accurate for a large
+  precision phi). New densities: `inv_gamma`, `weibull`, `chi_square`,
+  `inv_chi_square`, `scaled_inv_chi_square`, `gumbel`, `pareto`,
+  `skew_normal`. Gaussian-process covariances `gp_exp_quad_cov`,
+  `gp_matern32_cov`, `gp_matern52_cov`, `gp_exponential_cov`,
+  `gp_periodic_cov` and `gp_dot_prod_cov`, over an `array[] real` or an
+  `array[] vector` of points, and their cross-covariance forms. Linear
+  algebra: `add_diag`, `diag_pre_multiply`, `diag_post_multiply`,
+  `quad_form_diag`, `quad_form_sym`, `trace_quad_form`, `mdivide_right`,
+  `mdivide_right_tri_low`, `mdivide_right_spd`, `log_determinant_spd`,
+  `inverse_spd`, `chol2inv`, `rows_dot_product`, `rows_dot_self`,
+  `symmetrize_from_lower_tri`. Each is checked in a lapkernel target on
+  the JAX backend against the same expression in Stan through BridgeStan,
+  values (with constants) and gradients (2.5e-12 at worst), and the CPU
+  natives against the JAX versions (2.7e-15).
+- JAX step 7: **model packages**, `kind = "models"`: functions-only
+  `.lapkernel` files under `models/`, the log densities a `.lapsampler`'s
+  `target { }` names as `log_density = pkg::f(...)` after `library {
+  import pkg; }`. Installed, locked, checksummed and published like any
+  package, and shown as `models` by `laplace info`. A model package must
+  declare `laplace = ">=0.5"` (0.3 and 0.4 reject the kind, older
+  compilers would install it as an empty library); a kernel in
+  `models/`, function sources, `exports` or `[dependencies]` are refused
+  when it is copied, as are a Stan model importing it and a function
+  library depending on it. `laplace new model <name>` scaffolds one, with
+  a test whose expected values come from SciPy. `laplace doc pkg` lists a
+  model or kernel package's functions or kernels (forwarded to
+  laplace-sample), and `laplace doc pkg::f` shows a model function's
+  signature and doc comment.
+- **`laplace test` in model and kernel packages.** A model package's
+  `tests/*.test.toml` cases call a function with given arguments on the
+  JAX backend and compare its value with an independently computed one
+  (relative tolerance, default 1e-8; `-inf` accepts NaN); where the value
+  is finite, JAX's gradient must be finite and agree with central finite
+  differences. Every function is checked under the target rules first.
+  Coverage counts a function reached from a tested one; `laplace release`
+  and `laplace publish` require passing tests and full coverage (in
+  `laplace sampler test-models`, which `laplace test` forwards to). In a
+  kernel package, `laplace test` runs each kernel's must-pass sampler
+  tests. The registry template's CI installs laplace-jax for them.
+- Docs: "Level 4: run on JAX", the JAX backend for users: installing,
+  `target { }`, the target rules, model packages and their tests,
+  precision, limits, and measured performance (`benchmarks/jax/`: the
+  same models on both backends, ESS per second).
+- JAX step 8: **float32 that pays.** The shipped `mala` is now
+  `: jax(float32)`: in float32 it passes the reference suite's must-pass
+  tier and simulation-based calibration, as in float64.
+  `laplace sampler test --backend jax --precision float32` runs those
+  checks in float32. Every target built-in is checked in float32 against
+  Stan: all of them keep about 1e-7 relative, except the gradient of the
+  negative binomial in a large `phi` (1.5e-4, where the likelihood is
+  nearly flat in `phi`). The benchmarks gain float32 configurations and a
+  larger logistic regression (50,000 x 50).
+- JAX step 9: **batched targets and stochastic-gradient MCMC.** A
+  `target { }` can split data into observations, `batch(n) { ... }`
+  inside its `data { }`, and then names `log_prior` and `log_likelihood`
+  instead of `log_density` (the likelihood a sum over observations,
+  scaled by N / n on a batch; `--set batch_size=...` overrides n). Every
+  kernel runs on such a target exactly, on the whole data. A kernel that
+  declares `kernel k : jax uses batches` reads one random batch per step
+  through `log_density_grad_batch(x)`, `data_size` and `batch_size`; the
+  full-data built-ins and `propose` are refused in it. Two ship with the
+  JAX backend: `sgld` and `sghmc`, preconditioned by the curvature warmup
+  measures, `: jax(float32)`, with a `noise` setting that bounds how much
+  the batch noise widens the posterior. Checked on a linear regression
+  with a known posterior. A stochastic-gradient kernel anywhere it cannot
+  run (the CPU backend, a Stan model, a target without batches, the
+  reference suite) is refused before Python starts, saying where it runs.
+- Editor API (`laplace-sampler-syntax::editor`, for laplace-lsp): `sgld`
+  and `sghmc` in `kernel_index` (from their sources: docs, settings,
+  terminals), `jax_kernel_entries`, `target_parts` (the parts of a
+  `target { }` with their docs), `JAX_MARKER_DOC`, `BATCHES_DOC`, a
+  `TARGET_DOC` that covers batched data, and `library_functions` (the
+  functions a target can name as `pkg::f`).
+- `.lapsampler`: a kernel's tuning value outside a literal bound
+  (`real<lower=0> eps`) is an error when the file is checked, not when
+  the run starts.
+
+### Changed
+
+- `neg_binomial_2_log_lpmf` computes `phi * log(phi / (mu + phi))` as
+  `-phi * log1p_exp(eta - log(phi))`, on both backends: the old
+  difference of two close logarithms lost digits for a large `phi`.
+
+- `eigenvectors_sym` and `eigendecompose_sym` sign each eigenvector so
+  that its largest-magnitude component (the first, on a tie) is positive.
+  The sign used to be the linear-algebra library's choice, so a kernel
+  drawing along eigenvectors (an SMMALA with SoftAbs) gave different, but
+  equally valid, draws on the two backends. On the CPU backend such a
+  kernel now gives different draws for the same seed than 0.4.0 did; its
+  distribution is unchanged.
+
 ## [0.4.0] - 2026-12-03
 
 The package registry and library tests. The laplace-lang package index

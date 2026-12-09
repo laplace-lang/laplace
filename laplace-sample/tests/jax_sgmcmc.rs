@@ -1,0 +1,227 @@
+//! JAX step 9: batched targets and the stochastic-gradient kernels
+//! `sgld` and `sghmc`.
+//!
+//! The model is a conjugate linear regression, so the posterior is known
+//! exactly: `y ~ normal(X beta, 1)`, `beta ~ normal(0, 10)`. With
+//! N = 2000 observations in batches of 50, both kernels must recover the
+//! posterior means and sds. Their `noise = 0.1` widens the variance by
+//! up to about 10% (the sds by up to 5%), which the tolerances allow for;
+//! `mala` on the same target reads the whole data each step and must be
+//! exact. The posterior correlations reach -0.7 and the kernels'
+//! preconditioner is diagonal, so they need many steps: 200,000 per
+//! chain (about 6 s on a CPU for both).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use nalgebra::{DMatrix, DVector};
+use serde_json::json;
+
+const N: usize = 2000;
+const D: usize = 3;
+
+const FUNCTIONS: &str = "functions {
+  real prior(vector beta) { return normal_lpdf(beta | 0, 10); }
+  real lik(matrix X, vector y, vector beta) { return normal_lpdf(y | X * beta, 1); }
+}
+";
+
+fn sampler(kernel: &str) -> String {
+    format!(
+        "sampler lr {{\n  target {{\n    data {{\n      int<lower=1> N;\n      int<lower=1> D;\n      \
+         batch(50) {{ matrix[N, D] X; vector[N] y; }}\n    }}\n    parameters {{ vector[D] beta; }}\n    \
+         log_prior = ./model.lapkernel::prior(beta);\n    \
+         log_likelihood = ./model.lapkernel::lik(X, y, beta);\n  }}\n  kernel {{ rest : {kernel}; }}\n}}\n"
+    )
+}
+
+/// Deterministic data: correlated columns, so the posterior is not
+/// axis-aligned, and noise from a hash of the row.
+fn data() -> (DMatrix<f64>, DVector<f64>) {
+    let u = |i: usize, j: usize| {
+        ((i * 7919 + j * 104_729) as f64 * 0.618_033_988_7).fract() * 2.0 - 1.0
+    };
+    let x = DMatrix::from_fn(N, D, |i, j| {
+        let common = u(i, 99);
+        1.7 * u(i, j) + 0.6 * common + j as f64 * 0.3
+    });
+    let beta = DVector::from_vec(vec![0.8, -1.5, 0.3]);
+    // Sum of uniforms: near-normal noise with sd 1.
+    let noise = DVector::from_fn(N, |i, _| (0..12).map(|k| u(i, 200 + k)).sum::<f64>() / 2.0);
+    let y = &x * beta + noise;
+    (x, y)
+}
+
+/// The exact posterior's mean and sd.
+fn truth(x: &DMatrix<f64>, y: &DVector<f64>) -> (Vec<f64>, Vec<f64>) {
+    let prec = x.transpose() * x + DMatrix::identity(D, D) / 100.0;
+    let cov = prec.try_inverse().unwrap();
+    let mean = &cov * (x.transpose() * y);
+    (
+        mean.iter().copied().collect(),
+        (0..D).map(|j| cov[(j, j)].sqrt()).collect(),
+    )
+}
+
+fn dir(name: &str) -> PathBuf {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("jax_sgmcmc_{name}"));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("model.lapkernel"), FUNCTIONS).unwrap();
+    let (x, y) = data();
+    let rows: Vec<Vec<f64>> = (0..N).map(|i| x.row(i).iter().copied().collect()).collect();
+    let json = json!({"N": N, "D": D, "X": rows, "y": y.iter().collect::<Vec<_>>()});
+    std::fs::write(d.join("lr.json"), json.to_string()).unwrap();
+    for (file, kernel) in [("sgld", "sgld()"), ("sghmc", "sghmc()"), ("mala", "mala()")] {
+        std::fs::write(d.join(format!("{file}.lapsampler")), sampler(kernel)).unwrap();
+    }
+    std::fs::write(
+        d.join("m.stan"),
+        "parameters { real x; } model { x ~ normal(0, 1); }",
+    )
+    .unwrap();
+    d
+}
+
+/// `(succeeded, stdout, stderr)` of `laplace-sample` in `dir`.
+fn cli(dir: &Path, args: &[&str]) -> (bool, String, String) {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut c = Command::new(env!("CARGO_BIN_EXE_laplace-sample"));
+    c.current_dir(dir)
+        .args(args)
+        .env("LAPLACE_JAX_CACHE", dir.join("cache"))
+        .env("PYTHONPATH", repo.join("laplace-jax/src"));
+    if let Ok(p) = std::env::var("LAPLACE_PYTHON") {
+        c.env("LAPLACE_PYTHON", p);
+    }
+    let out = c.output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The draws of `beta`, every chain pooled.
+fn draws(dir: &Path, stdout: &str) -> Vec<Vec<f64>> {
+    let mut out = vec![vec![]; D];
+    for p in stdout.lines() {
+        let text = std::fs::read_to_string(dir.join(p)).unwrap();
+        let mut lines = text.lines().filter(|l| !l.starts_with('#'));
+        let head: Vec<&str> = lines.next().unwrap().split(',').collect();
+        let at: Vec<usize> = (1..=D)
+            .map(|j| head.iter().position(|h| *h == format!("beta.{j}")).unwrap())
+            .collect();
+        for l in lines {
+            let row: Vec<f64> = l.split(',').map(|v| v.parse().unwrap()).collect();
+            for (j, a) in at.iter().enumerate() {
+                out[j].push(row[*a]);
+            }
+        }
+    }
+    out
+}
+
+/// Nothing about a stochastic-gradient kernel in the wrong place reaches
+/// Python.
+#[test]
+fn sg_kernels_are_refused_where_they_cannot_run() {
+    let d = dir("refused");
+    for (args, want) in [
+        (
+            vec!["sample", "m.stan", "--sampler", "sgld"],
+            "`sgld` is a stochastic-gradient kernel: it runs on the JAX backend",
+        ),
+        (
+            vec!["sample", "m.stan", "--sampler", "sgld", "--backend", "jax"],
+            "a Stan model has none",
+        ),
+        (
+            vec![
+                "sample",
+                "--backend",
+                "jax",
+                "--sampler",
+                "sgld.lapsampler",
+                "--data",
+                "lr.json",
+                "--set",
+                "batch_size=5000",
+            ],
+            "the batch size 5000 is larger than the data (2000 observations)",
+        ),
+    ] {
+        let (ok, _, err) = cli(&d, &args);
+        assert!(!ok && err.contains(want), "{args:?}: {err}");
+        assert!(!err.contains("Traceback"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn sgld_and_sghmc_recover_a_linear_regression() {
+    let d = dir("lr");
+    let (x, y) = data();
+    let (mean, sd) = truth(&x, &y);
+    for (kernel, steps) in [
+        ("mala", ["1000", "2000", "1"]),
+        ("sgld", ["2000", "200000", "50"]),
+        ("sghmc", ["2000", "200000", "50"]),
+    ] {
+        let out = d.join(kernel);
+        let (ok, stdout, err) = cli(
+            &d,
+            &[
+                "sample",
+                "--backend",
+                "jax",
+                "--sampler",
+                &format!("{kernel}.lapsampler"),
+                "--data",
+                "lr.json",
+                "--chains",
+                "8",
+                "--seed",
+                "11",
+                "--warmup",
+                steps[0],
+                "--draws",
+                steps[1],
+                "--thin",
+                steps[2],
+                "--output-dir",
+                out.to_str().unwrap(),
+            ],
+        );
+        assert!(ok, "{kernel}: {err}");
+        let beta = draws(&d, &stdout);
+        for j in 0..D {
+            let n = beta[j].len() as f64;
+            let m = beta[j].iter().sum::<f64>() / n;
+            let s = (beta[j].iter().map(|v| (v - m).powi(2)).sum::<f64>() / n).sqrt();
+            let z = (m - mean[j]) / sd[j];
+            let ratio = s / sd[j];
+            eprintln!(
+                "{kernel} beta.{}: mean err {z:+.3} sd, sd ratio {ratio:.3}",
+                j + 1
+            );
+            assert!(
+                z.abs() < 0.25,
+                "{kernel} beta.{}: mean {m} vs {}",
+                j + 1,
+                mean[j]
+            );
+            let (lo, hi) = if kernel == "mala" {
+                (0.93, 1.07)
+            } else {
+                (0.95, 1.15)
+            };
+            assert!(
+                (lo..hi).contains(&ratio),
+                "{kernel} beta.{}: sd {s} vs {} (ratio {ratio})",
+                j + 1,
+                sd[j]
+            );
+        }
+    }
+}

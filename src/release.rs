@@ -111,6 +111,9 @@ pub struct ReleasePlan {
     /// gate runs through `laplace sampler test --tier must-pass` (Phase
     /// 5.3, D6); empty for a function library.
     pub kernels: Vec<PathBuf>,
+    /// A model package: the release gate runs its tests on the JAX
+    /// backend (JAX step 7).
+    pub models: bool,
 }
 
 /// Find the package directory: `dir` itself if it holds a `laplace.toml`,
@@ -278,6 +281,7 @@ pub fn plan(package_dir: &Path, bump: &str) -> Result<ReleasePlan, ReleaseError>
     };
     Ok(ReleasePlan {
         kernels,
+        models: pkg_manifest.kind.is_models(),
         package: pkg_manifest.name,
         manifest_path,
         repo,
@@ -402,8 +406,8 @@ fn validate_package(
 ) -> Result<(), ReleaseError> {
     let mut problems = Vec::new();
 
-    if pkg_manifest.kind.is_kernels() {
-        if let Err(problem) = package::check_kernel_package(dir, pkg_manifest) {
+    if !pkg_manifest.kind.is_functions() {
+        if let Err(problem) = package::check_package_kind(dir, pkg_manifest) {
             problems.push(format!("`{}` {problem}", pkg_manifest.name));
         }
     }

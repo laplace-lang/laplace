@@ -13,7 +13,9 @@ use laplace::package::{KERNELS_DIR, LAPKERNEL_EXTENSION};
 
 use crate::builtin_kernels::BuiltIn;
 use crate::lapkernel::builtins::{Kind, Registry};
-use crate::lapkernel::doc::{kernel_doc, render, KernelDoc};
+use crate::lapkernel::doc::{
+    brief, function_text, kernel_doc, render, render_function, FunctionDoc, KernelDoc,
+};
 use crate::lapkernel::file::LapKernelFile;
 use crate::libraries::{installed, resolve_import, KernelPackage, Project};
 
@@ -60,6 +62,17 @@ pub fn builtins() -> Vec<Builtin> {
 pub fn population_builtins() -> Vec<Builtin> {
     Registry::standard()
         .population_entries()
+        .iter()
+        .map(to_builtin)
+        .collect()
+}
+
+/// JAX step 9: the batch context of a kernel that `uses batches`
+/// (`log_density_grad_batch`, `data_size`, `batch_size`). Offer them
+/// **only** in such a kernel: elsewhere they are ordinary identifiers.
+pub fn batch_builtins() -> Vec<Builtin> {
+    Registry::standard()
+        .batch_entries()
         .iter()
         .map(to_builtin)
         .collect()
@@ -149,7 +162,13 @@ array[] vector[dim] archive;   // a[i] is a vector, a[i, j] a real
 - Allowed in `state { }`, as a local, and as a function parameter or \
 result. Not a tuning value, and no bounds (`array[] real<lower=0>` is an \
 error).
-- `array` is not reserved: it only means this type before `[]`.";
+- **Capacity:** `array[<= N] T` declares the most elements the array may \
+ever hold. `N` is an `int` (at least 1), evaluated when the array is \
+declared, so it may name a tuning value and be raised with `--set`. Going \
+past it is a run-time error naming the kernel, the array and the capacity. \
+The JAX backend will require a capacity at every nesting level; without \
+one the checker warns. Function signatures stay `array[] T`.
+- `array` is not reserved: it only means this type before `[`.";
 
 /// One tag that `@adapt(...)` accepts.
 #[derive(Clone, Debug, PartialEq)]
@@ -406,10 +425,160 @@ pub fn init_settings() -> &'static [(&'static str, &'static [&'static str])] {
 }
 
 /// The sections of a `.lapsampler`, in the order they are usually written:
-/// `library`, `kernel`, `warmup`, `draws`, `init`, `population`.
+/// `library`, `target`, `kernel`, `warmup`, `draws`, `init`, `population`.
 pub fn sampler_sections() -> &'static [&'static str] {
-    &["library", "kernel", "warmup", "draws", "init", "population"]
+    &[
+        "library",
+        "target",
+        "kernel",
+        "warmup",
+        "draws",
+        "init",
+        "population",
+    ]
 }
+
+/// Hover text for the `target` section (JAX step 5).
+pub const TARGET_DOC: &str = "\
+*Experimental (JAX backend).* The model, as lapkernel functions: runs with \
+`laplace sample --sampler <file> --backend jax --data data.json`.
+
+```lapsampler
+target {
+  data       { int<lower=0> N; vector[N] y; }
+  parameters { real mu; real<lower=0> sigma; }
+  log_density = ./model.lapkernel::normal_model(y, mu, sigma);
+}
+```
+
+- `data { }` and `parameters { }` hold lapkernel declarations. Data: \
+`int`, `real`, `vector`, `matrix`, `array[] T` of those (its length is the \
+data's). Parameters: `real`, `vector`, `matrix`, with `<lower=...>` and/or \
+`<upper=...>`; the transforms are Stan's.
+- `log_density` names a function in a local file (`./f.lapkernel::name`, \
+with its directory's shared functions) or an imported package \
+(`pkg::name`), and passes it data and parameter names, nothing else.
+- The function must be pure and differentiable: no `*_rng`, no sampler \
+context, no `while`/`break`/`continue`. A loop is a warning: vectorize.
+- The data is checked against the declarations before anything runs. The \
+CSV columns are Stan's (`beta.1`, `m.1.2`).
+- **Batched data** (step 9): `batch(n) { ... }` inside `data { }` splits \
+data into observations, and the target then names `log_prior` and \
+`log_likelihood` instead of `log_density`; see their hovers.
+- Not on the CPU backend, and on the JAX backend with one kernel line, \
+`rest : <kernel>`, in this release.";
+
+/// One part of a `target { }` (JAX steps 5 and 9), for completion and
+/// hover: `data`, `batch`, `parameters`, and the three density lines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TargetPart {
+    pub name: &'static str,
+    /// Where it is written: `"target"` or `"data"` (for `batch`).
+    pub inside: &'static str,
+    /// What follows the name: `" { }"`, `"(n) { }"` or `" = ...;"`.
+    pub form: &'static str,
+    pub doc: &'static str,
+}
+
+/// The parts of a `target { }`, in the order they are usually written.
+pub fn target_parts() -> &'static [TargetPart] {
+    &[
+        TargetPart {
+            name: "data",
+            inside: "target",
+            form: " { }",
+            doc: "The target's **data**, given with `--data file.json` and checked against \
+these declarations before anything runs: `int`, `real`, `vector`, `matrix`, \
+`array[] T` of those, with `<lower=...>` / `<upper=...>`. Sizes may name an \
+`int` declared above. At most one `batch(n) { }` group inside.",
+        },
+        TargetPart {
+            name: "batch",
+            inside: "data",
+            form: "(n) { }",
+            doc: "*JAX step 9.* **Batched data**, split into observations along its first \
+axis (the rows of a matrix, the elements of a vector or an array). Every \
+variable in it must have the same length N. `n` is the batch size \
+(`--set batch_size=...` overrides it).
+
+```lapsampler
+data {
+  int<lower=1> N;
+  batch(100) { matrix[N, 5] X; vector[N] y; }
+}
+```
+
+A target with batched data names `log_prior` and `log_likelihood` instead \
+of `log_density`. On a batch the density is estimated as \
+`log_prior + N / n * log_likelihood(batch)`; on the whole data it is \
+`log_prior + log_likelihood`, which every kernel can run exactly. Only a \
+`uses batches` kernel (`sgld`, `sghmc`) reads batches.",
+        },
+        TargetPart {
+            name: "parameters",
+            inside: "target",
+            form: " { }",
+            doc: "The constrained **parameters**: `real`, `vector`, `matrix`, with \
+`<lower=...>` and/or `<upper=...>`. Kernels see them unconstrained; the \
+transforms and their Jacobians are Stan's, and the CSV columns are Stan's \
+(`beta.1`, `m.1.2`).",
+        },
+        TargetPart {
+            name: "log_density",
+            inside: "target",
+            form: " = ",
+            doc: "The **log density**: a function in a local file \
+(`./model.lapkernel::f(...)`) or an imported model package \
+(`pkg::f(...)`), given data and parameter names, nothing else. It must be \
+pure and differentiable (no `*_rng`, no sampler context).",
+        },
+        TargetPart {
+            name: "log_prior",
+            inside: "target",
+            form: " = ",
+            doc: "*JAX step 9.* With batched data: the **prior**, everything that is not \
+per observation. It may not take batched data. Written as `log_density` is.",
+        },
+        TargetPart {
+            name: "log_likelihood",
+            inside: "target",
+            form: " = ",
+            doc: "*JAX step 9.* With batched data: the **likelihood**, which takes the \
+batched data and must be a **sum over its observations**. On a batch of n \
+of N it is scaled by N / n, so anything in it that is not per observation \
+(a constant, a term in the parameters alone) is scaled too: put such terms \
+in `log_prior`. From the same file or package as `log_prior`.",
+        },
+    ]
+}
+
+/// Hover text for a kernel's backend marker `: jax` (JAX steps 1 and 8).
+pub const JAX_MARKER_DOC: &str = "\
+*JAX backend.* `kernel k : jax { ... }` declares that the kernel runs on \
+the JAX backend, and the checker enforces what that needs on it and on \
+every function it reaches: static shapes (sizes from `dim`, literals and \
+`int` tuning values without `@adapt`), a capacity on every growable array \
+(`array[<= N] T`), no recursion. A marked kernel stays a valid kernel for \
+the CPU backend.
+
+`: jax(float32)` also declares that the kernel tolerates single precision: \
+a run may then ask for it with `--precision float32` (neither alone \
+switches anything). Kernels that call `leapfrog` are refused: an energy \
+error over a trajectory is where float32 rounding hurts.";
+
+/// Hover text for `uses batches` in a kernel header (JAX step 9).
+pub const BATCHES_DOC: &str = "\
+*JAX step 9.* The kernel reads a **random batch** of the data each step \
+instead of all of it, for a target with batched data (`batch(n) { }` in its \
+`data { }`). It needs the `: jax` marker.
+
+- One batch per step: every call in a step sees the same batch, drawn \
+uniformly with replacement.
+- `lp` and `grad` are the batch estimate at `q`, from the step that moved \
+there.
+- The full-data built-ins (`log_density`, `log_density_grad`, `leapfrog`, \
+the Hessian ones) and `propose` are refused: an accept test on noisy \
+estimates is biased. End a step with `move`.";
 
 /// Hover text for the `population` section (C2).
 pub const POPULATION_DOC: &str = "\
@@ -549,7 +718,8 @@ pub struct SamplerSetting {
 /// Where a kernel comes from.
 #[derive(Clone, Debug, PartialEq)]
 pub enum KernelOrigin {
-    /// `nuts`, `rwm`, `mala`, `hmc`: implemented in laplace-sample.
+    /// `nuts`, `rwm`, `mala`, `hmc`: implemented in laplace-sample; and
+    /// `sgld`, `sghmc`, shipped `.lapkernel` sources run on the JAX backend.
     BuiltIn,
     /// A kernel package in the project's laplace.lock.
     Package { package: String, version: String },
@@ -609,6 +779,7 @@ pub struct KernelEntry {
 /// its path.
 pub fn kernel_index(project: &Project, from: &Path) -> (Vec<KernelEntry>, Vec<String>) {
     let mut kernels: Vec<KernelEntry> = BuiltIn::ALL.into_iter().map(builtin_entry).collect();
+    kernels.extend(jax_kernel_entries());
     let mut problems = vec![];
     for package in installed(project) {
         match package {
@@ -669,6 +840,32 @@ fn builtin_entry(b: BuiltIn) -> KernelEntry {
         doc: b.doc(),
         error: None,
     }
+}
+
+/// JAX step 9: `sgld` and `sghmc`, built-in by name but written as
+/// `.lapkernel` sources (`builtin_kernels::JAX_KERNELS`), so their entries
+/// come from those sources like a file's: docs, tuning values, terminals.
+/// `file` is `None`, as for the other built-ins.
+pub fn jax_kernel_entries() -> Vec<KernelEntry> {
+    crate::builtin_kernels::JAX_KERNELS
+        .iter()
+        .map(|(name, src)| {
+            let file = PathBuf::from(format!("{name}.lapkernel"));
+            match LapKernelFile::from_source(&format!("{name}.lapkernel"), src.to_string()) {
+                Ok(f) => KernelEntry {
+                    file: None,
+                    ..file_entry(
+                        &f,
+                        name.to_string(),
+                        KernelOrigin::BuiltIn,
+                        file,
+                        "built-in, JAX backend",
+                    )
+                },
+                Err(e) => failed(name.to_string(), KernelOrigin::BuiltIn, file, e),
+            }
+        })
+        .collect()
 }
 
 fn package_entry(p: &KernelPackage, name: &str) -> KernelEntry {
@@ -810,11 +1007,89 @@ fn package_origin(p: &KernelPackage, name: &str) -> String {
     )
 }
 
+/// A model package's functions, in file then source order, each with the
+/// file it is in (`models/<file>`) and that file's text. Files that do not
+/// parse are skipped (`laplace test` reports them).
+fn model_functions(p: &KernelPackage) -> Vec<(crate::lapkernel::ast::FunDef, String, String)> {
+    let dir = p.dir.join(p.functions_dir());
+    let mut out = vec![];
+    for stem in laplace::package::model_files(&p.dir).unwrap_or_default() {
+        let file = format!("{stem}.{LAPKERNEL_EXTENSION}");
+        let shown = format!("{}/{file}", p.functions_dir());
+        let Ok(src) = std::fs::read_to_string(dir.join(&file)) else {
+            continue;
+        };
+        if let Ok(k) = crate::lapkernel::parse::parse(&shown, &src) {
+            for f in k.shared {
+                out.push((f, shown.clone(), src.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// `laplace doc pkg::f` for a model package.
+fn model_function_doc(p: &KernelPackage, name: &str) -> anyhow::Result<String> {
+    let funs = model_functions(p);
+    let Some((f, file, src)) = funs.iter().find(|(f, _, _)| f.name == name) else {
+        let mut names: Vec<&str> = funs.iter().map(|(f, _, _)| f.name.as_str()).collect();
+        names.sort();
+        anyhow::bail!(
+            "`{}` {} has no function `{name}`; its functions are: {}",
+            p.name,
+            p.version,
+            names.join(", ")
+        );
+    };
+    let (signature, doc) = function_text(src, f.span);
+    Ok(render_function(&FunctionDoc {
+        title: format!("{}::{name}", p.name),
+        origin: format!("{} {}, {file}:{}", p.name, p.version, f.span.line),
+        signature,
+        doc,
+        params: f.params.iter().map(|(_, n)| n.clone()).collect(),
+    }))
+}
+
+/// `laplace doc pkg` for a kernel or model package: the compiler's
+/// overview (description, license, authors), listing the kernels or the
+/// model functions.
+fn package_doc(project: &Project, p: &KernelPackage) -> anyhow::Result<String> {
+    let mut o = laplace::docs::package_overview(&project.lockfile(), &project.cache_root, &p.name)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if p.kind == laplace::manifest::PackageKind::Models {
+        o.section = "model functions";
+        o.functions = model_functions(p)
+            .iter()
+            .map(|(f, _, src)| (f.name.clone(), brief(&function_text(src, f.span).1)))
+            .collect();
+    } else {
+        o.section = "kernels";
+        o.functions = p
+            .kernels()
+            .into_iter()
+            .map(|k| {
+                let b = p
+                    .load_kernel(&k)
+                    .ok()
+                    .and_then(|f| kernel_doc(&f, &k, "").brief);
+                (k, b)
+            })
+            .collect();
+    }
+    o.functions.sort();
+    Ok(laplace::docs::render_overview(&o))
+}
+
 /// `laplace sampler doc <spec>`: `pkg::kernel` (a kernel package of
-/// `project`), a `.lapkernel` path, or a built-in.
+/// `project`), `pkg::function` (a model package), `pkg` (either), a
+/// `.lapkernel` path, or a built-in.
 pub fn doc(spec: &str, project: &Project) -> anyhow::Result<String> {
     if let Some((package, name)) = spec.split_once("::") {
         let p = resolve_import(project, package).map_err(anyhow::Error::msg)?;
+        if p.kind == laplace::manifest::PackageKind::Models {
+            return model_function_doc(&p, name);
+        }
         let file = load_package_kernel(&p, name)?;
         return Ok(render(&kernel_doc(&file, spec, &package_origin(&p, name))));
     }
@@ -825,7 +1100,15 @@ pub fn doc(spec: &str, project: &Project) -> anyhow::Result<String> {
     if let Ok(b) = BuiltIn::parse(spec) {
         return Ok(b.doc());
     }
-    anyhow::bail!("expected `<package>::<kernel>` or a .lapkernel file, got `{spec}`")
+    if laplace::manifest::is_valid_package_name(spec) {
+        if let Ok(p) = resolve_import(project, spec) {
+            return package_doc(project, &p);
+        }
+    }
+    anyhow::bail!(
+        "expected `<package>::<kernel>`, `<package>::<function>`, `<package>` or a .lapkernel \
+         file, got `{spec}`"
+    )
 }
 
 #[cfg(test)]

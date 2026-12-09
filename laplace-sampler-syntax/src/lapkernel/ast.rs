@@ -45,6 +45,13 @@ pub struct KernelFile {
     pub shared: Vec<FunDef>,
     /// `kernel name uses population { ... }` (extensions C2, E7).
     pub uses_population: bool,
+    /// `kernel name : jax uses batches { ... }` (JAX step 9).
+    pub uses_batches: bool,
+    /// `kernel name : jax { ... }` (JAX step 1): the word after the colon
+    /// and where it is written. The checker accepts only `jax`.
+    pub backend: Option<(String, Span)>,
+    /// `: jax(float32)`: the word in parentheses and where it is written.
+    pub backend_option: Option<(String, Span)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,8 +86,9 @@ pub enum TypeExpr {
     Matrix(Option<(Box<Expr>, Box<Expr>)>),
     Tuple(Vec<TypeExpr>),
     /// `array[] T` (E4): growable, one index. Bounds on a declaration
-    /// apply to every element.
-    Array(Box<TypeExpr>),
+    /// apply to every element. The expression is the declared capacity,
+    /// `array[<= N] T` (JAX step 0): always `None` in a function signature.
+    Array(Box<TypeExpr>, Option<Box<Expr>>),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -210,6 +210,8 @@ fn the_index_lists_built_ins_package_kernels_and_local_files() {
             "rwm",
             "mala",
             "hmc",
+            "sgld",
+            "sghmc",
             "langevin::broken",
             "langevin::mala",
             "./kernels/mine.lapkernel"
@@ -337,7 +339,15 @@ fn without_a_lockfile_there_are_built_ins_and_local_files_only() {
     let (kernels, problems) = kernel_index(&empty_project(tmp.path()), tmp.path());
     assert_eq!(
         names(&kernels),
-        ["nuts", "rwm", "mala", "hmc", "./k.lapkernel"]
+        [
+            "nuts",
+            "rwm",
+            "mala",
+            "hmc",
+            "sgld",
+            "sghmc",
+            "./k.lapkernel"
+        ]
     );
     assert_eq!(problems, Vec::<String>::new());
 }
@@ -359,7 +369,7 @@ fn without_a_lockfile_only_nearby_files_are_listed() {
     }
     let local = |p: &Project, from: &Path| -> Vec<String> {
         let (kernels, _) = kernel_index(p, from);
-        kernels[BuiltIn::ALL.len()..]
+        kernels[BuiltIn::ALL.len() + crate::builtin_kernels::JAX_KERNELS.len()..]
             .iter()
             .map(|k| k.name.clone())
             .collect()
@@ -470,4 +480,27 @@ fn adapt_tags_are_the_checkers() {
         let ds = crate::editor::check_lapkernel("k.lapkernel", &src, None);
         assert!(ds.is_empty(), "{}: {ds:?}", t.name);
     }
+}
+
+/// JAX step 9: `sgld` and `sghmc` are listed with their own docs and
+/// tuning values, read from their sources.
+#[test]
+fn the_jax_kernels_are_indexed_from_their_sources() {
+    let entries = jax_kernel_entries();
+    assert_eq!(
+        entries.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(),
+        ["sgld", "sghmc"]
+    );
+    for k in &entries {
+        assert_eq!(k.origin, KernelOrigin::BuiltIn);
+        assert!(k.error.is_none() && k.file.is_none(), "{k:?}");
+        assert!(
+            k.brief.as_deref().unwrap().contains("batched targets"),
+            "{k:?}"
+        );
+        assert_eq!(k.ends_in, ["move"]);
+        assert_eq!(k.settings[0].name, "noise");
+        assert_eq!(k.settings[0].default.as_deref(), Some("0.1"));
+    }
+    assert!(entries[1].settings.iter().any(|s| s.name == "friction"));
 }

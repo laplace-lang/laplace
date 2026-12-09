@@ -1,0 +1,8 @@
+sampler gp {
+  target {
+    data { int<lower=1> N; array[] real x; vector[N] y; }
+    parameters { real<lower=0> rho; real<lower=0> alpha; real<lower=0> sigma; }
+    log_density = ./gp.lapkernel::gp(x, y, rho, alpha, sigma);
+  }
+  kernel { rest : mala(); }
+}

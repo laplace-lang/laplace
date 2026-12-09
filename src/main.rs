@@ -21,7 +21,8 @@ use laplace::{docs, init, manifest, package, release, self_update, testing, vali
     name = "laplace",
     version = laplace::version::LONG_VERSION,
     about = "Source-to-source preprocessor for Stan: package manager + namespaces + doc lookup",
-    after_help = "Sampling commands (`laplace sample`, `laplace sampler`, `laplace new kernel`) \
+    after_help = "Sampling commands (`laplace sample`, `laplace sampler`, `laplace new kernel`, \
+                  `laplace new model`) \
                   run the separate, optional `laplace-sample` binary, found on PATH."
 )]
 struct Cli {
@@ -177,10 +178,13 @@ enum Command {
         #[command(subcommand)]
         command: RegistryCommand,
     },
-    /// Run a library's tests (tests/*.laplacetest) with CmdStan. All tests
-    /// compile into one program, written to build/tests/<pkg>.stan; each
-    /// test runs once in its own scope, and a failing assertion reports its
-    /// file and line and lets the test go on
+    /// Run a package's tests. A function library: tests/*.laplacetest with
+    /// CmdStan; all tests compile into one program, written to
+    /// build/tests/<pkg>.stan; each test runs once in its own scope, and a
+    /// failing assertion reports its file and line and lets the test go on.
+    /// A model package: tests/*.test.toml on the JAX backend (laplace-sample
+    /// and laplace-jax). A kernel package: each kernel's must-pass sampler
+    /// tests (laplace-sample)
     Test {
         /// The package directory (default: the current directory, or its
         /// only subdirectory holding a laplace.toml)
@@ -330,7 +334,9 @@ fn run() -> Result<ExitCode, CliError> {
         if is_kernel_package_spec(spec) {
             if *html {
                 return Err(CliError::Message(
-                    "--html is for function libraries; a kernel's doc is plain text".to_string(),
+                    "--html is for function libraries; a kernel or model package's doc is plain \
+                     text"
+                        .to_string(),
                 ));
             }
             return dispatch_to_sampler(vec!["sampler".into(), "doc".into(), spec.into()]);
@@ -531,14 +537,14 @@ fn sampler_version_mismatch(binary: &Path) -> Option<String> {
     ))
 }
 
-/// `pkg::name` where laplace.lock records `pkg` as a kernel package.
+/// `pkg::name` or `pkg` where laplace.lock records `pkg` as a kernel or
+/// model package: laplace-sample, which can parse `.lapkernel`, documents
+/// it.
 fn is_kernel_package_spec(spec: &str) -> bool {
-    let Some((package, _)) = spec.split_once("::") else {
-        return false;
-    };
+    let package = spec.split_once("::").map_or(spec, |(p, _)| p);
     resolve::lockfile::read_lockfile(Path::new("laplace.lock"))
         .ok()
-        .and_then(|lock| lock.get(package).map(|p| p.kind.is_kernels()))
+        .and_then(|lock| lock.get(package).map(|p| !p.kind.is_functions()))
         .unwrap_or(false)
 }
 
@@ -875,6 +881,14 @@ fn cmd_build(
                  block (`laplace sample model.laplace --sampler <file>.lapsampler`), not from a model\n  \
                  help: remove `import {}` from this file's library {{ }} block",
                 import.name, import.name
+            )));
+        }
+        if locked.kind.is_models() {
+            return Err(CliError::Message(format!(
+                "`{}` is a model package: its functions are lapkernel log densities, named by a \
+                 .lapsampler's target {{ }} (`log_density = {}::<function>(...)`), not Stan \
+                 functions\n  help: remove `import {}` from this file's library {{ }} block",
+                import.name, import.name, import.name
             )));
         }
         if !roots.iter().any(|r| r == &import.name) {
@@ -1227,6 +1241,8 @@ fn cmd_release(
     let mut plan = release::plan(&package_dir, bump)?;
     if !plan.kernels.is_empty() {
         sampler_release_gate(&plan, skip_sampler_tests)?;
+    } else if plan.models {
+        model_release_gate(&package_dir, &plan, skip_tests)?;
     } else {
         test_release_gate(&package_dir, &mut plan, skip_tests)?;
     }
@@ -1276,21 +1292,7 @@ fn sampler_release_gate(plan: &release::ReleasePlan, skip: bool) -> Result<(), C
         ))
     })?;
     warn_on_sampler_version_mismatch(&binary);
-    let mut failed = vec![];
-    for kernel in &plan.kernels {
-        println!(
-            "release gate: laplace sampler test {} --tier must-pass",
-            kernel.display()
-        );
-        let status = std::process::Command::new(&binary)
-            .args(["sampler", "test"])
-            .arg(kernel)
-            .args(["--tier", "must-pass"])
-            .status()?;
-        if !status.success() {
-            failed.push(kernel.display().to_string());
-        }
-    }
+    let failed = run_kernel_tests(&binary, &plan.kernels)?;
     if failed.is_empty() {
         return Ok(());
     }
@@ -1300,6 +1302,102 @@ fn sampler_release_gate(plan: &release::ReleasePlan, skip: bool) -> Result<(), C
          converge (a population kernel runs through its tests/<kernel>.lapsampler and is judged by \
          nested R-hat); --skip-sampler-tests releases without the gate",
         failed.join(", ")
+    )))
+}
+
+/// Run each kernel through `laplace sampler test --tier must-pass`; the
+/// kernels that did not pass.
+fn run_kernel_tests(binary: &Path, kernels: &[PathBuf]) -> Result<Vec<String>, CliError> {
+    let mut failed = vec![];
+    for kernel in kernels {
+        println!("laplace sampler test {} --tier must-pass", kernel.display());
+        let status = std::process::Command::new(binary)
+            .args(["sampler", "test"])
+            .arg(kernel)
+            .args(["--tier", "must-pass"])
+            .status()?;
+        if !status.success() {
+            failed.push(kernel.display().to_string());
+        }
+    }
+    Ok(failed)
+}
+
+/// A kernel package's kernel files, `kernels/<name>.lapkernel`, sorted.
+fn kernel_files(package_dir: &Path) -> Result<Vec<PathBuf>, CliError> {
+    Ok(package::kernel_names(package_dir)?
+        .into_iter()
+        .map(|k| {
+            package_dir
+                .join(package::KERNELS_DIR)
+                .join(format!("{k}.{}", package::LAPKERNEL_EXTENSION))
+        })
+        .collect())
+}
+
+/// `laplace-sample` for testing a kernel or model package, or an error
+/// saying `doing` needs it.
+fn sampler_binary_for(package: &str, what: &str, doing: &str) -> Result<PathBuf, CliError> {
+    let binary = find_on_path(SAMPLER_BINARY).ok_or_else(|| {
+        CliError::Message(format!(
+            "`{package}` is a {what} package: `{doing}` runs its tests with the `laplace-sample` \
+             binary, which is not on PATH\n  help: install it (`cargo install --path \
+             laplace-sample`){}",
+            if what == "model" {
+                ", and the laplace-jax runtime (`pip install laplace-jax`)"
+            } else {
+                ""
+            }
+        ))
+    })?;
+    warn_on_sampler_version_mismatch(&binary);
+    Ok(binary)
+}
+
+/// Run a model package's tests: `laplace sampler test-models <dir>`.
+/// `Ok(true)` when every case passed (and, if required, every function is
+/// covered). The report is the child's.
+fn run_model_tests(
+    binary: &Path,
+    package_dir: &Path,
+    filter: Option<&str>,
+    require_coverage: bool,
+) -> Result<bool, CliError> {
+    let mut cmd = std::process::Command::new(binary);
+    cmd.args(["sampler", "test-models"]).arg(package_dir);
+    if let Some(f) = filter {
+        cmd.args(["--filter", f]);
+    }
+    if require_coverage {
+        cmd.arg("--require-coverage");
+    }
+    Ok(cmd.status()?.success())
+}
+
+/// The release gate for a model package: its tests must pass on the JAX
+/// backend, with every function covered, as the registry requires.
+fn model_release_gate(
+    package_dir: &Path,
+    plan: &release::ReleasePlan,
+    skip: bool,
+) -> Result<(), CliError> {
+    if skip {
+        eprintln!(
+            "warning: --skip-tests: `{}` is released without running its tests",
+            plan.package
+        );
+        return Ok(());
+    }
+    let binary = sampler_binary_for(&plan.package, "model", "laplace release")
+        .map_err(|e| CliError::Message(format!("{e}, or pass --skip-tests")))?;
+    println!("release gate: laplace test");
+    if run_model_tests(&binary, package_dir, None, true)? {
+        return Ok(());
+    }
+    Err(CliError::Message(format!(
+        "not released: the tests of `{}` failed or do not cover every function (the report \
+         above says which)\n  help: fix them, or pass --skip-tests",
+        plan.package
     )))
 }
 
@@ -1317,6 +1415,69 @@ fn cmd_test(path: Option<PathBuf>, options: &TestOptions<'_>) -> Result<(), CliE
         None => env::current_dir()?,
     };
     let package_dir = release::find_package_dir(&start)?;
+    let manifest = manifest::read_package_manifest(&package_dir.join("laplace.toml"))?;
+    match manifest.kind {
+        manifest::PackageKind::Functions => {}
+        manifest::PackageKind::Models => {
+            if options.no_run || options.cmdstan.is_some() {
+                return Err(CliError::Message(
+                    "--no-run and --cmdstan are for function libraries; a model package's \
+                     tests run on the JAX backend"
+                        .into(),
+                ));
+            }
+            let binary = sampler_binary_for(&manifest.name, "model", "laplace test")?;
+            return if run_model_tests(
+                &binary,
+                &package_dir,
+                options.filter,
+                options.require_coverage,
+            )? {
+                Ok(())
+            } else {
+                Err(CliError::Message(format!(
+                    "the tests of `{}` failed",
+                    manifest.name
+                )))
+            };
+        }
+        manifest::PackageKind::Kernels => {
+            if options.no_run || options.cmdstan.is_some() || options.require_coverage {
+                return Err(CliError::Message(
+                    "--no-run, --cmdstan and --require-coverage are for function libraries; a \
+                     kernel package's tests are its kernels' must-pass sampler tests"
+                        .into(),
+                ));
+            }
+            let binary = sampler_binary_for(&manifest.name, "kernel", "laplace test")?;
+            let kernels: Vec<PathBuf> = kernel_files(&package_dir)?
+                .into_iter()
+                .filter(|k| {
+                    options.filter.is_none_or(|f| {
+                        k.file_stem()
+                            .is_some_and(|s| s.to_string_lossy().contains(f))
+                    })
+                })
+                .collect();
+            if kernels.is_empty() {
+                println!(
+                    "no kernel of `{}` has a name containing {:?}",
+                    manifest.name,
+                    options.filter.unwrap_or_default()
+                );
+                return Ok(());
+            }
+            let failed = run_kernel_tests(&binary, &kernels)?;
+            return if failed.is_empty() {
+                Ok(())
+            } else {
+                Err(CliError::Message(format!(
+                    "{} did not pass the must-pass sampler tests",
+                    failed.join(", ")
+                )))
+            };
+        }
+    }
     let prepared = testing::prepare(&package_dir, options.filter, &default_cache_root())?;
     print_notes(&prepared.notes);
     let program = &prepared.program;
@@ -1790,6 +1951,20 @@ impl PackageGate<'_> {
                 kernels: kernels.len(),
             });
         }
+        if self.kind.is_models() {
+            if skip {
+                eprintln!("warning: --skip-tests: the model tests were not run locally");
+                return Ok(TestsRun::Skipped);
+            }
+            let binary = sampler_binary_for(self.name, "model", "publishing")?;
+            if !run_model_tests(&binary, self.checkout, None, true)? {
+                return Err(refuse(format!(
+                    "the tests of `{}` {} failed or do not cover every function",
+                    self.name, self.version
+                )));
+            }
+            return Ok(TestsRun::ModelsPassed);
+        }
 
         if !self.checkout.join(testing::TESTS_DIR).is_dir() {
             return Err(refuse(format!(
@@ -1987,6 +2162,9 @@ impl laplace::registry::check::Verifier for RealVerifier {
             Ok(TestsRun::KernelsPassed { kernels }) => Ok(format!(
                 "{kernels} kernel(s) pass the must-pass sampler tests"
             )),
+            Ok(TestsRun::ModelsPassed) => {
+                Ok("the model tests pass on the JAX backend, every function covered".into())
+            }
             Ok(TestsRun::Skipped) => Err("the tests were not run".into()),
             Err(e) => Err(e.to_string()),
         }

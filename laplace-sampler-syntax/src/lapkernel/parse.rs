@@ -131,6 +131,9 @@ pub fn parse(file: &str, src: &str) -> Result<KernelFile, LapError> {
         has_kernel: false,
         shared: vec![],
         uses_population: false,
+        uses_batches: false,
+        backend: None,
+        backend_option: None,
     });
     k.shared = shared;
     k.docs = doc_comments(src);
@@ -139,6 +142,41 @@ pub fn parse(file: &str, src: &str) -> Result<KernelFile, LapError> {
 
 /// `//@laplace`, `//@brief text`, `//@param name text` lines before the
 /// `kernel` keyword.
+/// JAX step 5: the declarations in `src[start..end]` (a `.lapsampler`'s
+/// `target { data { ... } }`), with spans in `src`'s own lines and columns:
+/// everything outside the range is blanked before parsing.
+pub fn parse_decls(file: &str, src: &str, start: usize, end: usize) -> Result<Vec<Decl>, LapError> {
+    let blanked: String = src
+        .char_indices()
+        .map(|(i, c)| {
+            if (start..end).contains(&i) || c == '\n' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let mut pairs = KernelParser::parse(Rule::decls, &blanked).map_err(|e| {
+        let (line, col) = match e.line_col {
+            pest::error::LineColLocation::Pos(p) => p,
+            pest::error::LineColLocation::Span(p, _) => p,
+        };
+        let e = e.renamed_rules(rule_name);
+        let msg = match &e.variant {
+            pest::error::ErrorVariant::ParsingError { .. } => dedupe(&e.variant.message()),
+            pest::error::ErrorVariant::CustomError { message } => dedupe(message),
+        };
+        LapError::new(file, Span { line, col }, format!("syntax error: {msg}"))
+    })?;
+    Ok(pairs
+        .next()
+        .expect("decls rule")
+        .into_inner()
+        .filter(|p| p.as_rule() == Rule::decl)
+        .map(build_decl)
+        .collect())
+}
+
 pub fn doc_comments(src: &str) -> Docs {
     let mut d = Docs::default();
     for line in src.lines() {
@@ -182,6 +220,9 @@ fn build_kernel(p: Pair<Rule>) -> KernelFile {
         has_kernel: true,
         shared: vec![],
         uses_population: false,
+        uses_batches: false,
+        backend: None,
+        backend_option: None,
     };
     for s in it {
         let sec_span = span(&s);
@@ -203,6 +244,13 @@ fn build_kernel(p: Pair<Rule>) -> KernelFile {
                 k.functions.extend(s.into_inner().skip(1).map(build_fundef));
             }
             Rule::uses_population => k.uses_population = true,
+            Rule::uses_batches => k.uses_batches = true,
+            Rule::backend_marker => {
+                let mut words = s.into_inner();
+                let word = words.next().expect("backend word");
+                k.backend = Some((word.as_str().to_string(), span(&word)));
+                k.backend_option = words.next().map(|w| (w.as_str().to_string(), span(&w)));
+            }
             Rule::step_block => {
                 k.sections.push((Section::Step, sec_span));
                 k.step = Some(build_block(s.into_inner().nth(1).expect("block")));
@@ -232,12 +280,20 @@ fn build_sized_type(p: Pair<Rule>) -> (TypeExpr, Bounds) {
     let inner = p.into_inner().next().expect("type");
     let rule = inner.as_rule();
     if rule == Rule::array_type {
-        let elem = inner
-            .into_inner()
-            .find(|c| c.as_rule() == Rule::sized_type)
-            .expect("element type");
-        let (t, b) = build_sized_type(elem);
-        return (TypeExpr::Array(Box::new(t)), b);
+        let mut capacity = None;
+        let mut elem = None;
+        for c in inner.into_inner() {
+            match c.as_rule() {
+                Rule::capacity => {
+                    let e = c.into_inner().next().expect("capacity expression");
+                    capacity = Some(Box::new(build_expr(e)));
+                }
+                Rule::sized_type => elem = Some(c),
+                _ => {}
+            }
+        }
+        let (t, b) = build_sized_type(elem.expect("element type"));
+        return (TypeExpr::Array(Box::new(t), capacity), b);
     }
     let mut bounds = Bounds::default();
     let mut exprs = vec![];
@@ -273,12 +329,15 @@ fn build_fun_type(p: Pair<Rule>) -> TypeExpr {
         Rule::kw_real => TypeExpr::Real,
         Rule::kw_vector => TypeExpr::Vector(None),
         Rule::kw_matrix => TypeExpr::Matrix(None),
-        Rule::fun_array_type => TypeExpr::Array(Box::new(build_fun_type(
-            inner
-                .into_inner()
-                .find(|c| c.as_rule() == Rule::fun_type)
-                .expect("element type"),
-        ))),
+        Rule::fun_array_type => TypeExpr::Array(
+            Box::new(build_fun_type(
+                inner
+                    .into_inner()
+                    .find(|c| c.as_rule() == Rule::fun_type)
+                    .expect("element type"),
+            )),
+            None,
+        ),
         Rule::fun_tuple_type => TypeExpr::Tuple(
             inner
                 .into_inner()

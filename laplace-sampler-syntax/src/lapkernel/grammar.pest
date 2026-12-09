@@ -2,7 +2,7 @@
 //
 //   //@laplace
 //   //@brief ...
-//   kernel <name> {
+//   kernel <name> [: jax[(float32)]] [uses population | uses batches] {
 //     tuning    { <declarations, optionally tagged @adapt(...)> }
 //     state     { <declarations> }            // optional, kept across iterations
 //     init      { <statements> }              // optional, runs once
@@ -21,11 +21,24 @@ COMMENT    = _{ ("//" ~ (!"\n" ~ ANY)*) | ("/*" ~ (!"*/" ~ ANY)* ~ "*/") }
 // directory); a file may hold only such blocks.
 file   = { SOI ~ shared_functions* ~ (kernel ~ shared_functions*)? ~ EOI }
 shared_functions = { kw_functions ~ "{" ~ fundef* ~ "}" }
-kernel = { kw_kernel ~ ident ~ uses_population? ~ "{" ~ section* ~ "}" }
+// JAX step 5: the declarations of a `.lapsampler`'s `target { data { } parameters { } }`,
+// parsed with this grammar so the two languages share their types and bounds.
+decls = { SOI ~ decl* ~ EOI }
+kernel = { kw_kernel ~ ident ~ backend_marker? ~ (uses_population | uses_batches)? ~ "{" ~ section* ~ "}" }
+// JAX step 1: `kernel mala : jax { ... }` asks the checker to hold the
+// kernel (and every function it reaches) to the rules that let it lower to
+// JAX. The word is checked, not parsed: `jax` is not reserved.
+// `: jax(float32)`: the kernel also tolerates single precision (an opt-in
+// the run must still ask for).
+backend_marker = { ":" ~ ident ~ ("(" ~ ident ~ ")")? }
 // Extensions C2 (E7): `kernel demc uses population { ... }` reads the other
 // members of its population (`others`, `shared_archive`). `uses` and
 // `population` are not reserved: they are keywords only here.
 uses_population = { kw_uses ~ kw_population }
+// JAX step 9: `kernel sgld : jax uses batches { ... }` reads the target
+// through `log_density_grad_batch` (one random batch of the data per
+// step), on a target with `batch(n) { }` data. `batches` is not reserved.
+uses_batches    = { kw_uses ~ kw_batches }
 
 section         = _{ tuning_block | state_block | init_block | functions_block | step_block }
 tuning_block    =  { kw_tuning ~ "{" ~ decl* ~ "}" }
@@ -42,8 +55,12 @@ vector_type = { kw_vector ~ bounds? ~ "[" ~ expr ~ "]" }
 matrix_type = { kw_matrix ~ bounds? ~ "[" ~ expr ~ "," ~ expr ~ "]" }
 tuple_type  = { kw_tuple ~ "(" ~ sized_type ~ ("," ~ sized_type)* ~ ")" }
 // E4: a growable array, empty until append(). `array` is not reserved: an
-// index is never empty, so `array[] ...` cannot be an expression.
-array_type  = { kw_array ~ "[" ~ "]" ~ sized_type }
+// index is never empty and never starts with `<=`, so `array[] ...` and
+// `array[<= N] ...` cannot be expressions. JAX step 0: `<= N` declares a
+// capacity, the most elements the array may ever hold (an int expression,
+// evaluated when the array is declared, so it may name a tuning value).
+array_type  = { kw_array ~ "[" ~ capacity? ~ "]" ~ sized_type }
+capacity    = { "<=" ~ arith_expr }
 bounds      = { "<" ~ bound ~ ("," ~ bound)? ~ ">" }
 bound       = { (kw_lower | kw_upper) ~ "=" ~ arith_expr }
 
@@ -149,6 +166,7 @@ kw_functions = @{ "functions" ~ !ident_char }
 kw_step      = @{ "step" ~ !ident_char }
 kw_uses       = @{ "uses" ~ !ident_char }
 kw_population = @{ "population" ~ !ident_char }
+kw_batches    = @{ "batches" ~ !ident_char }
 kw_int       = @{ "int" ~ !ident_char }
 kw_real      = @{ "real" ~ !ident_char }
 kw_vector    = @{ "vector" ~ !ident_char }

@@ -13,6 +13,7 @@
 //! Every error is `file:line:column`.
 
 pub mod parse;
+pub mod target;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -402,7 +403,12 @@ fn leaves(k: &KExpr, out: &mut Vec<(String, Span)>) {
         KExpr::Path { span, .. } | KExpr::Library { span, .. } => {
             out.push((kernel_key(k).unwrap(), *span))
         }
-        KExpr::BuiltIn { .. } => {}
+        // JAX step 9: sgld and sghmc are .lapkernel sources under their names.
+        KExpr::BuiltIn { name, span, .. } => {
+            if crate::builtin_kernels::jax_kernel(name).is_some() {
+                out.push((name.clone(), *span));
+            }
+        }
         KExpr::Seq(ks, _) => ks.iter().for_each(|k| leaves(k, out)),
         KExpr::Mix(ks, _) => ks.iter().for_each(|(_, k)| leaves(k, out)),
         KExpr::Repeat(_, k, _) | KExpr::Adapt(k, _, _) | KExpr::On(_, k, _) => leaves(k, out),
@@ -423,6 +429,8 @@ pub struct SamplerFile {
     /// The file checks, but something looks wrong (C2: an archive nobody
     /// reads, or a kernel reading an archive that does not exist).
     pub warnings: Vec<LapError>,
+    /// `target { }` (JAX step 5), checked without data.
+    pub target: Option<target::TargetSpec>,
 }
 
 impl SamplerFile {
@@ -643,6 +651,16 @@ impl SamplerFile {
                 Err(e) => c.err(imp.span, e),
             }
         }
+        // target { } (JAX step 5).
+        let target = ast.target.as_ref().and_then(|t| {
+            match target::check(path, t, dir, &imported, &libraries) {
+                Ok(spec) => Some(spec),
+                Err(es) => {
+                    c.errors.extend(es);
+                    None
+                }
+            }
+        });
         let scope = Scope {
             dir,
             imported,
@@ -748,6 +766,49 @@ impl SamplerFile {
             }
         }
 
+        // JAX step 9: a batch kernel needs batched data, and a batched
+        // target is only worth having with a kernel that reads batches.
+        let batched = target.as_ref().is_some_and(|t| t.batch.is_some());
+        for l in &ast.lines {
+            let mut ls = vec![];
+            leaves(&l.kernel, &mut ls);
+            for (key, sp) in ls {
+                let Some((_, f)) = kernels.iter().find(|(k, _)| *k == key) else {
+                    continue;
+                };
+                if f.uses_batches() && !batched {
+                    c.err(
+                        sp,
+                        format!(
+                            "{key} uses batches: it needs a `target {{ }}` with batched data \
+                             (`batch(n) {{ ... }}` in its `data {{ }}`, `log_prior` and \
+                             `log_likelihood`){}",
+                            if target.is_none() {
+                                "; this sampler has no target"
+                            } else {
+                                ""
+                            }
+                        ),
+                    );
+                }
+            }
+        }
+        if let Some(t) = &target {
+            warnings.extend(t.checked.warnings.iter().cloned());
+            if population.is_some() {
+                c.err(
+                    t.span,
+                    "`target { }` cannot be combined with `population { }` in this release: \
+                     population mode does not run on the JAX backend yet",
+                );
+            }
+            if optimize.is_some() {
+                c.err(
+                    t.span,
+                    "`target { }` cannot be combined with `init { optimize }` in this release",
+                );
+            }
+        }
         if c.errors.is_empty() {
             Ok(Self {
                 path: path.to_string(),
@@ -756,6 +817,7 @@ impl SamplerFile {
                 kernels,
                 libraries,
                 warnings,
+                target,
             })
         } else {
             c.errors
@@ -885,10 +947,17 @@ fn check_kexpr(
 ) {
     match k {
         KExpr::BuiltIn { name, args, span } => match BuiltIn::parse(name) {
+            Err(_) if crate::builtin_kernels::jax_kernel(name).is_some() => {
+                // JAX step 9: a JAX-only kernel, by name; its arguments are
+                // its tuning values, as for any .lapkernel.
+                let src = crate::builtin_kernels::jax_kernel(name).unwrap();
+                let loaded = LapKernelFile::from_source(&format!("{name}.lapkernel"), src.to_string());
+                load_kernel(c, name, loaded, args, *span, kernels);
+            }
             Err(_) => c.err(
                 *span,
                 format!(
-                    "unknown kernel `{name}`: the built-in kernels are nuts, rwm, mala and hmc; a local kernel is a \
+                    "unknown kernel `{name}`: the built-in kernels are nuts, rwm, mala and hmc (and sgld and sghmc on the JAX backend); a local kernel is a \
                      path such as ./kernels/{name}.lapkernel; a library kernel is <package>::{name}"
                 ),
             ),
@@ -1048,7 +1117,25 @@ fn load_kernel(
                         settable.join(", ")
                     ),
                 );
-            } else if number(a).is_none() {
+            } else if let Some(v) = number(a) {
+                // A literal bound is checked here, before anything runs;
+                // one that reads `dim` waits for the run.
+                use crate::lapkernel::ast::ExprKind;
+                let literal =
+                    |e: &Option<crate::lapkernel::ast::Expr>| match e.as_ref().map(|e| &e.kind) {
+                        Some(ExprKind::Int(i)) => Some(*i as f64),
+                        Some(ExprKind::Real(r)) => Some(*r),
+                        _ => None,
+                    };
+                if let Some(d) = f.parsed.tuning.iter().find(|d| d.name == a.name) {
+                    if let Some(lo) = literal(&d.bounds.lower).filter(|lo| v < *lo) {
+                        c.err(a.span, format!("`{}` must be >= {lo}, got {v}", a.name));
+                    }
+                    if let Some(hi) = literal(&d.bounds.upper).filter(|hi| v > *hi) {
+                        c.err(a.span, format!("`{}` must be <= {hi}, got {v}", a.name));
+                    }
+                }
+            } else {
                 c.err(a.span, format!("`{}` must be a number", a.name));
             }
         }

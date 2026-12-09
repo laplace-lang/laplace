@@ -1,0 +1,7 @@
+functions {
+  /// Logistic regression with normal priors.
+  real logistic(matrix X, array[] int y, real alpha, vector beta) {
+    return bernoulli_logit_lpmf(y | X * beta + rep_vector(alpha, rows(X)))
+           + normal_lpdf(alpha | 0, 2) + normal_lpdf(beta | 0, 1);
+  }
+}

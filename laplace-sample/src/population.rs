@@ -981,6 +981,8 @@ fn new_member<'t>(
         dense_metric: plan.spec.dense_metric(),
         hessian: hess.then_some(plan.hessian.unwrap_or(model::HessianMode::FiniteDiff)),
         init: init_lines,
+        backend: None,
+        target: None,
     };
     let output = match &plan.sink {
         Sink::Csv { dir, stem } => Output::Csv(ChainOutput::create(

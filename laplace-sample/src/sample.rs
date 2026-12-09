@@ -129,6 +129,19 @@ pub fn resolve_chains(
 /// Run the sampler; returns the CSV paths, in chain order.
 pub fn sample(args: &SampleArgs) -> anyhow::Result<Vec<PathBuf>> {
     let spec = Sampler::from_arg(&args.sampler, &args.set)?;
+    if let Sampler::Composite(f) = &spec {
+        anyhow::ensure!(
+            f.target.is_none(),
+            "{} has a `target {{ }}`, which runs on the JAX backend only in this release (the \
+             CPU backend has no automatic differentiation). help: add --backend jax (JAX also \
+             runs on a CPU)",
+            f.path
+        );
+    }
+    anyhow::ensure!(
+        !args.model.as_os_str().is_empty(),
+        "give the model to sample (a .laplace or .stan file)"
+    );
     let optimize = spec.optimize();
     let chains = resolve_chains(args.chains, optimize.as_ref())?;
     let args = &SampleArgs {
@@ -344,6 +357,8 @@ fn run_one_chain(
         dense_metric: spec.dense_metric(),
         hessian: hess.then_some(args.hessian.unwrap_or(model::HessianMode::FiniteDiff)),
         init: init_lines,
+        backend: None,
+        target: None,
     };
     let path = args.output_dir.join(format!("{stem}-{chain_id}.csv"));
     let output = std::cell::RefCell::new(ChainOutput::create(

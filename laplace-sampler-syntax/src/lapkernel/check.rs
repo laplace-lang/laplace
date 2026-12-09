@@ -33,6 +33,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::ast::*;
 use super::builtins::{Kind, Registry};
+use super::jax;
 use super::types::{Size, Ty};
 use super::LapError;
 
@@ -82,6 +83,12 @@ pub struct Checked {
     pub stats: Vec<String>,
     /// The `@warmup` state fields (E4), in declaration order.
     pub warmup_fields: Vec<String>,
+    /// `kernel name : jax` (JAX step 1): it checked under the marker's
+    /// rules. It runs on the Rust backend exactly as an unmarked kernel.
+    pub jax: bool,
+    /// `kernel name : jax(float32)`: the kernel also tolerates single
+    /// precision; a run still has to ask for it (`--precision float32`).
+    pub jax_float32: bool,
     /// Warnings (Q33): the kernel checks, but something looks wrong.
     pub warnings: Vec<LapError>,
     /// The kernel reads the built-in `grad` (the gradient at `q`). When it
@@ -92,6 +99,8 @@ pub struct Checked {
     pub uses_hessian: bool,
     /// `kernel name uses population` (extensions C2, E7).
     pub uses_population: bool,
+    /// `kernel name : jax uses batches` (JAX step 9).
+    pub uses_batches: bool,
     /// The kernel reads `others`, `others_lp` or `n_others`.
     pub reads_others: bool,
     /// The kernel reads `shared_archive` or `n_shared_archive`.
@@ -136,6 +145,16 @@ pub const ACCEPT_STAT: &str = "accept";
 /// The context functions that evaluate the Hessian (E2).
 pub const HESSIAN_FUNCTIONS: [&str; 2] = ["log_density_hessian", "hessian_vector"];
 
+/// The built-ins that evaluate the whole target; a `uses batches` kernel
+/// reads it through `log_density_grad_batch` instead (JAX step 9).
+pub const FULL_DENSITY_FUNCTIONS: [&str; 5] = [
+    "log_density",
+    "log_density_grad",
+    "log_density_hessian",
+    "hessian_vector",
+    "leapfrog",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ctx {
     TuningDefault,
@@ -151,6 +170,9 @@ struct Var {
     writable: bool,
     what: &'static str,
     span: Span,
+    /// JAX step 1: an `int` whose value is fixed for the whole run, so it
+    /// may size a vector, matrix or array (`jax::STATIC_HELP`).
+    static_int: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -194,9 +216,27 @@ struct Checker<'r> {
     /// `kernel name uses population` (C2, E7): the population context is
     /// defined. `kernel_name` names the kernel in messages.
     population: bool,
+    /// `kernel name : jax uses batches` (JAX step 9): the batch context is
+    /// defined and the full-data target is not.
+    batches: bool,
     kernel_name: String,
     reads_others: bool,
     reads_shared_archive: bool,
+    /// JAX step 1: the kernel is marked `: jax`.
+    jax_marked: bool,
+    /// `: jax(float32)`, accepted.
+    jax_float32: bool,
+    /// The marker's rules apply to what is being checked now: the kernel's
+    /// own sections, and the functions it reaches (`jax::reachable`).
+    jax_rules: bool,
+    /// `jax::assigned_names`: never static.
+    jax_assigned: BTreeSet<String>,
+    /// JAX step 5: checking a target's functions; the log density's name.
+    target: Option<String>,
+    /// The target rules apply to what is being checked now (a function
+    /// the log density reaches): no randomness, no sampler context, no
+    /// `while` / `break` / `continue`.
+    target_rules: bool,
 }
 
 /// Check a parsed kernel. `dim` is the size of the block it will update,
@@ -255,6 +295,107 @@ pub fn check_with_warnings(
     }
 }
 
+/// JAX step 5: a target's log density, `entry`, called with arguments of
+/// types `args` (named, for messages) at `call` (`(file, span)`, the
+/// `.lapsampler`'s `log_density = ...;`). `functions` is every function in
+/// scope, each with its `origin` file. The functions `entry` reaches are
+/// held to the JAX rules and the target rules; an error in one is reported
+/// in its own file. The result's `kernel.functions` is `functions`.
+pub fn check_target(
+    functions: &[FunDef],
+    entry: &str,
+    args: &[(String, Ty)],
+    call: (&str, Span),
+    reg: &Registry,
+) -> Result<Checked, Vec<LapError>> {
+    let (call_file, call_span) = call;
+    let k = KernelFile {
+        docs: Docs::default(),
+        name: String::new(),
+        span: call_span,
+        tuning: vec![],
+        state: vec![],
+        init: None,
+        // As `merged` would give for a file of shared functions.
+        functions: functions.to_vec(),
+        step: None,
+        sections: vec![],
+        has_kernel: false,
+        shared: functions.to_vec(),
+        uses_population: false,
+        uses_batches: false,
+        backend: Some((jax::BACKEND.to_string(), call_span)),
+        backend_option: None,
+    };
+    let mut c = Checker::new(call_file, reg, None);
+    c.target = Some(entry.to_string());
+    let mut checked = c.kernel(&k);
+    c.file = call_file.to_string();
+    match functions.iter().find(|f| f.name == entry) {
+        None => {
+            let mut names: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
+            names.sort();
+            names.dedup();
+            c.err(
+                call_span,
+                if names.is_empty() {
+                    format!("there is no function `{entry}`: no functions were found")
+                } else {
+                    format!(
+                        "there is no function `{entry}`; the functions are: {}",
+                        names.join(", ")
+                    )
+                },
+            );
+        }
+        Some(f) => {
+            let sig = c.funs.get(entry).cloned();
+            if let Some(sig) = sig {
+                if sig.ret != Ty::Real {
+                    c.err(
+                        call_span,
+                        format!(
+                            "`{entry}` returns {}; a log density returns a real",
+                            sig.ret
+                        ),
+                    );
+                }
+                if sig.params.len() != args.len() {
+                    c.err(
+                        call_span,
+                        format!(
+                            "`{entry}` takes {} arguments, {} are passed",
+                            sig.params.len(),
+                            args.len()
+                        ),
+                    );
+                } else {
+                    for (((n, t), p), (_, pname)) in args.iter().zip(&sig.params).zip(&f.params) {
+                        if !p.accepts(t) {
+                            c.err(
+                                call_span,
+                                format!("`{n}` is a {t}, but `{entry}` takes a {p} as `{pname}`"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    c.warnings
+        .sort_by_key(|e| (e.file.clone(), e.span.line, e.span.col));
+    if c.errors.is_empty() {
+        checked.warnings = c.warnings;
+        checked.file = call_file.to_string();
+        Ok(checked)
+    } else {
+        c.errors
+            .sort_by_key(|e| (e.file.clone(), e.span.line, e.span.col));
+        c.errors.dedup();
+        Err(c.errors)
+    }
+}
+
 /// The kernel with every function it can call (A5): the package's shared
 /// functions, this file's, then its own.
 fn merged(k: &KernelFile, package: &[FunDef]) -> KernelFile {
@@ -306,10 +447,38 @@ impl<'r> Checker<'r> {
             in_shared: false,
             warmup_guards: 0,
             population: false,
+            batches: false,
             kernel_name: String::new(),
             reads_others: false,
             reads_shared_archive: false,
+            jax_marked: false,
+            jax_float32: false,
+            jax_rules: false,
+            jax_assigned: BTreeSet::new(),
+            target: None,
+            target_rules: false,
         }
+    }
+
+    /// Who the JAX rules apply to, for messages: "kernel `k` is marked
+    /// `: jax`", or the target's log density.
+    fn jax_subject(&self) -> String {
+        match &self.target {
+            Some(f) => format!("`{f}` is a target's log density, which runs on JAX"),
+            None => format!("kernel `{}` is marked `: jax`", self.kernel_name),
+        }
+    }
+
+    /// Under the target rules: `what` (a phrase) is not allowed.
+    fn target_err(&mut self, span: Span, what: &str, help: &str) {
+        let f = self.target.clone().unwrap_or_default();
+        self.err(
+            span,
+            format!(
+                "{what} in a target: `{f}` is a log density, which must be a pure, \
+                     differentiable function of its arguments. help: {help}"
+            ),
+        );
     }
 
     fn err(&mut self, span: Span, msg: impl Into<String>) {
@@ -344,7 +513,9 @@ impl<'r> Checker<'r> {
 
     fn kernel(&mut self, k: &KernelFile) -> Checked {
         self.population = k.uses_population;
+        self.batches = k.uses_batches;
         self.kernel_name = k.name.clone();
+        let jax_reachable = self.backend_marker(k);
         let mut seen: Vec<Section> = vec![];
         for (s, sp) in &k.sections {
             if seen.contains(s) {
@@ -376,6 +547,7 @@ impl<'r> Checker<'r> {
             self.file = f.origin.clone().unwrap_or_else(|| own_file.clone());
             if self.reg.reserved(&f.name)
                 || (self.population && self.reg.get_population(&f.name).is_some())
+                || (self.batches && self.reg.get_batches(&f.name).is_some())
             {
                 self.err(
                     f.span,
@@ -415,6 +587,7 @@ impl<'r> Checker<'r> {
         self.file = own_file.clone();
 
         // Tuning.
+        self.jax_rules = self.jax_marked;
         let mut tuning = vec![];
         let (mut step_size, mut metric) = (None, None);
         let mut trajectory_length: Option<(usize, f64, Span)> = None;
@@ -429,7 +602,7 @@ impl<'r> Checker<'r> {
                      by the kernel",
                 );
             }
-            if matches!(ty, Ty::Array(_)) {
+            if matches!(ty, Ty::Array(..)) {
                 self.err(
                     d.span,
                     format!(
@@ -486,6 +659,10 @@ impl<'r> Checker<'r> {
                 ),
             }
             self.declare(&d.name, ty.clone(), false, "tuning value", d.span);
+            // Fixed for the whole run unless adaptation changes it.
+            if ty == Ty::Int && adapt.is_none() {
+                self.mark_static(&d.name);
+            }
             tuning.push(TuningInfo {
                 name: d.name.clone(),
                 ty,
@@ -513,6 +690,8 @@ impl<'r> Checker<'r> {
             self.file = f.origin.clone().unwrap_or_else(|| own_file.clone());
             self.in_shared = f.origin.is_some();
             self.ctx = Ctx::Function;
+            self.jax_rules = self.jax_marked && jax_reachable.contains(&f.name);
+            self.target_rules = self.target.is_some() && jax_reachable.contains(&f.name);
             let saved = std::mem::replace(&mut self.scopes, vec![HashMap::new()]);
             let sig = self.funs[&f.name].clone();
             for ((_, name), t) in f.params.iter().zip(&sig.params) {
@@ -534,6 +713,8 @@ impl<'r> Checker<'r> {
         }
         self.file = own_file;
         self.in_shared = false;
+        self.jax_rules = self.jax_marked;
+        self.target_rules = false;
 
         if let Some(b) = &k.init {
             self.ctx = Ctx::Init;
@@ -579,6 +760,9 @@ impl<'r> Checker<'r> {
             uses_grad: self.uses_grad,
             uses_hessian: self.uses_hessian,
             uses_population: self.population,
+            uses_batches: self.batches,
+            jax: self.jax_marked,
+            jax_float32: self.jax_float32,
             reads_others: self.reads_others,
             reads_shared_archive: self.reads_shared_archive,
         }
@@ -959,6 +1143,16 @@ impl<'r> Checker<'r> {
             );
             return;
         }
+        if self.batches && self.reg.get_batches(name).is_some() {
+            self.err(
+                span,
+                format!(
+                    "`{name}` is the batch context's in a `uses batches` kernel and cannot be \
+                     redeclared; rename this one"
+                ),
+            );
+            return;
+        }
         if self.funs.contains_key(name) {
             self.err(
                 span,
@@ -973,6 +1167,7 @@ impl<'r> Checker<'r> {
                 writable,
                 what,
                 span,
+                static_int: false,
             },
         );
     }
@@ -1017,6 +1212,156 @@ impl<'r> Checker<'r> {
         }
     }
 
+    // ---- the `: jax` marker (JAX step 1) ---------------------------------------
+
+    /// Reads `kernel name : jax`: refuses another word, refuses it on a
+    /// population kernel (not yet), refuses recursion among the functions
+    /// the kernel reaches. Returns those functions: the rules apply to them
+    /// and to the kernel's own sections, not to the rest of its package.
+    fn backend_marker(&mut self, k: &KernelFile) -> BTreeSet<String> {
+        let Some((word, sp)) = &k.backend else {
+            if k.uses_batches {
+                self.err(
+                    k.span,
+                    format!(
+                        "kernel `{}` uses batches, which only the JAX backend runs (its target \
+                         is a `target {{ }}` with `batch(n) {{ }}` data). help: write `kernel {} \
+                         : jax uses batches {{`",
+                        k.name, k.name
+                    ),
+                );
+            }
+            return BTreeSet::new();
+        };
+        if word != jax::BACKEND {
+            self.err(
+                *sp,
+                format!(
+                    "unknown backend `{word}` after `kernel {} :`; the only one is `{}`",
+                    k.name,
+                    jax::BACKEND
+                ),
+            );
+            return BTreeSet::new();
+        }
+        self.jax_marked = true;
+        if k.uses_population {
+            self.err(
+                *sp,
+                format!(
+                    "kernel `{}` uses population, which the JAX backend does not support yet. \
+                     help: remove `: jax` for now; the kernel runs on the CPU backend as it is",
+                    k.name
+                ),
+            );
+        }
+        self.jax_assigned = jax::assigned_names(k);
+        let reachable = match &self.target {
+            Some(entry) => jax::reachable_from(k, entry),
+            None => jax::reachable(k),
+        };
+        if let Some((opt, osp)) = &k.backend_option {
+            if opt != jax::FLOAT32 {
+                self.err(
+                    *osp,
+                    format!(
+                        "unknown option `{opt}` in `kernel {} : jax(...)`; the only one is \
+                         `{}` (the kernel tolerates single precision)",
+                        k.name,
+                        jax::FLOAT32
+                    ),
+                );
+            } else {
+                let calls = jax::all_calls(k, &reachable);
+                match jax::FLOAT64_ONLY.iter().find(|f| calls.contains(**f)) {
+                    Some(f) => self.err(
+                        *osp,
+                        format!(
+                            "kernel `{}` calls `{f}()`, so it runs in float64 only: energy \
+                             errors and acceptance ratios of an HMC-style kernel need double \
+                             precision. help: write `: jax`",
+                            k.name
+                        ),
+                    ),
+                    None => self.jax_float32 = true,
+                }
+            }
+        }
+        if let Some(cycle) = jax::recursion(k, &reachable) {
+            let f = k.functions.iter().find(|f| f.name == cycle[0]);
+            let own = self.file.clone();
+            if let Some(f) = f {
+                self.file = f.origin.clone().unwrap_or(own.clone());
+            }
+            self.err(
+                f.map_or(*sp, |f| f.span),
+                format!(
+                    "{}, and these functions call each other in a cycle: {}. JAX cannot \
+                     trace recursion. help: rewrite it as a loop",
+                    self.jax_subject(),
+                    cycle.join(" -> ")
+                ),
+            );
+            self.file = own;
+        }
+        reachable
+    }
+
+    fn mark_static(&mut self, name: &str) {
+        if let Some(v) = self.scopes.last_mut().unwrap().get_mut(name) {
+            v.static_int = true;
+        }
+    }
+
+    /// An int expression whose value is fixed for the whole run
+    /// (`jax::STATIC_HELP`). Under `: jax`, every shape is one.
+    fn is_static(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(_) => true,
+            ExprKind::Var(n) => match self.lookup(n) {
+                Some(v) => v.static_int,
+                None => {
+                    n == "dim" || (self.batches && matches!(n.as_str(), "data_size" | "batch_size"))
+                }
+            },
+            ExprKind::Binary(_, a, b) => self.is_static(a) && self.is_static(b),
+            ExprKind::Unary(_, a) => self.is_static(a),
+            // A vector's or matrix's shape is fixed; an array's length is not.
+            ExprKind::Call { name, args, .. } if !self.funs.contains_key(name.as_str()) => {
+                match (name.as_str(), &args[..]) {
+                    ("rows" | "cols" | "num_elements", [_]) => true,
+                    (
+                        "size",
+                        [Expr {
+                            kind: ExprKind::Var(v),
+                            ..
+                        }],
+                    ) => match self.lookup(v) {
+                        Some(v) => matches!(v.ty, Ty::Vector(_) | Ty::Matrix(..)),
+                        None => ["q", "grad", "metric"].contains(&v.as_str()),
+                    },
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Under `: jax`: `e` gives a shape, so it must be static.
+    fn static_size(&mut self, e: &Expr, what: &str) {
+        if self.jax_rules && !self.is_static(e) {
+            self.err(
+                e.span,
+                format!(
+                    "{}, so {what} must be fixed for the whole run, and this one can \
+                     change. help: {}",
+                    self.jax_subject(),
+                    jax::STATIC_HELP
+                ),
+            );
+        }
+    }
+
     fn declared_ty(&mut self, t: &TypeExpr, span: Span) -> Ty {
         match t {
             TypeExpr::Void => {
@@ -1025,14 +1370,81 @@ impl<'r> Checker<'r> {
             }
             TypeExpr::Int => Ty::Int,
             TypeExpr::Real => Ty::Real,
-            TypeExpr::Vector(Some(n)) => Ty::Vector(self.size(n)),
+            TypeExpr::Vector(Some(n)) => {
+                self.static_size(n, "a vector's size");
+                Ty::Vector(self.size(n))
+            }
             TypeExpr::Vector(None) => Ty::Vector(Size::Unknown),
-            TypeExpr::Matrix(Some((r, c))) => Ty::Matrix(self.size(r), self.size(c)),
+            TypeExpr::Matrix(Some((r, c))) => {
+                self.static_size(r, "a matrix's row count");
+                self.static_size(c, "a matrix's column count");
+                Ty::Matrix(self.size(r), self.size(c))
+            }
             TypeExpr::Matrix(None) => Ty::Matrix(Size::Unknown, Size::Unknown),
             TypeExpr::Tuple(ts) => {
                 Ty::Tuple(ts.iter().map(|t| self.declared_ty(t, span)).collect())
             }
-            TypeExpr::Array(t) => Ty::Array(Box::new(self.declared_ty(t, span))),
+            TypeExpr::Array(t, capacity) => {
+                if let Some(c) = capacity {
+                    self.capacity(c);
+                    self.static_size(c, "an array's capacity");
+                }
+                Ty::Array(Box::new(self.declared_ty(t, span)), None)
+            }
+        }
+    }
+
+    /// `array[<= N] T` (JAX step 0): `N` is an int, at least 1 when it is
+    /// a constant. Anything else is checked when the array is declared.
+    fn capacity(&mut self, e: &Expr) {
+        if let Some(t) = self.expr(e) {
+            if t != Ty::Int {
+                self.err(e.span, format!("a capacity must be an int, this is {t}"));
+            }
+        }
+        if let Some(n) = self.const_int(e) {
+            if n < 1 {
+                self.err(
+                    e.span,
+                    format!("capacity {n}: an array's capacity must be at least 1"),
+                );
+            }
+        }
+    }
+
+    /// JAX step 0: a growable array declared without a capacity, at any
+    /// nesting level. A warning on the Rust backend, which keeps accepting
+    /// it; the JAX backend will refuse it.
+    fn capacity_warning(&mut self, t: &TypeExpr, name: &str, span: Span) {
+        fn missing(t: &TypeExpr) -> bool {
+            match t {
+                TypeExpr::Array(_, None) => true,
+                TypeExpr::Array(e, Some(_)) => missing(e),
+                TypeExpr::Tuple(ts) => ts.iter().any(missing),
+                _ => false,
+            }
+        }
+        if missing(t) && self.jax_rules {
+            self.err(
+                span,
+                format!(
+                    "`{name}` is a growable array without a capacity, and {}, where every \
+                     array needs one. help: declare the most elements it may hold, as \
+                     `array[<= N] ...` (at every nesting level); `N` may name a tuning value",
+                    self.jax_subject()
+                ),
+            );
+        } else if missing(t) {
+            self.warnings.push(LapError::new(
+                &self.file,
+                span,
+                format!(
+                    "`{name}` is a growable array without a capacity. It works on this \
+                     backend, but the JAX backend will require one. help: declare the most \
+                     elements it may hold, as `array[<= N] ...` (at every nesting level); \
+                     `N` may name a tuning value"
+                ),
+            ));
         }
     }
 
@@ -1044,7 +1456,7 @@ impl<'r> Checker<'r> {
             TypeExpr::Vector(_) => Ty::Vector(Size::Unknown),
             TypeExpr::Matrix(_) => Ty::Matrix(Size::Unknown, Size::Unknown),
             TypeExpr::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.unsized_ty(t)).collect()),
-            TypeExpr::Array(t) => Ty::Array(Box::new(self.unsized_ty(t))),
+            TypeExpr::Array(t, _) => Ty::Array(Box::new(self.unsized_ty(t)), None),
         }
     }
 
@@ -1083,7 +1495,8 @@ impl<'r> Checker<'r> {
             self.bounds(&d.bounds);
         }
         let ty = self.declared_ty(&d.ty, d.span);
-        if matches!(ty, Ty::Array(_)) && (d.bounds.lower.is_some() || d.bounds.upper.is_some()) {
+        self.capacity_warning(&d.ty, &d.name, d.span);
+        if matches!(ty, Ty::Array(..)) && (d.bounds.lower.is_some() || d.bounds.upper.is_some()) {
             self.err(
                 d.span,
                 format!(
@@ -1098,7 +1511,14 @@ impl<'r> Checker<'r> {
                 self.assignable(&ty, &t, e.span, &format!("`{}`", d.name));
             }
         }
+        let fixed = ty == Ty::Int
+            && what == "local variable"
+            && !self.jax_assigned.contains(&d.name)
+            && d.init.as_ref().is_some_and(|e| self.is_static(e));
         self.declare(&d.name, ty, writable, what, d.span);
+        if fixed {
+            self.mark_static(&d.name);
+        }
     }
 
     fn block(&mut self, b: &Block, new_scope: bool) {
@@ -1193,6 +1613,7 @@ impl<'r> Checker<'r> {
                     match t {
                         DestructTarget::Declare(te, name, sp) => {
                             let ty = self.declared_ty(te, *sp);
+                            self.capacity_warning(te, name, *sp);
                             if let Some(et) = &et {
                                 self.assignable(&ty, et, *sp, &format!("`{name}`"));
                             }
@@ -1238,6 +1659,22 @@ impl<'r> Checker<'r> {
                         }
                     }
                 }
+                if self.target_rules
+                    && !(self.const_int(lo).is_some() && self.const_int(hi).is_some())
+                {
+                    let f = self.target.clone().unwrap_or_default();
+                    self.warnings.push(LapError::new(
+                        &self.file,
+                        *span,
+                        format!(
+                            "a loop in a target (`{f}` reaches it): JAX runs its iterations \
+                             one after another, typically 10-100x slower on a GPU than the \
+                             same work on whole vectors. help: write it with vector \
+                             operations, e.g. `normal_lpdf(y | mu, sigma)` over a vector `y` \
+                             instead of a sum over `y[n]`"
+                        ),
+                    ));
+                }
                 self.scopes.push(HashMap::new());
                 self.declare(var, Ty::Int, false, "loop variable", *span);
                 self.loop_depth += 1;
@@ -1245,7 +1682,15 @@ impl<'r> Checker<'r> {
                 self.loop_depth -= 1;
                 self.scopes.pop();
             }
-            Stmt::While { cond, body, .. } => {
+            Stmt::While { cond, body, span } => {
+                if self.target_rules {
+                    self.target_err(
+                        *span,
+                        "`while`",
+                        "JAX cannot differentiate a loop whose length depends on values; use \
+                         `for` over a range fixed by the data",
+                    );
+                }
                 self.condition(cond);
                 let guard = mentions(cond, "is_warmup") as usize;
                 self.warmup_guards += guard;
@@ -1255,6 +1700,19 @@ impl<'r> Checker<'r> {
                 self.warmup_guards -= guard;
             }
             Stmt::Break(span) | Stmt::Continue(span) => {
+                if self.target_rules {
+                    let kw = if matches!(s, Stmt::Break(_)) {
+                        "`break`"
+                    } else {
+                        "`continue`"
+                    };
+                    self.target_err(
+                        *span,
+                        kw,
+                        "JAX cannot differentiate a loop that leaves early; compute every \
+                         iteration and select with `if` (or a mask)",
+                    );
+                }
                 if self.loop_depth == 0 {
                     let kw = if matches!(s, Stmt::Break(_)) {
                         "break"
@@ -1306,6 +1764,7 @@ impl<'r> Checker<'r> {
         let Some(v) = self.lookup(&lv.name).cloned() else {
             if self.reg.get(&lv.name).is_some()
                 || (self.population && self.reg.get_population(&lv.name).is_some())
+                || (self.batches && self.reg.get_batches(&lv.name).is_some())
             {
                 self.err(
                     lv.span,
@@ -1344,8 +1803,8 @@ impl<'r> Checker<'r> {
         match (base, idx.len()) {
             (Ty::Vector(_), 1) | (Ty::Matrix(_, _), 2) => Some(Ty::Real),
             // E4: a[i] is an element; a[i, ...] indexes into it.
-            (Ty::Array(t), 1) => Some(t.as_ref().clone()),
-            (Ty::Array(t), _) => self.index_ty(t, &idx[1..], span),
+            (Ty::Array(t, _), 1) => Some(t.as_ref().clone()),
+            (Ty::Array(t, _), _) => self.index_ty(t, &idx[1..], span),
             (t, n) => {
                 self.err(
                     span,
@@ -1406,6 +1865,14 @@ impl<'r> Checker<'r> {
                     return Some(v.ty.clone());
                 }
                 match self.reg.get(name).map(|en| (en.needs_chain, &en.kind)) {
+                    Some((_, Kind::Value { .. })) if self.target_rules => {
+                        self.target_err(
+                            e.span,
+                            &format!("`{name}` (the sampler's context)"),
+                            "a target sees only its arguments: pass what it needs",
+                        );
+                        None
+                    }
                     Some((needs_chain, Kind::Value { ty, .. })) => {
                         let ty = if name == "metric" && self.metric_dense {
                             let n = self.dim.map_or(Size::Unknown, Size::Known);
@@ -1479,8 +1946,43 @@ impl<'r> Checker<'r> {
         }
     }
 
+    /// JAX step 9: a batch context value (`data_size`, `batch_size`), only
+    /// in a `uses batches` kernel.
+    fn batch_value(&mut self, name: &str, span: Span) -> Option<Ty> {
+        let en = self.reg.get_batches(name).expect("a batch name");
+        if !self.batches {
+            self.err(span, self.batch_only(name));
+            return None;
+        }
+        match &en.kind {
+            Kind::Value { ty } => Some(ty(self.dim)),
+            Kind::Function { .. } => {
+                self.err(
+                    span,
+                    format!("`{name}` is a function; call it as {name}(...)"),
+                );
+                None
+            }
+        }
+    }
+
+    fn batch_only(&self, name: &str) -> String {
+        let k = if self.kernel_name.is_empty() {
+            "name"
+        } else {
+            &self.kernel_name
+        };
+        format!(
+            "`{name}` is only defined in a kernel that `uses batches` (kernel {k} : jax uses \
+             batches {{ ... }}), on a target with `batch(n) {{ }}` data"
+        )
+    }
+
     /// C2 (E7): a population context name, or an unknown name.
     fn population_value(&mut self, name: &str, span: Span) -> Option<Ty> {
+        if self.reg.get_batches(name).is_some() {
+            return self.batch_value(name, span);
+        }
         let Some(en) = self.reg.get_population(name) else {
             self.err(span, format!("unknown name `{name}`"));
             return None;
@@ -1544,6 +2046,13 @@ impl<'r> Checker<'r> {
             );
         }
         let tys: Vec<Ty> = tys.into_iter().collect::<Option<_>>()?;
+        if self.jax_rules && !self.funs.contains_key(name) {
+            for &i in jax::shape_args(name) {
+                if let Some(a) = args.get(i) {
+                    self.static_size(a, &format!("argument {} of {name}()", i + 1));
+                }
+            }
+        }
         if let Some(f) = self.funs.get(name).cloned() {
             // A5: a shared function is checked once for the whole package,
             // so it cannot depend on one kernel's own functions.
@@ -1573,7 +2082,8 @@ impl<'r> Checker<'r> {
             }
             return Some(f.ret);
         }
-        let Some(entry) = self.reg.get(name) else {
+        let batch_fn = self.reg.get(name).is_none() && self.reg.get_batches(name).is_some();
+        let Some(entry) = self.reg.get(name).or_else(|| self.reg.get_batches(name)) else {
             self.err(span, format!("unknown function `{name}`"));
             return None;
         };
@@ -1585,6 +2095,44 @@ impl<'r> Checker<'r> {
             }
         };
         let needs_chain = entry.needs_chain;
+        if needs_chain && self.target_rules {
+            if name.ends_with("_rng") {
+                self.target_err(
+                    span,
+                    &format!("`{name}()` draws random numbers, which is not allowed"),
+                    "a log density is deterministic; draws belong in a kernel",
+                );
+            } else {
+                self.target_err(
+                    span,
+                    &format!("`{name}()` (the sampler's context)"),
+                    "a target cannot evaluate itself or end a step; it only returns a log \
+                     density",
+                );
+            }
+            return None;
+        }
+        if batch_fn && !self.batches {
+            self.err(span, self.batch_only(name));
+            return None;
+        }
+        if self.batches && (FULL_DENSITY_FUNCTIONS.contains(&name) || name == "propose") {
+            self.err(
+                span,
+                if name == "propose" {
+                    "`propose()` in a `uses batches` kernel: its accept test would compare \
+                     noisy batch estimates, which is not a valid Metropolis-Hastings step. \
+                     help: end the step with move()"
+                        .to_string()
+                } else {
+                    format!(
+                        "`{name}()` reads the full data; a `uses batches` kernel reads the \
+                         target through log_density_grad_batch(x)"
+                    )
+                },
+            );
+            return None;
+        }
         if HESSIAN_FUNCTIONS.contains(&name) {
             self.uses_hessian = true;
         }
@@ -1872,6 +2420,59 @@ mod tests {
     fn branches_that_each_propose_are_fine() {
         let src = kernel("    if (lp > 0) {\n      propose(q, 0);\n    } else if (lp < -5) {\n      move(q);\n    } else {\n      { propose(q + eps, 1); }\n    }");
         run(&src, Some(3)).unwrap_or_else(|e| panic!("{e:#?}"));
+    }
+
+    // ---- uses batches (JAX step 9) -------------------------------------------
+
+    fn batch_kernel(step: &str) -> String {
+        format!("kernel k : jax uses batches {{\n  step {{\n{step}\n  }}\n}}\n")
+    }
+
+    #[test]
+    fn the_built_in_sg_kernels_check() {
+        for (name, src) in crate::builtin_kernels::JAX_KERNELS {
+            let k = parse(&format!("{name}.lapkernel"), src).unwrap();
+            let c = check(name, &k, Some(4), &Registry::standard())
+                .unwrap_or_else(|e| panic!("{name}: {e:#?}"));
+            assert!(c.uses_batches, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_batch_kernel_reads_its_batch() {
+        let src = batch_kernel(
+            "    real r = 1.0 * data_size / batch_size;\n    (real l, vector[dim] g) = log_density_grad_batch(q + r * grad);\n    move(q);",
+        );
+        assert!(run(&src, Some(3)).unwrap().uses_batches);
+    }
+
+    #[test]
+    fn batch_rules() {
+        for (src, want) in [
+            (
+                kernel("    (real l, vector[dim] g) = log_density_grad_batch(q);\n    move(q);"),
+                "`log_density_grad_batch` is only defined in a kernel that `uses batches`",
+            ),
+            (
+                batch_kernel("    real l = log_density(q);\n    move(q);"),
+                "`log_density()` reads the full data",
+            ),
+            (
+                batch_kernel("    propose(q, 0);"),
+                "`propose()` in a `uses batches` kernel",
+            ),
+            (
+                batch_kernel("    int batch_size = 3;\n    move(q);"),
+                "`batch_size` is the batch context's",
+            ),
+            (
+                "kernel k uses batches {\n  step {\n    move(q);\n  }\n}\n".to_string(),
+                "uses batches, which only the JAX backend runs",
+            ),
+        ] {
+            let es = run(&src, Some(3)).expect_err(&src);
+            assert!(es.iter().any(|e| e.contains(want)), "{src}: {es:#?}");
+        }
     }
 
     // ---- types and sizes ---------------------------------------------------
@@ -2391,7 +2992,7 @@ mod tests {
     fn unguarded_warmup_writes_warn() {
         let warnings = |step: &str| {
             let src = format!(
-                "kernel k {{\n  state {{\n    array[] vector[dim] a @warmup;\n    real s @warmup;\n    real t;\n  }}\n  step {{\n{step}\n    propose(q, 0);\n  }}\n}}\n"
+                "kernel k {{\n  state {{\n    array[<= 100] vector[dim] a @warmup;\n    real s @warmup;\n    real t;\n  }}\n  step {{\n{step}\n    propose(q, 0);\n  }}\n}}\n"
             );
             let c = run(&src, None).unwrap_or_else(|e| panic!("{e:?}"));
             c.warnings
@@ -2600,5 +3201,229 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(es.len(), 3, "{es:#?}");
+    }
+
+    // ---- array capacity (JAX step 0) ----------------------------------------
+
+    fn capacity_warnings(src: &str) -> Vec<String> {
+        run(src, None)
+            .unwrap_or_else(|e| panic!("{e:#?}"))
+            .warnings
+            .iter()
+            .filter(|w| w.message.contains("without a capacity"))
+            .map(|w| format!("{}:{} {}", w.span.line, w.span.col, w.message))
+            .collect()
+    }
+
+    /// `array[<= N] T` checks, with a constant or a tuning value, at every
+    /// level, in state, locals and destructuring; nothing warns then.
+    #[test]
+    fn a_declared_capacity_checks_without_a_warning() {
+        let src = "kernel k {\n  tuning {\n    int<lower=1> cap = 100;\n  }\n  state {\n    array[<= cap] vector[dim] a;\n  }\n  functions {\n    array[] real two(array[] real a) {\n      array[<= 4] real b = a;\n      append(b, 2);\n      return b;\n    }\n  }\n  step {\n    array[<= 2 * cap] array[<= 3] real xs;\n    array[<= 3] real w;\n    array[<= 3] real x = two(w);\n    append(xs, x);\n    (array[<= 3] real y, real z) = (x, 1.0);\n    append(a, q);\n    propose(q, xs[1, 1] + y[1] + z);\n  }\n}\n";
+        assert_eq!(capacity_warnings(src), Vec::<String>::new());
+    }
+
+    /// No capacity at some level: one warning per declaration, at it, in
+    /// state, locals (also inside functions) and destructuring. Function
+    /// signatures are unsized and never warn.
+    #[test]
+    fn an_array_without_a_capacity_warns() {
+        let src = "kernel k {\n  state {\n    array[] vector[dim] a;\n  }\n  functions {\n    array[] real f(array[] real p) {\n      array[] real b = p;\n      return b;\n    }\n  }\n  step {\n    array[<= 3] array[] real xs;\n    (array[] real y, real z) = (f(xs[1]), 1.0);\n    propose(q, z);\n  }\n}\n";
+        let w = capacity_warnings(src);
+        assert_eq!(w.len(), 4, "{w:#?}");
+        for (i, (at, name)) in [("3:5", "a"), ("7:7", "b"), ("12:5", "xs"), ("13:6", "y")]
+            .iter()
+            .enumerate()
+        {
+            assert!(
+                w[i].starts_with(&format!(
+                    "{at} `{name}` is a growable array without a capacity"
+                )),
+                "{w:#?}"
+            );
+        }
+        assert!(w[0].contains("the JAX backend will require one"));
+        assert!(w[0].contains("help: declare the most elements it may hold"));
+    }
+
+    #[test]
+    fn a_capacity_must_be_a_positive_int() {
+        let e = |cap: &str| {
+            one_error(
+                &kernel(&format!("    array[<= {cap}] real xs;\n    propose(q, 0);")),
+                None,
+            )
+        };
+        assert!(
+            e("eps").contains("a capacity must be an int, this is real"),
+            "{}",
+            e("eps")
+        );
+        assert!(e("0").contains("capacity 0: an array's capacity must be at least 1"));
+        assert!(e("2 - 5").contains("capacity -3"));
+        // A tuning value is checked at run time instead.
+        let src = "kernel k {\n  tuning {\n    int n = 0;\n  }\n  step {\n    array[<= n] real xs;\n    propose(q, 0);\n  }\n}\n";
+        assert!(run(src, None).is_ok());
+    }
+
+    // ---- the `: jax` marker (JAX step 1) --------------------------------------
+
+    fn jax_errors(src: &str) -> Vec<String> {
+        match run(src, None) {
+            Ok(_) => vec![],
+            Err(es) => es
+                .into_iter()
+                .map(|e| e.trim_start_matches("k.lapkernel:").to_string())
+                .collect(),
+        }
+    }
+
+    /// The marker is recorded and changes nothing else about a kernel that
+    /// meets the rules.
+    #[test]
+    fn a_marked_kernel_checks_and_says_so() {
+        let marked = MALA.replace("kernel mala {", "kernel mala : jax {");
+        let c = run(&marked, None).unwrap_or_else(|e| panic!("{e:#?}"));
+        assert!(c.jax);
+        assert!(!run(MALA, None).unwrap().jax);
+        let errs = jax_errors(&MALA.replace("kernel mala {", "kernel mala : cuda {"));
+        assert_eq!(errs.len(), 1, "{errs:#?}");
+        assert!(
+            errs[0].starts_with("1:15: unknown backend `cuda`"),
+            "{errs:#?}"
+        );
+        let pop = "kernel p : jax uses population {\n  step { propose(q, 0); }\n}\n";
+        let errs = jax_errors(pop);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("uses population, which the JAX backend")),
+            "{errs:#?}"
+        );
+    }
+
+    /// `: jax(float32)`: recorded; refused for an HMC-style kernel and for
+    /// any other word.
+    #[test]
+    fn the_float32_option() {
+        let rwm = "kernel rwm : jax(float32) {\n  tuning { real eps = 0.5; }\n  step { propose(q + eps * std_normal_rng(dim), 0); }\n}\n";
+        let c = run(rwm, None).unwrap_or_else(|e| panic!("{e:#?}"));
+        assert!(c.jax && c.jax_float32);
+        let plain = run(&rwm.replace("jax(float32)", "jax"), None).unwrap();
+        assert!(plain.jax && !plain.jax_float32);
+        let errs = jax_errors(&rwm.replace("float32", "float16"));
+        assert_eq!(errs.len(), 1, "{errs:#?}");
+        assert!(
+            errs[0].starts_with("1:18: unknown option `float16`"),
+            "{errs:#?}"
+        );
+        // Through a function, too.
+        let hmc = "kernel h : jax(float32) {\n  functions {\n    vector go(vector p) {\n      (vector[dim] q1, vector[dim] p1, real l1, vector[dim] g1) = leapfrog(q, p, 0.1, 3, metric);\n      return q1;\n    }\n  }\n  step { propose(go(std_normal_rng(dim)), 0); }\n}\n";
+        let errs = jax_errors(hmc);
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("calls `leapfrog()`, so it runs in float64 only")),
+            "{errs:#?}"
+        );
+    }
+
+    /// Under the marker an array without a capacity is an error (and not
+    /// also a warning); without it, a warning.
+    #[test]
+    fn a_marked_kernel_needs_array_capacities() {
+        let src = |mark: &str| {
+            format!("kernel k{mark} {{\n  step {{\n    array[<= 4] array[] real xs;\n    propose(q, 0);\n  }}\n}}\n")
+        };
+        let errs = jax_errors(&src(" : jax"));
+        assert_eq!(errs.len(), 1, "{errs:#?}");
+        assert!(errs[0].starts_with(
+            "3:5: `xs` is a growable array without a capacity, and kernel `k` is marked `: jax`"
+        ));
+        assert!(jax_errors(&src("")).is_empty());
+        assert_eq!(capacity_warnings(&src("")).len(), 1);
+    }
+
+    /// Sizes, capacities and shape-giving built-in arguments must be fixed
+    /// for the run; what counts as fixed is `jax::STATIC_HELP`.
+    #[test]
+    fn a_marked_kernel_needs_static_shapes() {
+        let k = |step: &str| {
+            format!(
+                "kernel k : jax {{\n  tuning {{\n    int<lower=1> cap = 8;\n    real<lower=0> eps = 0.1;\n  }}\n  state {{\n    array[<= cap] vector[dim] a;\n  }}\n  step {{\n{step}\n    propose(q, 0);\n  }}\n}}\n"
+            )
+        };
+        // Static: numbers, dim, unadapted int tuning, shapes of vectors and
+        // matrices, never-assigned int locals built from those.
+        let ok = "    int h = dim / 2;\n    matrix[dim, 2 * h] m;\n    vector[rows(m)] v = head(q, rows(m));\n    vector[size(q)] w = std_normal_rng(size(grad));\n    array[<= cap * 2] real xs;\n    matrix[cols(m), h] z = rep_matrix(0, num_elements(v), h);\n    vector[dim] t = segment(q, size(a), dim);";
+        assert_eq!(jax_errors(&k(ok)), Vec::<String>::new());
+        for (step, at, what) in [
+            (
+                "    int n = 2;\n    n += 1;\n    vector[n] v;",
+                "12:12",
+                "a vector's size",
+            ),
+            (
+                "    int n = size(a);\n    matrix[dim, n] m;",
+                "11:17",
+                "a matrix's column count",
+            ),
+            (
+                "    for (i in 1:3) {\n      vector[dim] v = rep_vector(0, i);\n    }",
+                "11:37",
+                "argument 2 of rep_vector()",
+            ),
+            (
+                "    array[<= to_int(eps)] real xs;",
+                "10:14",
+                "an array's capacity",
+            ),
+            (
+                "    vector[dim] v = head(q, iteration);",
+                "10:29",
+                "argument 2 of head()",
+            ),
+        ] {
+            let errs = jax_errors(&k(step));
+            assert_eq!(errs.len(), 1, "{step}: {errs:#?}");
+            assert!(
+                errs[0].starts_with(&format!(
+                    "{at}: kernel `k` is marked `: jax`, so {what} must be fixed"
+                )),
+                "{step}: {errs:#?}"
+            );
+            assert!(errs[0].contains("help: build it from numbers, `dim`"));
+            // Unmarked, the same code checks.
+            assert_eq!(
+                jax_errors(&k(step).replace(" : jax", "")),
+                Vec::<String>::new(),
+                "{step}"
+            );
+        }
+    }
+
+    /// The rules follow calls: a reached function is held to them, an
+    /// unreached one (another kernel's helper) is not; recursion among
+    /// reached functions is refused.
+    #[test]
+    fn the_marker_follows_calls() {
+        let src = |extra: &str, call: &str| {
+            format!("kernel k : jax {{\n  functions {{\n    vector fill(int n) {{\n      vector[n] v = rep_vector(1, n);\n      return v;\n    }}\n    real wrap(vector x) {{\n      return sum(fill(rows(x)));\n    }}\n{extra}  }}\n  step {{\n    propose(q, {call});\n  }}\n}}\n")
+        };
+        assert_eq!(jax_errors(&src("", "0")), Vec::<String>::new());
+        let errs = jax_errors(&src("", "wrap(q)"));
+        assert_eq!(errs.len(), 2, "{errs:#?}");
+        assert!(errs[0].starts_with("4:14: kernel `k` is marked `: jax`, so a vector's size"));
+        assert!(
+            errs[1]
+                .starts_with("4:35: kernel `k` is marked `: jax`, so argument 2 of rep_vector()"),
+            "{errs:#?}"
+        );
+        let rec = "    real down(real x) {\n      if (x < 1) return x;\n      return down(x / 2);\n    }\n";
+        let errs = jax_errors(&src(rec, "down(1.0)"));
+        assert_eq!(errs.len(), 1, "{errs:#?}");
+        assert!(
+            errs[0].starts_with("10:5: kernel `k` is marked `: jax`, and these functions call each other in a cycle: down -> down"),
+            "{errs:#?}"
+        );
+        assert!(jax_errors(&src(rec, "0")).is_empty());
     }
 }

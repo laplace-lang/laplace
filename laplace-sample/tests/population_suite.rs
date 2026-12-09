@@ -59,6 +59,7 @@ fn must_pass_spec(file: &std::path::Path) -> bool {
             seed: 20261123,
             compare: false,
             hessian: None,
+            jax: None,
         },
         |_| {},
     )

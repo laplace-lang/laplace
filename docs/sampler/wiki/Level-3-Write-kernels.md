@@ -252,6 +252,69 @@ kernel smmala {
 - A package file that does not parse shares nothing. If a kernel then
   fails to check, the message names that file.
 
+## Preparing a kernel for the JAX backend (experimental)
+
+The JAX backend compiles kernels to JAX, for GPUs and for running many
+chains at once ([Level 4](Level-4-Run-on-JAX.md)). A kernel runs there
+once it is marked for it:
+
+```lapkernel
+kernel mala : jax {
+  ...
+}
+```
+
+The marker asks the checker to hold the kernel to the rules that let it
+compile under JAX. It changes nothing else: a marked kernel runs on the
+CPU backend exactly as before, draw for draw. The rules apply to the
+kernel and to every function it calls, directly or through other functions
+(a shared function that only other kernels call is not affected):
+
+- **Every shape is fixed for the run.** Each size in a declaration
+  (`vector[n]`, `matrix[r, c]`), each array capacity, and each argument that
+  sets the shape of a built-in's result (`rep_vector(x, n)`, `head(v, n)`,
+  `std_normal_rng(n)`, ...) must be built from numbers, `dim`, `int` tuning
+  values without `@adapt`, `rows()`/`cols()`/`size()` of a vector or matrix,
+  and `int` locals that are never assigned after their declaration. A loop
+  variable, `size()` of a growable array, or a function's `int` parameter
+  can change, so none of them can size anything.
+- **Every growable array has a capacity**, at every nesting level
+  (`array[<= N] T`, see "Warmup-only state"). Unmarked kernels only get a
+  warning.
+- **No recursion.** Functions the kernel reaches may not call each other in
+  a cycle; write the loop as a `while`.
+- **No population kernels yet.** `kernel k : jax uses population` is an
+  error for now; population mode on JAX comes later.
+
+### Kernels that read batches
+
+`kernel k : jax uses batches { ... }` reads a random batch of the data
+each step instead of all of it, for a `.lapsampler` whose `target { }`
+has batched data (Level 4, "Big data"). It needs the `: jax` marker:
+only the JAX backend has batched targets.
+
+| Name | Type | What |
+| --- | --- | --- |
+| `log_density_grad_batch(x)` | `(real, vector)` | the log density and its gradient at `x`, estimated on this step's batch and scaled to the whole data (`prior + N / n * likelihood(batch)`); counted in `n_grad__` |
+| `data_size` | `int` | N, the number of observations |
+| `batch_size` | `int` | n, the batch size |
+
+- **One batch per step.** Every call in a step sees the same batch, so
+  two points can be compared on the same data. The next step draws a new
+  one (uniformly, with replacement).
+- **`lp` and `grad` are the batch estimate** at `q`, from the step that
+  moved there (on its batch, not this step's; on the first step, the
+  full density at the initial point).
+- **Nothing reads the full data.** `log_density`, `log_density_grad`,
+  `leapfrog`, the Hessian built-ins and `propose` are refused: an accept
+  test on noisy estimates is biased. End a step with `move`.
+- The shipped `sgld` and `sghmc` are written this way
+  (`laplace-sampler-syntax/kernels/`).
+
+`while`, `break`, `continue` and early `return` are all fine: a kernel is
+never differentiated, so they compile to JAX loops. `laplace sampler check`
+reports a marked kernel as such.
+
 ## When to write Rust instead
 
 The interpreter's cost is a few µs per step, more with loops over
@@ -492,6 +555,18 @@ step {
     appended to an `array[] real` becomes a real.
   - Arrays work in `state`, as locals, and as function parameters and
     results. They cannot be tuning values or have bounds.
+  - **Capacity:** `array[<= N] T` declares the most elements the array
+    may ever hold, for example
+    `array[<= max_archive] vector[dim] archive @warmup;` with
+    `int<lower=1> max_archive = 5000;` in `tuning`. `N` is evaluated when
+    the array is declared, so `--set max_archive=20000` raises it. Going
+    past it stops the run with an error naming the kernel, the array and
+    the capacity. Nested arrays take one at each level:
+    `array[<= 10] array[<= 3] real`. Function signatures stay `array[] T`.
+  - The planned JAX backend needs fixed-size buffers, so it will require a
+    capacity on every array. `laplace sampler check` and the editor already
+    **warn** about an array declared without one; on this backend it still
+    works.
   - A state array moves through each step without being copied, and
     `a[i]` and `size(a)` read it in place, so an archive of thousands of
     points costs nothing extra per step.

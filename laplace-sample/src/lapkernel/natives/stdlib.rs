@@ -17,6 +17,7 @@ use super::{
     real_arg, same_len, size_arg, unary_math, vec_arg, CallFn, Ctx, Native, Value, HALF_LN_2PI,
 };
 use crate::kernel::ChainRng;
+use laplace_sampler_syntax::lapkernel::types::Ty;
 
 pub(super) fn push(entries: &mut Vec<(&'static str, Native)>) {
     let rows: &[(&'static str, CallFn)] = &[
@@ -578,78 +579,403 @@ pub(super) fn push(entries: &mut Vec<(&'static str, Native)>) {
             sum_each(a, |p| Ok(log_phi(-p[0])))
         }),
         ("bernoulli_lpmf", |_, a| {
-            let (y, theta) = (int_arg(&a[0])?, real_arg(&a[1])?);
-            probability("theta", theta)?;
-            Ok(Value::Real(match y {
-                1 => theta.ln(),
-                0 => log1m(theta),
-                _ => f64::NEG_INFINITY,
-            }))
+            sum_pmf(a, 1, |n, p| {
+                probability("theta", p[0])?;
+                Ok(match n[0] {
+                    1 => p[0].ln(),
+                    0 => log1m(p[0]),
+                    _ => f64::NEG_INFINITY,
+                })
+            })
         }),
         ("bernoulli_logit_lpmf", |_, a| {
-            let (y, alpha) = (int_arg(&a[0])?, real_arg(&a[1])?);
-            Ok(Value::Real(match y {
-                1 => -log1p_exp(-alpha),
-                0 => -log1p_exp(alpha),
-                _ => f64::NEG_INFINITY,
-            }))
+            sum_pmf(a, 1, |n, p| {
+                Ok(match n[0] {
+                    1 => -log1p_exp(-p[0]),
+                    0 => -log1p_exp(p[0]),
+                    _ => f64::NEG_INFINITY,
+                })
+            })
         }),
         ("poisson_lpmf", |_, a| {
-            let (n, lambda) = (int_arg(&a[0])?, real_arg(&a[1])?);
-            if lambda.is_nan() || lambda < 0.0 {
-                return Err(format!("lambda must be non-negative, got {lambda}"));
-            }
-            Ok(Value::Real(if n < 0 {
-                f64::NEG_INFINITY
-            } else {
-                xlogy(n as f64, lambda) - lambda - libm::lgamma(n as f64 + 1.0)
-            }))
+            sum_pmf(a, 1, |n, p| {
+                let lambda = p[0];
+                if lambda.is_nan() || lambda < 0.0 {
+                    return Err(format!("lambda must be non-negative, got {lambda}"));
+                }
+                Ok(if n[0] < 0 {
+                    f64::NEG_INFINITY
+                } else {
+                    xlogy(n[0] as f64, lambda) - lambda - libm::lgamma(n[0] as f64 + 1.0)
+                })
+            })
         }),
         ("poisson_log_lpmf", |_, a| {
-            let (n, alpha) = (int_arg(&a[0])?, real_arg(&a[1])?);
-            Ok(Value::Real(if n < 0 {
-                f64::NEG_INFINITY
-            } else if alpha == f64::NEG_INFINITY {
-                if n == 0 {
-                    0.0
-                } else {
+            sum_pmf(a, 1, |n, p| {
+                let (n, alpha) = (n[0], p[0]);
+                Ok(if n < 0 {
                     f64::NEG_INFINITY
-                }
-            } else {
-                n as f64 * alpha - alpha.exp() - libm::lgamma(n as f64 + 1.0)
-            }))
+                } else if alpha == f64::NEG_INFINITY {
+                    if n == 0 {
+                        0.0
+                    } else {
+                        f64::NEG_INFINITY
+                    }
+                } else {
+                    n as f64 * alpha - alpha.exp() - libm::lgamma(n as f64 + 1.0)
+                })
+            })
         }),
         ("binomial_lpmf", |_, a| {
-            let (n, big_n, theta) = (int_arg(&a[0])?, int_arg(&a[1])?, real_arg(&a[2])?);
-            if big_n < 0 {
-                return Err(format!("N must be non-negative, got {big_n}"));
-            }
-            probability("theta", theta)?;
-            Ok(Value::Real(if n < 0 || n > big_n {
-                f64::NEG_INFINITY
-            } else {
-                let (n, big_n) = (n as f64, big_n as f64);
-                lchoose(big_n, n) + xlogy(n, theta) + xlog1my(big_n - n, theta)
-            }))
+            sum_pmf(a, 2, |n, p| {
+                let (n, big_n, theta) = (n[0], n[1], p[0]);
+                if big_n < 0 {
+                    return Err(format!("N must be non-negative, got {big_n}"));
+                }
+                probability("theta", theta)?;
+                Ok(if n < 0 || n > big_n {
+                    f64::NEG_INFINITY
+                } else {
+                    let (n, big_n) = (n as f64, big_n as f64);
+                    lchoose(big_n, n) + xlogy(n, theta) + xlog1my(big_n - n, theta)
+                })
+            })
+        }),
+        ("binomial_logit_lpmf", |_, a| {
+            sum_pmf(a, 2, |n, p| {
+                let (n, big_n, alpha) = (n[0], n[1], p[0]);
+                if big_n < 0 {
+                    return Err(format!("N must be non-negative, got {big_n}"));
+                }
+                if alpha.is_nan() {
+                    return Err("alpha is NaN".into());
+                }
+                Ok(if n < 0 || n > big_n {
+                    f64::NEG_INFINITY
+                } else {
+                    let (n, big_n) = (n as f64, big_n as f64);
+                    lchoose(big_n, n)
+                        - xmul(n, log1p_exp(-alpha))
+                        - xmul(big_n - n, log1p_exp(alpha))
+                })
+            })
+        }),
+        ("beta_binomial_lpmf", |_, a| {
+            sum_pmf(a, 2, |n, p| {
+                let (n, big_n, x, y) = (n[0], n[1], p[0], p[1]);
+                if big_n < 0 {
+                    return Err(format!("N must be non-negative, got {big_n}"));
+                }
+                positive("a", x)?;
+                positive("b", y)?;
+                Ok(if n < 0 || n > big_n {
+                    f64::NEG_INFINITY
+                } else {
+                    let (n, big_n) = (n as f64, big_n as f64);
+                    lchoose(big_n, n) + lbeta(n + x, big_n - n + y) - lbeta(x, y)
+                })
+            })
+        }),
+        ("neg_binomial_2_lpmf", |_, a| {
+            sum_pmf(a, 1, |n, p| {
+                let (n, mu, phi) = (n[0], p[0], p[1]);
+                positive("mu", mu)?;
+                positive("phi", phi)?;
+                Ok(if n < 0 {
+                    f64::NEG_INFINITY
+                } else {
+                    let n = n as f64;
+                    nb2_lchoose(n, phi) + xlogy(n, mu)
+                        - phi * (mu / phi).ln_1p()
+                        - xmul(n, (mu + phi).ln())
+                })
+            })
+        }),
+        ("neg_binomial_2_log_lpmf", |_, a| {
+            sum_pmf(a, 1, |n, p| {
+                let (n, eta, phi) = (n[0], p[0], p[1]);
+                if !eta.is_finite() {
+                    return Err(format!("eta must be finite, got {eta}"));
+                }
+                positive("phi", phi)?;
+                Ok(if n < 0 {
+                    f64::NEG_INFINITY
+                } else {
+                    let n = n as f64;
+                    // log(mu + phi), with mu = exp(eta), without overflow.
+                    let log_mu_phi = log_sum_exp(&[eta, phi.ln()]);
+                    // phi * log(phi / (mu + phi)), without the cancellation
+                    // of two close logarithms when phi is large.
+                    nb2_lchoose(n, phi) + n * eta - phi * log1p_exp(eta - phi.ln()) - n * log_mu_phi
+                })
+            })
         }),
         ("categorical_lpmf", |_, a| {
             let theta = vec_arg(&a[1])?;
             simplex(theta)?;
-            let k = int_arg(&a[0])?;
-            Ok(Value::Real(if k < 1 || k as usize > theta.len() {
-                f64::NEG_INFINITY
-            } else {
-                theta[k as usize - 1].ln()
-            }))
+            sum_categorical(&a[0], theta.len(), |k| theta[k].ln())
         }),
         ("categorical_logit_lpmf", |_, a| {
             let beta = vec_arg(&a[1])?;
-            let k = int_arg(&a[0])?;
-            Ok(Value::Real(if k < 1 || k as usize > beta.len() {
-                f64::NEG_INFINITY
-            } else {
-                beta[k as usize - 1] - log_sum_exp(beta.as_slice())
-            }))
+            let total = log_sum_exp(beta.as_slice());
+            sum_categorical(&a[0], beta.len(), |k| beta[k] - total)
+        }),
+        // ---- densities added for targets ------------------------------------------
+        ("inv_gamma_lpdf", |_, a| {
+            sum_each(a, |p| {
+                let (y, alpha, beta) = (p[0], p[1], p[2]);
+                positive("alpha", alpha)?;
+                positive("beta", beta)?;
+                if y <= 0.0 {
+                    return Ok(f64::NEG_INFINITY);
+                }
+                Ok(alpha * beta.ln() - libm::lgamma(alpha) - (alpha + 1.0) * y.ln() - beta / y)
+            })
+        }),
+        ("weibull_lpdf", |_, a| {
+            sum_each(a, |p| {
+                let (y, alpha, sigma) = (p[0], p[1], p[2]);
+                positive("alpha", alpha)?;
+                positive("sigma", sigma)?;
+                if y < 0.0 {
+                    return Ok(f64::NEG_INFINITY);
+                }
+                Ok(alpha.ln() - sigma.ln() + xlogy(alpha - 1.0, y / sigma)
+                    - (y / sigma).powf(alpha))
+            })
+        }),
+        ("chi_square_lpdf", |_, a| {
+            sum_each(a, |p| {
+                let (y, nu) = (p[0], p[1]);
+                positive("nu", nu)?;
+                if y < 0.0 {
+                    return Ok(f64::NEG_INFINITY);
+                }
+                let h = nu / 2.0;
+                Ok(-h * LN_2 - libm::lgamma(h) + xlogy(h - 1.0, y) - y / 2.0)
+            })
+        }),
+        ("inv_chi_square_lpdf", |_, a| {
+            sum_each(a, |p| {
+                let (y, nu) = (p[0], p[1]);
+                positive("nu", nu)?;
+                if y <= 0.0 {
+                    return Ok(f64::NEG_INFINITY);
+                }
+                let h = nu / 2.0;
+                Ok(-h * LN_2 - libm::lgamma(h) - (h + 1.0) * y.ln() - 0.5 / y)
+            })
+        }),
+        ("scaled_inv_chi_square_lpdf", |_, a| {
+            sum_each(a, |p| {
+                let (y, nu, sc) = (p[0], p[1], p[2]);
+                positive("nu", nu)?;
+                positive("s", sc)?;
+                if y <= 0.0 {
+                    return Ok(f64::NEG_INFINITY);
+                }
+                let h = nu / 2.0;
+                Ok(h * h.ln() - libm::lgamma(h) + nu * sc.ln()
+                    - (h + 1.0) * y.ln()
+                    - h * sc * sc / y)
+            })
+        }),
+        ("gumbel_lpdf", |_, a| {
+            sum_each(a, |p| {
+                let (y, mu, beta) = (p[0], p[1], p[2]);
+                positive("beta", beta)?;
+                let z = (y - mu) / beta;
+                Ok(-beta.ln() - z - (-z).exp())
+            })
+        }),
+        ("pareto_lpdf", |_, a| {
+            sum_each(a, |p| {
+                let (y, y_min, alpha) = (p[0], p[1], p[2]);
+                positive("y_min", y_min)?;
+                positive("alpha", alpha)?;
+                if y < y_min {
+                    return Ok(f64::NEG_INFINITY);
+                }
+                Ok(alpha.ln() + alpha * y_min.ln() - (alpha + 1.0) * y.ln())
+            })
+        }),
+        ("skew_normal_lpdf", |_, a| {
+            sum_each(a, |p| {
+                let (y, xi, omega, alpha) = (p[0], p[1], p[2], p[3]);
+                positive("omega", omega)?;
+                if !alpha.is_finite() {
+                    return Err(format!("alpha must be finite, got {alpha}"));
+                }
+                let z = (y - xi) / omega;
+                Ok(LN_2 - HALF_LN_2PI - omega.ln() - 0.5 * z * z + log_phi(alpha * z))
+            })
+        }),
+        // ---- Gaussian-process covariances ------------------------------------------
+        ("gp_exp_quad_cov", |_, a| {
+            gp_cov(a, 2, |d2, h| {
+                h[0] * h[0] * (-d2 / (2.0 * h[1] * h[1])).exp()
+            })
+        }),
+        ("gp_matern32_cov", |_, a| {
+            gp_cov(a, 2, |d2, h| {
+                let r = 3f64.sqrt() * d2.sqrt() / h[1];
+                h[0] * h[0] * (1.0 + r) * (-r).exp()
+            })
+        }),
+        ("gp_matern52_cov", |_, a| {
+            gp_cov(a, 2, |d2, h| {
+                let r = 5f64.sqrt() * d2.sqrt() / h[1];
+                h[0] * h[0] * (1.0 + r + r * r / 3.0) * (-r).exp()
+            })
+        }),
+        ("gp_exponential_cov", |_, a| {
+            gp_cov(a, 2, |d2, h| h[0] * h[0] * (-d2.sqrt() / h[1]).exp())
+        }),
+        ("gp_periodic_cov", |_, a| {
+            gp_cov(a, 3, |d2, h| {
+                let s = (PI * d2.sqrt() / h[2]).sin();
+                h[0] * h[0] * (-2.0 * s * s / (h[1] * h[1])).exp()
+            })
+        }),
+        ("gp_dot_prod_cov", |_, a| gp_dot_prod(a)),
+        // ---- more linear algebra -----------------------------------------------------
+        ("add_diag", |_, a| {
+            let mut m = mat_arg(&a[0])?.clone();
+            let n = m.nrows().min(m.ncols());
+            match &a[1] {
+                Value::Vector(d) => {
+                    if d.len() != n {
+                        return Err(format!("a diagonal of {n} with a vector of {}", d.len()));
+                    }
+                    for i in 0..n {
+                        m[(i, i)] += d[i];
+                    }
+                }
+                d => {
+                    let d = real_arg(d)?;
+                    for i in 0..n {
+                        m[(i, i)] += d;
+                    }
+                }
+            }
+            Ok(Value::Matrix(m))
+        }),
+        ("diag_pre_multiply", |_, a| {
+            let (v, m) = (vec_arg(&a[0])?, mat_arg(&a[1])?);
+            rhs_rows(m, v.len())?;
+            let mut out = m.clone();
+            for (i, mut row) in out.row_iter_mut().enumerate() {
+                row *= v[i];
+            }
+            Ok(Value::Matrix(out))
+        }),
+        ("diag_post_multiply", |_, a| {
+            let (m, v) = (mat_arg(&a[0])?, vec_arg(&a[1])?);
+            if m.ncols() != v.len() {
+                return Err(format!(
+                    "a matrix of {} columns with a vector of {}",
+                    m.ncols(),
+                    v.len()
+                ));
+            }
+            let mut out = m.clone();
+            for (j, mut col) in out.column_iter_mut().enumerate() {
+                col *= v[j];
+            }
+            Ok(Value::Matrix(out))
+        }),
+        ("quad_form_diag", |_, a| {
+            let (m, v) = (square_arg(&a[0])?, vec_arg(&a[1])?);
+            rhs_rows(m, v.len())?;
+            Ok(Value::Matrix(DMatrix::from_fn(
+                m.nrows(),
+                m.ncols(),
+                |i, j| v[i] * m[(i, j)] * v[j],
+            )))
+        }),
+        ("quad_form_sym", |_, a| {
+            let (m, v) = (mat_arg(&a[0])?, vec_arg(&a[1])?);
+            symmetric(m)?;
+            rhs_rows(m, v.len())?;
+            Ok(Value::Real(v.dot(&(m * v))))
+        }),
+        ("trace_quad_form", |_, a| {
+            let (m, b) = (square_arg(&a[0])?, mat_arg(&a[1])?);
+            rhs_rows(m, b.nrows())?;
+            Ok(Value::Real((b.transpose() * m * b).trace()))
+        }),
+        ("mdivide_right", |_, a| {
+            let (b, m) = (mat_arg(&a[0])?, square_arg(&a[1])?);
+            right_cols(b, m)?;
+            // B A⁻¹ = (A'⁻¹ B')'.
+            let x = m
+                .transpose()
+                .lu()
+                .solve(&b.transpose())
+                .ok_or("the matrix is singular")?;
+            Ok(Value::Matrix(x.transpose()))
+        }),
+        ("mdivide_right_tri_low", |_, a| {
+            let (b, l) = (mat_arg(&a[0])?, square_arg(&a[1])?);
+            right_cols(b, l)?;
+            let x = l
+                .lower_triangle()
+                .transpose()
+                .solve_upper_triangular(&b.transpose())
+                .ok_or("the matrix is singular")?;
+            Ok(Value::Matrix(x.transpose()))
+        }),
+        ("mdivide_right_spd", |_, a| {
+            let (b, m) = (mat_arg(&a[0])?, mat_arg(&a[1])?);
+            let c = spd(m)?;
+            right_cols(b, m)?;
+            Ok(Value::Matrix(c.solve(&b.transpose()).transpose()))
+        }),
+        ("log_determinant_spd", |_, a| {
+            let l = cholesky(mat_arg(&a[0])?)?;
+            Ok(Value::Real(
+                2.0 * l.diagonal().iter().map(|d| d.ln()).sum::<f64>(),
+            ))
+        }),
+        ("inverse_spd", |_, a| {
+            Ok(Value::Matrix(spd(mat_arg(&a[0])?)?.inverse()))
+        }),
+        ("chol2inv", |_, a| {
+            let l = square_arg(&a[0])?.lower_triangle();
+            let n = l.nrows();
+            let li = l
+                .solve_lower_triangular(&DMatrix::identity(n, n))
+                .ok_or("the Cholesky factor is singular")?;
+            Ok(Value::Matrix(li.transpose() * li))
+        }),
+        ("rows_dot_product", |_, a| {
+            let (x, y) = (mat_arg(&a[0])?, mat_arg(&a[1])?);
+            if x.shape() != y.shape() {
+                return Err(format!(
+                    "the matrices are {} x {} and {} x {}",
+                    x.nrows(),
+                    x.ncols(),
+                    y.nrows(),
+                    y.ncols()
+                ));
+            }
+            Ok(Value::Vector(DVector::from_fn(x.nrows(), |i, _| {
+                x.row(i).dot(&y.row(i))
+            })))
+        }),
+        ("rows_dot_self", |_, a| {
+            let x = mat_arg(&a[0])?;
+            Ok(Value::Vector(DVector::from_fn(x.nrows(), |i, _| {
+                x.row(i).norm_squared()
+            })))
+        }),
+        ("symmetrize_from_lower_tri", |_, a| {
+            let m = square_arg(&a[0])?;
+            Ok(Value::Matrix(DMatrix::from_fn(
+                m.nrows(),
+                m.ncols(),
+                |i, j| m[(i.max(j), i.min(j))],
+            )))
         }),
     ];
     for &(name, call) in rows {
@@ -907,7 +1233,23 @@ fn eigen_sym(m: &DMatrix<f64>) -> Result<(DVector<f64>, DMatrix<f64>), String> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     let values = DVector::from_iterator(order.len(), order.iter().map(|&i| e.eigenvalues[i]));
-    let vectors = DMatrix::from_fn(m.nrows(), order.len(), |r, c| e.eigenvectors[(r, order[c])]);
+    let mut vectors =
+        DMatrix::from_fn(m.nrows(), order.len(), |r, c| e.eigenvectors[(r, order[c])]);
+    // The sign convention (JAX step 4): the largest-magnitude component of
+    // each eigenvector, the first on a tie, is positive. An eigenvector's
+    // sign is otherwise the linear-algebra library's choice, and a kernel
+    // that draws along eigenvectors would differ by backend.
+    for mut col in vectors.column_iter_mut() {
+        let mut k = 0;
+        for (i, x) in col.iter().enumerate() {
+            if x.abs() > col[k].abs() {
+                k = i;
+            }
+        }
+        if col[k] < 0.0 {
+            col.neg_mut();
+        }
+    }
     Ok((values, vectors))
 }
 
@@ -1016,6 +1358,219 @@ fn sum_each(a: &[Value], f: fn(&[f64]) -> Result<f64, String>) -> Result<Value, 
         total += f(&p)?;
     }
     Ok(Value::Real(total))
+}
+
+/// The elements of an `int` (one) or an `array[] int`.
+fn int_items(v: &Value) -> Result<Vec<i64>, String> {
+    match v {
+        Value::Int(n) => Ok(vec![*n]),
+        Value::Array { items, .. } => items.iter().map(int_arg).collect(),
+        other => Err(format!(
+            "expected an int or an array of ints, got {}",
+            other.type_name()
+        )),
+    }
+}
+
+/// A mass function summed over its broadcast elements: the first `ints`
+/// arguments are `int` or `array[] int` (outcomes, trial counts), the rest
+/// reals or vectors. Arrays and vectors must agree in length; a single
+/// value broadcasts.
+fn sum_pmf(
+    a: &[Value],
+    ints: usize,
+    f: fn(&[i64], &[f64]) -> Result<f64, String>,
+) -> Result<Value, String> {
+    let int_args: Vec<(bool, Vec<i64>)> = a[..ints]
+        .iter()
+        .map(|v| Ok((matches!(v, Value::Array { .. }), int_items(v)?)))
+        .collect::<Result<_, String>>()?;
+    let mut n = broadcast_len(&a[ints..])?;
+    for (is_array, items) in &int_args {
+        if *is_array {
+            match n {
+                Some(m) if m != items.len() => {
+                    return Err(format!("sizes {m} and {} differ", items.len()))
+                }
+                _ => n = Some(items.len()),
+            }
+        }
+    }
+    let n = n.unwrap_or(1);
+    let mut k = vec![0; ints];
+    let mut p = vec![0.0; a.len() - ints];
+    let mut total = 0.0;
+    for i in 0..n {
+        for (j, (is_array, items)) in int_args.iter().enumerate() {
+            k[j] = if *is_array { items[i] } else { items[0] };
+        }
+        for (j, v) in a[ints..].iter().enumerate() {
+            p[j] = elem(v, i);
+        }
+        total += f(&k, &p)?;
+    }
+    Ok(Value::Real(total))
+}
+
+/// `f(k)` (0-based) summed over the 1-based categories in an `int` or
+/// `array[] int`; -inf for one out of range.
+fn sum_categorical(k: &Value, n: usize, f: impl Fn(usize) -> f64) -> Result<Value, String> {
+    let mut total = 0.0;
+    for k in int_items(k)? {
+        total += if k < 1 || k as usize > n {
+            f64::NEG_INFINITY
+        } else {
+            f(k as usize - 1)
+        };
+    }
+    Ok(Value::Real(total))
+}
+
+/// `c * x`, 0 when c is 0 (whatever x is).
+fn xmul(c: f64, x: f64) -> f64 {
+    if c == 0.0 {
+        0.0
+    } else {
+        c * x
+    }
+}
+
+/// log of the binomial coefficient (n + phi - 1 over n).
+fn nb2_lchoose(n: f64, phi: f64) -> f64 {
+    lgamma_diff(phi, n) - libm::lgamma(n + 1.0)
+}
+
+/// The Stirling series' remainder, lgamma(x) - ((x - 1/2) log x - x +
+/// log(2π) / 2), for x >= 10.
+fn stirling_rest(x: f64) -> f64 {
+    let w = 1.0 / (x * x);
+    (1.0 / 12.0
+        + w * (-1.0 / 360.0
+            + w * (1.0 / 1260.0 + w * (-1.0 / 1680.0 + w * (1.0 / 1188.0 - w * 691.0 / 360360.0)))))
+        / x
+}
+
+/// lgamma(a + n) - lgamma(a), without the cancellation a large `a` gives
+/// (a negative binomial's precision phi, say): through the Stirling series
+/// above 10.
+fn lgamma_diff(a: f64, n: f64) -> f64 {
+    if a < 10.0 || n == 0.0 {
+        return libm::lgamma(a + n) - libm::lgamma(a);
+    }
+    (a - 0.5) * (n / a).ln_1p() + n * (a + n).ln() - n + stirling_rest(a + n) - stirling_rest(a)
+}
+
+/// The Cholesky decomposition of a symmetric positive-definite matrix.
+fn spd(m: &DMatrix<f64>) -> Result<nalgebra::Cholesky<f64, nalgebra::Dyn>, String> {
+    symmetric(m)?;
+    m.clone()
+        .cholesky()
+        .ok_or_else(|| "the matrix is not positive definite".to_string())
+}
+
+fn right_cols(b: &DMatrix<f64>, m: &DMatrix<f64>) -> Result<(), String> {
+    if b.ncols() == m.nrows() {
+        Ok(())
+    } else {
+        Err(format!(
+            "a left-hand side of {} columns with a {} x {} matrix",
+            b.ncols(),
+            m.nrows(),
+            m.ncols()
+        ))
+    }
+}
+
+/// The points of a GP covariance: each a row (an `array[] real` gives one
+/// column).
+fn gp_points(v: &Value) -> Result<DMatrix<f64>, String> {
+    let Value::Array { items, elem, .. } = v else {
+        return Err(format!(
+            "expected an array of points, got {}",
+            v.type_name()
+        ));
+    };
+    let dim = match elem {
+        Ty::Vector(_) => items.first().map_or(0, |x| match x {
+            Value::Vector(x) => x.len(),
+            _ => 0,
+        }),
+        _ => 1,
+    };
+    let mut m = DMatrix::zeros(items.len(), dim);
+    for (i, x) in items.iter().enumerate() {
+        let row: Vec<f64> = match x {
+            Value::Vector(x) => x.iter().copied().collect(),
+            x => vec![real_arg(x)?],
+        };
+        if row.len() != dim {
+            return Err(format!(
+                "point {} has {} dimensions, point 1 has {dim}",
+                i + 1,
+                row.len()
+            ));
+        }
+        for (j, x) in row.into_iter().enumerate() {
+            if x.is_nan() {
+                return Err(format!("point {} is NaN", i + 1));
+            }
+            m[(i, j)] = x;
+        }
+    }
+    Ok(m)
+}
+
+/// The two point sets of a covariance (one twice for `f(x, ...)`), and the
+/// `hypers` real hyperparameters after them.
+/// Two point sets (rows) and the hyperparameters after them.
+type GpArgs = (DMatrix<f64>, DMatrix<f64>, Vec<f64>);
+
+fn gp_args(a: &[Value], hypers: usize) -> Result<GpArgs, String> {
+    let n = a.len() - hypers;
+    let x1 = gp_points(&a[0])?;
+    let x2 = if n == 2 {
+        gp_points(&a[1])?
+    } else {
+        x1.clone()
+    };
+    if x1.nrows() > 0 && x2.nrows() > 0 && x1.ncols() != x2.ncols() {
+        return Err(format!(
+            "the points have {} and {} dimensions",
+            x1.ncols(),
+            x2.ncols()
+        ));
+    }
+    let h = a[n..].iter().map(real_arg).collect::<Result<Vec<_>, _>>()?;
+    Ok((x1, x2, h))
+}
+
+/// A stationary covariance: `k(squared distance, hyperparameters)`. Every
+/// hyperparameter (sigma, l, p) must be positive.
+fn gp_cov(a: &[Value], hypers: usize, k: fn(f64, &[f64]) -> f64) -> Result<Value, String> {
+    let (x1, x2, h) = gp_args(a, hypers)?;
+    for (name, x) in ["sigma", "l", "p"].iter().zip(&h) {
+        positive(name, *x)?;
+    }
+    Ok(Value::Matrix(DMatrix::from_fn(
+        x1.nrows(),
+        x2.nrows(),
+        |i, j| k((x1.row(i) - x2.row(j)).norm_squared(), &h),
+    )))
+}
+
+fn gp_dot_prod(a: &[Value]) -> Result<Value, String> {
+    let (x1, x2, h) = gp_args(a, 1)?;
+    let sigma = h[0];
+    if !(sigma >= 0.0 && sigma.is_finite()) {
+        return Err(format!(
+            "sigma must be non-negative and finite, got {sigma}"
+        ));
+    }
+    Ok(Value::Matrix(DMatrix::from_fn(
+        x1.nrows(),
+        x2.nrows(),
+        |i, j| sigma * sigma + x1.row(i).dot(&x2.row(j)),
+    )))
 }
 
 fn mvn_cholesky_lpdf(
@@ -1206,6 +1761,90 @@ mod tests {
         assert!(close(digamma(-0.5), 0.03648997397857652, 1e-12));
         assert!(digamma(-2.0).is_nan());
         assert!(close(lchoose(10.0, 3.0), 120f64.ln(), 1e-13));
+    }
+
+    /// lgamma(a + n) - lgamma(a) through the Stirling series, against the
+    /// exact sum of logs for integer n.
+    #[test]
+    fn lgamma_differences_are_exact_for_large_arguments() {
+        for (a, n) in [(10.0, 3.0), (1e4, 25.0), (3.7e6, 1000.0), (12.5, 0.0)] {
+            let exact: f64 = (0..n as usize).map(|k| (a + k as f64).ln()).sum();
+            assert!(close(lgamma_diff(a, n), exact, 1e-14), "{a} {n}");
+        }
+        assert!(close(
+            lgamma_diff(2.5, 4.0),
+            libm::lgamma(6.5) - libm::lgamma(2.5),
+            1e-14
+        ));
+    }
+
+    fn native(name: &str) -> super::super::CallFn {
+        let mut entries = vec![];
+        push(&mut entries);
+        match entries.into_iter().find(|(n, _)| *n == name) {
+            Some((_, Native::Function(f))) => f,
+            _ => panic!("{name}"),
+        }
+    }
+
+    fn ints(xs: &[i64]) -> Value {
+        Value::Array {
+            elem: Ty::Int,
+            items: xs.iter().map(|x| Value::Int(*x)).collect(),
+            capacity: None,
+        }
+    }
+
+    /// The mass functions take `array[] int` outcomes: summed, sizes
+    /// checked, an int or a real broadcasting.
+    #[test]
+    fn mass_functions_sum_over_arrays_of_outcomes() {
+        let f = |name: &str, a: &[Value]| {
+            let mut c = Ctx {
+                dim: 0,
+                state: None,
+                ev: None,
+                rng: None,
+                metric: None,
+                phase: Default::default(),
+                population: None,
+            };
+            native(name)(&mut c, a)
+        };
+        let v = |x: &[f64]| Value::Vector(DVector::from_column_slice(x));
+        let one = |n, l| match f("poisson_lpmf", &[Value::Int(n), Value::Real(l)]) {
+            Ok(Value::Real(x)) => x,
+            other => panic!("{other:?}"),
+        };
+        let Ok(Value::Real(sum)) = f("poisson_lpmf", &[ints(&[1, 4]), v(&[2.0, 3.0])]) else {
+            panic!()
+        };
+        assert!(close(sum, one(1, 2.0) + one(4, 3.0), 1e-15));
+        let Ok(Value::Real(bc)) = f("poisson_lpmf", &[ints(&[1, 4]), Value::Real(2.0)]) else {
+            panic!()
+        };
+        assert!(close(bc, one(1, 2.0) + one(4, 2.0), 1e-15));
+        assert_eq!(
+            f("poisson_lpmf", &[ints(&[1, 4, 2]), v(&[2.0, 3.0])]).unwrap_err(),
+            "sizes 2 and 3 differ"
+        );
+        assert_eq!(
+            f(
+                "binomial_lpmf",
+                &[ints(&[1, 2]), ints(&[3]), Value::Real(0.5)]
+            )
+            .unwrap_err(),
+            "sizes 2 and 1 differ"
+        );
+        // An empty array: nothing to add.
+        assert_eq!(
+            f("bernoulli_lpmf", &[ints(&[]), Value::Real(0.5)]).unwrap(),
+            Value::Real(0.0)
+        );
+        assert_eq!(
+            f("categorical_logit_lpmf", &[ints(&[1, 3]), v(&[0.0, 0.0])]).unwrap(),
+            Value::Real(f64::NEG_INFINITY)
+        );
     }
 
     /// `select`: elementwise if, both branches computed, reals broadcast.

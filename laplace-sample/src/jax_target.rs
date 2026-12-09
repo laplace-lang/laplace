@@ -1,0 +1,666 @@
+//! JAX step 5: a `.lapsampler`'s `target { }` on `--backend jax`.
+//!
+//! This side reads the data (CmdStan-style JSON, `--data`) and checks it
+//! against the declarations before anything is compiled: every variable
+//! present, of its declared shape, within its bounds. It then works out
+//! the parameters' layout on the unconstrained scale, which is Stan's (each
+//! parameter in declaration order, a matrix column by column), and the
+//! CSV columns (Stan's `name.i.j` names). The functions are compiled to a
+//! Python module (`jax_emit::emit_target`) in the cache; `laplace_jax.target`
+//! builds the log density around it: unpack, constrain, add the log
+//! Jacobian, call the function. The draws come back unconstrained and are
+//! constrained here, with the same transforms.
+//!
+//! The transforms are Stan's: `lower`: `x = a + exp(u)`; `upper`:
+//! `x = b - exp(u)`; both: `x = a + (b - a) inv_logit(u)`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+use laplace_sampler_syntax::lapkernel::builtins::Registry;
+use laplace_sampler_syntax::lapkernel::jax_emit;
+use laplace_sampler_syntax::lapsampler::target::{eval, Num, Shape, TargetSpec, TargetVar};
+
+/// One parameter on the unconstrained scale.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParamLayout {
+    pub name: String,
+    /// `[]` (real), `[n]` (vector), `[r, c]` (matrix).
+    pub shape: Vec<usize>,
+    pub lower: Option<f64>,
+    pub upper: Option<f64>,
+}
+
+impl ParamLayout {
+    pub fn size(&self) -> usize {
+        self.shape.iter().product()
+    }
+}
+
+/// The parameters, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layout {
+    pub params: Vec<ParamLayout>,
+}
+
+impl Layout {
+    pub fn dim(&self) -> usize {
+        self.params.iter().map(|p| p.size()).sum()
+    }
+
+    /// Stan's column names: `mu`, `beta.1`, `m.1.1`, `m.2.1`, ... (a
+    /// matrix column by column, as Stan writes it and as the unconstrained
+    /// vector holds it).
+    pub fn columns(&self) -> Vec<String> {
+        let mut out = vec![];
+        for p in &self.params {
+            match p.shape[..] {
+                [] => out.push(p.name.clone()),
+                [n] => out.extend((1..=n).map(|i| format!("{}.{i}", p.name))),
+                [r, c] => {
+                    for j in 1..=c {
+                        for i in 1..=r {
+                            out.push(format!("{}.{i}.{j}", p.name));
+                        }
+                    }
+                }
+                _ => unreachable!("reals, vectors and matrices"),
+            }
+        }
+        out
+    }
+
+    /// The constrained values of an unconstrained point, into `out`.
+    pub fn constrain(&self, u: &[f64], out: &mut Vec<f64>) {
+        out.clear();
+        let mut i = 0;
+        for p in &self.params {
+            for &x in &u[i..i + p.size()] {
+                out.push(constrain(x, p.lower, p.upper));
+            }
+            i += p.size();
+        }
+    }
+}
+
+/// Stan's transform of one unconstrained value.
+pub fn constrain(u: f64, lower: Option<f64>, upper: Option<f64>) -> f64 {
+    match (lower, upper) {
+        (None, None) => u,
+        (Some(a), None) => a + u.exp(),
+        (None, Some(b)) => b - u.exp(),
+        (Some(a), Some(b)) => {
+            let s = if u > 0.0 {
+                1.0 / (1.0 + (-u).exp())
+            } else {
+                u.exp() / (1.0 + u.exp())
+            };
+            a + (b - a) * s
+        }
+    }
+}
+
+/// A finite bound, or none (`-inf` as a lower bound is no bound, as in
+/// Stan).
+fn bound(
+    e: Option<&laplace_sampler_syntax::lapkernel::ast::Expr>,
+    env: &HashMap<String, Num>,
+    lower: bool,
+) -> anyhow::Result<Option<f64>> {
+    let Some(e) = e else { return Ok(None) };
+    let x = eval(e, env).map_err(anyhow::Error::msg)?.as_f64();
+    anyhow::ensure!(!x.is_nan(), "a bound is NaN");
+    Ok(match (lower, x) {
+        (true, x) if x == f64::NEG_INFINITY => None,
+        (false, x) if x == f64::INFINITY => None,
+        _ => Some(x),
+    })
+}
+
+fn size(
+    e: &laplace_sampler_syntax::lapkernel::ast::Expr,
+    env: &HashMap<String, Num>,
+    what: &str,
+) -> anyhow::Result<usize> {
+    match eval(e, env).map_err(anyhow::Error::msg)? {
+        Num::Int(n) if n >= 0 => Ok(n as usize),
+        Num::Int(n) => anyhow::bail!("{what} is {n}, below 0"),
+        Num::Real(_) => unreachable!("sizes are checked to be ints"),
+    }
+}
+
+/// A JSON number (or CmdStan's "inf", "-inf", "NaN" strings) as f64.
+fn real_of(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => match s.to_ascii_lowercase().as_str() {
+            "inf" | "+inf" | "infinity" | "+infinity" => Some(f64::INFINITY),
+            "-inf" | "-infinity" => Some(f64::NEG_INFINITY),
+            "nan" => Some(f64::NAN),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// An f64 for the child's JSON: non-finite values as strings.
+fn real_json(x: f64) -> Value {
+    if x.is_finite() {
+        json!(x)
+    } else if x.is_nan() {
+        json!("nan")
+    } else if x > 0.0 {
+        json!("inf")
+    } else {
+        json!("-inf")
+    }
+}
+
+/// Checks one data value against its shape and bounds; returns it in the
+/// form the child reads (ints as ints, reals as numbers or strings, a
+/// matrix as rows).
+struct DataCheck<'a> {
+    name: &'a str,
+    lower: Option<f64>,
+    upper: Option<f64>,
+}
+
+impl DataCheck<'_> {
+    fn within(&self, x: f64, at: &str) -> anyhow::Result<()> {
+        if let Some(a) = self.lower {
+            anyhow::ensure!(
+                x >= a,
+                "--data: `{}`{at} is {x}, below its lower bound {a}",
+                self.name
+            );
+        }
+        if let Some(b) = self.upper {
+            anyhow::ensure!(
+                x <= b,
+                "--data: `{}`{at} is {x}, above its upper bound {b}",
+                self.name
+            );
+        }
+        Ok(())
+    }
+
+    fn value(
+        &self,
+        shape: &Shape,
+        v: &Value,
+        env: &HashMap<String, Num>,
+        at: &str,
+    ) -> anyhow::Result<Value> {
+        let name = self.name;
+        Ok(match shape {
+            Shape::Int => {
+                let i = v
+                    .as_i64()
+                    .or_else(|| {
+                        v.as_f64()
+                            .filter(|x| x.fract() == 0.0 && x.abs() < 9e15)
+                            .map(|x| x as i64)
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("--data: `{name}`{at} should be an int, got {v}")
+                    })?;
+                self.within(i as f64, at)?;
+                json!(i)
+            }
+            Shape::Real => {
+                let x = real_of(v).ok_or_else(|| {
+                    anyhow::anyhow!("--data: `{name}`{at} should be a number, got {v}")
+                })?;
+                if !x.is_nan() {
+                    self.within(x, at)?;
+                }
+                real_json(x)
+            }
+            Shape::Vector(n) => {
+                let n = size(n, env, &format!("`{name}`'s size"))?;
+                let xs = v.as_array().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--data: `{name}`{at} should be a vector of {n}, got {}",
+                        short(v)
+                    )
+                })?;
+                anyhow::ensure!(
+                    xs.len() == n,
+                    "--data: `{name}`{at} has {} elements; it is declared with {n}",
+                    xs.len()
+                );
+                Value::Array(
+                    xs.iter()
+                        .enumerate()
+                        .map(|(i, x)| self.value(&Shape::Real, x, env, &format!("{at}[{}]", i + 1)))
+                        .collect::<anyhow::Result<_>>()?,
+                )
+            }
+            Shape::Matrix(r, c) => {
+                let r = size(r, env, &format!("`{name}`'s row count"))?;
+                let c = size(c, env, &format!("`{name}`'s column count"))?;
+                let rows = v
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("--data: `{name}`{at} should be a {r} x {c} matrix (a list of rows), got {}", short(v)))?;
+                anyhow::ensure!(
+                    rows.len() == r,
+                    "--data: `{name}`{at} has {} rows; it is declared with {r}",
+                    rows.len()
+                );
+                let mut out = vec![];
+                for (i, row) in rows.iter().enumerate() {
+                    let xs = row.as_array().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "--data: row {} of `{name}`{at} should be a list of {c} numbers",
+                            i + 1
+                        )
+                    })?;
+                    anyhow::ensure!(
+                        xs.len() == c,
+                        "--data: row {} of `{name}`{at} has {} elements; it is declared with {c} columns",
+                        i + 1,
+                        xs.len()
+                    );
+                    out.push(Value::Array(
+                        xs.iter()
+                            .enumerate()
+                            .map(|(j, x)| {
+                                self.value(
+                                    &Shape::Real,
+                                    x,
+                                    env,
+                                    &format!("{at}[{}, {}]", i + 1, j + 1),
+                                )
+                            })
+                            .collect::<anyhow::Result<_>>()?,
+                    ));
+                }
+                Value::Array(out)
+            }
+            Shape::Array(e) => {
+                let xs = v.as_array().ok_or_else(|| {
+                    anyhow::anyhow!("--data: `{name}`{at} should be an array, got {}", short(v))
+                })?;
+                Value::Array(
+                    xs.iter()
+                        .enumerate()
+                        .map(|(i, x)| self.value(e, x, env, &format!("{at}[{}]", i + 1)))
+                        .collect::<anyhow::Result<_>>()?,
+                )
+            }
+        })
+    }
+}
+
+fn short(v: &Value) -> String {
+    let s = v.to_string();
+    if s.len() > 40 {
+        format!("{}...", &s[..37])
+    } else {
+        s
+    }
+}
+
+fn kind(shape: &Shape) -> Value {
+    match shape {
+        Shape::Int => json!("int"),
+        Shape::Real => json!("real"),
+        Shape::Vector(_) => json!("vector"),
+        Shape::Matrix(..) => json!("matrix"),
+        Shape::Array(e) => json!(["array", kind(e)]),
+    }
+}
+
+/// What the child needs for the target, and the layout this side
+/// constrains with.
+pub struct Prepared {
+    /// `cfg["lapkernel_target"]`.
+    pub config: Value,
+    pub layout: Layout,
+}
+
+/// Read `data` (a CmdStan JSON file), check it against `spec`, work out
+/// the layout, and compile the functions into the cache.
+pub fn prepare(spec: &TargetSpec, data: Option<&Path>) -> anyhow::Result<Prepared> {
+    prepare_with(spec, data, None)
+}
+
+/// [`prepare`], with the batch size of a batched target (JAX step 9)
+/// overridden by `--set batch_size=...`.
+pub fn prepare_with(
+    spec: &TargetSpec,
+    data: Option<&Path>,
+    batch_size: Option<u64>,
+) -> anyhow::Result<Prepared> {
+    if batch_size.is_some() && spec.batch.is_none() {
+        anyhow::bail!(
+            "--set batch_size: the target has no batched data (`batch(n) {{ }}` in its \
+             data {{ }})"
+        );
+    }
+    let json: Value = match data {
+        Some(p) => {
+            let text = std::fs::read_to_string(p)
+                .map_err(|e| anyhow::anyhow!("--data {}: {e}", p.display()))?;
+            serde_json::from_str(&text)
+                .map_err(|e| anyhow::anyhow!("--data {}: not JSON: {e}", p.display()))?
+        }
+        None => {
+            if let Some(d) = spec.data.first() {
+                anyhow::bail!(
+                    "the target declares data (`{}`, ...): give it with --data file.json",
+                    d.name
+                );
+            }
+            json!({})
+        }
+    };
+    let obj = json
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("--data must be a JSON object of name: value"))?;
+    let mut env: HashMap<String, Num> = HashMap::new();
+    let mut values = serde_json::Map::new();
+    // Batched data: every variable's first axis, which must agree.
+    let mut lengths: Vec<(&str, usize)> = vec![];
+    for d in &spec.data {
+        let v = obj.get(&d.name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "--data has no `{}` (declared in the target's data {{ }})",
+                d.name
+            )
+        })?;
+        let check = DataCheck {
+            name: &d.name,
+            lower: bound(d.lower.as_ref(), &env, true)?,
+            upper: bound(d.upper.as_ref(), &env, false)?,
+        };
+        let value = check.value(&d.shape, v, &env, "")?;
+        if spec
+            .batch
+            .as_ref()
+            .is_some_and(|b| b.vars.contains(&d.name))
+        {
+            lengths.push((&d.name, value.as_array().map_or(0, |a| a.len())));
+        }
+        match &d.shape {
+            Shape::Int => {
+                env.insert(d.name.clone(), Num::Int(value.as_i64().unwrap()));
+            }
+            Shape::Real => {
+                env.insert(d.name.clone(), Num::Real(real_of(&value).unwrap()));
+            }
+            _ => {}
+        }
+        values.insert(
+            d.name.clone(),
+            json!({"kind": kind(&d.shape), "value": value}),
+        );
+    }
+    let mut params = vec![];
+    for p in &spec.parameters {
+        params.push(param_layout(p, &env)?);
+    }
+    for p in &params {
+        if let (Some(a), Some(b)) = (p.lower, p.upper) {
+            anyhow::ensure!(
+                a < b,
+                "parameter `{}`: its lower bound {a} is not below its upper bound {b}",
+                p.name
+            );
+        }
+    }
+    let layout = Layout { params };
+    anyhow::ensure!(
+        layout.dim() > 0,
+        "the target's parameters have no elements (every size is 0)"
+    );
+    let module = compile(spec)?;
+    let arg_refs = |names: &[String]| -> Vec<Value> {
+        names
+            .iter()
+            .map(
+                |n| match spec.parameters.iter().position(|p| &p.name == n) {
+                    Some(i) => json!({"param": i}),
+                    None => json!({"data": n}),
+                },
+            )
+            .collect()
+    };
+    let args = arg_refs(&spec.args);
+    let batch = match &spec.batch {
+        None => Value::Null,
+        Some(b) => {
+            let (first, n_all) = lengths[0];
+            if let Some((other, len)) = lengths.iter().find(|(_, l)| *l != n_all) {
+                anyhow::bail!(
+                    "--data: the batched data must all have the same length (their \
+                     observations): `{first}` has {n_all}, `{other}` has {len}"
+                );
+            }
+            anyhow::ensure!(
+                n_all > 0,
+                "--data: the batched data (`{first}`, ...) has no observations"
+            );
+            let size = batch_size.unwrap_or(b.size);
+            anyhow::ensure!(size >= 1, "batch_size must be at least 1");
+            anyhow::ensure!(
+                size as usize <= n_all,
+                "the batch size {size} is larger than the data ({n_all} observations). help: \
+                 --set batch_size=<at most {n_all}>, or batch({n_all}) for the whole data"
+            );
+            json!({
+                "size": size,
+                "data_size": n_all,
+                "vars": b.vars,
+                "likelihood_args": arg_refs(&b.likelihood_args),
+            })
+        }
+    };
+    let config = json!({
+        "module": module,
+        "data": values,
+        "parameters": layout.params.iter().map(|p| json!({
+            "name": p.name,
+            "shape": p.shape,
+            "lower": p.lower,
+            "upper": p.upper,
+        })).collect::<Vec<_>>(),
+        "args": args,
+        "names": layout.columns(),
+        "batch": batch,
+    });
+    Ok(Prepared { config, layout })
+}
+
+fn param_layout(p: &TargetVar, env: &HashMap<String, Num>) -> anyhow::Result<ParamLayout> {
+    let what = |s: &str| format!("parameter `{}`'s {s}", p.name);
+    let shape = match &p.shape {
+        Shape::Real => vec![],
+        Shape::Vector(n) => vec![size(n, env, &what("size"))?],
+        Shape::Matrix(r, c) => vec![
+            size(r, env, &what("row count"))?,
+            size(c, env, &what("column count"))?,
+        ],
+        _ => unreachable!("checked: reals, vectors, matrices"),
+    };
+    Ok(ParamLayout {
+        name: p.name.clone(),
+        shape,
+        lower: bound(p.lower.as_ref(), env, true)?,
+        upper: bound(p.upper.as_ref(), env, false)?,
+    })
+}
+
+/// Emit the target's functions into `<cache>/targets/<hash>/target.py`.
+pub fn compile(spec: &TargetSpec) -> anyhow::Result<PathBuf> {
+    match &spec.batch {
+        None => compile_function(&spec.checked, &spec.label, &spec.entry),
+        Some(b) => compile_entries(
+            &spec.checked,
+            &spec.label,
+            &[("PRIOR", &spec.entry), ("LIKELIHOOD", &b.likelihood)],
+        ),
+    }
+}
+
+/// Emit `entry` and the functions it reaches (checked by
+/// `check::check_target`) into `<cache>/targets/<hash>/target.py`, with
+/// `TARGET` its Python name. `label` names where they came from.
+pub fn compile_function(
+    checked: &laplace_sampler_syntax::lapkernel::check::Checked,
+    label: &str,
+    entry: &str,
+) -> anyhow::Result<PathBuf> {
+    compile_entries(checked, label, &[("TARGET", entry)])
+}
+
+/// [`compile_function`] with several entry points, each bound to a module
+/// constant (`jax_emit::emit_target_entries`).
+pub fn compile_entries(
+    checked: &laplace_sampler_syntax::lapkernel::check::Checked,
+    label: &str,
+    entries: &[(&str, &str)],
+) -> anyhow::Result<PathBuf> {
+    let module = jax_emit::emit_target_entries(checked, &Registry::standard(), label, entries)
+        .map_err(|es| {
+            anyhow::anyhow!(
+                "{}",
+                es.iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        })?;
+    let key = &crate::sha256_hex(module.as_bytes())[..16];
+    let path = crate::jax::cache_root()?
+        .join("targets")
+        .join(key)
+        .join("target.py");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(module.as_str()) {
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(&path, &module)?;
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transforms_are_stans() {
+        assert_eq!(constrain(0.3, None, None), 0.3);
+        assert!((constrain(0.0, Some(2.0), None) - 3.0).abs() < 1e-15);
+        assert!((constrain(0.0, None, Some(2.0)) - 1.0).abs() < 1e-15);
+        assert!((constrain(0.0, Some(-1.0), Some(3.0)) - 1.0).abs() < 1e-15);
+        // Far out, the logistic stays inside its interval.
+        assert_eq!(constrain(800.0, Some(0.0), Some(1.0)), 1.0);
+        assert_eq!(constrain(-800.0, Some(0.0), Some(1.0)), 0.0);
+    }
+
+    #[test]
+    fn columns_are_stans() {
+        let l = Layout {
+            params: vec![
+                ParamLayout {
+                    name: "a".into(),
+                    shape: vec![],
+                    lower: None,
+                    upper: None,
+                },
+                ParamLayout {
+                    name: "v".into(),
+                    shape: vec![2],
+                    lower: None,
+                    upper: None,
+                },
+                ParamLayout {
+                    name: "m".into(),
+                    shape: vec![2, 3],
+                    lower: None,
+                    upper: None,
+                },
+            ],
+        };
+        assert_eq!(
+            l.columns(),
+            ["a", "v.1", "v.2", "m.1.1", "m.2.1", "m.1.2", "m.2.2", "m.1.3", "m.2.3"]
+        );
+        assert_eq!(l.dim(), 9);
+    }
+
+    /// JAX step 9: what `prepare_with` checks on a batched target's data,
+    /// and the batch it records.
+    #[test]
+    fn batched_data_is_checked() {
+        let d = std::env::temp_dir().join(format!("laplace_prepare_batch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("m.lapkernel"),
+            "functions {\n  real prior(real mu) { return normal_lpdf(mu | 0, 1); }\n  \
+             real lik(vector y, vector w, real mu) { return normal_lpdf(y | mu, 1) + sum(w); }\n}\n",
+        )
+        .unwrap();
+        let src = "sampler s {\n  target {\n    data { int N; int M; batch(2) { vector[N] y; vector[M] w; } }\n    \
+                   parameters { real mu; }\n    log_prior = ./m.lapkernel::prior(mu);\n    \
+                   log_likelihood = ./m.lapkernel::lik(y, w, mu);\n  }\n  kernel { rest : sgld(); }\n}\n";
+        let f = laplace_sampler_syntax::lapsampler::SamplerFile::from_source(
+            "s.lapsampler",
+            src.into(),
+            &d,
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let spec = f.target.as_ref().unwrap();
+        let with = |data: Value, size: Option<u64>| {
+            let p = d.join("data.json");
+            std::fs::write(&p, data.to_string()).unwrap();
+            prepare_with(spec, Some(&p), size)
+        };
+        let ok = with(
+            json!({"N": 3, "M": 3, "y": [1, 2, 3], "w": [0, 0, 0]}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.config["batch"]["size"], 2);
+        assert_eq!(ok.config["batch"]["data_size"], 3);
+        assert_eq!(ok.config["batch"]["vars"], json!(["y", "w"]));
+        assert_eq!(
+            ok.config["batch"]["likelihood_args"],
+            json!([{"data": "y"}, {"data": "w"}, {"param": 0}])
+        );
+        let all = with(
+            json!({"N": 3, "M": 3, "y": [1, 2, 3], "w": [0, 0, 0]}),
+            Some(3),
+        )
+        .unwrap();
+        assert_eq!(all.config["batch"]["size"], 3);
+        for (data, size, want) in [
+            (
+                json!({"N": 3, "M": 2, "y": [1, 2, 3], "w": [0, 0]}),
+                None,
+                "the same length",
+            ),
+            (
+                json!({"N": 0, "M": 0, "y": [], "w": []}),
+                None,
+                "has no observations",
+            ),
+            (
+                json!({"N": 3, "M": 3, "y": [1, 2, 3], "w": [0, 0, 0]}),
+                Some(4),
+                "larger than the data (3",
+            ),
+            (
+                json!({"N": 3, "M": 3, "y": [1, 2, 3], "w": [0, 0, 0]}),
+                Some(0),
+                "at least 1",
+            ),
+        ] {
+            let e = with(data, size).err().expect(want).to_string();
+            assert!(e.contains(want), "{want}: {e}");
+        }
+    }
+}

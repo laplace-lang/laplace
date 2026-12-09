@@ -1,0 +1,80 @@
+//@laplace
+//@brief Stochastic-gradient Hamiltonian Monte Carlo, preconditioned (batched targets, JAX)
+//@param noise The gradient noise's share of the injected noise while sampling: the posterior variance comes out about (1 + noise) times too large
+//@param friction Friction per unit of simulated time (1: about critically damped)
+//
+// Chen, Fox and Guestrin (2014), eq. 15, with sgld's diagonal
+// preconditioner m and the gradient-noise correction left at 0:
+//
+//   v_new = (1 - alpha) v + h^2 m .* g + sqrt(2 alpha) h sqrt(m) .* z
+//   q_new = q + v_new,          alpha = friction * h
+//
+// g is the gradient estimated on a batch (the one the last step passed
+// on): one batch gradient per sampling step. No accept test.
+//
+// - Sampling step: the chain's variance grows by h (N/n) / (2 friction)
+//   (N observations, batches of n), so h = 2 noise friction n / N, at most
+//   0.5. At the same `noise` this mixes about as fast as sgld when the
+//   batch noise dominates (the injected noise must shrink to make room for
+//   it), and faster with larger batches.
+// - Warmup is sgld's warmup, step for step: the preconditioner from
+//   pure-noise curvature probes on each step's batch, and Langevin steps
+//   whose size decays to sgld's sampling step. The momentum starts at 0
+//   when sampling starts. Three batch gradients per warmup step; at least
+//   1000 warmup steps are advised.
+// - A step whose estimate is not finite stays where it is and drops its
+//   momentum.
+kernel sghmc : jax(float32) uses batches {
+  tuning {
+    real<lower=0> noise = 0.1;
+    real<lower=0> friction = 1;
+  }
+  state {
+    vector[dim] m = rep_vector(1, dim);
+    vector[dim] curv = rep_vector(0, dim);
+    vector[dim] zz = rep_vector(0, dim);
+    vector[dim] v = rep_vector(0, dim);
+  }
+  step {
+    real r = 1.0 * data_size / batch_size;
+    vector[dim] z = std_normal_rng(dim);
+    if (is_warmup) {
+      real h2 = fmax(fmin(0.25, 4 * noise / r), fmin(0.25, 12.5 / iteration));
+      (real lp0, vector[dim] g0) = log_density_grad_batch(q);
+      vector[dim] sd = sqrt(h2 * m);
+      (real lpp, vector[dim] gp) = log_density_grad_batch(q + sd .* z);
+      if (is_inf(lpp) == 0 && is_nan(lpp) == 0) {
+        real w = 1.0 / fmin(iteration, 200);
+        curv = curv + w * (-(gp - g0) .* z ./ sd - curv);
+        zz = zz + w * (square(z) - zz);
+        for (j in 1:dim) {
+          if (curv[j] > 0) m[j] = zz[j] / curv[j];
+        }
+      }
+      if (iteration <= 10) {
+        move(q);
+      } else {
+        vector[dim] q_new = q + 0.5 * h2 * m .* g0 + sd .* z;
+        (real lp1, vector[dim] g1) = log_density_grad_batch(q_new);
+        if (is_inf(lp1) || is_nan(lp1)) {
+          move(q);
+        } else {
+          move(q_new);
+        }
+      }
+    } else {
+      real h = fmin(0.5, 2 * noise * friction / r);
+      real alpha = fmin(1, friction * h);
+      vector[dim] v_new = (1 - alpha) * v + h^2 * m .* grad + sqrt(2 * alpha) * h * sqrt(m) .* z;
+      vector[dim] q_new = q + v_new;
+      (real lp1, vector[dim] g1) = log_density_grad_batch(q_new);
+      if (is_inf(lp1) || is_nan(lp1)) {
+        v = rep_vector(0, dim);
+        move(q);
+      } else {
+        v = v_new;
+        move(q_new);
+      }
+    }
+  }
+}

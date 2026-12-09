@@ -28,11 +28,12 @@ use crate::lapkernel::{check, parse, LapError};
 use crate::lapsampler::SamplerFile;
 pub use crate::libraries::Project;
 pub use crate::symbols::{
-    adapt_tags, builtins, combinators, init_items, init_settings, kernel_index,
+    adapt_tags, batch_builtins, builtins, combinators, init_items, init_settings, kernel_index,
     population_builtins, population_settings, sampler_sections, sampler_settings,
-    shared_archive_settings, AdaptTag, Builtin, BuiltinKind, Combinator, InitItem, KernelEntry,
-    KernelOrigin, KernelSetting, PopulationSetting, SamplerSetting, ADAPT_DOC, ARRAY_DOC,
-    POPULATION_DOC, SHARED_ARCHIVE_DOC, WARMUP_DOC,
+    shared_archive_settings, target_parts, AdaptTag, Builtin, BuiltinKind, Combinator, InitItem,
+    KernelEntry, KernelOrigin, KernelSetting, PopulationSetting, SamplerSetting, TargetPart,
+    ADAPT_DOC, ARRAY_DOC, BATCHES_DOC, JAX_MARKER_DOC, POPULATION_DOC, SHARED_ARCHIVE_DOC,
+    TARGET_DOC, WARMUP_DOC,
 };
 
 /// How bad a diagnostic is. An [`Severity::Error`] means `laplace sample`
@@ -170,6 +171,33 @@ pub fn shared_functions(path: &str, source: &str) -> Vec<SharedFunction> {
         .collect()
 }
 
+/// The functions a `.lapsampler` target can name as `package::f`: those of
+/// the imported kernel or model package `package` (its `kernels/` or
+/// `models/` directory), as [`shared_functions`] gives them. Empty if the
+/// package does not resolve or has no `.lapkernel` files.
+pub fn library_functions(project: &Project, package: &str) -> Vec<SharedFunction> {
+    let Ok(lib) = crate::libraries::resolve_import(project, package) else {
+        return vec![];
+    };
+    let dir = lib.dir.join(lib.functions_dir());
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "lapkernel"))
+        .collect();
+    files.sort();
+    // Any one file: its package's functions come with it.
+    let Some(first) = files.first() else {
+        return vec![];
+    };
+    let Ok(text) = std::fs::read_to_string(first) else {
+        return vec![];
+    };
+    shared_functions(&first.display().to_string(), &text)
+}
+
 fn signature(f: &FunDef) -> String {
     fn ty(t: &TypeExpr) -> String {
         match t {
@@ -182,7 +210,7 @@ fn signature(f: &FunDef) -> String {
                 "tuple({})",
                 ts.iter().map(ty).collect::<Vec<_>>().join(", ")
             ),
-            TypeExpr::Array(t) => format!("array[] {}", ty(t)),
+            TypeExpr::Array(t, _) => format!("array[] {}", ty(t)),
         }
     }
     let params: Vec<String> = f
@@ -532,7 +560,14 @@ mod tests {
             "/../laplace-sample/tests/fixtures"
         );
         let src = std::fs::read_to_string(format!("{dir}/demcz.lapkernel")).unwrap();
-        assert_eq!(check_lapkernel("demcz.lapkernel", &src, None), vec![]);
+        // The archive has no capacity (JAX step 0): a warning, at its
+        // declaration, and nothing else.
+        let ds = check_lapkernel("demcz.lapkernel", &src, None);
+        assert_eq!(ds.len(), 1, "{ds:#?}");
+        assert_eq!(ds[0].severity, Severity::Warning);
+        assert!(ds[0]
+            .message
+            .contains("`archive` is a growable array without a capacity"));
         // @warmup on a local: at the tag.
         let k = "kernel k {\n  step {\n    real x = 1 @warmup;\n    propose(q, x);\n  }\n}\n";
         let ds = check_lapkernel("k.lapkernel", k, None);
@@ -540,7 +575,7 @@ mod tests {
         assert_eq!((ds[0].line, ds[0].column), (3, 16));
         assert!(ds[0].message.contains("only allowed on state fields"));
         // Appending the wrong element type: at the call.
-        let k = "kernel k {\n  state {\n    array[] vector[dim] a @warmup;\n  }\n  step {\n    append(a, 1.0);\n    propose(q, 0);\n  }\n}\n";
+        let k = "kernel k {\n  state {\n    array[<= 10] vector[dim] a @warmup;\n  }\n  step {\n    append(a, 1.0);\n    propose(q, 0);\n  }\n}\n";
         let ds = check_lapkernel("k.lapkernel", k, None);
         assert_eq!(ds.len(), 2, "{ds:#?}");
         assert_eq!(
@@ -554,7 +589,7 @@ mod tests {
             (6, 5, Severity::Warning)
         );
         // A syntax slip in the new type: an error, not a crash.
-        let ds = check_lapkernel("k.lapkernel", &k.replace("array[]", "array[2]"), None);
+        let ds = check_lapkernel("k.lapkernel", &k.replace("array[<= 10]", "array[2]"), None);
         assert!(
             ds.iter()
                 .any(|d| d.message.starts_with("syntax error") && d.line == 3),

@@ -9,8 +9,9 @@ use super::check::{AdaptKind, Checked};
 use super::interp::{Interp, Outcome};
 use super::natives::{Ctx, Phase, PopulationContext};
 use super::types::Value;
-use crate::kernel::{mh_accept, ChainRng, Cost, InvMetric, Kernel, StepInfo, Tuning};
+use crate::kernel::{mh_decide, ChainRng, Cost, InvMetric, Kernel, StepInfo, Tuning};
 use crate::state::{ChainState, Evaluator};
+use rand::RngExt;
 
 /// Parsed and checked in laplace-sampler-syntax; re-exported at its old path.
 pub use super::file::LapKernelFile;
@@ -32,6 +33,17 @@ pub struct InterpretedKernel {
 }
 
 impl InterpretedKernel {
+    /// JAX step 4: record every random number a step draws, in order (the
+    /// `*_rng` built-ins' values, then a `propose` step's accept uniform),
+    /// or stop. [`InterpretedKernel::take_draws`] empties the tape.
+    pub fn record_draws(&mut self, on: bool) {
+        self.interp.record_draws(on);
+    }
+
+    pub fn take_draws(&mut self) -> Vec<Value> {
+        self.interp.take_draws()
+    }
+
     /// `kernel name uses population` (C2, E7).
     pub fn uses_population(&self) -> bool {
         self.interp.checked.uses_population
@@ -258,7 +270,10 @@ impl Kernel for InterpretedKernel {
                 } else {
                     lp_new - state.lp + log_correction
                 };
-                let (accepted, p) = mh_accept(log_alpha, rng);
+                // mh_accept, with the uniform on the tape if recording.
+                let u: f64 = rng.random();
+                self.interp.record(Value::Real(u));
+                let (accepted, p) = mh_decide(log_alpha, u);
                 if accepted {
                     *state = ChainState {
                         q: q_new,

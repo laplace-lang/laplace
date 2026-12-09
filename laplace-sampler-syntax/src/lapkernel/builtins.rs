@@ -58,7 +58,13 @@ pub struct Registry {
     /// that these names are never reserved elsewhere: an ordinary kernel
     /// may declare its own `others`.
     population: Vec<Entry>,
+    /// JAX step 9: what a `uses batches` kernel reads. Apart from
+    /// `entries` for the same reason as `population`.
+    batches: Vec<Entry>,
 }
+
+/// The names of the batch context, in documentation order.
+pub const BATCH_CONTEXT: [&str; 3] = ["log_density_grad_batch", "data_size", "batch_size"];
 
 /// The names of the population context, in documentation order.
 pub const POPULATION_CONTEXT: [&str; 5] = [
@@ -85,6 +91,15 @@ impl Registry {
 
     pub fn population_entries(&self) -> &[Entry] {
         &self.population
+    }
+
+    /// A batch context value or function (only in a `uses batches` kernel).
+    pub fn get_batches(&self, name: &str) -> Option<&Entry> {
+        self.batches.iter().find(|e| e.name == name)
+    }
+
+    pub fn batch_entries(&self) -> &[Entry] {
+        &self.batches
     }
 
     /// A name a kernel may not declare as a function or variable: a context
@@ -174,8 +189,8 @@ impl Registry {
             needs_chain: true,
             kind: Kind::Function {
                 sig: |a, _, _| match a {
-                    [Ty::Array(t), x] if t.accepts(x) => Ok(Ty::Void),
-                    [Ty::Array(t), x] => Err(format!("a holds {t}, x is {x}")),
+                    [Ty::Array(t, _), x] if t.accepts(x) => Ok(Ty::Void),
+                    [Ty::Array(t, _), x] => Err(format!("a holds {t}, x is {x}")),
                     _ => Err(bad_args("append(array[] T a, T x)", a)),
                 },
                 terminal: false,
@@ -616,9 +631,80 @@ impl Registry {
         Registry {
             entries,
             population: population_entries(),
+            batches: batch_entries(),
         }
     }
 }
+
+/// JAX step 9: what a `uses batches` kernel reads instead of the full
+/// target.
+fn batch_entries() -> Vec<Entry> {
+    vec![
+        Entry {
+            name: "log_density_grad_batch",
+            signatures: &["tuple(real, vector[dim]) log_density_grad_batch(vector[dim] x)"],
+            doc: LOG_DENSITY_GRAD_BATCH_DOC,
+            rng: "none",
+            needs_chain: true,
+            kind: Kind::Function {
+                sig: |a, _, d| {
+                    expect(
+                        a,
+                        &[Ty::Vector(dim_size(d))],
+                        "log_density_grad_batch(vector[dim] x)",
+                    )?;
+                    Ok(Ty::Tuple(vec![Ty::Real, Ty::Vector(dim_size(d))]))
+                },
+                terminal: false,
+            },
+        },
+        Entry {
+            name: "data_size",
+            signatures: &["int data_size"],
+            doc: DATA_SIZE_DOC,
+            rng: "none",
+            needs_chain: false,
+            kind: Kind::Value { ty: |_| Ty::Int },
+        },
+        Entry {
+            name: "batch_size",
+            signatures: &["int batch_size"],
+            doc: BATCH_SIZE_DOC,
+            rng: "none",
+            needs_chain: false,
+            kind: Kind::Value { ty: |_| Ty::Int },
+        },
+    ]
+}
+
+const LOG_DENSITY_GRAD_BATCH_DOC: &str = "\
+**Batch kernels only** (`kernel name : jax uses batches { ... }`, JAX \
+backend). The target's log density at `x` and its gradient, *estimated* on \
+this step's batch of the data and scaled to the whole data set: \
+`log_prior(x) + (data_size / batch_size) * log_likelihood(x | batch)`, \
+plus the log Jacobian. Unbiased for the full log density and gradient.
+
+- **One batch per step**: every call in a step uses the same batch, so two \
+points can be compared on it; the next step draws a fresh one: `batch_size` \
+observations drawn uniformly *with* replacement (O(batch_size), where \
+without replacement would cost a shuffle of all the data every step). With \
+`batch_size = data_size` the batch is the whole data and the estimate exact. \
+The batch is drawn from the step's own key, apart from the kernel's random \
+numbers, which keep their order.
+- `lp` and `grad` in such a kernel are the estimates the last step passed \
+on (`move(x)` after `log_density_grad_batch(x)` passes them), on that \
+step's batch. At the first step they are exact.
+- The full-data built-ins (`log_density`, `log_density_grad`, Hessians, \
+`leapfrog`) and `propose` are not available in a batch kernel: an accept \
+test on noisy densities is not a valid Metropolis-Hastings step.";
+
+const DATA_SIZE_DOC: &str = "\
+**Batch kernels only.** N, the number of observations in the target's \
+`batch(n) { }` data (the length of their first axis). Fixed for the run.";
+
+const BATCH_SIZE_DOC: &str = "\
+**Batch kernels only.** n, the observations in each step's batch: the \
+target's `batch(n)`, or `--set batch_size=...`. Fixed for the run.";
 
 /// Extensions C2 (E7): what a `uses population` kernel reads besides its
 /// own chain. Every value is read-only and refreshed by the runtime before
@@ -968,7 +1054,9 @@ array `a`, so `size(a)` grows by one and `a[size(a)]` is `x`.
 (a `@warmup` one only during warmup).
 - `x` must have `a`'s element type, sizes included: an `array[] vector[dim]` \
 only takes `vector[dim]` values. An `int` appended to an `array[] real` \
-becomes a real, as in any assignment.";
+becomes a real, as in any assignment.
+- If `a` was declared with a capacity (`array[<= N] T`), appending to a full \
+array is a run-time error naming the kernel, the array and the capacity.";
 
 const DIM_DOC: &str = "\
 The number of coordinates this kernel updates: the size of `q`, `grad` and \
@@ -1152,8 +1240,14 @@ mod tests {
         if let Some(elem) = ty.strip_prefix("array[] ") {
             return alternatives(&format!("{elem} _"))
                 .into_iter()
-                .map(|t| Ty::Array(Box::new(t)))
+                .map(|t| Ty::Array(Box::new(t), None))
                 .collect();
+        }
+        // `int|array[] int`: an alternative may itself be an array.
+        if let Some((first, rest)) = ty.split_once("|array[] ") {
+            let mut alts = alternatives(&format!("{first} _"));
+            alts.extend(alternatives(&format!("array[] {rest} _")));
+            return alts;
         }
         ty.split('|')
             .map(|t| match t.split('[').next().unwrap() {

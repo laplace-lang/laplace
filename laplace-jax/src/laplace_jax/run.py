@@ -1,0 +1,272 @@
+"""Running chains of an emitted kernel: many at once, with `vmap`.
+
+`sample` takes an emitted kernel module, a JAX log density and starting
+points, and returns the draws. Runs use the precision `laplace_jax.use_precision` set (float64 unless a
+kernel that allows float32 asks for it). Every chain runs `num_warmup + num_draws`
+steps inside one `lax.scan`; the chains are one `vmap`, so the whole run is
+a single compiled program, which is where a GPU pays off.
+
+Tuning values tagged `@adapt(step_size)` / `@adapt(metric)` are adapted
+during warmup, per chain, exactly as on the Rust backend (`adapt.py`);
+the rest stay as given. `Result.tuning` holds each chain's final values.
+"""
+
+from __future__ import annotations
+
+from types import ModuleType
+from typing import Any, Callable, NamedTuple, Optional
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+
+from . import adapt as _adapt
+from .runtime import ERRORS
+
+
+class Result(NamedTuple):
+    """The saved draws (after warmup), per chain: positions `(chains, draws,
+    dim)`, log densities, acceptance probabilities, and each statistic the
+    kernel reports, `(chains, draws)`."""
+
+    draws: Any
+    lp: Any
+    accept_prob: Any
+    stats: dict
+    #: Evaluations each iteration really made, `(chains, draws, 3)`:
+    #: gradients, density only, Hessians.
+    counts: Any
+    #: Each chain's tuning values after warmup, by name: adapted ones have a
+    #: leading `chains` axis, fixed ones are as given.
+    tuning: dict
+
+
+#: Folded into a step's key for its batch (`uses batches` kernels).
+BATCH_KEY = 0xBA7C
+
+
+class PrecisionError(ValueError):
+    """The kernel does not allow the precision asked for."""
+
+
+class ChainError(RuntimeError):
+    """A step failed in a way the Rust backend reports as an error."""
+
+
+def random_inits(key, chains: int, dim: int, radius: float = 2.0):
+    """Starting points drawn uniformly from (-radius, radius), as Stan does
+    on the unconstrained scale."""
+    return jax.random.uniform(
+        key, (chains, dim), minval=-radius, maxval=radius, dtype=float
+    )
+
+
+def tuning_for(kernel: ModuleType, dim: int, overrides: Optional[dict] = None) -> dict:
+    """The kernel's tuning defaults for `dim`, with `overrides` (`--set`)
+    applied. An `int` tuning value stays a Python int: it may size arrays,
+    so it is fixed for the run."""
+    tuning = kernel.tuning_defaults(dim)
+    for name, value in (overrides or {}).items():
+        if name not in tuning:
+            known = ", ".join(sorted(tuning)) or "none"
+            raise KeyError(f"kernel `{kernel.KERNEL}` has no tuning value `{name}` (it has: {known})")
+        old = tuning[name]
+        tuning[name] = int(value) if isinstance(old, int) else jnp.asarray(value, float)
+    return tuning
+
+
+class Runner:
+    """Chains of `kernel` on `logdensity_fn`, run a stretch of iterations at
+    a time, so a caller can copy one stretch off the device while the next
+    runs (the CLI does). `sample` is a runner that does it all at once.
+
+    Every chain has its own key, split from `seed`; iteration `i`'s key is
+    `fold_in(chain_key, i)`, so how the run is cut into stretches never
+    changes a draw. Same seed, same device type and same JAX version give
+    the same draws.
+
+    A target marked `per_chain` (`laplace_jax.per_chain`) is called as
+    `logdensity_fn(x, chain)`, chain 0..chains-1: each chain can then have
+    its own target (SBC runs one replicate per chain, each with its own
+    data). Kernels still see a function of `x` only.
+    """
+
+    def __init__(
+        self,
+        kernel: ModuleType,
+        logdensity_fn: Callable,
+        chains: int,
+        dim: int,
+        *,
+        seed: int,
+        num_warmup: int,
+        num_draws: int,
+        tuning: Optional[dict] = None,
+        adapt: bool = True,
+        target_accept: Optional[float] = None,
+    ):
+        from . import precision
+
+        allowed = getattr(kernel, "PRECISIONS", ("float64",))
+        if precision() not in allowed:
+            raise PrecisionError(
+                f"kernel `{kernel.KERNEL}` runs in float64 only; it did not declare that it "
+                f"tolerates {precision()} (`kernel {kernel.KERNEL} : jax(float32)`). "
+                "help: laplace_jax.use_precision(\"float64\")"
+            )
+        self.kernel, self.logdensity_fn = kernel, logdensity_fn
+        self.per_chain = bool(getattr(logdensity_fn, "laplace_per_chain", False))
+        # JAX step 9: a `uses batches` kernel steps on a batch estimate.
+        self.batches = bool(getattr(kernel, "USES_BATCHES", False))
+        if self.batches and not hasattr(logdensity_fn, "on_batch"):
+            raise ValueError(
+                f"kernel `{kernel.KERNEL}` uses batches: it needs a batched target (a "
+                "`target { }` with `batch(n) { }` data, or a `laplace_jax.target."
+                "BatchedTarget`)"
+            )
+        self.chains, self.dim = chains, dim
+        self.seed, self.num_warmup, self.num_draws = seed, num_warmup, num_draws
+        self.tun = tuning_for(kernel, dim, tuning)
+        adapter = _adapt.adapter_for(kernel, target_accept)
+        self.adapter = adapter if adapt else _adapt.Adapter(None, None, False, None)
+        # E6: the trajectory length takes the last 10% of warmup; Stan's
+        # windows the rest.
+        self.stage = _adapt.length_stage(num_warmup, self.adapter.length is not None)
+        self.flags = _adapt.schedule_flags(
+            _adapt.stan_schedule(num_warmup - self.stage), num_warmup + num_draws, self.stage
+        )
+        self._init = jax.jit(jax.vmap(self._init_one))  # key, position, chain
+        self._advance = jax.jit(jax.vmap(self._advance_one, in_axes=(0, None, None, None)),
+                                static_argnums=(2, 3))
+
+    # ---- one chain ----
+
+    def _target(self, chain):
+        """The chain's log density, a function of `x` only."""
+        if not self.per_chain:
+            return self.logdensity_fn
+        fn = self.logdensity_fn
+        return lambda x: fn(x, chain)
+
+    def _init_one(self, key, position, chain):
+        k_init, k_run = jax.random.split(key)
+        state, error = self.kernel.init(k_init, position, self._target(chain), self.tun)
+        a_state = _adapt.start(self.adapter, self.tun, self.dim, self.stage)
+        return (state, a_state, k_run, chain), error
+
+    def _advance_one(self, carry, start, length: int, record: bool):
+        state, a_state, k_run, chain = carry
+        tun, num_warmup = self.tun, self.num_warmup
+        target = self._target(chain)
+
+        def body(c, it):
+            state, a_state = c
+            fl = {name: v[it] for name, v in self.flags.items()}
+            is_warmup = (it < num_warmup).astype(int)
+            current = {**tun, **a_state.values}
+            k = jax.random.fold_in(k_run, it)
+            # A batch kernel's target for this step: one batch, from its
+            # own key (the kernel's random numbers keep their order).
+            step_target = target.on_batch(jax.random.fold_in(k, BATCH_KEY)) if self.batches \
+                else target
+            state, info = self.kernel.step(k, state, step_target, current, is_warmup)
+            a_state, a_error = _adapt.update(self.adapter, a_state, fl, state.q, info)
+            error = jnp.where(info.error != 0, info.error, a_error)
+            if record:
+                out = (state.q, state.lp, info.accept_prob, info.stats, info.counts, error)
+                return (state, a_state), out
+            return (state, a_state), error
+
+        its = start + jnp.arange(length)
+        (state, a_state), out = lax.scan(body, (state, a_state), its)
+        return (state, a_state, k_run, chain), out
+
+    # ---- all chains ----
+
+    def start(self, initial_positions):
+        """The chains' first states, at `initial_positions` `(chains, dim)`."""
+        keys = jax.random.split(jax.random.key(self.seed), self.chains)
+        carry, errors = self._init(keys, jnp.asarray(initial_positions, float),
+                                   jnp.arange(self.chains))
+        _raise_init_errors(self.kernel, errors)
+        return carry
+
+    def advance(self, carry, start: int, length: int, record: bool = True):
+        """Iterations `start .. start + length` (warmup first, then draws,
+        counted together). Returns the new carry and, per chain and
+        iteration, `(q, lp, accept_prob, stats, counts, error)` (`record`), else only
+        the error codes. Dispatches without waiting: call `check` on the
+        output when it is needed."""
+        return self._advance(carry, jnp.asarray(start, int), int(length), bool(record))
+
+    def check(self, errors, start: int) -> None:
+        """Raise the first error in a stretch that began at `start`."""
+        _raise_errors(self.kernel, errors, self.num_warmup, start)
+
+    def tuning(self, carry) -> dict:
+        """Each chain's tuning values now: adapted ones with a `chains` axis."""
+        return {**self.tun, **carry[1].values}
+
+
+def sample(
+    kernel: ModuleType,
+    logdensity_fn: Callable,
+    initial_positions,
+    *,
+    seed: int,
+    num_warmup: int,
+    num_draws: int,
+    tuning: Optional[dict] = None,
+    adapt: bool = True,
+    target_accept: Optional[float] = None,
+) -> Result:
+    """Run `initial_positions.shape[0]` chains of `kernel` on `logdensity_fn`.
+
+    `adapt=False` keeps every tuning value fixed; `target_accept` replaces
+    the kernel's acceptance target, as `adapt(k, target_accept = ...)`.
+    See `Runner` for the keys.
+    """
+    initial_positions = jnp.asarray(initial_positions, float)
+    chains, dim = initial_positions.shape
+    r = Runner(kernel, logdensity_fn, chains, dim, seed=seed, num_warmup=num_warmup,
+               num_draws=num_draws, tuning=tuning, adapt=adapt, target_accept=target_accept)
+    carry = r.start(initial_positions)
+    if num_warmup > 0:
+        carry, errors = r.advance(carry, 0, num_warmup, record=False)
+        r.check(errors, 0)
+    carry, (qs, lps, acc, stats, counts, errors) = r.advance(carry, num_warmup, num_draws)
+    r.check(errors, num_warmup)
+    return Result(draws=qs, lp=lps, accept_prob=acc, stats=stats, counts=counts,
+                  tuning=r.tuning(carry))
+
+
+def explain(kernel: ModuleType, code: int) -> str:
+    """What an error code means: the runtime's, or a place in the kernel."""
+    if code >= 100:
+        return getattr(kernel, "SITES", {}).get(code, f"error {code}")
+    return ERRORS.get(code, f"error {code}")
+
+
+def _raise_init_errors(kernel: ModuleType, errors) -> None:
+    bad = jnp.argwhere(errors != 0)
+    if bad.shape[0] == 0:
+        return
+    chain = int(bad[0][0])
+    raise ChainError(
+        f"kernel `{kernel.KERNEL}` ({kernel.SOURCE}), chain {chain + 1}, init: "
+        f"{explain(kernel, int(errors[chain]))}"
+    )
+
+
+def _raise_errors(kernel: ModuleType, errors, num_warmup: int, start: int = 0) -> None:
+    bad = jnp.argwhere(errors != 0)
+    if bad.shape[0] == 0:
+        return
+    chain, k = (int(x) for x in bad[0])
+    code = int(errors[chain, k])
+    it = start + k
+    phase = "warmup" if it < num_warmup else "sampling"
+    raise ChainError(
+        f"kernel `{kernel.KERNEL}` ({kernel.SOURCE}), chain {chain + 1}, "
+        f"iteration {it + 1} ({phase}): {explain(kernel, code)}"
+    )

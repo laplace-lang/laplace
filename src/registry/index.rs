@@ -446,8 +446,8 @@ impl IndexEntry {
             if let Some(laplace) = &v.laplace {
                 out.push_str(&format!("laplace = {}\n", string(laplace)));
             }
-            if v.kind.is_kernels() {
-                out.push_str("kind = \"kernels\"\n");
+            if !v.kind.is_functions() {
+                out.push_str(&format!("kind = \"{}\"\n", v.kind.as_str()));
             }
             out.push_str(&format!("yanked = {}\n", v.yanked));
             if !v.dependencies.is_empty() {
@@ -684,6 +684,16 @@ mod tests {
             )
         );
         assert_eq!(parse(&path(), &text).unwrap(), e);
+        // A model package (JAX step 7) the same way.
+        let mut v = version("0.2.0");
+        v.kind = PackageKind::Models;
+        e.add_version(v).unwrap();
+        let text = e.to_toml();
+        assert!(
+            text.ends_with("kind = \"models\"\nyanked = false\n"),
+            "{text}"
+        );
+        assert_eq!(parse(&path(), &text).unwrap(), e);
     }
 
     #[test]
@@ -841,7 +851,7 @@ mod tests {
                 "invalid type",
             ),
             (
-                c.replace("yanked = true", "yanked = true\nkind = \"models\""),
+                c.replace("yanked = true", "yanked = true\nkind = \"widgets\""),
                 "unknown variant",
             ),
         ];

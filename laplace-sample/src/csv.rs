@@ -55,6 +55,14 @@ pub struct Header {
     /// `laplace_init` and the chain's optimum (E5), without `# `; empty
     /// without `init { optimize(...) }`.
     pub init: Vec<String>,
+    /// `# laplace_backend = ...`: the JAX backend says so, with the JAX
+    /// version, device and precision. `None` (the CPU backend): no line, so
+    /// its files are unchanged.
+    pub backend: Option<String>,
+    /// `# laplace_target = <function> (<where>, sha256: ...)`: a
+    /// `.lapsampler`'s `target { }` (JAX step 5), the hash over its
+    /// functions' files. `None`: no line.
+    pub target: Option<String>,
 }
 
 /// One block's kernel in the provenance header.
@@ -124,6 +132,12 @@ impl Header {
             out.push(format!("# laplace_hessian = {}", h.header_value()));
         }
         out.extend(self.init.iter().map(|l| format!("# {l}")));
+        if let Some(b) = &self.backend {
+            out.push(format!("# laplace_backend = {b}"));
+        }
+        if let Some(t) = &self.target {
+            out.push(format!("# laplace_target = {t}"));
+        }
         out
     }
 }
@@ -393,6 +407,8 @@ mod tests {
             dense_metric: false,
             hessian: None,
             init: vec![],
+            backend: None,
+            target: None,
         }
     }
 

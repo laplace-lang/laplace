@@ -1,0 +1,7 @@
+functions {
+  /// Eight schools, non-centred.
+  real schools(vector y, vector sigma, real mu, real tau, vector theta_tilde) {
+    return normal_lpdf(y | mu + tau * theta_tilde, sigma)
+           + normal_lpdf(mu | 0, 5) + cauchy_lpdf(tau | 0, 5) + std_normal_lpdf(theta_tilde);
+  }
+}
