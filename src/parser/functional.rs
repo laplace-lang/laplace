@@ -86,6 +86,12 @@ pub enum FunctionalError {
          functional parameters in this version"
     )]
     ArrayReturn { param: String, return_type: String },
+
+    #[error(
+        "`{param}`'s type names an argument: `{arg}` -- the parentheses of `func(...)` take \
+         types only"
+    )]
+    NamedArgument { param: String, arg: String },
 }
 
 impl FunctionalError {
@@ -102,6 +108,10 @@ impl FunctionalError {
             FunctionalError::ArrayReturn { .. } => {
                 "return a vector, row_vector, matrix or scalar instead, or wrap the array in \
                  a function that returns one of those"
+            }
+            FunctionalError::NamedArgument { .. } => {
+                "write `func(real) -> real f`, not `func(real y) -> real f`: a bound \
+                 function's argument names are its own"
             }
         }
     }
@@ -177,12 +187,27 @@ fn parse_shape(
         return Err(malformed());
     }
 
-    let arg_types: Vec<StanType> = split_top_level_args(args_text)
+    let args: Vec<String> = split_top_level_args(args_text)
         .into_iter()
         .map(|arg| arg.trim().to_string())
         .filter(|arg| !arg.is_empty())
-        .map(|arg| parse_type(&arg))
         .collect();
+    // Rough edge 14: `func(real y) -> real` used to be accepted, and then
+    // every binding failed with a confusing shape mismatch.
+    for arg in &args {
+        let last = arg.split_whitespace().last().unwrap_or_default();
+        let is_name = arg.split_whitespace().count() > 1
+            && last.bytes().all(is_ident_char)
+            && !crate::parser::declarations::TYPE_KEYWORDS.contains(&last)
+            && last != "data";
+        if is_name {
+            return Err(FunctionalError::NamedArgument {
+                param: name.to_string(),
+                arg: arg.clone(),
+            });
+        }
+    }
+    let arg_types: Vec<StanType> = args.iter().map(|arg| parse_type(arg)).collect();
     let return_type = parse_type(return_text);
 
     // One level only: a functional parameter's shape may not itself
@@ -323,6 +348,23 @@ mod tests {
         parse_functional_param(name, ty, 0)
             .expect("should look functional")
             .expect_err("should not parse")
+    }
+
+    #[test]
+    fn a_name_inside_the_brackets_is_refused() {
+        assert_eq!(
+            err("f", "func(real y) -> real"),
+            FunctionalError::NamedArgument {
+                param: "f".to_string(),
+                arg: "real y".to_string()
+            }
+        );
+        assert!(matches!(
+            err("f", "func(array[] real xs, int) -> real"),
+            FunctionalError::NamedArgument { .. }
+        ));
+        // Types made of several words are still types.
+        func("f", "func(array[] real, data real, vector[2]) -> real");
     }
 
     #[test]
