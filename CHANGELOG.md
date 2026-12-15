@@ -37,6 +37,14 @@ they are marked **(output)**.
   in under 1% of its draws is a warning.
 - `laplace release` warns about unknown doc tags and `@param` names the
   function does not have; `laplace init` adds `/build/` to `.gitignore`.
+- `--set name=value` works with a `.lapsampler`: it changes the first
+  kernel in the file (a note says so when there are several), and is
+  recorded in `laplace_settings` (` set:name=value`).
+- `.lapkernel`: `print(...)` writes one line to stderr each time it runs,
+  for debugging (CPU backend; dropped on JAX, with a checker warning in a
+  `: jax` kernel). **(output)** Every name a kernel reports with
+  `stat("name", v)` is a CSV column `stat_<name>__`, after the sampler
+  diagnostics, NaN where a step did not report it (CPU backend).
 
 ### Changed
 
