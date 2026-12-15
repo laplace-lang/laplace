@@ -97,6 +97,12 @@ impl Header {
         let mut out = vec![
             format!("# model = {}", self.model),
             "# method = sample".to_string(),
+            // CmdStanPy requires both (rough edge 48). `hmc` is CmdStan's
+            // name for every MCMC run that is not `fixed_param`; the kernel
+            // itself is `laplace_sampler` below. `max_depth` is NUTS's
+            // limit, which CmdStanPy counts `treedepth__` against.
+            "# algorithm = hmc".to_string(),
+            "# max_depth = 10".to_string(),
             format!("# num_samples = {}", self.draws),
             format!("# num_warmup = {}", self.warmup),
             "# save_warmup = false".to_string(),
@@ -341,11 +347,27 @@ impl<W: Write> Writer<W> {
         self.out.write_all(b"\n")
     }
 
+    /// CmdStan's timing block closes the file. CmdStanPy counts the draws
+    /// up to it and refuses a file without it (rough edge 48). Real times
+    /// would break "same seed, same bytes", so they are written as 0;
+    /// `laplace-sample` prints the real ones on stderr.
     pub fn finish(mut self) -> std::io::Result<W> {
+        for l in TIMING_LINES {
+            writeln!(self.out, "{l}")?;
+        }
         self.out.flush()?;
         Ok(self.out)
     }
 }
+
+/// See [`Writer::finish`].
+pub const TIMING_LINES: [&str; 5] = [
+    "# ",
+    "#  Elapsed Time: 0 seconds (Warm-up)",
+    "#                0 seconds (Sampling)",
+    "#                0 seconds (Total)",
+    "# ",
+];
 
 #[cfg(test)]
 mod tests {
@@ -576,6 +598,8 @@ mod tests {
         assert!(s.contains(
             "lp__,accept_stat__,stepsize__,treedepth__,n_leapfrog__,divergent__,energy__,n_grad__,n_logp__,x.1,x.2\n"
         ));
-        assert!(s.ends_with("1,2,0.5,NaN\n"));
+        assert!(s.ends_with(&format!("1,2,0.5,NaN\n{}\n", TIMING_LINES.join("\n"))));
+        // CmdStanPy's keys (rough edge 48).
+        assert!(s.contains("# algorithm = hmc\n# max_depth = 10\n"));
     }
 }
