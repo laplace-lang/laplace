@@ -139,8 +139,16 @@ pub fn extract_signatures(source: &str) -> Vec<FunctionSig> {
             break;
         };
 
-        if let Some(mut sig) =
-            parse_function_header(&source[segment_start..open_brace], segment_start)
+        // A forward declaration (`real f(real x);`) directly above the
+        // definition shares its segment; the header starts after the last
+        // real `;` (rough edges 1 and 2: the whole text used to be read as
+        // one header, which matched nothing, so the definition was neither
+        // renamed nor allowed a `pub`).
+        let header_start = (segment_start..open_brace)
+            .rev()
+            .find(|&i| source.as_bytes()[i] == b';' && mask.is_real(i))
+            .map_or(segment_start, |semi| semi + 1);
+        if let Some(mut sig) = parse_function_header(&source[header_start..open_brace], header_start)
         {
             sig.body_span = Some(open_brace..close_brace + 1);
             sigs.push(sig);

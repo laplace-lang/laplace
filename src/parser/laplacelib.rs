@@ -375,7 +375,7 @@ pub fn parse(path: &Path, source: &str) -> Result<LaplaceLibFile, LaplaceLibErro
         body.push('\n');
     }
 
-    let items = resolve_items(&extract_signatures(&body), &cut.markers).map_err(|error| {
+    let items = resolve_items(&body, &extract_signatures(&body), &cut.markers).map_err(|error| {
         let (line, column) = line_col(&body, error.offset());
         LaplaceLibError::Visibility {
             path: path.to_path_buf(),

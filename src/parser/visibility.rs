@@ -106,13 +106,17 @@ pub struct PubMarker {
 pub enum VisibilityError {
     #[error("`pub` must be followed by a library item")]
     DanglingPub { offset: usize },
+
+    #[error("`pub` cannot mark a forward declaration")]
+    PubOnDeclaration { offset: usize },
 }
 
 impl VisibilityError {
     /// Byte offset in the file the error is about.
     pub fn offset(&self) -> usize {
         match self {
-            VisibilityError::DanglingPub { offset } => *offset,
+            VisibilityError::DanglingPub { offset }
+            | VisibilityError::PubOnDeclaration { offset } => *offset,
         }
     }
 
@@ -121,6 +125,10 @@ impl VisibilityError {
         match self {
             VisibilityError::DanglingPub { .. } => {
                 "write `pub` directly before a function definition, e.g. `pub real mean_(vector x)`"
+            }
+            VisibilityError::PubOnDeclaration { .. } => {
+                "visibility belongs to the definition: move `pub` to the line that has the \
+                 function's body"
             }
         }
     }
@@ -212,6 +220,7 @@ fn skip_whitespace(bytes: &[u8], from: usize) -> usize {
 /// on no item's header is a `pub` that was attached to something this
 /// version of laplace does not recognise as an item.
 pub fn resolve_items(
+    body: &str,
     sigs: &[FunctionSig],
     pub_offsets: &[usize],
 ) -> Result<Vec<LibraryItem>, VisibilityError> {
@@ -234,6 +243,19 @@ pub fn resolve_items(
         .iter()
         .find(|at| !items.iter().any(|item| item.header_offset == **at))
     {
+        // `pub real f(real x);`: a forward declaration ends at a `;`
+        // before any `{`.
+        let rest = body.get(*stray..).unwrap_or("");
+        let semi = rest.find(';');
+        let brace = rest.find('{');
+        let declaration = match (semi, brace) {
+            (Some(s), Some(b)) => s < b && rest[..s].contains('('),
+            (Some(s), None) => rest[..s].contains('('),
+            _ => false,
+        };
+        if declaration {
+            return Err(VisibilityError::PubOnDeclaration { offset: *stray });
+        }
         return Err(VisibilityError::DanglingPub { offset: *stray });
     }
 
@@ -259,7 +281,7 @@ mod tests {
         let cuts: Vec<Range<usize>> = markers.iter().map(|m| m.cut.clone()).collect();
         let starts: Vec<usize> = markers.iter().map(|m| m.item_start).collect();
         let cut = apply_cuts(source, &cuts, &starts);
-        resolve_items(&extract_signatures(&cut.text), &cut.markers).unwrap()
+        resolve_items(&cut.text, &extract_signatures(&cut.text), &cut.markers).unwrap()
     }
 
     fn public_names(source: &str) -> Vec<String> {
@@ -309,7 +331,7 @@ mod tests {
         let starts: Vec<usize> = markers.iter().map(|m| m.item_start).collect();
         let cut = apply_cuts(source, &cuts, &starts);
         let sigs = extract_signatures(&cut.text);
-        let items = resolve_items(&sigs, &cut.markers).unwrap();
+        let items = resolve_items(&cut.text, &sigs, &cut.markers).unwrap();
 
         assert_eq!(items[0].visibility, Visibility::Public);
         assert_eq!(
@@ -328,7 +350,7 @@ mod tests {
         let starts: Vec<usize> = markers.iter().map(|m| m.item_start).collect();
         let cut = apply_cuts(source, &cuts, &starts);
         let sigs = extract_signatures(&cut.text);
-        let items = resolve_items(&sigs, &cut.markers).unwrap();
+        let items = resolve_items(&cut.text, &sigs, &cut.markers).unwrap();
         assert_eq!(items[0].visibility, Visibility::Public);
         assert_eq!(
             sigs[0].doc.as_ref().unwrap().brief.as_deref(),
@@ -381,11 +403,37 @@ mod tests {
         let cuts: Vec<Range<usize>> = markers.iter().map(|m| m.cut.clone()).collect();
         let starts: Vec<usize> = markers.iter().map(|m| m.item_start).collect();
         let cut = apply_cuts(source, &cuts, &starts);
-        let err = resolve_items(&extract_signatures(&cut.text), &cut.markers).unwrap_err();
+        let err = resolve_items(&cut.text, &extract_signatures(&cut.text), &cut.markers).unwrap_err();
         assert!(
             matches!(err, VisibilityError::DanglingPub { .. }),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn a_forward_declaration_directly_above_does_not_hide_the_definition() {
+        // Rough edges 1 and 2: with no blank line between them, `pub` was
+        // refused and the definition was never seen as an item.
+        let source = "real grow(real t);\npub real grow(real t) { return t; }\npub real twice(real t) { return 2 * grow(t); }\n";
+        assert_eq!(public_names(source), vec!["grow", "twice"]);
+        let source = "real grow(real t); real grow(real t) { return t; }\n";
+        let items = items_of(source);
+        assert_eq!(items.len(), 1);
+        assert_eq!(&source[items[0].header_offset..items[0].header_offset + 9], "real grow");
+        assert_eq!(items[0].header_offset, 19);
+    }
+
+    #[test]
+    fn pub_on_a_forward_declaration_says_to_move_it_to_the_definition() {
+        let source = "pub real grow(real t);\nreal grow(real t) { return t; }\n";
+        let markers = find_pub_markers(source, &whole(source)).unwrap();
+        let cuts: Vec<Range<usize>> = markers.iter().map(|m| m.cut.clone()).collect();
+        let starts: Vec<usize> = markers.iter().map(|m| m.item_start).collect();
+        let cut = apply_cuts(source, &cuts, &starts);
+        let err =
+            resolve_items(&cut.text, &extract_signatures(&cut.text), &cut.markers).unwrap_err();
+        assert!(matches!(err, VisibilityError::PubOnDeclaration { .. }), "{err:?}");
+        assert!(err.help().contains("move `pub`"));
     }
 
     #[test]

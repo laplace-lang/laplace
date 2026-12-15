@@ -1438,6 +1438,22 @@ matrix rbf_cov(vector x, real alpha, real rho) {
     // ---- existing single-level behaviour (must not regress) -------------
 
     #[test]
+    fn a_forward_declaration_directly_above_its_definition_is_mangled_with_it() {
+        // Rough edge 1: with no blank line between them, neither was
+        // renamed, and a model defining its own `grow` then collided.
+        let lib = "real grow(real t);\nreal grow(real t) { return t; }\nreal twice(real t) { return 2 * grow(t); }\n";
+        let model = "library {\n  import curves\n}\nfunctions {\n  real grow(real t) { return 3 * t; }\n}\nparameters { real a; }\nmodel { target += curves::twice(a) + grow(a); }\n";
+        let block = parse_library_block(model).unwrap();
+        let out = generate(model, block.as_ref(), &[lib_package("curves", lib, &["twice"], &[])])
+            .unwrap();
+        assert!(out.contains("real curves__grow(real t);\n"), "{out}");
+        assert!(out.contains("real curves__grow(real t) { return t; }"), "{out}");
+        assert!(out.contains("2 * curves__grow(t)"), "{out}");
+        assert!(out.contains("real grow(real t) { return 3 * t; }"), "{out}");
+        assert!(out.contains("// curves v1.0.0 (private) -- curves/curves.laplacelib:2"), "{out}");
+    }
+
+    #[test]
     fn end_to_end_gps_rbf_cov_example_synthesizes_functions_block() {
         let laplace_source = r#"library {
   import gps@1.0.0
