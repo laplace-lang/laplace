@@ -276,8 +276,66 @@ fn rule_name(r: &Rule) -> String {
         Rule::target_density => "`log_density = ...;`".into(),
         Rule::batch_group => "`batch(n) {`".into(),
         Rule::density_fn => "a function (`package::name` or `./file.lapkernel::name`)".into(),
-        other => format!("{other:?}"),
+        // Rough edge 51: no internal rule names in messages.
+        other => {
+            let name = format!("{other:?}");
+            match name.strip_prefix("kw_") {
+                Some(word) => format!("`{word}`"),
+                None => name,
+            }
+        }
     }
+}
+
+/// Rough edge 51: a plain-words message for the mistakes the grammar
+/// can only describe as "expected X". `rest` is the source from the
+/// error position on.
+fn explain(rest: &str, msg: &str) -> Option<String> {
+    let word: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    let after = rest[word.len()..].trim_start();
+    // An unknown section: `frob { ... }` where a section belongs.
+    if msg.contains("`kernel`") && msg.contains("`warmup`") && !word.is_empty() {
+        return Some(format!(
+            "unknown section `{word}`; the sections are library, kernel, warmup, draws, \
+             hessian, init, population and target"
+        ));
+    }
+    // `rest as others : ...`
+    if word == "rest" && after.starts_with("as") {
+        return Some(
+            "`rest` cannot be renamed with `as`: it is always called `rest`; only a \
+             `block(...)` line takes a label"
+                .to_string(),
+        );
+    }
+    // `block(a[1]) : ...`
+    if word == "block" && after.starts_with('(') {
+        let inside = &after[1..after.find(')').unwrap_or(after.len())];
+        if inside.contains('[') {
+            let names: Vec<&str> = inside
+                .split(',')
+                .map(|n| n.split('[').next().unwrap_or(n).trim())
+                .collect();
+            return Some(format!(
+                "a block takes whole parameters, not elements: write `block({})`",
+                names.join(", ")
+            ));
+        }
+    }
+    // `rest : nuts;` -- a kernel without its brackets.
+    if msg == "expected a kernel"
+        && !word.is_empty()
+        && !after.starts_with('(')
+        && !after.starts_with("::")
+    {
+        return Some(format!(
+            "a kernel is called with brackets: write `{word}()`"
+        ));
+    }
+    None
 }
 
 fn dedupe(msg: &str) -> String {
@@ -420,6 +478,13 @@ pub fn parse(file: &str, src: &str) -> Result<SamplerAst, LapError> {
             pest::error::ErrorVariant::ParsingError { .. } => dedupe(&e.variant.message()),
             pest::error::ErrorVariant::CustomError { message } => dedupe(message),
         };
+        let at = match e.location {
+            pest::error::InputLocation::Pos(p) => p,
+            pest::error::InputLocation::Span((p, _)) => p,
+        };
+        if let Some(plain) = explain(&src[at.min(src.len())..], &msg) {
+            return LapError::new(file, Span { line, col }, plain);
+        }
         LapError::new(file, Span { line, col }, format!("syntax error: {msg}"))
     })?;
     let sampler = pairs.next().unwrap().into_inner().next().unwrap();

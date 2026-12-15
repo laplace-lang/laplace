@@ -485,7 +485,7 @@ pub fn check_sampler(
                     if p.size < 2 * d {
                         out += &format!(
                             "\nwarning: population size {} is less than 2 x the dimension of block \
-                             `{}` ({d}) (E11)",
+                             `{}` ({d})",
                             p.size, b.label
                         );
                     }

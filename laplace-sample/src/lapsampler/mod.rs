@@ -144,7 +144,7 @@ impl SamplerRuntime for SamplerFile {
             c.err(
                 sp,
                 format!(
-                    "parameter(s) {} are in no block (D2); add them to a block or end with `rest : <kernel>`",
+                    "parameter(s) {} are in no block; add them to a block or end with `rest : <kernel>`",
                     uncovered.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")
                 ),
             );

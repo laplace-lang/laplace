@@ -859,7 +859,7 @@ fn population_warnings(plan: &Plan, lines: &[PopLine], blocks: &[Block]) {
         if plan.n() < 2 * d {
             eprintln!(
                 "warning: population size {} is less than 2 x the dimension of block `{label}` \
-                 ({d}): an ensemble move spans at most the members' differences (E11)",
+                 ({d}): an ensemble move spans at most the members' differences",
                 plan.n()
             );
         }
@@ -881,7 +881,7 @@ fn population_warnings(plan: &Plan, lines: &[PopLine], blocks: &[Block]) {
             eprintln!(
                 "note: block `{label}`: the shared archive keeps the last {} of {} entries \
                  (initial {} + {grown} appended in warmup); earlier warmup states are dropped, \
-                 which mixed better than keeping them on the C4 measurements (Q40)",
+                 which mixed better than keeping them in tests",
                 s.max,
                 s.initial.max(plan.n()) + grown,
                 s.initial

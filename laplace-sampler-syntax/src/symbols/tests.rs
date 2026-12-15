@@ -125,7 +125,10 @@ fn each_example_parses_as_its_combinator_and_checks_where_allowed() {
             other => panic!("{other:?}"),
         };
         assert_eq!(root, c.name);
-        let ds = check_lapsampler("s.lapsampler", &src, tmp.path(), &project);
+        let ds: Vec<_> = check_lapsampler("s.lapsampler", &src, tmp.path(), &project)
+            .into_iter()
+            .filter(|d| d.severity == crate::editor::Severity::Error)
+            .collect();
         assert_eq!(ds.is_empty(), c.in_kernel_lines, "{}: {ds:?}", c.example);
     }
 }

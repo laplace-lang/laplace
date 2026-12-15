@@ -202,6 +202,20 @@ pub fn parse_decls(file: &str, src: &str, start: usize, end: usize) -> Result<Ve
             pest::error::LineColLocation::Pos(p) => p,
             pest::error::LineColLocation::Span(p, _) => p,
         };
+        let at = match e.location {
+            pest::error::InputLocation::Pos(p) => p,
+            pest::error::InputLocation::Span((p, _)) => p,
+        };
+        // Rough edge 61: `array[N] int y` said only "expected capacity".
+        if blanked[..at.min(blanked.len())].trim_end().ends_with("array[") {
+            return LapError::new(
+                file,
+                Span { line, col },
+                "an array in a target's data takes its length from the data: write `array[] int y`, \
+                 without a length"
+                    .to_string(),
+            );
+        }
         let e = e.renamed_rules(rule_name);
         let msg = match &e.variant {
             pest::error::ErrorVariant::ParsingError { .. } => dedupe(&e.variant.message()),

@@ -105,6 +105,46 @@ fn syntax_errors_point_at_line_and_column() {
     assert!(e.starts_with("4:3: syntax error: expected a kernel"), "{e}");
 }
 
+/// Rough edge 51: plain words for the common mistakes.
+#[test]
+fn common_mistakes_are_explained_in_plain_words() {
+    let k = |line: &str| format!("sampler s {{\n  kernel {{\n    {line}\n  }}\n}}\n");
+    let e = one_error("sampler s {\n  frob { }\n  kernel {\n    rest : nuts();\n  }\n}\n");
+    assert!(
+        e.starts_with("2:3: unknown section `frob`; the sections are library"),
+        "{e}"
+    );
+    let e = one_error(&k("block(a[1], b) : nuts();"));
+    assert!(
+        e.contains("a block takes whole parameters, not elements: write `block(a, b)`"),
+        "{e}"
+    );
+    let e = one_error(&k("rest : nuts;"));
+    assert!(
+        e.starts_with("3:12: a kernel is called with brackets: write `nuts()`"),
+        "{e}"
+    );
+    let e = one_error(&k("rest as others : nuts();"));
+    assert!(e.contains("`rest` cannot be renamed with `as`"), "{e}");
+    let e = one_error(&k("rest : seq();"));
+    assert!(e.contains("seq() needs at least one kernel"), "{e}");
+}
+
+/// Rough edge 54: caught by `sampler check`, not only by the run.
+#[test]
+fn a_hessian_metric_needs_a_kernel_with_a_dense_metric() {
+    for kernel in ["nuts()", "adapt(rwm())"] {
+        let e = one_error(&format!(
+            "sampler s {{\n  kernel {{\n    rest : {kernel};\n  }}\n  init {{\n    optimize();\n    \
+             metric = hessian;\n  }}\n}}\n"
+        ));
+        assert!(
+            e.starts_with("5:3: `metric = hessian;` sets a dense metric, but no kernel"),
+            "{e}"
+        );
+    }
+}
+
 // ---- structure -----------------------------------------------------------------
 
 #[test]
@@ -438,7 +478,7 @@ fn coverage_is_required() {
     let e = block_error("sampler s {\n  kernel {\n    block(beta) : nuts()\n  }\n}\n");
     assert_eq!(
         e,
-        "2:3: parameter(s) `sigma`, `tau`, `theta` are in no block (D2); add them to a block or end with `rest : <kernel>`"
+        "2:3: parameter(s) `sigma`, `tau`, `theta` are in no block; add them to a block or end with `rest : <kernel>`"
     );
 }
 
@@ -579,15 +619,21 @@ fn optimize_settings_default_and_parse() {
         "optimize(method = lbfgs, starts = 8, iterations = 500, on_failure = error)"
     );
     assert_eq!(load(PLAN).unwrap().optimize(), None);
-    // B1: metric = hessian.
-    let f = load(&with_init("optimize(starts = 2); metric = hessian;")).unwrap();
+    // B1: metric = hessian, which needs a kernel with a dense metric.
+    let with_dense = |init: &str| {
+        format!(
+            "sampler s {{\n  kernel {{ rest : adapt(./tests/fixtures/hmc_dense.lapkernel) }}\n  \
+             init {{ {init} }}\n}}\n"
+        )
+    };
+    let f = load(&with_dense("optimize(starts = 2); metric = hessian;")).unwrap();
     let o = f.optimize().unwrap();
     assert!(o.metric == Some(crate::optimize::InitMetric::Hessian) && f.uses_hessian());
     assert_eq!(
         o.text(),
         "optimize(method = lbfgs, starts = 2, iterations = 2000, on_failure = restart); metric = hessian"
     );
-    let o = load(&with_init("optimize(); metric = hessian_adapt;"))
+    let o = load(&with_dense("optimize(); metric = hessian_adapt;"))
         .unwrap()
         .optimize()
         .unwrap();

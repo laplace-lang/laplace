@@ -295,7 +295,7 @@ fn check_population(c: &mut Ctx, p: &PopulationBlock) -> Option<PopulationSettin
                         s.span,
                         format!(
                             "`size = {n}`: each half of a population needs at least {MIN_HALF} \
-                             members, so size must be at least {} (E11)",
+                             members, so size must be at least {}",
                             2 * MIN_HALF
                         ),
                     );
@@ -412,6 +412,26 @@ fn leaves(k: &KExpr, out: &mut Vec<(String, Span)>) {
         KExpr::Seq(ks, _) => ks.iter().for_each(|k| leaves(k, out)),
         KExpr::Mix(ks, _) => ks.iter().for_each(|(_, k)| leaves(k, out)),
         KExpr::Repeat(_, k, _) | KExpr::Adapt(k, _, _) | KExpr::On(_, k, _) => leaves(k, out),
+    }
+}
+
+/// Built-in kernels with a step size that sit outside every `adapt()` and
+/// set no `step_size`.
+fn unadapted(k: &KExpr, inside: bool, out: &mut Vec<(String, Span)>) {
+    match k {
+        KExpr::BuiltIn { name, args, span } => {
+            if !inside
+                && matches!(name.as_str(), "rwm" | "mala" | "hmc")
+                && !args.iter().any(|a| a.name == "step_size")
+            {
+                out.push((name.clone(), *span));
+            }
+        }
+        KExpr::Path { .. } | KExpr::Library { .. } => {}
+        KExpr::Seq(ks, _) => ks.iter().for_each(|k| unadapted(k, inside, out)),
+        KExpr::Mix(ks, _) => ks.iter().for_each(|(_, k)| unadapted(k, inside, out)),
+        KExpr::Adapt(k, _, _) => unadapted(k, true, out),
+        KExpr::Repeat(_, k, _) | KExpr::On(_, k, _) => unadapted(k, inside, out),
     }
 }
 
@@ -701,6 +721,22 @@ impl SamplerFile {
 
         // C2 (E7): population kernels and `population { }` go together.
         let mut warnings = vec![];
+        // Rough edge 51: `--sampler rwm` learns its step size, `rwm()` in a
+        // sampler file does not -- say so.
+        for l in &ast.lines {
+            let mut fixed = vec![];
+            unadapted(&l.kernel, false, &mut fixed);
+            for (name, sp) in fixed {
+                warnings.push(LapError::new(
+                    path,
+                    sp,
+                    format!(
+                        "on the CPU backend, {name}() keeps its default step size and does not adapt here; \
+                         write adapt({name}()) to tune it in warmup, or give it step_size = ..."
+                    ),
+                ));
+            }
+        }
         let mut any_population = false;
         let mut reads_archive = false;
         for l in &ast.lines {
@@ -725,18 +761,20 @@ impl SamplerFile {
                 }
                 if f.reads_shared_archive() {
                     reads_archive = true;
+                    // Rough edge 54: was a warning, but such a run always
+                    // stops ("lower 1 is above upper 0").
                     if population
                         .as_ref()
                         .is_some_and(|(p, _)| p.archives.is_empty())
                     {
-                        warnings.push(LapError::new(
-                            path,
+                        c.err(
                             sp,
                             format!(
                                 "{key} reads `shared_archive`, but `population {{ }}` has no \
-                                 `shared_archive {{ }}`: it has 0 columns"
+                                 `shared_archive {{ }}` section, so there is nothing to read\n  \
+                                 help: add `shared_archive {{ }}` inside `population {{ }}`"
                             ),
-                        ));
+                        );
                     }
                 }
             }
@@ -761,7 +799,7 @@ impl SamplerFile {
                 c.err(
                     p.span,
                     "`init { optimize }` cannot be combined with `population { }` in this \
-                     release (Q27)",
+                     release",
                 );
             }
         }
@@ -807,6 +845,37 @@ impl SamplerFile {
                     t.span,
                     "`target { }` cannot be combined with `init { optimize }` in this release",
                 );
+            }
+        }
+        // Rough edge 54: `metric = hessian` needs a kernel with a dense
+        // metric; without one only the run failed, naming an internal `seq`.
+        if let (Some(o), Some(init)) = (&optimize, &ast.init) {
+            if let (Some(m), true) = (o.metric, c.errors.is_empty()) {
+                let mut ls = vec![];
+                for l in &ast.lines {
+                    leaves(&l.kernel, &mut ls);
+                }
+                let dense = ls.iter().any(|(key, _)| {
+                    kernels.iter().any(|(k, f)| {
+                        k == key && f.check(None).map(|c| c.metric_dense).unwrap_or(false)
+                    })
+                });
+                if !dense {
+                    let word = match m {
+                        InitMetric::Hessian => "hessian",
+                        InitMetric::HessianAdapt => "hessian_adapt",
+                    };
+                    c.err(
+                        init.span,
+                        format!(
+                            "`metric = {word};` sets a dense metric, but no kernel here has one: it \
+                             needs a kernel on the whole model (`rest : ...`) whose .lapkernel \
+                             declares a `matrix[dim, dim]` @adapt(metric); the built-in kernels \
+                             have none\n  help: remove `metric = {word};` to keep only the start \
+                             at the optimum"
+                        ),
+                    );
+                }
             }
         }
         if c.errors.is_empty() {
@@ -954,6 +1023,21 @@ fn check_kexpr(
                 let loaded = LapKernelFile::from_source(&format!("{name}.lapkernel"), src.to_string());
                 load_kernel(c, name, loaded, args, *span, kernels);
             }
+            // Rough edge 51: `seq()` with nothing inside falls through the
+            // grammar to an ordinary call.
+            Err(_) if matches!(name.as_str(), "seq" | "mix" | "repeat" | "adapt" | "on") => c.err(
+                *span,
+                format!(
+                    "{name}() needs {}",
+                    match name.as_str() {
+                        "seq" => "at least one kernel: `seq(rwm(), mala())`",
+                        "mix" => "weighted kernels: `mix(0.5 : rwm(), 0.5 : mala())`",
+                        "repeat" => "a count and a kernel: `repeat(5, rwm())`",
+                        "adapt" => "a kernel: `adapt(rwm())`",
+                        _ => "a block and a kernel: `on(block(a), rwm())`",
+                    }
+                ),
+            ),
             Err(_) => c.err(
                 *span,
                 format!(

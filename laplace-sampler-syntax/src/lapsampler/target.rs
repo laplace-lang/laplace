@@ -829,7 +829,12 @@ mod tests {
 ",
         );
         let f = load(&d, BODY).unwrap();
-        let w: Vec<String> = f.warnings.iter().map(|e| e.to_string()).collect();
+        let w: Vec<String> = f
+            .warnings
+            .iter()
+            .map(|e| e.to_string())
+            .filter(|w| !w.contains("keeps its default step size"))
+            .collect();
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(
             w[0].contains("model.lapkernel:4:5: a loop in a target"),
@@ -937,6 +942,11 @@ mod tests {
             (
                 "    data { int N; batch(10) { int k; vector[N] y; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapkernel::prior(beta);\n    log_likelihood = ./model.lapkernel::lik(y, y, beta);".to_string(),
                 "`k` in batch(n) { } is a single number",
+            ),
+            (
+                // Rough edge 61.
+                "    data { int N; batch(10) { array[N] int k; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapkernel::prior(beta);\n    log_likelihood = ./model.lapkernel::prior(beta);".to_string(),
+                "write `array[] int y`, without a length",
             ),
             (
                 "    data { int N; batch(0) { vector[N] y; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapkernel::prior(beta);\n    log_likelihood = ./model.lapkernel::prior(beta);".to_string(),

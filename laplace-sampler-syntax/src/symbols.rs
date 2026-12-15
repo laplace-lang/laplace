@@ -253,7 +253,7 @@ benefit. With HMC, jitter the number of leapfrog steps.
             name: "trajectory_length",
             signature: "real<lower=0> L = sqrt(dim) @adapt(trajectory_length, from = \"ess\");",
             doc: "\
-*Experimental (sampler extensions E6).* Sets a `real` trajectory length \
+*Experimental.* Sets a `real` trajectory length \
 (MCLMC's momentum-decoherence length L) from the warmup draws' \
 autocorrelation, by BlackJAX's rule (`mclmc_find_L_and_step_size`, stage 3). \
 **MCLMC is approximate (unadjusted):** with no accept/reject step its \
@@ -371,7 +371,7 @@ const INIT_ITEMS: &[InitItem] = &[InitItem {
     name: "optimize",
     signature: "optimize(method = lbfgs, starts = N, iterations = 2000, on_failure = restart)",
     doc: "\
-*Experimental (sampler extensions E5).* Each chain starts at a **mode**: \
+*Experimental.* Each chain starts at a **mode**: \
 L-BFGS from the chain's random start (the usual `--init` radius), then \
 warmup and sampling from there.
 
@@ -639,7 +639,7 @@ pub fn population_settings() -> &'static [PopulationSetting] {
             words: &[],
             default: "required",
             doc: "Members per population, at least 6 (two halves of at least 3). \
-                  A warning when it is less than twice a population block's dimension (E11).",
+                  A warning when it is less than twice a population block's dimension.",
         },
         PopulationSetting {
             name: "adapt",

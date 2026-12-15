@@ -667,7 +667,7 @@ fn run_population(
     if let Some(size) = n.population {
         anyhow::ensure!(
             size >= 2 * crate::lapsampler::MIN_HALF,
-            "test config: population = {size}: each half needs at least {} members (E11)",
+            "test config: population = {size}: each half needs at least {} members",
             crate::lapsampler::MIN_HALF
         );
         pop.size = size;
