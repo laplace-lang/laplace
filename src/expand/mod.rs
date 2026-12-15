@@ -81,6 +81,9 @@ pub enum ExpandError {
     #[error("`{argument}` is not a valid identifier, which `${name}` requires")]
     NotAnIdentifier { name: String, argument: String },
 
+    #[error("`{argument}` is a Stan keyword, so it cannot be the name `${name}` stands for")]
+    KeywordAsIdentifier { name: String, argument: String },
+
     #[error("`{argument}` is not a single expression, which `${name}` requires: {reason}")]
     NotAnExpression {
         name: String,
@@ -99,7 +102,9 @@ impl ExpandError {
             | ExpandError::NotConcatenable { offset, .. }
             | ExpandError::UnusableName { offset, .. } => *offset,
             ExpandError::Placeholder(inner) => inner.offset(),
-            ExpandError::NotAnIdentifier { .. } | ExpandError::NotAnExpression { .. } => 0,
+            ExpandError::NotAnIdentifier { .. }
+            | ExpandError::KeywordAsIdentifier { .. }
+            | ExpandError::NotAnExpression { .. } => 0,
         }
     }
 
@@ -121,6 +126,11 @@ impl ExpandError {
                 "pass a bare name here -- this slot becomes part of a declared variable's name"
                     .to_string()
             }
+            ExpandError::KeywordAsIdentifier { .. } => {
+                "this slot becomes part of a declared variable's name; pass a name of your \
+                 own, such as the parameter the template is for"
+                    .to_string()
+            }
             ExpandError::NotAnExpression { .. } => {
                 "pass one self-contained expression, with no statements and no `;`".to_string()
             }
@@ -128,6 +138,37 @@ impl ExpandError {
         }
     }
 }
+
+/// Words Stan reserves that are not types (those are
+/// [`crate::parser::declarations::TYPE_KEYWORDS`]): no variable may be
+/// called this.
+pub const STAN_KEYWORDS: &[&str] = &[
+    "for",
+    "in",
+    "while",
+    "repeat",
+    "until",
+    "if",
+    "then",
+    "else",
+    "true",
+    "false",
+    "target",
+    "functions",
+    "model",
+    "data",
+    "parameters",
+    "quantities",
+    "transformed",
+    "generated",
+    "profile",
+    "return",
+    "break",
+    "continue",
+    "print",
+    "reject",
+    "fatal_error",
+];
 
 /// Check one call-site argument against the placeholder it is being
 /// bound to.
@@ -137,6 +178,16 @@ pub fn check_argument(decl: &PlaceholderDecl, argument: &str) -> Result<Binding,
         PlaceholderKind::Ident => {
             if !is_usable_identifier(&value) {
                 return Err(ExpandError::NotAnIdentifier {
+                    name: decl.name.clone(),
+                    argument: value,
+                });
+            }
+            // Rough edge 19: `@use groups::varying(real, ...)` used to
+            // reach stanc as `vector[P] real = ...`.
+            if STAN_KEYWORDS.contains(&value.as_str())
+                || crate::parser::declarations::TYPE_KEYWORDS.contains(&value.as_str())
+            {
+                return Err(ExpandError::KeywordAsIdentifier {
                     name: decl.name.clone(),
                     argument: value,
                 });
@@ -445,6 +496,18 @@ mod tests {
             "{err:?}"
         );
         assert!(err.help().contains("bare name"), "{}", err.help());
+    }
+
+    #[test]
+    fn a_stan_keyword_is_refused_for_an_ident_placeholder() {
+        for word in ["real", "for", "target", "vector"] {
+            let err = check_argument(&ident("name"), word).unwrap_err();
+            assert!(
+                matches!(err, ExpandError::KeywordAsIdentifier { .. }),
+                "{word}: {err:?}"
+            );
+        }
+        assert!(check_argument(&ident("name"), "reals").is_ok());
     }
 
     #[test]

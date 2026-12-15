@@ -179,6 +179,12 @@ pub enum TemplateError {
     #[error("`@use` needs a package-qualified template name, as `pkg::{template}`")]
     UnqualifiedUse { template: String, offset: usize },
 
+    #[error("`@use` inside a block")]
+    UseInsideBlock { offset: usize },
+
+    #[error("`@use pkg::template(...)` must end with `;`")]
+    UseWithoutSemicolon { offset: usize },
+
     #[error("template `{name}`: `{block}` is not a Stan program block a template may fill")]
     BadBlock {
         name: String,
@@ -223,6 +229,8 @@ impl TemplateError {
             TemplateError::MalformedDefinition { offset }
             | TemplateError::MalformedUse { offset }
             | TemplateError::UnqualifiedUse { offset, .. }
+            | TemplateError::UseInsideBlock { offset }
+            | TemplateError::UseWithoutSemicolon { offset }
             | TemplateError::BadBlock { offset, .. }
             | TemplateError::DuplicateBlock { offset, .. }
             | TemplateError::StrayText { offset, .. }
@@ -242,6 +250,15 @@ impl TemplateError {
             TemplateError::UnqualifiedUse { template, .. } => format!(
                 "templates live in packages, so name the package: `@use pkg::{template}(...);`"
             ),
+            TemplateError::UseInsideBlock { .. } => {
+                "`@use` adds pieces to several blocks, so it is written at the top level, \
+                 outside every block; to expand statements at this spot, a library offers a \
+                 macro and you write `@expand pkg::macro(...);`"
+                    .to_string()
+            }
+            TemplateError::UseWithoutSemicolon { .. } => {
+                "add the `;` after the closing parenthesis".to_string()
+            }
             TemplateError::BadBlock { .. } => format!(
                 "a template may fill {}; `functions` is not one of them",
                 TEMPLATE_BLOCK_NAMES.join(", ")
@@ -479,6 +496,17 @@ pub fn find_use_statements(source: &str) -> Result<Vec<UseStatement>, TemplateEr
         }
 
         let malformed = || TemplateError::MalformedUse { offset: keyword };
+        // Rough edge 18: it used to expand as if it were outside.
+        let depth = (0..keyword)
+            .filter(|&i| mask.is_real(i))
+            .fold(0i64, |d, i| match bytes[i] {
+                b'{' => d + 1,
+                b'}' => d - 1,
+                _ => d,
+            });
+        if depth > 0 {
+            return Err(TemplateError::UseInsideBlock { offset: keyword });
+        }
 
         let ref_start = skip_space(source, after_keyword);
         let mut at = ref_start;
@@ -516,6 +544,9 @@ pub fn find_use_statements(source: &str) -> Result<Vec<UseStatement>, TemplateEr
         let mut end = skip_space(source, close_paren + 1);
         if bytes.get(end) == Some(&b';') {
             end += 1;
+        } else {
+            // Rough edge 21: the documented form has one.
+            return Err(TemplateError::UseWithoutSemicolon { offset: keyword });
         }
         while end < bytes.len() && matches!(bytes[end], b' ' | b'\t' | b'\r') {
             end += 1;
@@ -830,6 +861,23 @@ mod tests {
     }
 
     // ---- `@use` ------------------------------------------------------
+
+    #[test]
+    fn a_use_inside_a_block_or_without_its_semicolon_is_refused() {
+        // Rough edges 18 and 21.
+        let src = "model {\n  @use groups::varying(a, P);\n}\n";
+        assert!(matches!(
+            find_use_statements(src).unwrap_err(),
+            TemplateError::UseInsideBlock { .. }
+        ));
+        let src = "@use groups::varying(a, P)\nmodel { }\n";
+        assert!(matches!(
+            find_use_statements(src).unwrap_err(),
+            TemplateError::UseWithoutSemicolon { .. }
+        ));
+        let src = "// model { @use x::y(a) }\n@use groups::varying(a, P) ;\nmodel { }\n";
+        assert_eq!(find_use_statements(src).unwrap().len(), 1);
+    }
 
     #[test]
     fn a_use_statement_parses_into_a_package_name_and_arguments() {
