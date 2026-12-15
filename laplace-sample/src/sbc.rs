@@ -120,13 +120,18 @@ fn data_json(y: &[f64]) -> String {
     serde_json::json!({ "J": J, "y": y }).to_string()
 }
 
-/// Ranks of every quantity in one replicate.
+/// One replicate's ranks and, per quantity, the effective sample size of
+/// its kept draws.
+type Replicate = (Vec<usize>, Vec<f64>);
+
+/// Ranks of every quantity in one replicate, and how independent the kept
+/// draws were.
 fn replicate(
     lib: &Arc<StanLibrary>,
     sampler: &Sampler,
     s: &SbcSettings,
     r: usize,
-) -> anyhow::Result<Vec<usize>> {
+) -> anyhow::Result<Replicate> {
     let d = prior_draw(s.seed, r);
     if let (Some(pop), Sampler::Composite(file)) = (sampler.population(), sampler) {
         return replicate_population(lib, sampler, file, pop, s, r, &d);
@@ -143,6 +148,7 @@ fn replicate(
     let mut built = sampler.build_chain(dyn_t, &params, s.warmup, draws)?;
     let mut out = vec![0.0; 2 + J];
     let mut below = vec![0usize; 2 + J];
+    let mut kept: Vec<Vec<f64>> = vec![Vec::with_capacity(L); 2 + J];
     let mut i = 0u64;
     let mut rng = chain_rng(s.seed, 1 + r as u64);
     let init = crate::optimize::start(
@@ -167,13 +173,14 @@ fn replicate(
                     .param_constrain::<&StanLibrary>(&st.q, true, false, &mut out, None)?;
                 for (k, v) in out.iter().enumerate() {
                     below[k] += usize::from(*v < d.truth[k]);
+                    kept[k].push(*v);
                 }
             }
             i += 1;
             Ok(())
         },
     )?;
-    Ok(below)
+    Ok((below, kept.iter().map(|x| ess(x)).collect()))
 }
 
 /// [`replicate`] for a population sampler (see the module docs).
@@ -185,7 +192,7 @@ fn replicate_population(
     s: &SbcSettings,
     r: usize,
     d: &Draw,
-) -> anyhow::Result<Vec<usize>> {
+) -> anyhow::Result<Replicate> {
     let dir = crate::model::cache_root()?.join("suite").join("sbc-data");
     std::fs::create_dir_all(&dir)?;
     // The runner reads data from a file; one per replicate and process.
@@ -217,13 +224,64 @@ fn replicate_population(
     let o = o?;
     let members = &o.draws[0];
     let mut below = vec![0usize; 2 + J];
+    let mut kept: Vec<Vec<f64>> = vec![Vec::with_capacity(L); 2 + J];
     for l in 0..L {
         let x = &members[l % n][l];
         for (k, v) in x.iter().take(2 + J).enumerate() {
             below[k] += usize::from(*v < d.truth[k]);
+            kept[k].push(*v);
         }
     }
-    Ok(below)
+    Ok((below, kept.iter().map(|x| ess(x)).collect()))
+}
+
+/// Effective sample size of one short chain: Geyer's initial positive
+/// sequence over the sample autocorrelations, capped at the number of
+/// draws. Rough on 99 draws, which is enough to tell "about independent"
+/// from "a few independent draws" (rough edge 64).
+pub fn ess(x: &[f64]) -> f64 {
+    let n = x.len();
+    if n < 4 {
+        return n as f64;
+    }
+    let mean = x.iter().sum::<f64>() / n as f64;
+    let var = x.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n as f64;
+    if var <= 0.0 || !var.is_finite() {
+        // A chain that never moved carries one draw's worth.
+        return 1.0;
+    }
+    let rho = |lag: usize| {
+        (0..n - lag)
+            .map(|t| (x[t] - mean) * (x[t + lag] - mean))
+            .sum::<f64>()
+            / (n as f64 * var)
+    };
+    let mut sum = 0.0;
+    let mut lag = 0;
+    while lag + 1 < n {
+        let pair = rho(lag) + rho(lag + 1);
+        if pair <= 0.0 {
+            break;
+        }
+        sum += pair;
+        lag += 2;
+    }
+    // sum = rho_0 + rho_1 + ... ; tau = 2 * sum - 1.
+    let tau = (2.0 * sum - 1.0).max(1.0);
+    (n as f64 / tau).min(n as f64)
+}
+
+fn median(mut xs: Vec<f64>) -> f64 {
+    if xs.is_empty() {
+        return f64::NAN;
+    }
+    xs.sort_by(|a, b| a.total_cmp(b));
+    let m = xs.len() / 2;
+    if xs.len() % 2 == 1 {
+        xs[m]
+    } else {
+        (xs[m - 1] + xs[m]) / 2.0
+    }
 }
 
 // ---- the uniformity test --------------------------------------------------------------
@@ -300,6 +358,10 @@ pub struct Uniformity {
     /// The band: below it, the ECDF left the band.
     pub level: f64,
     pub pass: bool,
+    /// Median, over replicates, of the effective sample size of the
+    /// [`L`] kept draws. SBC assumes they are independent: far below `L`,
+    /// non-uniform ranks say nothing about the target (rough edge 64).
+    pub kept_ess: f64,
 }
 
 pub struct SbcResult {
@@ -317,6 +379,7 @@ impl SbcResult {
 pub fn uniformity(
     names: &[String],
     ranks: &[Vec<usize>],
+    kept_ess: &[f64],
     alpha: f64,
     seed: u64,
 ) -> Vec<Uniformity> {
@@ -326,7 +389,8 @@ pub fn uniformity(
     names
         .iter()
         .zip(ranks)
-        .map(|(name, r)| {
+        .enumerate()
+        .map(|(q, (name, r))| {
             let (stat, k) = statistic(r, &cdfs);
             Uniformity {
                 name: name.clone(),
@@ -335,13 +399,26 @@ pub fn uniformity(
                 at_rank: k,
                 level,
                 pass: stat >= level,
+                kept_ess: kept_ess.get(q).copied().unwrap_or(f64::NAN),
             }
         })
         .collect()
 }
 
-/// A replicate's index and its ranks.
-type Ranked = (usize, Vec<usize>);
+/// A replicate's index, its ranks and its kept draws' ESS.
+type Ranked = (usize, Replicate);
+
+/// Per quantity: the ranks over replicates, and the median kept ESS.
+fn by_quantity(all: &[Replicate]) -> (Vec<Vec<usize>>, Vec<f64>) {
+    let q = 2 + J;
+    let ranks = (0..q)
+        .map(|k| all.iter().map(|(ranks, _)| ranks[k]).collect())
+        .collect();
+    let ess = (0..q)
+        .map(|k| median(all.iter().map(|(_, e)| e[k]).collect()))
+        .collect();
+    (ranks, ess)
+}
 
 /// The built-in model, compiled (cached).
 fn compile_model(
@@ -388,18 +465,17 @@ pub fn run_sbc(
             .map(|h| h.join().expect("sbc worker"))
             .collect()
     });
-    let mut all: Vec<(usize, Vec<usize>)> = vec![];
+    let mut all: Vec<Ranked> = vec![];
     for r in results {
         all.extend(r?);
     }
     all.sort_by_key(|(r, _)| *r);
     let names = quantities();
-    let by_quantity: Vec<Vec<usize>> = (0..names.len())
-        .map(|k| all.iter().map(|(_, ranks)| ranks[k]).collect())
-        .collect();
+    let all: Vec<Replicate> = all.into_iter().map(|(_, x)| x).collect();
+    let (ranks, ess) = by_quantity(&all);
     Ok(SbcResult {
         settings: s,
-        quantities: uniformity(&names, &by_quantity, s.alpha, s.seed),
+        quantities: uniformity(&names, &ranks, &ess, s.alpha, s.seed),
     })
 }
 
@@ -447,21 +523,21 @@ pub fn run_sbc_jax(kernel: &crate::jax::JaxKernel, s: SbcSettings) -> anyhow::Re
         )?;
         let mut out = vec![0.0; 2 + J];
         let mut below = vec![0usize; 2 + J];
+        let mut kept: Vec<Vec<f64>> = vec![Vec::with_capacity(L); 2 + J];
         for q in chain {
             model.param_constrain::<&StanLibrary>(q, true, false, &mut out, None)?;
             for (k, v) in out.iter().enumerate() {
                 below[k] += usize::from(*v < d.truth[k]);
+                kept[k].push(*v);
             }
         }
-        all.push(below);
+        all.push((below, kept.iter().map(|x| ess(x)).collect()));
     }
     let names = quantities();
-    let by_quantity: Vec<Vec<usize>> = (0..names.len())
-        .map(|k| all.iter().map(|ranks| ranks[k]).collect())
-        .collect();
+    let (ranks, ess) = by_quantity(&all);
     Ok(SbcResult {
         settings: s,
-        quantities: uniformity(&names, &by_quantity, s.alpha, s.seed),
+        quantities: uniformity(&names, &ranks, &ess, s.alpha, s.seed),
     })
 }
 
@@ -485,6 +561,39 @@ fn ecdf_diff(ranks: &[usize]) -> String {
         .join(" ")
 }
 
+/// Below this share of [`L`] kept draws' worth, the draws are too
+/// dependent for SBC to say anything about the target.
+pub const MIN_KEPT_ESS_SHARE: f64 = 0.5;
+
+/// When a failure comes with dependent kept draws, the verdict is
+/// "inconclusive, thin more", not "wrong target": a correct sampler whose
+/// kept draws are autocorrelated piles ranks up at the ends just like one
+/// whose draws are too narrow (rough edge 64).
+pub fn dependent_draws(r: &SbcResult) -> Option<String> {
+    if r.pass() {
+        return None;
+    }
+    let worst = r
+        .quantities
+        .iter()
+        .filter(|q| !q.pass && q.kept_ess.is_finite())
+        .min_by(|a, b| a.kept_ess.total_cmp(&b.kept_ess))?;
+    if worst.kept_ess >= MIN_KEPT_ESS_SHARE * L as f64 {
+        return None;
+    }
+    let factor = (L as f64 / worst.kept_ess.max(1.0)).ceil() as u64;
+    Some(format!(
+        "INCONCLUSIVE: the kept draws are not independent (median effective sample size {:.0} \
+         of {L} for {}), and dependent draws alone make ranks non-uniform, even for a correct \
+         sampler. Run again with --sbc-thin {} (now {}), and a longer --sbc-warmup if the \
+         kernel adapts slowly, before reading this as a wrong target",
+        worst.kept_ess,
+        worst.name,
+        r.settings.thin * factor,
+        r.settings.thin,
+    ))
+}
+
 pub fn render(name: &str, r: &SbcResult) -> String {
     let s = r.settings;
     let mut out = format!(
@@ -497,19 +606,24 @@ pub fn render(name: &str, r: &SbcResult) -> String {
         r.quantities.len()
     );
     out += &format!(
-        "{:<8} {:<6} {:>12} {:>10} {:>8}   ECDF - uniform at deciles (x0.01)\n",
-        "quantity", "result", "min tail p", "band", "at rank"
+        "{:<8} {:<6} {:>12} {:>10} {:>8} {:>8}   ECDF - uniform at deciles (x0.01)\n",
+        "quantity", "result", "min tail p", "band", "at rank", "kept ESS"
     );
     for q in &r.quantities {
         out += &format!(
-            "{:<8} {:<6} {:>12.2e} {:>10.2e} {:>8}   {}\n",
+            "{:<8} {:<6} {:>12.2e} {:>10.2e} {:>8} {:>8.0}   {}\n",
             q.name,
             if q.pass { "pass" } else { "FAIL" },
             q.statistic,
             q.level,
             q.at_rank,
+            q.kept_ess,
             ecdf_diff(&q.ranks)
         );
+    }
+    if let Some(advice) = dependent_draws(r) {
+        out += &format!("\nresult: {advice}\n");
+        return out;
     }
     out += &format!(
         "\nresult: {}\n",
@@ -530,6 +644,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ess_tells_independent_draws_from_a_slow_chain() {
+        let mut rng = ChaCha8Rng::seed_from_u64(5);
+        let iid: Vec<f64> = (0..L).map(|_| rng.sample(StandardNormal)).collect();
+        let mut x = 0.0;
+        let ar: Vec<f64> = (0..L)
+            .map(|_| {
+                let e: f64 = rng.sample(StandardNormal);
+                x = 0.95 * x + e;
+                x
+            })
+            .collect();
+        assert!(ess(&iid) > 60.0, "{}", ess(&iid));
+        assert!(ess(&ar) < 20.0, "{}", ess(&ar));
+        assert_eq!(ess(&[1.0; 20]), 1.0);
+    }
+
+    #[test]
+    fn a_failure_with_dependent_draws_is_inconclusive() {
+        // Rough edge 64: a correct random walk thinned too little failed
+        // SBC with "the sampler does not target the posterior".
+        let names = vec!["a".to_string()];
+        let mut rng = ChaCha8Rng::seed_from_u64(3);
+        let extreme: Vec<usize> = (0..300)
+            .map(|_| if rng.random::<bool>() { 0 } else { L })
+            .collect();
+        let settings = SbcSettings {
+            replicates: 300,
+            warmup: 500,
+            thin: 4,
+            alpha: 0.01,
+            seed: 1,
+            hessian: None,
+        };
+        let result = |ess: f64| SbcResult {
+            settings,
+            quantities: uniformity(&names, std::slice::from_ref(&extreme), &[ess], 0.01, 1),
+        };
+        let slow = result(11.0);
+        assert!(!slow.pass());
+        let text = render("k", &slow);
+        assert!(text.contains("INCONCLUSIVE"), "{text}");
+        assert!(text.contains("--sbc-thin 36 (now 4)"), "{text}");
+        let fast = render("k", &result(90.0));
+        assert!(fast.contains("does not target the posterior"), "{fast}");
+    }
+
+    #[test]
     fn uniform_ranks_pass_and_skewed_ranks_fail() {
         let names = vec!["a".to_string(), "b".to_string()];
         let mut rng = ChaCha8Rng::seed_from_u64(3);
@@ -541,7 +702,7 @@ mod tests {
                 ((u * u) * (L + 1) as f64).floor() as usize
             })
             .collect();
-        let r = uniformity(&names, &[uniform, skewed], 0.01, 1);
+        let r = uniformity(&names, &[uniform, skewed], &[99.0, 99.0], 0.01, 1);
         assert!(r[0].pass, "{:?}", (r[0].statistic, r[0].level));
         assert!(!r[1].pass, "{:?}", (r[1].statistic, r[1].level));
     }
