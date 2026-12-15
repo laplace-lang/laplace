@@ -178,6 +178,17 @@ pub struct Coverage {
     pub public: Vec<String>,
     /// Those no test calls, sorted.
     pub uncovered: Vec<String>,
+    /// Public `_lp` functions, sorted: Stan allows them only in `model`
+    /// and `transformed parameters`, and a test runs in `transformed
+    /// data`, so no test can call one. They are left out of `public` and
+    /// `uncovered` rather than making `--require-coverage` (and so the
+    /// registry) impossible to satisfy (rough edge 40).
+    pub untestable: Vec<String>,
+}
+
+/// Whether Stan allows calling `name` only where `target` is in scope.
+pub fn is_lp_function(name: &str) -> bool {
+    name.ends_with("_lp")
 }
 
 /// Read every `tests/*.laplacetest` file of the package in `package_dir`,
@@ -376,6 +387,23 @@ pub fn build_program(inputs: ProgramInputs<'_>) -> Result<(TestProgram, Coverage
                     }),
                 ));
             }
+            if is_lp_function(&call.func) {
+                return Err(at(
+                    file,
+                    text,
+                    call.range.start,
+                    format!(
+                        "`{}::{}` cannot be called from a test",
+                        call.package, call.func
+                    ),
+                    Some(
+                        "a test runs in `transformed data`, and Stan allows `_lp` functions \
+                         only in `model` and `transformed parameters`; test the functions it \
+                         calls instead -- `_lp` functions are not counted for coverage"
+                            .to_string(),
+                    ),
+                ));
+            }
             if call.package == package.name {
                 called.insert(call.func.clone());
             }
@@ -383,12 +411,12 @@ pub fn build_program(inputs: ProgramInputs<'_>) -> Result<(TestProgram, Coverage
     }
 
     // -- coverage ---------------------------------------------------------
-    let public: BTreeSet<String> = package
+    let (untestable, public): (BTreeSet<String>, BTreeSet<String>) = package
         .signatures
         .iter()
         .map(|s| s.name.clone())
         .filter(|name| package.exported.contains(name))
-        .collect();
+        .partition(|name| is_lp_function(name));
     let coverage = Coverage {
         uncovered: public
             .iter()
@@ -396,6 +424,7 @@ pub fn build_program(inputs: ProgramInputs<'_>) -> Result<(TestProgram, Coverage
             .cloned()
             .collect(),
         public: public.into_iter().collect(),
+        untestable: untestable.into_iter().collect(),
     };
 
     // -- the program ------------------------------------------------------
@@ -858,6 +887,39 @@ test "a one-liner" { expect_true(stats::twice(0) == 0); }
         // Coverage looks at every test, whatever the filter.
         let filtered = prepare_ok(&[("a.laplacetest", tests)], Some("nothing"));
         assert_eq!(filtered.coverage.uncovered, vec!["scale"]);
+    }
+
+    #[test]
+    fn public_lp_functions_are_not_counted_and_cannot_be_called() {
+        // Rough edge 40: tests run in `transformed data`, where Stan
+        // refuses `_lp` functions, so one blocked `--require-coverage`.
+        let tmp = package(&[(
+            "a.laplacetest",
+            "test \"t\" {\n  expect_near(stats::twice(1), 2, 0);\n  \
+             expect_true(size(stats::scale([1]', 2)) == 1);\n}\n",
+        )]);
+        fs::write(
+            tmp.path().join("lp.laplacelib"),
+            "pub real shrink_lp(real x) {\n  target += -x;\n  return x;\n}\n",
+        )
+        .unwrap();
+        let prepared = prepare(tmp.path(), None, &tmp.path().join("cache")).unwrap();
+        assert_eq!(prepared.coverage.untestable, vec!["shrink_lp"]);
+        assert_eq!(prepared.coverage.public, vec!["scale", "twice"]);
+        assert!(prepared.coverage.uncovered.is_empty());
+
+        fs::write(
+            tmp.path().join(TESTS_DIR).join("b.laplacetest"),
+            "test \"u\" {\n  real y = stats::shrink_lp(1);\n}\n",
+        )
+        .unwrap();
+        let err = prepare(tmp.path(), None, &tmp.path().join("cache"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("`stats::shrink_lp` cannot be called from a test"),
+            "{err}"
+        );
     }
 
     #[test]

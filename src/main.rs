@@ -1633,6 +1633,13 @@ fn with_test_location(text: String, program: &testing::TestProgram) -> String {
 /// Print which public functions no test calls. `false` when that is an
 /// error (`--require-coverage`).
 fn report_coverage(package: &str, coverage: &testing::Coverage, required: bool) -> bool {
+    if !coverage.untestable.is_empty() {
+        eprintln!(
+            "note: not counted for coverage: {} -- `_lp` functions cannot run in a test, which \
+             runs in `transformed data`",
+            coverage.untestable.join(", ")
+        );
+    }
     if coverage.uncovered.is_empty() {
         return true;
     }
