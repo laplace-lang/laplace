@@ -170,8 +170,9 @@ fn density_argument_ranges(text: &str, inside: Range<usize>) -> (Vec<Range<usize
                 && bytes.get(i + 1) != Some(&b'|')
                 && (i == 0 || bytes[i - 1] != b'|') =>
             {
-                let mut ranges = vec![inside.start..i];
-                ranges.extend(argument_ranges(text, i + 1..inside.end));
+                let ranges = std::iter::once(inside.start..i)
+                    .chain(argument_ranges(text, i + 1..inside.end))
+                    .collect();
                 return (ranges, true);
             }
             _ => {}

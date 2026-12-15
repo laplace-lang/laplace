@@ -1,0 +1,5 @@
+// Rough edges 52 and 53: nuts() from optimized starts.
+sampler nuts_from_modes {
+  kernel { rest : nuts(); }
+  init { optimize(starts = 4); }
+}
