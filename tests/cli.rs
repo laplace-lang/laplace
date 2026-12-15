@@ -3194,3 +3194,36 @@ fn a_template_called_like_a_function_says_to_use_it() {
     );
     assert!(err.contains("write `@use stats::ncp(...);`"), "{err}");
 }
+
+/// Rough edge 24: a library of templates only leaves no empty
+/// `functions { }` block behind.
+#[test]
+fn a_templates_only_library_adds_no_empty_functions_block() {
+    let p = setup();
+    p.write_package_file(
+        "groups",
+        "1.0.0",
+        "laplace.toml",
+        "name = \"groups\"\nversion = \"1.0.0\"\n",
+    );
+    p.write_package_file(
+        "groups",
+        "1.0.0",
+        "groups.laplacelib",
+        "pub @template v($a: ident) {\n  parameters { real $a; }\n  model { $a ~ normal(0, 1); }\n}\n",
+    );
+    with_model_named(
+        &p,
+        "groups",
+        "library {\n  import groups\n}\n@use groups::v(a);\n",
+    );
+    let out = p.run(&["build", "model.laplace"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let stan = p.read_project_file("build/model.stan");
+    assert!(!stan.contains("functions"), "{stan}");
+}
+
+fn with_model_named(p: &Project, package: &str, model: &str) {
+    p.write_project_file("model.laplace", model);
+    assert!(p.run(&["add", package]).status.success());
+}

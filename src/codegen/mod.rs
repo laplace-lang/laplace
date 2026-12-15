@@ -849,7 +849,9 @@ fn generate_impl(
     if !ordered.is_empty() || plan.emits_anything() {
         match find_functions_block(source) {
             Some(fb) => {
-                if !top.is_empty() {
+                // Rough edge 24: a library of templates only contributes
+                // no functions, so nothing is spliced in.
+                if !top.trim().is_empty() {
                     let prefix = "\n";
                     edits.push(Edit {
                         range: fb.open_brace + 1..fb.open_brace + 1,
@@ -865,6 +867,7 @@ fn generate_impl(
                     });
                 }
             }
+            None if top.trim().is_empty() && definitions.trim().is_empty() => {}
             None => {
                 let prefix = "functions {\n";
                 let body = join_blocks(&top, &definitions);
