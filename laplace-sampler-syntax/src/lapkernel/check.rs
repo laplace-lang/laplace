@@ -1819,10 +1819,34 @@ impl<'r> Checker<'r> {
         if lv.index.is_empty() {
             return Some(v.ty);
         }
-        self.index_ty(&v.ty, &lv.index, lv.span)
+        self.index_ty(&v.ty, &lv.index, lv.span, false)
     }
 
-    fn index_ty(&mut self, base: &Ty, idx: &[Expr], span: Span) -> Option<Ty> {
+    /// `rvalue`: a read, where `v[idx]` with an `array[] int idx` picks
+    /// several elements (Stan's multiple indexing). Never on the left of
+    /// an assignment.
+    fn index_ty(&mut self, base: &Ty, idx: &[Expr], span: Span, rvalue: bool) -> Option<Ty> {
+        if let (true, Ty::Vector(_), [i]) = (rvalue, base, idx) {
+            if let Some(t) = self.expr(i) {
+                if matches!(&t, Ty::Array(elem, _) if **elem == Ty::Int) {
+                    if !matches!(i.kind, ExprKind::Var(_)) {
+                        self.err(
+                            i.span,
+                            "an array of indices must be a variable: write it into one first",
+                        );
+                    }
+                    self.multi_index(span);
+                    return Some(Ty::Vector(Size::Unknown));
+                }
+                if t != Ty::Int {
+                    self.err(
+                        i.span,
+                        format!("an index must be an int or an array[] int, this is {t}"),
+                    );
+                }
+            }
+            return Some(Ty::Real);
+        }
         for e in idx {
             if let Some(t) = self.expr(e) {
                 if t != Ty::Int {
@@ -1834,7 +1858,7 @@ impl<'r> Checker<'r> {
             (Ty::Vector(_), 1) | (Ty::Matrix(_, _), 2) => Some(Ty::Real),
             // E4: a[i] is an element; a[i, ...] indexes into it.
             (Ty::Array(t, _), 1) => Some(t.as_ref().clone()),
-            (Ty::Array(t, _), _) => self.index_ty(t, &idx[1..], span),
+            (Ty::Array(t, _), _) => self.index_ty(t, &idx[1..], span, rvalue),
             (t, n) => {
                 self.err(
                     span,
@@ -1946,7 +1970,7 @@ impl<'r> Checker<'r> {
             },
             ExprKind::Index(b, idx) => {
                 let bt = self.expr(b)?;
-                self.index_ty(&bt, idx, e.span)
+                self.index_ty(&bt, idx, e.span, true)
             }
             ExprKind::Unary(op, x) => {
                 let t = self.expr(x)?;
@@ -2231,6 +2255,21 @@ impl<'r> Checker<'r> {
                 self.err(span, format!("{name}: {m}"));
                 None
             }
+        }
+    }
+
+    /// `v[idx]` with an `array[] int idx`: in a target its arrays are the
+    /// data, whose lengths are fixed, so JAX gathers with a static shape. A
+    /// `: jax` kernel's arrays have a capacity and a changing length, so
+    /// the result would have no fixed size there.
+    fn multi_index(&mut self, span: Span) {
+        if self.jax_rules && !self.target_rules {
+            self.err(
+                span,
+                "v[idx] with an array of indices is not available in a `: jax` kernel: its \
+                 arrays change length, and JAX needs a fixed size. It works in a target, and \
+                 on the CPU backend. help: loop over the indices",
+            );
         }
     }
 
@@ -2520,6 +2559,23 @@ mod tests {
 
     fn batch_kernel(step: &str) -> String {
         format!("kernel k : jax uses batches {{\n  step {{\n{step}\n  }}\n}}\n")
+    }
+
+    /// `v[idx]` with an array of indices: fine in a CPU kernel, refused in
+    /// a `: jax` kernel, whose arrays change length.
+    #[test]
+    fn multiple_indexing_is_for_the_cpu_and_targets() {
+        let src = "kernel k {\n  state {\n    array[<= 4] int idx;\n  }\n  step {\n    \
+                   append(idx, 1);\n    vector[size(idx)] x = q[idx];\n    propose(q, 0);\n  }\n}\n";
+        let reg = Registry::standard();
+        assert!(check("k", &parse("k.lapkernel", src).unwrap(), Some(2), &reg).is_ok());
+        let jax = src.replace("kernel k {", "kernel k : jax {");
+        let errs = check("k", &parse("k.lapkernel", &jax).unwrap(), Some(2), &reg).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.to_string().contains("not available in a `: jax` kernel")),
+            "{errs:?}"
+        );
     }
 
     /// Rough edge 56: print() checks anywhere, and is a warning in a

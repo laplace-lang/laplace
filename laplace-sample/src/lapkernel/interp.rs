@@ -1001,6 +1001,57 @@ impl Interp {
         }
     }
 
+    /// `v[idx]` with an `array[] int idx` (Stan's multiple indexing, a
+    /// read; the checker allows it only on a vector): the elements at
+    /// those positions, as a vector. `None` when this is not that case,
+    /// without evaluating anything: the index is an array only when it is
+    /// typed as one, so a variable or call of array type is looked up.
+    fn multi_index(
+        &self,
+        b: &Expr,
+        idx: &[Expr],
+        base: Option<&Value>,
+        scopes: &mut Vec<Scope>,
+        ctx: &mut Ctx<'_, '_>,
+        span: Span,
+    ) -> Result<Option<Value>, LapError> {
+        let [i] = idx else { return Ok(None) };
+        // Only a variable can hold an array of indices here: a call
+        // returning one is not a case laplace has (and would be evaluated
+        // twice otherwise).
+        let ExprKind::Var(name) = &i.kind else {
+            return Ok(None);
+        };
+        let is_array = scopes
+            .iter()
+            .rev()
+            .find_map(|s| s.get(name))
+            .is_some_and(|v| matches!(v, Value::Array { .. }));
+        if !is_array {
+            return Ok(None);
+        }
+        let iv = self.eval(i, scopes, ctx)?;
+        let owned;
+        let base = match base {
+            Some(v) => v,
+            None => {
+                owned = self.eval(b, scopes, ctx)?;
+                &owned
+            }
+        };
+        let (Value::Vector(v), Value::Array { items, .. }) = (base, &iv) else {
+            return Err(self.err(span, "v[idx] with an array of indices needs a vector"));
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            let k = it
+                .as_int()
+                .ok_or_else(|| self.err(i.span, "an index must be an int"))?;
+            out.push(v[self.pos(k, v.len(), span)?]);
+        }
+        Ok(Some(Value::Vector(nalgebra::DVector::from_vec(out))))
+    }
+
     fn index(&self, base: &Value, idx: &[i64], span: Span) -> Result<Value, LapError> {
         match (base, idx) {
             (Value::Array { items, .. }, [i, rest @ ..]) => {
@@ -1053,6 +1104,9 @@ impl Interp {
             ExprKind::Index(b, idx) => {
                 // A variable is indexed where it is, not copied first.
                 if let ExprKind::Var(n) = &b.kind {
+                    if let Some(found) = self.multi_index(b, idx, None, scopes, ctx, e.span)? {
+                        return Ok(found);
+                    }
                     let idx = self.indices(idx, scopes, ctx)?;
                     if let Some(v) = scopes.iter().rev().find_map(|s| s.get(n)) {
                         return self.index(v, &idx, e.span);
@@ -1064,7 +1118,11 @@ impl Interp {
                     let base = self.eval(b, scopes, ctx)?;
                     return self.index(&base, &idx, e.span);
                 }
+                // The base first, then the indices: the documented draw order.
                 let base = self.eval(b, scopes, ctx)?;
+                if let Some(found) = self.multi_index(b, idx, Some(&base), scopes, ctx, e.span)? {
+                    return Ok(found);
+                }
                 let idx = self.indices(idx, scopes, ctx)?;
                 self.index(&base, &idx, e.span)
             }

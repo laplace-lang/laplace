@@ -40,6 +40,12 @@ they are marked **(output)**.
 - `--set name=value` works with a `.lapsampler`: it changes the first
   kernel in the file (a note says so when there are several), and is
   recorded in `laplace_settings` (` set:name=value`).
+- `.lapkernel`: multiple indexing, `v[idx]` with an `array[] int idx`
+  variable: the elements of a vector at those positions (Stan's `a[group]`
+  for hierarchical models). A read only. CPU backend and targets (one
+  gather on JAX, differentiable); refused in a `: jax` kernel, whose arrays
+  change length. In a target an index out of range is clamped, not an
+  error: declare the data's bounds (`array[] int<lower=1, upper=J>`).
 - `.lapkernel`: `print(...)` writes one line to stderr each time it runs,
   for debugging (CPU backend; dropped on JAX, with a checker warning in a
   `: jax` kernel). **(output)** Every name a kernel reports with
@@ -73,6 +79,13 @@ they are marked **(output)**.
   passes its own tests.
 
 ### Fixed
+
+- JAX targets: a loop over a data array (`for (n in 1:size(group))`)
+  failed with "Reverse-mode differentiation does not work for
+  lax.fori_loop with dynamic start/stop": a data array's length is now
+  static. A `.lapsampler` with a `target { }` no longer gets the
+  CPU-backend note that `mala()` does not adapt (a target runs only on
+  JAX, where it does).
 
 - **(output)** Code in front of `@expand` on the same line was silently
   deleted; it is now an error.

@@ -865,8 +865,9 @@ impl SamplerFile {
         // C2 (E7): population kernels and `population { }` go together.
         let mut warnings: Vec<LapError> = set_note.into_iter().collect();
         // Rough edge 51: `--sampler rwm` learns its step size, `rwm()` in a
-        // sampler file does not -- say so.
-        for l in &ast.lines {
+        // sampler file does not -- say so. Not for a `target { }`, which
+        // runs only on JAX, where the built-ins do adapt.
+        for l in ast.lines.iter().filter(|_| ast.target.is_none()) {
             let mut fixed = vec![];
             unadapted(&l.kernel, false, &mut fixed);
             for (name, sp) in fixed {

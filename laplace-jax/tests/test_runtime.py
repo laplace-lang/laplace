@@ -169,3 +169,15 @@ def test_the_hessian_at_q_follows_acceptance():
                           stats={}, uses_grad=True, evaluated=True)
     assert info.counts.tolist() == [0, 0, 1]
     assert jnp.allclose(new.fields["_hess"], -jnp.eye(2))
+
+
+def test_multiple_indexing_gathers_and_differentiates():
+    import numpy as np
+    # `v[idx]`, 1-based, from a target's (full) data array.
+    idx = rt.GrowArray(jnp.array([3, 1, 3]), 3)
+    v = jnp.array([10.0, 20.0, 30.0])
+    np.testing.assert_array_equal(rt.multi_get(v, idx), [30.0, 10.0, 30.0])
+    assert not bool(rt.multi_out_of_range(v, idx))
+    assert bool(rt.multi_out_of_range(v, rt.GrowArray(jnp.array([0, 2]), 2)))
+    g = jax.grad(lambda v: jnp.sum(rt.multi_get(v, idx)))(v)
+    np.testing.assert_array_equal(g, [1.0, 0.0, 2.0])

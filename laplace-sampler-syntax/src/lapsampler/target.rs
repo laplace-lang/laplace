@@ -814,6 +814,57 @@ mod tests {
         }
     }
 
+    /// `a[group]` (Stan's multiple indexing) in a target: a vector read
+    /// at an array of data indices, lowered to one gather. Not assignable,
+    /// and the indices must be a variable.
+    #[test]
+    fn a_vector_can_be_indexed_by_an_array_of_ints() {
+        let d = dir(
+            "multi",
+            "functions {
+  real m(array[] int g, vector y, vector a, real sigma) {
+    return normal_lpdf(y | a[g], sigma);
+  }
+}
+",
+        );
+        let body = "    data { int<lower=1> N; int<lower=1> J; array[] int<lower=1, upper=J> g; vector[N] y; }
+    parameters { vector[J] a; real<lower=0> sigma; }
+    log_density = ./model.lapkernel::m(g, y, a, sigma);";
+        let f = load(&d, body).unwrap();
+        let module = &f.target.as_ref().unwrap().checked;
+        let py = crate::lapkernel::jax_emit::emit_target_entries(
+            module,
+            &crate::lapkernel::builtins::Registry::standard(),
+            "t",
+            &[("TARGET", "m")],
+        )
+        .unwrap();
+        assert!(py.contains("_rt.multi_get(a, g)"), "{py}");
+        // A target has no run-time checks: the data's bounds
+        // (`<lower=1, upper=J>`) are what keeps the indices in range.
+        assert!(!py.contains("multi_out_of_range"), "{py}");
+
+        let assign = dir(
+            "multi_assign",
+            "functions {
+  real m(array[] int g, vector y, vector a, real sigma) {
+    vector[rows(a)] b = a;
+    b[g] = y;
+    return normal_lpdf(y | b[g], sigma);
+  }
+}
+",
+        );
+        let errs = load(&assign, body).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e
+                    .contains("model.lapkernel:4:7: an index must be an int, this is array[] int")),
+            "{errs:?}"
+        );
+    }
+
     #[test]
     fn a_loop_is_a_warning_and_a_fixed_one_is_not() {
         let d = dir(
@@ -833,7 +884,7 @@ mod tests {
             .warnings
             .iter()
             .map(|e| e.to_string())
-            .filter(|w| !w.contains("keeps its default step size"))
+            // A target runs only on JAX, where mala() adapts: no CPU note.
             .collect();
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(
