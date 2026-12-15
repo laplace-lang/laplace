@@ -7,6 +7,101 @@ project uses [Semantic Versioning](https://semver.org/).
 This file tracks *compiler* releases (the `laplace` binary). A Stan library's
 own versions are its business, tagged with `laplace release`.
 
+## [Unreleased]
+
+Fixes for the rough edges found while writing the website documentation
+(branch `fix/rough-edges`). Several change compiled output or results;
+they are marked **(output)**.
+
+### Added
+
+- `laplace remove <pkg>` drops a direct dependency and re-locks with
+  nothing else moving. `laplace update` without a package updates
+  everything, and `laplace update <pkg>` accepts any locked package, also
+  one another library brings in. Both print what changed in the lock.
+- `laplace doc` shows templates and macros: `laplace doc <pkg>` lists them
+  under their own headings, and `laplace doc <pkg>::<name>` prints how to
+  write it (`@use ...;` or `@expand ... : stmt in <blocks>`) and its
+  `@laplace` comment. `docs.json` gains `items` (format 3).
+- `laplace doc <pkg>` works in the package's own folder.
+- `build --validate`: each stanc error line laplace can place gets a note
+  naming the line of the `.laplace` file; the model's own folder is an
+  include path, and CmdStan's `bin/stanc` is found without `LAPLACE_STANC`.
+- `.lapsampler`: the population kernels `demc` and `demcz` are built in by
+  name (`rest : adapt(demc());`), CPU backend.
+- SBC measures the effective sample size of the kept draws ("kept ESS").
+  Dependent draws give `INCONCLUSIVE` with the `--sbc-thin` to try, not
+  "does not target the posterior".
+- `laplace sample` reads its CSVs back: a non-finite `lp__` or a value
+  beyond 1e100 fails the command; a chain or population member that moved
+  in under 1% of its draws is a warning.
+- `laplace release` warns about unknown doc tags and `@param` names the
+  function does not have; `laplace init` adds `/build/` to `.gitignore`.
+
+### Changed
+
+- **(output)** `sgld` and `sghmc` precondition by the mean *squared*
+  curvature from warmup (they exploded on a neural network; regression
+  results are unchanged).
+- **(output)** A shared archive raises its `thin` so that `max` entries
+  cover the second half of warmup (a small peak could vanish).
+- **(output)** CSV: CmdStan's timing block (zeros) and the `algorithm` /
+  `max_depth` keys, so CmdStanPy reads the files; `# laplace_settings` says
+  `adapt:false` for a kernel with no `@adapt` tag.
+- `laplace install` stops when laplace.toml lists dependencies and there is
+  no lock; `install` and `build` warn when the lock no longer matches
+  laplace.toml (nothing is re-resolved).
+- A path package's checksum leaves out its top-level `build/` (git and
+  registry checksums are unchanged).
+- `laplace release` may tag the version laplace.toml already has, once
+  (a first release of 0.1.0); it prints "would ..." in a dry run and
+  "done: ..." after the work.
+- Doc comments: tags match whole words, `@returns` = `@return`, every
+  `@example` is kept, an unknown tag starts nothing.
+- `laplace test`: public `_lp` functions are left out of coverage (they
+  cannot run in a test); `@use`/`@expand` in a test say they are not
+  supported yet.
+- A new kernel package's test file uses `draws = 100000, thin = 100`, so it
+  passes its own tests.
+
+### Fixed
+
+- **(output)** Code in front of `@expand` on the same line was silently
+  deleted; it is now an error.
+- **(output)** A forward declaration directly above its definition was not
+  mangled; a higher-order call inside another one's arguments was not
+  rewritten.
+- Duplicate templates, macros and higher-order functions, and a repeated
+  element of an `each` list, are refused instead of one being ignored.
+- Higher-order `_lpdf`/`_lpmf` functions split their arguments at `|`;
+  `~` on one and binding a density are refused with a help.
+- Comments inside `@use`/`@expand` lists and between template pieces.
+- `init { optimize }`: NUTS starts at an exact peak; L-BFGS retries a step
+  that lands on `-inf`.
+- `.lapkernel`: a warning when one scalar `_rng` draw is added to a vector;
+  a missing `;` is reported at the line that lacks it; a tuning default
+  outside its own bounds is an error.
+- Laplace syntax where it means nothing is refused instead of copied out:
+  a second `library { }`, spaces around `::`, `pub` or `@template`/`@macro`
+  in a `.laplace`, a misspelled `pub`, `@use` inside a block or without
+  its `;`, a Stan keyword as an `ident` argument, a name inside
+  `func(...)` brackets.
+- Packages say which files are read: a `.stan` file with `functions { }`
+  and `.stanfunctions` / subfolder files are named; an `exports` entry
+  that is not found says what was read.
+- Clearer messages: a repeated import, a template or macro written as a
+  call, version conflicts (with a help), a package added under the wrong
+  name, a private item of a `.stan` package (`exports`, not `pub`), errors
+  in a `--path` library name the author's file, a missing `laplace-sample`
+  (the `cargo install --git ... --tag` command), and the `.lapsampler`
+  checker (unknown sections, `block(a[1])`, `nuts` without brackets,
+  `rest as ...`, empty `seq()`, no design-note codes).
+- `sampler check` catches `metric = hessian` without a dense-metric kernel
+  and a `shared_archive` reader without `shared_archive { }` (both used to
+  fail only at run time), and notes that `rwm()`/`mala()`/`hmc()` outside
+  `adapt()` keep their step size.
+- A library of templates only no longer leaves an empty `functions { }`.
+
 ## [0.5.0] - 2026-12-09
 
 The JAX backend: kernels marked `: jax` run on JAX (`laplace sample
