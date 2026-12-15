@@ -35,8 +35,9 @@ enum Command {
         /// Data as a JSON file (cmdstanr::write_stan_json format)
         #[arg(long)]
         data: Option<PathBuf>,
-        /// A built-in sampler (nuts, rwm, mala, hmc), a .lapkernel file, or
-        /// a .lapsampler file composing kernels over parameter blocks
+        /// A built-in sampler (nuts, rwm, mala, hmc; on the JAX backend also
+        /// sgld, sghmc), a .lapkernel file, or a .lapsampler file composing
+        /// kernels over parameter blocks
         #[arg(long, default_value = "nuts")]
         sampler: String,
         /// Number of chains (default 4, or the .lapsampler's `optimize(starts = N)`;
@@ -84,7 +85,7 @@ enum Command {
         /// either, finite-diff. Experimental
         #[arg(long, value_parser = ["finite-diff", "autodiff"])]
         hessian: Option<String>,
-        /// Where the chains run: `cpu` (this program, the default) or `jax`
+        /// Where the chains run: `cpu` (the default) or `jax`
         /// (experimental: every chain at once in JAX, on a GPU if JAX has
         /// one; needs the Python package laplace-jax, run with
         /// $LAPLACE_PYTHON, else python3). The kernel must be rwm, mala, sgld,
