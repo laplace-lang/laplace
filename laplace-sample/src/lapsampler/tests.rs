@@ -145,6 +145,46 @@ fn a_hessian_metric_needs_a_kernel_with_a_dense_metric() {
     }
 }
 
+/// Rough edge 59: --set changes the first kernel in the file; its
+/// `adapt()` takes target_accept.
+#[test]
+fn set_changes_the_first_kernel() {
+    use laplace_sampler_syntax::lapsampler::{render, SamplerFile};
+    let src = "sampler s {\n  kernel {\n    block(beta) : adapt(rwm(step_size = 1));\n    \
+               rest : mala();\n  }\n}\n";
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sets = ["step_size=0.3".to_string(), "target_accept=0.3".to_string()];
+    let f = SamplerFile::from_source_with_sets(
+        "s.lapsampler",
+        src.to_string(),
+        dir,
+        &Project::current(),
+        &sets,
+    )
+    .unwrap();
+    assert_eq!(
+        render(&f.ast.lines[0].kernel),
+        "adapt(rwm(step_size = 0.3), target_accept = 0.3)"
+    );
+    assert_eq!(render(&f.ast.lines[1].kernel), "mala()");
+    assert!(f
+        .warnings
+        .iter()
+        .any(|w| w.to_string().contains("--set applies to the first kernel")));
+    let e = SamplerFile::from_source_with_sets(
+        "s.lapsampler",
+        src.to_string(),
+        dir,
+        &Project::current(),
+        &["eps=1".to_string()],
+    )
+    .unwrap_err();
+    assert!(
+        e[0].to_string().contains("rwm() has no setting `eps`"),
+        "{e:?}"
+    );
+}
+
 // ---- structure -----------------------------------------------------------------
 
 #[test]

@@ -331,12 +331,8 @@ pub fn sample(
     // The kernel: checked, marked, compiled. A .lapsampler gives it (one
     // line, `rest : <kernel>`), its run lengths and maybe the target.
     let (kernel_spec, label, file) = if args.sampler.ends_with(".lapsampler") {
-        anyhow::ensure!(
-            sets.is_empty(),
-            "--set does not apply to a .lapsampler (other than batch_size): kernel settings \
-             go in the file, e.g. mala(step_size = 0.1)"
-        );
-        let f = crate::lapsampler::SamplerFile::load(Path::new(&args.sampler))
+        // Rough edge 59: the other --set values change the first kernel.
+        let f = crate::lapsampler::SamplerFile::load_with_sets(Path::new(&args.sampler), &sets)
             .map_err(crate::lapsampler::errors)?;
         for w in &f.warnings {
             eprintln!("warning: {w}");

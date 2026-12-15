@@ -277,12 +277,21 @@ impl Sampler {
     /// `--sampler` value: a path ending in `.lapkernel`, or a built-in name.
     pub fn from_arg(arg: &str, sets: &[String]) -> anyhow::Result<Self> {
         if arg.ends_with(".lapsampler") {
-            anyhow::ensure!(
-                sets.is_empty(),
-                "--set does not apply to a .lapsampler: kernel settings go in the file, e.g. mala(step_size = 0.1)"
-            );
-            let f = crate::lapsampler::SamplerFile::load(std::path::Path::new(arg))
+            // Rough edge 59: --set changes the first kernel in the file.
+            let f = crate::lapsampler::SamplerFile::load_with_sets(std::path::Path::new(arg), sets)
                 .map_err(crate::lapsampler::errors)?;
+            // A file's other warnings belong to `sampler check`; this one is
+            // about the command line, so say it here.
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                for w in f
+                    .warnings
+                    .iter()
+                    .filter(|w| w.to_string().contains("--set applies"))
+                {
+                    eprintln!("note: {w}");
+                }
+            });
             return Ok(Sampler::Composite(Arc::new(f)));
         }
         if !arg.ends_with(".lapkernel") {
@@ -491,7 +500,11 @@ impl Sampler {
     pub fn settings_text(&self) -> String {
         match self {
             Sampler::Composite(f) => {
-                format!("file_sha256:{}", crate::sha256_hex(f.source.as_bytes()))
+                let mut text = format!("file_sha256:{}", crate::sha256_hex(f.source.as_bytes()));
+                for s in &f.sets {
+                    text.push_str(&format!(" set:{s}"));
+                }
+                text
             }
             Sampler::BuiltIn(s) => s.settings_text(),
             Sampler::File(f) => {

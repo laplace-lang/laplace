@@ -435,10 +435,123 @@ fn unadapted(k: &KExpr, inside: bool, out: &mut Vec<(String, Span)>) {
     }
 }
 
+/// Rough edge 59: `--set name=value` on a `.lapsampler` changes the
+/// **first** kernel written in the file (one kernel per file is the
+/// recommended shape; with several, the first one is the defined answer).
+/// `target_accept` goes to the `adapt()` around that kernel, when there is
+/// one. A value replaces the file's own, or is added. Returns a note naming
+/// the kernel when the file has more than one.
+pub fn apply_sets(
+    path: &str,
+    ast: &mut SamplerAst,
+    sets: &[String],
+) -> Result<Option<LapError>, LapError> {
+    if sets.is_empty() {
+        return Ok(None);
+    }
+    let mut parsed = vec![];
+    for s in sets {
+        let Some((name, value)) = s.split_once('=') else {
+            return Err(LapError::new(
+                path,
+                Span::default(),
+                format!("--set expects name=value, got `{s}`"),
+            ));
+        };
+        let value = match value.trim() {
+            "true" => ArgValue::Bool(true),
+            "false" => ArgValue::Bool(false),
+            v => ArgValue::Number(v.parse::<f64>().map_err(|_| {
+                LapError::new(
+                    path,
+                    Span::default(),
+                    format!("--set {name}: `{v}` is not a number, true or false"),
+                )
+            })?),
+        };
+        parsed.push((name.trim().to_string(), value));
+    }
+    let mut count = 0;
+    for l in &ast.lines {
+        let mut ls = vec![];
+        all_leaves(&l.kernel, &mut ls);
+        count += ls.len();
+    }
+    let Some(line) = ast.lines.first_mut() else {
+        return Ok(None);
+    };
+    let (shown, span) =
+        first_leaf(&mut line.kernel, &parsed, None).expect("a kernel line has a kernel");
+    Ok((count > 1).then(|| {
+        LapError::new(
+            path,
+            span,
+            format!(
+                "--set applies to the first kernel in the file, {shown}; the other kernels keep \
+                 their settings"
+            ),
+        )
+    }))
+}
+
+/// Every leaf kernel of `k`, in the order written.
+fn all_leaves(k: &KExpr, out: &mut Vec<Span>) {
+    match k {
+        KExpr::BuiltIn { span, .. } | KExpr::Path { span, .. } | KExpr::Library { span, .. } => {
+            out.push(*span)
+        }
+        KExpr::Seq(ks, _) => ks.iter().for_each(|k| all_leaves(k, out)),
+        KExpr::Mix(ks, _) => ks.iter().for_each(|(_, k)| all_leaves(k, out)),
+        KExpr::Repeat(_, k, _) | KExpr::Adapt(k, _, _) | KExpr::On(_, k, _) => all_leaves(k, out),
+    }
+}
+
+fn set_arg(args: &mut Vec<Arg>, name: &str, value: &ArgValue, span: Span) {
+    match args.iter_mut().find(|a| a.name == name) {
+        Some(a) => a.value = value.clone(),
+        None => args.push(Arg {
+            name: name.to_string(),
+            value: value.clone(),
+            span,
+        }),
+    }
+}
+
+/// Apply `sets` to the first leaf of `k`; `adapt` is the enclosing
+/// `adapt()`'s arguments, if any. Returns the leaf as written and its span.
+fn first_leaf(
+    k: &mut KExpr,
+    sets: &[(String, ArgValue)],
+    adapt: Option<&mut Vec<Arg>>,
+) -> Option<(String, Span)> {
+    match k {
+        KExpr::BuiltIn { args, span, .. }
+        | KExpr::Path { args, span, .. }
+        | KExpr::Library { args, span, .. } => {
+            let span = *span;
+            let mut adapt = adapt;
+            for (name, value) in sets {
+                match (name.as_str(), adapt.as_deref_mut()) {
+                    ("target_accept", Some(a)) => set_arg(a, name, value, span),
+                    _ => set_arg(args, name, value, span),
+                }
+            }
+            Some((render(k), span))
+        }
+        KExpr::Seq(ks, _) => ks.first_mut().and_then(|k| first_leaf(k, sets, adapt)),
+        KExpr::Mix(ks, _) => ks.first_mut().and_then(|(_, k)| first_leaf(k, sets, adapt)),
+        KExpr::Adapt(k, args, _) => first_leaf(k, sets, Some(args)),
+        KExpr::Repeat(_, k, _) | KExpr::On(_, k, _) => first_leaf(k, sets, adapt),
+    }
+}
+
 /// A loaded, model-free-checked `.lapsampler` file.
 #[derive(Debug)]
 pub struct SamplerFile {
     pub path: String,
+    /// `--set` values applied to the first kernel (rough edge 59), as
+    /// given; recorded in the CSV's settings line.
+    pub sets: Vec<String>,
     pub source: String,
     pub ast: SamplerAst,
     /// `.lapkernel` files by key: the path written in the sampler for a
@@ -580,7 +693,37 @@ impl SamplerFile {
         dir: &Path,
         project: &Project,
     ) -> Result<Self, Vec<LapError>> {
-        let ast = parse::parse(path, &source).map_err(|e| vec![e])?;
+        Self::from_source_with_sets(path, source, dir, project, &[])
+    }
+
+    /// [`SamplerFile::load`] with `--set name=value` values applied to the
+    /// first kernel in the file (rough edge 59).
+    pub fn load_with_sets(path: &Path, sets: &[String]) -> Result<Self, Vec<LapError>> {
+        let shown = path.display().to_string();
+        let source = std::fs::read_to_string(path).map_err(|e| {
+            vec![LapError::new(
+                &shown,
+                Span::default(),
+                format!("cannot read: {e}"),
+            )]
+        })?;
+        let dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        Self::from_source_with_sets(&shown, source, &dir, &Project::current(), sets)
+    }
+
+    /// Parse, apply `sets` (see [`apply_sets`]), and check.
+    pub fn from_source_with_sets(
+        path: &str,
+        source: String,
+        dir: &Path,
+        project: &Project,
+        sets: &[String],
+    ) -> Result<Self, Vec<LapError>> {
+        let mut ast = parse::parse(path, &source).map_err(|e| vec![e])?;
+        let set_note = apply_sets(path, &mut ast, sets).map_err(|e| vec![e])?;
         let mut c = Ctx {
             file: path,
             errors: vec![],
@@ -720,7 +863,7 @@ impl SamplerFile {
         }
 
         // C2 (E7): population kernels and `population { }` go together.
-        let mut warnings = vec![];
+        let mut warnings: Vec<LapError> = set_note.into_iter().collect();
         // Rough edge 51: `--sampler rwm` learns its step size, `rwm()` in a
         // sampler file does not -- say so.
         for l in &ast.lines {
@@ -881,6 +1024,7 @@ impl SamplerFile {
         if c.errors.is_empty() {
             Ok(Self {
                 path: path.to_string(),
+                sets: sets.to_vec(),
                 source,
                 ast,
                 kernels,
