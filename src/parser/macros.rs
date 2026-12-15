@@ -41,7 +41,7 @@ use crate::parser::body::{self, BodyError, BodyOwner};
 use crate::parser::brace_match::{is_ident_char, CodeMask};
 use crate::parser::placeholder::{parse_declarations, PlaceholderDecl, PlaceholderError};
 use crate::parser::statements::statements;
-use crate::parser::types::{matching_paren, split_top_level_args};
+use crate::parser::types::{blank_comments, matching_paren, one_line, split_top_level_args};
 use crate::parser::visibility::Visibility;
 
 /// The keyword that introduces a macro definition.
@@ -570,11 +570,12 @@ pub fn find_expand_statements(source: &str) -> Result<Vec<ExpandStatement>, Macr
             return Err(malformed());
         }
         let close_paren = matching_paren(source, open_paren).ok_or_else(malformed)?;
-        let args: Vec<String> = split_top_level_args(&source[open_paren + 1..close_paren])
-            .into_iter()
-            .map(|arg| arg.trim().to_string())
-            .filter(|arg| !arg.is_empty())
-            .collect();
+        let args: Vec<String> =
+            split_top_level_args(&blank_comments(&source[open_paren + 1..close_paren]))
+                .into_iter()
+                .map(|arg| one_line(arg.trim()))
+                .filter(|arg| !arg.is_empty())
+                .collect();
 
         // The expansion replaces the statement in place, so it takes the
         // whole line -- indentation included, which it inherits.

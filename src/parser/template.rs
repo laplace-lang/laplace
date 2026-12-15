@@ -56,7 +56,7 @@ use crate::parser::body::{self, BodyError, BodyOwner};
 use crate::parser::brace_match::{is_ident_char, CodeMask};
 use crate::parser::declarations::declarations;
 use crate::parser::placeholder::{parse_declarations, PlaceholderDecl, PlaceholderError};
-use crate::parser::types::{matching_paren, split_top_level_args};
+use crate::parser::types::{blank_comments, matching_paren, one_line, split_top_level_args};
 use crate::parser::visibility::Visibility;
 
 /// The keyword that introduces a template definition.
@@ -385,7 +385,9 @@ fn split_pieces(
     for block in &blocks {
         // Nothing but whitespace may sit between pieces: a template body
         // is a list of blocks, not a Stan program.
-        let between = text[covered..block.byte_range.start].trim();
+        // Comments are fine there (rough edge 15).
+        let between = blank_comments(&text[covered..block.byte_range.start]);
+        let between = between.trim();
         if !between.is_empty() {
             return Err(TemplateError::StrayText {
                 name: name.to_string(),
@@ -416,7 +418,8 @@ fn split_pieces(
         });
     }
 
-    let trailing = text[covered..].trim();
+    let trailing = blank_comments(&text[covered..]);
+    let trailing = trailing.trim();
     if !trailing.is_empty() {
         return Err(TemplateError::StrayText {
             name: name.to_string(),
@@ -501,11 +504,12 @@ pub fn find_use_statements(source: &str) -> Result<Vec<UseStatement>, TemplateEr
             return Err(malformed());
         }
         let close_paren = matching_paren(source, open_paren).ok_or_else(malformed)?;
-        let args: Vec<String> = split_top_level_args(&source[open_paren + 1..close_paren])
-            .into_iter()
-            .map(|arg| arg.trim().to_string())
-            .filter(|arg| !arg.is_empty())
-            .collect();
+        let args: Vec<String> =
+            split_top_level_args(&blank_comments(&source[open_paren + 1..close_paren]))
+                .into_iter()
+                .map(|arg| one_line(arg.trim()))
+                .filter(|arg| !arg.is_empty())
+                .collect();
 
         // The statement ends at its `;`, and takes the rest of its line
         // with it so removing it leaves no stray blank line.
@@ -729,6 +733,14 @@ mod tests {
             "{err:?}"
         );
         assert!(err.help().contains("merge"), "{}", err.help());
+    }
+
+    #[test]
+    fn comments_between_pieces_are_allowed() {
+        let template = parse_one(
+            "pub @template t($n: ident) { // a note\n  // the parameter\n  parameters {\n    real $n;\n  }\n  /* its prior */\n  model {\n    $n ~ std_normal();\n  }\n  // done\n}\n",
+        );
+        assert_eq!(template.pieces.len(), 2);
     }
 
     #[test]
