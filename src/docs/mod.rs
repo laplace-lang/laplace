@@ -489,6 +489,11 @@ fn doc_body(doc: Option<&Doc>) -> String {
         out.push_str("\n(no @laplace documentation available for this function)\n");
         return out;
     };
+    if doc.is_empty() {
+        // Rough edge 35: a bare `@laplace` printed only the signature.
+        out.push_str("\n(the @laplace comment has no @brief, @param, @return or @example yet)\n");
+        return out;
+    }
 
     if let Some(brief) = &doc.brief {
         out.push('\n');
@@ -851,6 +856,7 @@ real jitter(real epsilon) {
                 return_doc: Some("An N x N matrix.".to_string()),
                 example: Some("rbf_cov(x, 1.0)".to_string()),
                 math: None,
+                unknown_tags: vec![],
             }),
             ..Default::default()
         };
@@ -1139,5 +1145,18 @@ real jitter(real epsilon) {
             package_overview(&lockfile_path, &cache_root, "stats"),
             Err(DocsError::PackageNotInLockfile { .. })
         ));
+    }
+
+    #[test]
+    fn a_bare_laplace_marker_says_there_is_nothing_yet() {
+        // Rough edge 35.
+        let sigs = crate::parser::signatures::extract_signatures(
+            "// @laplace\nreal f(real x) {\n  return x;\n}\n",
+        );
+        let text = render_overloads("p", &sigs);
+        assert!(
+            text.contains("has no @brief, @param, @return or @example yet"),
+            "{text}"
+        );
     }
 }

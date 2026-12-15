@@ -485,6 +485,32 @@ fn validate_package(
         );
     }
 
+    // Rough edges 31 and 32: doc tags that say nothing, or say it about
+    // a parameter the function does not have.
+    for sig in extract_signatures(&sources.body) {
+        let Some(doc) = &sig.doc else { continue };
+        let at = sources
+            .origin
+            .locate(&sources.body, sig.header_offset)
+            .map(|l| format!("{}:{}: ", l.file, l.line))
+            .unwrap_or_default();
+        for tag in &doc.unknown_tags {
+            warnings.push(format!(
+                "{at}`{tag}` in the doc comment of `{}` is not a doc tag, so `laplace doc` \
+                 drops that line (the tags are @brief, @param, @return, @example, @math)",
+                sig.name
+            ));
+        }
+        for (name, _) in &doc.params {
+            if !sig.params.iter().any(|(p, _)| p == name) {
+                warnings.push(format!(
+                    "{at}`@param {name}`: `{}` has no parameter `{name}` (renamed?)",
+                    sig.name
+                ));
+            }
+        }
+    }
+
     for (file, line) in unattached_doc_blocks(dir) {
         problems.push(format!(
             "{file}:{line}: this `// @laplace` block is not directly above a declaration, so \
