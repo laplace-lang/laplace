@@ -420,7 +420,11 @@ fn parse_doc_block(comment_lines: &[String]) -> Option<Doc> {
 /// never starts with `*` or `/`, so requiring that keeps a trailing
 /// `/* note */` on a real header line from being mistaken for one.
 fn ends_block_comment(trimmed: &str) -> bool {
-    trimmed.ends_with("*/") && (trimmed.starts_with('*') || trimmed.starts_with("/*"))
+    // ` @brief A. */` closes a comment too: its inner lines need not start
+    // with `*` (rough edge 34). A line that opens a comment after some
+    // code (`real f() /* note */`) is code, not a comment line.
+    trimmed.ends_with("*/")
+        && (trimmed.starts_with('*') || trimmed.starts_with("/*") || !trimmed.contains("/*"))
 }
 
 /// One doc-comment line without its comment syntax: `// x`, and the lines
@@ -546,6 +550,18 @@ mod tests {
         assert_eq!(b[0].doc, a[0].doc);
         assert_eq!(&block[b[0].header_offset..b[0].header_offset + 4], "real");
         assert_eq!(b[0].item_offset, 0, "the doc block belongs to the item");
+    }
+
+    #[test]
+    fn a_block_comment_whose_inner_lines_have_no_star() {
+        // Rough edge 34: the closing line ` @brief A. */` was read as part
+        // of the header, so the function was not found and `pub` refused.
+        let src = "/* @laplace\n @brief A. */\nreal f(real x) {\n  return x;\n}\n";
+        let sigs = extract_signatures(src);
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].return_type, "real");
+        assert_eq!(sigs[0].item_offset, 0);
+        assert_eq!(sigs[0].doc.as_ref().unwrap().brief.as_deref(), Some("A."));
     }
 
     #[test]
