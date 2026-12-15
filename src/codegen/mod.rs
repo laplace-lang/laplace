@@ -244,14 +244,16 @@ pub enum CodegenError {
     FunctionNotExported { package: String, func: String },
 
     #[error(
-        "`{package}::{func}` is private to package `{package}`\n  --> {location}\n  help: only \
-         items marked `pub` can be used outside their package. This build uses the installed \
-         `{package}@{version}`; if a newer release made `{func}` public, run \
-         `laplace update {package}`"
+        "`{package}::{func}` is private to package `{package}`\n  --> {location}\n  help: {how} \
+         This build uses the installed `{package}@{version}`; if a newer release made `{func}` \
+         public, run `laplace update {package}`"
     )]
     ItemIsPrivate {
         package: String,
         func: String,
+        /// How the package makes an item public, which depends on the file
+        /// that defines it (rough edge 8).
+        how: String,
         /// Already rendered as `file:line:column`.
         location: String,
         /// The installed version of `package`, which is often the real
@@ -936,9 +938,31 @@ fn check_exported(
                 .iter()
                 .any(|suffix| defines(&format!("{}{suffix}", call.func))));
     if private {
+        // A plain `.stan` package file has no `pub`: its manifest's
+        // `exports` decides (rough edge 8).
+        let in_stan_file = target
+            .signatures
+            .iter()
+            .find(|s| {
+                s.name == call.func
+                    || DENSITY_SUFFIXES
+                        .iter()
+                        .any(|suffix| s.name == format!("{}{suffix}", call.func))
+            })
+            .and_then(|s| target.origin.locate(&target.source, s.header_offset))
+            .is_some_and(|at| at.file.ends_with(".stan"));
         return Err(CodegenError::ItemIsPrivate {
             package: call.package.clone(),
             func: call.func.clone(),
+            how: if in_stan_file {
+                format!(
+                    "`{}` is defined in a plain `.stan` file, whose public functions are the \
+                     ones listed in `exports` in the package's laplace.toml.",
+                    call.func
+                )
+            } else {
+                "only items marked `pub` can be used outside their package.".to_string()
+            },
             location: location(),
             version: target.version.clone(),
         });
@@ -1742,6 +1766,26 @@ model {
             err.to_string().contains("`gp::marginal_normal` is private"),
             "{err}"
         );
+        // Rough edge 8: a `.stan` file has no `pub`; `exports` decides.
+        assert!(
+            err.to_string()
+                .contains("defined in a plain `.stan` file, whose public functions are the ones listed in `exports`"),
+            "{err}"
+        );
+
+        let mut lib = InstalledPackage::leaf(
+            "gp",
+            "1.0.0",
+            "real helper(real x) {\n  return x;\n}\n",
+            vec![],
+        );
+        lib.origin = PackageOrigin::single_file("gp.laplacelib", lib.source.len());
+        let source = "library {\n  import gp\n}\nmodel {\n  real a = gp::helper(1);\n}\n";
+        let block = parse_library_block(source).unwrap();
+        let err = generate(source, block.as_ref(), &[lib])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only items marked `pub`"), "{err}");
     }
 
     #[test]
