@@ -61,7 +61,7 @@ use crate::parser::origin::{line_col, PackageOrigin};
 use crate::parser::signatures::{extract_signatures, FunctionSig};
 use crate::parser::types::{parse_type, StanType, TypeCategory};
 
-use calls::{find_calls, uses_outside_call_position, CallSite, Reference};
+use calls::{density_suffix, find_calls, uses_outside_call_position, CallSite, Reference};
 use wait::{ReturnShape, WaitError};
 
 /// Stan built-ins common enough that binding one deserves a dedicated
@@ -439,6 +439,27 @@ pub enum MonomorphizeError {
     },
 
     #[error(
+        "`{name}` is a density function, and density functions cannot be bound in this \
+         version\n  --> {location}\n  help: wrap it in an ordinary function and bind that, e.g. \
+         `real {plain}(real y, real mu) {{ return {name}(y | mu); }}`"
+    )]
+    BoundDensity {
+        name: String,
+        plain: String,
+        location: String,
+    },
+
+    #[error(
+        "`{name}` is a higher-order function, so `~ {short}(...)` cannot be specialized\n  --> \
+         {location}\n  help: write it as `target += {name}(y | ...);`"
+    )]
+    TildeOnHigherOrder {
+        name: String,
+        short: String,
+        location: String,
+    },
+
+    #[error(
         "`{name}` is a Stan built-in, and built-ins cannot be bound in this version\n  --> \
          {location}\n  help: wrap it in a function of your own and bind that, e.g. \
          `real {name}_(real x) {{ return {name}(x); }}`"
@@ -557,6 +578,23 @@ pub fn run(units: &[Unit]) -> Result<Plan, MonomorphizeError> {
             let Some(reference) = table.reference_from(units, index, hof) else {
                 continue;
             };
+            // `y ~ ev(1, g)` is Stan's shorthand for `ev_lpdf(y | 1, g)`,
+            // which a plain call scan does not see (rough edge 11).
+            if let Some(suffix) = density_suffix(&reference) {
+                let short = &reference[..reference.len() - suffix.len()];
+                for call in find_calls(&unit.text, &mask, short) {
+                    let before = unit.text[..call.name_range.start].trim_end();
+                    if before.ends_with('~')
+                        && !table.inside_removed_hof(index, call.name_range.start)
+                    {
+                        return Err(MonomorphizeError::TildeOnHigherOrder {
+                            name: reference.clone(),
+                            short: short.to_string(),
+                            location: location(unit, call.name_range.start),
+                        });
+                    }
+                }
+            }
             for call in find_calls(&unit.text, &mask, &reference) {
                 // Calls inside a higher-order function's own body were
                 // already rejected while checking definitions.
@@ -661,6 +699,10 @@ fn rewritten_call(text: &str, rewrite: &Rewrite, all: &[Rewrite], hofs: &[Hof]) 
                 .to_string()
         })
         .collect();
+    // `f_lpdf(y | a, g)` stays a density call: `f__g_lpdf(y | a)`.
+    if rewrite.call.bar && !hof.functional_indices.contains(&0) && kept.len() > 1 {
+        return format!("{}({} | {})", rewrite.name, kept[0], kept[1..].join(", "));
+    }
     format!("{}({})", rewrite.name, kept.join(", "))
 }
 
@@ -708,11 +750,15 @@ impl InstanceKey {
     /// `<hof>__<bound>`, with one suffix per functional parameter in
     /// parameter order.
     fn specialized_name(&self) -> String {
-        let mut name = self.hof.clone();
+        // A density keeps its suffix last, or Stan would not accept the
+        // `|` call form: `ev_lpdf` bound to `g` is `ev__g_lpdf`.
+        let suffix = density_suffix(&self.hof).unwrap_or("");
+        let mut name = self.hof[..self.hof.len() - suffix.len()].to_string();
         for bound in &self.bound {
             name.push_str("__");
             name.push_str(bound);
         }
+        name.push_str(suffix);
         name
     }
 }
@@ -1216,6 +1262,16 @@ impl SymbolTable {
         };
 
         let written = reference.as_written();
+        // Rough edge 12: a copy calls its bound function with commas,
+        // where a density needs `|`.
+        if let Some(suffix) = density_suffix(&written) {
+            let short = written.rsplit("::").next().unwrap_or(&written).to_string();
+            return Err(MonomorphizeError::BoundDensity {
+                plain: format!("{}_density", &short[..short.len() - suffix.len()]),
+                name: written.clone(),
+                location: at.to_string(),
+            });
+        }
         if candidates.is_empty() {
             if COMMON_BUILTINS.contains(&written.as_str()) {
                 return Err(MonomorphizeError::BoundFunctionIsBuiltin {
@@ -1480,6 +1536,73 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("twice("), "{out}");
+    }
+
+    const DENSITY_HOF: &str = concat!(
+        "functions {\n",
+        "  real double_it(real x) { return 2 * x; }\n",
+        "  real ev_lpdf(real y, real mu, func(real) -> real g) {\n",
+        "    return normal_lpdf(y | g(mu), 1);\n",
+        "  }\n",
+        "}\n",
+    );
+
+    #[test]
+    fn a_higher_order_density_keeps_its_bar_and_its_suffix() {
+        // Rough edge 11: the `|` was not a separator, so the call had the
+        // wrong number of arguments.
+        let source = format!(
+            "{DENSITY_HOF}parameters {{ real y; }}\nmodel {{\n  target += ev_lpdf(y | 1, double_it);\n  target += ev_lpdf(y | (a || b) ? 1 : 2, double_it);\n}}\n"
+        );
+        let out = compile(&[project(&source, &[])]);
+        assert!(
+            out.contains("target += ev__double_it_lpdf(y | 1);"),
+            "{out}"
+        );
+        assert!(
+            out.contains("target += ev__double_it_lpdf(y | (a || b) ? 1 : 2);"),
+            "{out}"
+        );
+        assert!(
+            out.contains("real ev__double_it_lpdf(real y, real mu)"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn tilde_on_a_higher_order_density_is_an_error() {
+        let source = format!(
+            "{DENSITY_HOF}parameters {{ real y; }}\nmodel {{\n  y ~ ev(1, double_it);\n}}\n"
+        );
+        let err = run(&[project(&source, &[])]).unwrap_err();
+        assert!(
+            matches!(err, MonomorphizeError::TildeOnHigherOrder { .. }),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string().contains("target += ev_lpdf(y | ...)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn binding_a_density_function_is_an_error() {
+        // Rough edge 12: the copy called it with a comma.
+        let source = concat!(
+            "functions {\n",
+            "  real my_lpdf(real y, real mu) { return normal_lpdf(y | mu, 1); }\n",
+            "  real ap(real x, func(real, real) -> real f) { return f(x, 1); }\n",
+            "}\n",
+            "model {\n",
+            "  target += ap(1, my_lpdf);\n",
+            "}\n",
+        );
+        let err = run(&[project(source, &[])]).unwrap_err();
+        assert!(
+            matches!(err, MonomorphizeError::BoundDensity { .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("my_density"), "{err}");
     }
 
     #[test]
