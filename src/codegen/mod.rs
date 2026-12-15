@@ -412,6 +412,21 @@ pub struct GeneratedStan {
     /// Things worth telling the user that are not errors -- a template
     /// declaring a placeholder it never uses, say.
     pub warnings: Vec<String>,
+    /// Rough edge 36: for each line of `source` (index 0 is line 1), the
+    /// line of the model's own file it was copied from, if it was. Lines
+    /// laplace generated, or spliced in from a package, have none.
+    pub source_lines: Vec<Option<usize>>,
+    /// The model's file name as given to codegen, for those lines.
+    pub source_name: String,
+}
+
+impl GeneratedStan {
+    /// `file:line` of the model's own text that output line `line`
+    /// (1-indexed) was copied from.
+    pub fn origin_of_line(&self, line: usize) -> Option<String> {
+        let original = (*self.source_lines.get(line.checked_sub(1)?)?)?;
+        Some(format!("{}:{original}", self.source_name))
+    }
 }
 
 /// Compile a `.laplace` source file's text into final `.stan` text.
@@ -706,6 +721,7 @@ fn generate_impl(
                 range: call.range.clone(),
                 replacement: mangle(&call.package, &call.func),
                 splice_offset: None,
+                generated: false,
             });
         }
 
@@ -726,6 +742,7 @@ fn generate_impl(
                 range: sig.item_offset..sig.item_offset,
                 replacement: provenance_comment(pkg, sig),
                 splice_offset: None,
+                generated: false,
             });
         }
 
@@ -734,6 +751,7 @@ fn generate_impl(
                 range: edit.range.clone(),
                 replacement: edit.replacement.clone(),
                 splice_offset: None,
+                generated: false,
             });
         }
 
@@ -762,6 +780,7 @@ fn generate_impl(
             ),
             replacement: String::new(),
             splice_offset: None,
+            generated: false,
         });
     }
 
@@ -801,6 +820,7 @@ fn generate_impl(
             range: call.range.clone(),
             replacement: mangle(&call.package, &call.func),
             splice_offset: None,
+            generated: false,
         });
     }
 
@@ -811,6 +831,7 @@ fn generate_impl(
             range: edit.range.clone(),
             replacement: edit.replacement.clone(),
             splice_offset: None,
+            generated: false,
         });
     }
 
@@ -820,6 +841,7 @@ fn generate_impl(
             range: edit.range.clone(),
             replacement: edit.replacement.clone(),
             splice_offset: None,
+            generated: false,
         });
     }
 
@@ -857,6 +879,7 @@ fn generate_impl(
                         range: fb.open_brace + 1..fb.open_brace + 1,
                         replacement: format!("{prefix}{top}\n"),
                         splice_offset: Some(prefix.len() + package_offset_in_top),
+                        generated: false,
                     });
                 }
                 if !definitions.is_empty() {
@@ -864,6 +887,7 @@ fn generate_impl(
                         range: fb.close_brace..fb.close_brace,
                         replacement: format!("\n{definitions}"),
                         splice_offset: None,
+                        generated: true,
                     });
                 }
             }
@@ -875,6 +899,7 @@ fn generate_impl(
                     range: 0..0,
                     replacement: format!("{prefix}{body}\n}}\n"),
                     splice_offset: Some(prefix.len() + package_offset_in_top),
+                    generated: false,
                 });
             }
         }
@@ -899,6 +924,24 @@ fn generate_impl(
         })
         .unwrap_or_default();
 
+    // Each output line maps through its first non-blank byte; generated
+    // and package lines map to nothing.
+    let mut source_lines = Vec::new();
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let indent = line.len() - line.trim_start().len();
+        let mapped = if line.trim().is_empty() {
+            None
+        } else {
+            source_map
+                .map(start + indent)
+                .filter(|&o| o < source.len())
+                .map(|o| line_at(source, o))
+        };
+        source_lines.push(mapped);
+        start += line.len();
+    }
+
     Ok((
         GeneratedStan {
             source: text,
@@ -909,6 +952,8 @@ fn generate_impl(
                 .into_iter()
                 .chain(macro_expansion.warnings)
                 .collect(),
+            source_lines,
+            source_name: options.display_name().to_string(),
         },
         source_map,
     ))
@@ -1351,6 +1396,10 @@ struct Edit {
     /// If this edit splices in the assembled imported-function text, the
     /// byte offset within `replacement` where that text starts.
     splice_offset: Option<usize>,
+    /// Text laplace wrote that stands for no line of the source (the
+    /// specialized functions appended to a `functions { }` block), so the
+    /// source map leaves it unmapped.
+    generated: bool,
 }
 
 /// Apply a set of non-overlapping edits (in original-source byte offsets) in
@@ -1390,7 +1439,7 @@ fn apply_edits(source: &str, mut edits: Vec<Edit>) -> (String, Option<usize>, So
             // `pkg::func` call being the only other kind of replacement --
             // maps approximately to where the original text it replaced
             // started.
-            let kind = if edit.splice_offset.is_some() {
+            let kind = if edit.splice_offset.is_some() || edit.generated {
                 SegmentKind::Unmapped
             } else {
                 SegmentKind::Approx(edit.range.start)
@@ -2279,6 +2328,20 @@ model {
         let block = parse_library_block(source).unwrap();
         let output = generate(source, block.as_ref(), &[gps_package()]).unwrap();
         assert!(output.contains("return gps__rbf_cov(x, alpha, rho)[1, 1];"));
+    }
+
+    /// Rough edge 36: each output line knows the model line it came from.
+    #[test]
+    fn output_lines_know_their_model_lines() {
+        let source = "data {\n  int n;\n}\nmodel {\n}\n";
+        let (generated, _) =
+            generate_with_source_map(source, None, &[], &CodegenOptions::inline()).unwrap();
+        assert_eq!(
+            generated.source_lines,
+            vec![Some(1), Some(2), Some(3), Some(4), Some(5)]
+        );
+        assert_eq!(generated.origin_of_line(2).as_deref(), Some("<source>:2"));
+        assert_eq!(generated.origin_of_line(0), None);
     }
 
     #[test]
