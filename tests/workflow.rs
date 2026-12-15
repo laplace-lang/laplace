@@ -2903,7 +2903,7 @@ fn a_package_with_a_passing_and_a_failing_population_kernel_is_not_released() {
         err.contains("broken.lapkernel") && !err.contains("good.lapkernel"),
         "{err}"
     );
-    assert!(err.contains("tests/<kernel>.lapsampler"), "{err}");
+    assert!(err.contains("tests/NAME.lapsampler"), "{err}");
     assert_eq!(
         git(&work, &["rev-parse", "HEAD"]),
         head,
