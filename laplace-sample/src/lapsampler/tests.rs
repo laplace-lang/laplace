@@ -843,3 +843,29 @@ fn a_model_package_has_no_kernels() {
         "{e}"
     );
 }
+
+/// Rough edge 56: one CSV column per stat() name, `accept` excluded (it is
+/// accept_stat__), each name once across a composite's kernels.
+#[test]
+fn stat_names_are_columns_without_accept() {
+    let dir = std::env::temp_dir().join(format!("lap-stat-names-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let k = dir.join("walk.lapkernel");
+    std::fs::write(
+        &k,
+        "kernel walk {\n  step {\n    vector[dim] z = std_normal_rng(dim);\n    \
+         stat(\"jump\", norm2(z));\n    stat(\"accept\", 1);\n    move(q + 0.1 * z);\n  }\n}\n",
+    )
+    .unwrap();
+    let file = crate::runner::Sampler::from_arg(k.to_str().unwrap(), &[]).unwrap();
+    assert_eq!(file.stat_names(), ["jump"]);
+    let s = dir.join("two.lapsampler");
+    std::fs::write(
+        &s,
+        "sampler two {\n  kernel {\n    block(a) : ./walk.lapkernel;\n    rest : ./walk.lapkernel;\n  }\n}\n",
+    )
+    .unwrap();
+    let comp = crate::runner::Sampler::from_arg(s.to_str().unwrap(), &[]).unwrap();
+    assert_eq!(comp.stat_names(), ["jump"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

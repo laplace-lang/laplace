@@ -383,7 +383,8 @@ impl Sampler {
     }
 
     /// The names the kernels report with `stat("name", v)`, in the order
-    /// first written, without repeats: one CSV column each (rough edge 56).
+    /// first written, without repeats and without `accept` (which is
+    /// `accept_stat__`): one CSV column each (rough edge 56).
     pub fn stat_names(&self) -> Vec<String> {
         let of = |f: &LapKernelFile| f.check(None).map(|c| c.stats).unwrap_or_default();
         let all: Vec<String> = match self {
@@ -393,7 +394,8 @@ impl Sampler {
         };
         let mut out: Vec<String> = vec![];
         for n in all {
-            if !out.contains(&n) {
+            // "accept" already fills accept_stat__.
+            if n != "accept" && !out.contains(&n) {
                 out.push(n);
             }
         }
