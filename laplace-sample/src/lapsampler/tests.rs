@@ -869,3 +869,28 @@ fn stat_names_are_columns_without_accept() {
     assert_eq!(comp.stat_names(), ["jump"]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// `sampler check` on a target file summarizes the target instead of
+/// asking for a model to check blocks against.
+#[test]
+fn check_summarizes_a_target() {
+    let dir = std::env::temp_dir().join(format!("lap-check-target-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("m.lapkernel"),
+        "functions {\n  real m(vector y, real mu) {\n    return normal_lpdf(y | mu, 1);\n  }\n}\n",
+    )
+    .unwrap();
+    let s = dir.join("t.lapsampler");
+    std::fs::write(
+        &s,
+        "sampler t {\n  target {\n    data { int<lower=1> N; vector[N] y; }\n    \
+         parameters { real mu; }\n    log_density = ./m.lapkernel::m(y, mu);\n  }\n  \
+         kernel { rest : mala(); }\n}\n",
+    )
+    .unwrap();
+    let out = crate::sample::check_sampler(&s, None, None).unwrap();
+    assert!(out.contains("target: log_density = m(...), 2 data and 1 parameter"), "{out}");
+    assert!(!out.contains("blocks not checked") && !out.contains("does not adapt"), "{out}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

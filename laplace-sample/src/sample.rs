@@ -457,6 +457,16 @@ pub fn check_sampler(
             p.adapt.word()
         );
     }
+    if let Some(t) = &f.target {
+        // The target is the model: its parameters are declared right there.
+        out += &format!(
+            "\ntarget: log_density = {}(...), {} data and {} parameter declaration(s); runs with --backend jax",
+            t.entry,
+            t.data.len(),
+            t.parameters.len()
+        );
+        return Ok(out);
+    }
     match model_path {
         None => {
             out +=

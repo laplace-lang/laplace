@@ -91,6 +91,8 @@ they are marked **(output)**.
   what a target has. "`day` is a array[] real" reads "an array[] real".
 - `laplace doc <pkg>` and `laplace doc <pkg>::<name>` work in a kernel or
   model package's own folder, as they already did for a function library.
+- `laplace sampler check` on a `.lapsampler` with a `target { }` sums up
+  the target instead of asking for `--model` to check blocks against.
 
 - **(output)** Code in front of `@expand` on the same line was silently
   deleted; it is now an error.
