@@ -194,6 +194,13 @@ fn sgld_and_sghmc_recover_a_linear_regression() {
             ],
         );
         assert!(ok, "{kernel}: {err}");
+        // The header names both halves and the batch size, so the run can
+        // be repeated from its files.
+        let first = std::fs::read_to_string(d.join(stdout.lines().next().unwrap())).unwrap();
+        assert!(
+            first.contains("\n# laplace_target = prior + lik, batches of 50 (./model.lapkernel, sha256: "),
+            "{first}"
+        );
         let beta = draws(&d, &stdout);
         for j in 0..D {
             let n = beta[j].len() as f64;

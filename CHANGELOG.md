@@ -95,6 +95,9 @@ they are marked **(output)**.
   the target (both halves of a batched one) instead of asking for
   `--model` to check blocks against. A batched target with a mistake no
   longer adds "sgld uses batches: ... this sampler has no target".
+- The CSV header of a batched target names both halves and the batch size
+  used (`# laplace_target = prior + lik, batches of 50 (...)`), not only
+  the prior, so a run can be repeated from its files.
 
 - **(output)** Code in front of `@expand` on the same line was silently
   deleted; it is now an error.

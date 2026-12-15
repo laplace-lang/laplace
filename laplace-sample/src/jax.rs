@@ -531,9 +531,20 @@ pub fn sample(
                     for (_, src) in &t.sources {
                         all.push_str(src);
                     }
+                    // A batched target: both halves, and the batch size
+                    // actually used (`--set batch_size` included), so the
+                    // run can be repeated from its files.
+                    let density = match &t.batch {
+                        None => t.entry.clone(),
+                        Some(b) => format!(
+                            "{} + {}, batches of {}",
+                            t.entry,
+                            b.likelihood,
+                            batch_size.unwrap_or(b.size)
+                        ),
+                    };
                     format!(
-                        "{} ({}, sha256: {})",
-                        t.entry,
+                        "{density} ({}, sha256: {})",
                         t.label,
                         crate::sha256_hex(all.as_bytes())
                     )
