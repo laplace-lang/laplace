@@ -536,6 +536,9 @@ pub(crate) struct ChainOutput {
 }
 
 impl ChainOutput {
+    // One argument per part of the file's layout; a struct would only
+    // rename them.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create(
         path: &Path,
         header: &Header,

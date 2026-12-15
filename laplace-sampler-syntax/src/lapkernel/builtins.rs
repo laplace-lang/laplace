@@ -356,7 +356,7 @@ impl Registry {
             needs_chain: false,
             kind: Kind::Function {
                 sig: |a, _, _| {
-                    if a.is_empty() || a.iter().any(|t| *t == Ty::Void) {
+                    if a.is_empty() || a.contains(&Ty::Void) {
                         return Err("print(...) takes one or more values or strings".into());
                     }
                     Ok(Ty::Void)
