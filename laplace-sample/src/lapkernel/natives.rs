@@ -961,7 +961,8 @@ mod tests {
                 ) => {}
                 (Kind::Function { terminal: true, .. }, None) => {}
                 // E3: the interpreter records stat() itself, like a terminal.
-                (Kind::Function { .. }, None) if e.name == "stat" || e.name == "append" => {}
+                (Kind::Function { .. }, None)
+                    if e.name == "stat" || e.name == "append" || e.name == "print" => {}
                 (_, got) => panic!(
                     "`{}`: registry kind and implementation disagree (implementation present: {})",
                     e.name,

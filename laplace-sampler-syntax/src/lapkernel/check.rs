@@ -2203,6 +2203,14 @@ impl<'r> Checker<'r> {
         if name == "stat" {
             self.stat_call(args, span);
         }
+        if name == "print" && self.jax_rules {
+            self.warnings.push(LapError::new(
+                &self.file,
+                span,
+                "print() is dropped on the JAX backend (it would need a host callback); it \
+                 prints only on the CPU backend",
+            ));
+        }
         if name == "append" {
             self.append_call(args, span);
         }
@@ -2512,6 +2520,45 @@ mod tests {
 
     fn batch_kernel(step: &str) -> String {
         format!("kernel k : jax uses batches {{\n  step {{\n{step}\n  }}\n}}\n")
+    }
+
+    /// Rough edge 56: print() checks anywhere, and is a warning in a
+    /// `: jax` kernel, where it is dropped.
+    #[test]
+    fn print_checks_and_warns_on_jax() {
+        let src =
+            "kernel k {\n  step {\n    print(\"q = \", q, 1, dim);\n    propose(q, 0);\n  }\n}\n";
+        let c = check(
+            "k",
+            &parse("k.lapkernel", src).unwrap(),
+            Some(2),
+            &Registry::standard(),
+        )
+        .unwrap();
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        let jax = src.replace("kernel k {", "kernel k : jax {");
+        let c = check(
+            "k",
+            &parse("k.lapkernel", &jax).unwrap(),
+            Some(2),
+            &Registry::standard(),
+        )
+        .unwrap();
+        assert!(
+            c.warnings.iter().any(|w| w
+                .to_string()
+                .contains("print() is dropped on the JAX backend")),
+            "{:?}",
+            c.warnings
+        );
+        let bad = src.replace("print(\"q = \", q, 1, dim)", "print()");
+        assert!(check(
+            "k",
+            &parse("k.lapkernel", &bad).unwrap(),
+            Some(2),
+            &Registry::standard()
+        )
+        .is_err());
     }
 
     /// Rough edge 55: the shipped population kernels check.

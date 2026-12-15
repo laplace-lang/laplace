@@ -209,6 +209,19 @@ pub const BLOCK_STATS: [&str; 6] = [
     "n_leapfrog",
 ];
 
+/// `stat_<name>__` for each `stat("name", v)` a kernel reports.
+pub fn stat_columns(names: &[String]) -> Vec<String> {
+    names.iter().map(|n| format!("stat_{n}__")).collect()
+}
+
+/// This iteration's `stat()` values, NaN for a name not reported in it.
+pub fn stat_values(info: &StepInfo, names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .map(|n| opt_f(info.stats.iter().find(|(m, _)| m == n).map(|(_, v)| *v)))
+        .collect()
+}
+
 pub fn block_columns(labels: &[String]) -> Vec<String> {
     labels
         .iter()
@@ -586,6 +599,19 @@ mod tests {
             single_block_values(-1.0, &info),
             vec!["-1", "0.8", "0.3", "3", "7", "0", "1.5", "8", "0"]
         );
+    }
+
+    /// Rough edge 56: one column per stat() name, NaN when a step did not
+    /// report it.
+    #[test]
+    fn stat_columns_and_values() {
+        let names = vec!["jump".to_string(), "accept".to_string()];
+        assert_eq!(stat_columns(&names), ["stat_jump__", "stat_accept__"]);
+        let info = StepInfo {
+            stats: vec![("jump".into(), 1.5)],
+            ..Default::default()
+        };
+        assert_eq!(stat_values(&info, &names), ["1.5", "NaN"]);
     }
 
     #[test]

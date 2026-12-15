@@ -380,6 +380,18 @@ impl Interp {
                         items.push(x);
                         return Ok(Flow::Normal);
                     }
+                    if name == "print" {
+                        // Rough edge 56: a debugging line on stderr.
+                        let mut line = String::new();
+                        for a in args {
+                            match &a.kind {
+                                ExprKind::Str(s) => line.push_str(s),
+                                _ => line.push_str(&show_value(&self.eval(a, scopes, ctx)?)),
+                            }
+                        }
+                        eprintln!("{line}");
+                        return Ok(Flow::Normal);
+                    }
                     if name == "stat" {
                         // Checked: stat("literal name", real).
                         let ExprKind::Str(stat) = &args[0].kind else {
@@ -1298,5 +1310,51 @@ fn arith(op: BinOp, x: f64, y: f64) -> f64 {
         BinOp::Mod => x % y,
         BinOp::Pow => x.powf(y),
         _ => f64::NAN,
+    }
+}
+
+/// A value as `print()` writes it: Stan's style, `[1, 2]` for a vector,
+/// `[[1, 2], [3, 4]]` for a matrix (by rows).
+fn show_value(v: &Value) -> String {
+    let list = |xs: Vec<String>| format!("[{}]", xs.join(", "));
+    match v {
+        Value::Void => String::new(),
+        Value::Int(i) => i.to_string(),
+        Value::Real(x) => x.to_string(),
+        Value::Vector(v) => list(v.iter().map(|x| x.to_string()).collect()),
+        Value::Matrix(m) => list(
+            (0..m.nrows())
+                .map(|r| list((0..m.ncols()).map(|c| m[(r, c)].to_string()).collect()))
+                .collect(),
+        ),
+        Value::Tuple(vs) => format!(
+            "({})",
+            vs.iter().map(show_value).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Array { items, .. } => list(items.iter().map(show_value).collect()),
+    }
+}
+
+#[cfg(test)]
+mod print_tests {
+    use super::*;
+
+    /// Rough edge 56: how print() writes values.
+    #[test]
+    fn print_shows_values_as_stan_does() {
+        assert_eq!(show_value(&Value::Int(3)), "3");
+        assert_eq!(show_value(&Value::Real(0.5)), "0.5");
+        assert_eq!(
+            show_value(&Value::Vector(nalgebra::DVector::from_vec(vec![1.0, 2.5]))),
+            "[1, 2.5]"
+        );
+        assert_eq!(
+            show_value(&Value::Matrix(nalgebra::DMatrix::from_row_slice(
+                2,
+                2,
+                &[1.0, 2.0, 3.0, 4.0]
+            ))),
+            "[[1, 2], [3, 4]]"
+        );
     }
 }

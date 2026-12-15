@@ -1023,6 +1023,7 @@ fn new_member<'t>(
             hess,
             plan.spec.adapts(),
             plan.run,
+            plan.spec.stat_names(),
             param_names,
         )?),
         Sink::Memory => Output::Memory {

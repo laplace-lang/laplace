@@ -382,6 +382,24 @@ impl Sampler {
         }
     }
 
+    /// The names the kernels report with `stat("name", v)`, in the order
+    /// first written, without repeats: one CSV column each (rough edge 56).
+    pub fn stat_names(&self) -> Vec<String> {
+        let of = |f: &LapKernelFile| f.check(None).map(|c| c.stats).unwrap_or_default();
+        let all: Vec<String> = match self {
+            Sampler::BuiltIn(_) => vec![],
+            Sampler::File(f) => of(&f.file),
+            Sampler::Composite(c) => c.kernels.iter().flat_map(|(_, k)| of(k)).collect(),
+        };
+        let mut out: Vec<String> = vec![];
+        for n in all {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+        out
+    }
+
     /// Whether warmup adapts anything (the CSV then records the adapted
     /// step size and metric, as CmdStan does).
     pub fn adapts(&self) -> bool {

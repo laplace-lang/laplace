@@ -1780,6 +1780,9 @@ impl<'a> Emitter<'a> {
                 }
                 self.line(format!("_t = _rt.{name}({})", parts.join(", ")));
             }
+            // Rough edge 56: print lowers to nothing on JAX (no host
+            // callbacks); the checker warns.
+            "print" => {}
             "stat" => {
                 let ExprKind::Str(s) = &args[0].kind else {
                     return;
@@ -3171,7 +3174,9 @@ mod tests {
             .iter()
             .filter(|e| matches!(e.kind, Kind::Function { .. }))
             .map(|e| e.name)
-            .filter(|n| !LOWERED.contains(n) && !["append", "propose", "move", "stat"].contains(n))
+            .filter(|n| {
+                !LOWERED.contains(n) && !["append", "propose", "move", "stat", "print"].contains(n)
+            })
             .collect();
         assert!(missing.is_empty(), "not lowered: {missing:?}");
         let mut sorted = LOWERED.to_vec();
