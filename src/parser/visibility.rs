@@ -403,7 +403,8 @@ mod tests {
         let cuts: Vec<Range<usize>> = markers.iter().map(|m| m.cut.clone()).collect();
         let starts: Vec<usize> = markers.iter().map(|m| m.item_start).collect();
         let cut = apply_cuts(source, &cuts, &starts);
-        let err = resolve_items(&cut.text, &extract_signatures(&cut.text), &cut.markers).unwrap_err();
+        let err =
+            resolve_items(&cut.text, &extract_signatures(&cut.text), &cut.markers).unwrap_err();
         assert!(
             matches!(err, VisibilityError::DanglingPub { .. }),
             "{err:?}"
@@ -419,7 +420,10 @@ mod tests {
         let source = "real grow(real t); real grow(real t) { return t; }\n";
         let items = items_of(source);
         assert_eq!(items.len(), 1);
-        assert_eq!(&source[items[0].header_offset..items[0].header_offset + 9], "real grow");
+        assert_eq!(
+            &source[items[0].header_offset..items[0].header_offset + 9],
+            "real grow"
+        );
         assert_eq!(items[0].header_offset, 19);
     }
 
@@ -432,7 +436,10 @@ mod tests {
         let cut = apply_cuts(source, &cuts, &starts);
         let err =
             resolve_items(&cut.text, &extract_signatures(&cut.text), &cut.markers).unwrap_err();
-        assert!(matches!(err, VisibilityError::PubOnDeclaration { .. }), "{err:?}");
+        assert!(
+            matches!(err, VisibilityError::PubOnDeclaration { .. }),
+            "{err:?}"
+        );
         assert!(err.help().contains("move `pub`"));
     }
 

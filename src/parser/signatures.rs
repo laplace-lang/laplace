@@ -148,7 +148,8 @@ pub fn extract_signatures(source: &str) -> Vec<FunctionSig> {
             .rev()
             .find(|&i| source.as_bytes()[i] == b';' && mask.is_real(i))
             .map_or(segment_start, |semi| semi + 1);
-        if let Some(mut sig) = parse_function_header(&source[header_start..open_brace], header_start)
+        if let Some(mut sig) =
+            parse_function_header(&source[header_start..open_brace], header_start)
         {
             sig.body_span = Some(open_brace..close_brace + 1);
             sigs.push(sig);

@@ -548,6 +548,11 @@ pub fn run(units: &[Unit]) -> Result<Plan, MonomorphizeError> {
     let mut instances: BTreeMap<InstanceKey, Instance> = BTreeMap::new();
     for (index, unit) in units.iter().enumerate() {
         let mask = CodeMask::new(&unit.text);
+        // Every rewritten call in this unit. A call may sit inside
+        // another one's argument (`twice(twice(1, f), g)`, rough edge 10):
+        // only the outermost calls become edits, and each renders the
+        // calls nested in its arguments itself, so edits never overlap.
+        let mut rewrites: Vec<Rewrite> = Vec::new();
         for (hof_index, hof) in table.hofs.iter().enumerate() {
             let Some(reference) = table.reference_from(units, index, hof) else {
                 continue;
@@ -585,9 +590,27 @@ pub fn run(units: &[Unit]) -> Result<Plan, MonomorphizeError> {
                 });
                 entry.needs_declaration |= inside_body;
 
+                rewrites.push(Rewrite {
+                    call,
+                    name,
+                    hof: hof_index,
+                });
+            }
+        }
+        rewrites.sort_by_key(|r| {
+            (
+                r.call.full_range.start,
+                std::cmp::Reverse(r.call.full_range.end),
+            )
+        });
+        for (i, rewrite) in rewrites.iter().enumerate() {
+            let nested = rewrites[..i]
+                .iter()
+                .any(|outer| contains(&outer.call.full_range, &rewrite.call.full_range));
+            if !nested {
                 plan.edits[index].push(TextEdit {
-                    range: call.full_range.clone(),
-                    replacement: rewritten_call(&unit.text, &call, &name, hof),
+                    range: rewrite.call.full_range.clone(),
+                    replacement: rewritten_call(&unit.text, rewrite, &rewrites, &table.hofs),
                 });
             }
         }
@@ -610,17 +633,58 @@ pub fn run(units: &[Unit]) -> Result<Plan, MonomorphizeError> {
     Ok(plan)
 }
 
+/// One call to a higher-order function, and the copy it calls.
+struct Rewrite {
+    call: CallSite,
+    name: String,
+    hof: usize,
+}
+
+fn contains(outer: &Range<usize>, inner: &Range<usize>) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end && outer != inner
+}
+
 /// A call to a higher-order function, with its functional arguments
-/// dropped and its name replaced by the specialized one.
-fn rewritten_call(text: &str, call: &CallSite, name: &str, hof: &Hof) -> String {
-    let kept: Vec<&str> = call
+/// dropped and its name replaced by the specialized one. Calls nested in
+/// the arguments it keeps are rewritten too.
+fn rewritten_call(text: &str, rewrite: &Rewrite, all: &[Rewrite], hofs: &[Hof]) -> String {
+    let hof = &hofs[rewrite.hof];
+    let kept: Vec<String> = rewrite
+        .call
         .arg_ranges
         .iter()
         .enumerate()
         .filter(|(index, _)| !hof.functional_indices.contains(index))
-        .map(|(_, range)| text[range.clone()].trim())
+        .map(|(_, range)| {
+            rewritten_range(text, range.clone(), all, hofs)
+                .trim()
+                .to_string()
+        })
         .collect();
-    format!("{name}({})", kept.join(", "))
+    format!("{}({})", rewrite.name, kept.join(", "))
+}
+
+/// `text[range]` with the outermost calls inside it rewritten.
+fn rewritten_range(text: &str, range: Range<usize>, all: &[Rewrite], hofs: &[Hof]) -> String {
+    let inside: Vec<&Rewrite> = all
+        .iter()
+        .filter(|r| range.start <= r.call.full_range.start && r.call.full_range.end <= range.end)
+        .collect();
+    let mut out = String::new();
+    let mut at = range.start;
+    for r in &inside {
+        let nested = inside
+            .iter()
+            .any(|outer| contains(&outer.call.full_range, &r.call.full_range));
+        if nested || r.call.full_range.start < at {
+            continue;
+        }
+        out.push_str(&text[at..r.call.full_range.start]);
+        out.push_str(&rewritten_call(text, r, all, hofs));
+        at = r.call.full_range.end;
+    }
+    out.push_str(&text[at..range.end]);
+    out
 }
 
 /// The specialized copy's signature: the higher-order function's return
@@ -1387,6 +1451,35 @@ mod tests {
             run(&[project(&source, &[])]).unwrap_err(),
             MonomorphizeError::DuplicateHigherOrder { .. }
         ));
+    }
+
+    #[test]
+    fn a_higher_order_call_nested_in_anothers_argument_is_rewritten() {
+        // Rough edge 10: the inner call used to be left as it was, naming
+        // a function the output does not have.
+        let source = concat!(
+            "functions {\n",
+            "  real add_one(real x) { return x + 1; }\n",
+            "  real double_it(real x) { return 2 * x; }\n",
+            "  real twice(real x, func(real) -> real f) { return f(f(x)); }\n",
+            "}\n",
+            "model {\n",
+            "  real r = twice(twice(1, add_one), double_it);\n",
+            "  real s = twice(twice(twice(2, double_it), add_one) + twice(3, add_one), double_it);\n",
+            "}\n",
+        );
+        let out = compile(&[project(source, &[])]);
+        assert!(
+            out.contains("real r = twice__double_it(twice__add_one(1));"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "real s = twice__double_it(twice__add_one(twice__double_it(2)) + twice__add_one(3));"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("twice("), "{out}");
     }
 
     #[test]

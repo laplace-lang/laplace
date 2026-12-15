@@ -124,7 +124,9 @@ pub fn find_calls(text: &str, mask: &CodeMask, name: &str) -> Vec<CallSite> {
             full_range: start..close + 1,
             arg_ranges: argument_ranges(text, open + 1..close),
         });
-        search_from = close + 1;
+        // Keep looking inside the arguments: a call can be nested in
+        // another call of the same name (`twice(twice(1, f), g)`).
+        search_from = open + 1;
     }
 
     calls
