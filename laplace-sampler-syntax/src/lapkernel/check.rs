@@ -1936,7 +1936,12 @@ impl<'r> Checker<'r> {
             }
             ExprKind::Binary(op, a, b) => {
                 let (ta, tb) = (self.expr(a), self.expr(b));
-                self.binop_ty(*op, &ta?, &tb?, e.span)
+                let (ta, tb) = (ta?, tb?);
+                if matches!(op, BinOp::Add | BinOp::Sub) {
+                    self.shared_random_number(&ta, b, &tb, e.span);
+                    self.shared_random_number(&tb, a, &ta, e.span);
+                }
+                self.binop_ty(*op, &ta, &tb, e.span)
             }
             ExprKind::Call {
                 name,
@@ -1944,6 +1949,28 @@ impl<'r> Checker<'r> {
                 conditional,
             } => self.call(name, args, *conditional, e.span),
         }
+    }
+
+    /// Rough edge 56a: `q + eps * std_normal_rng()` adds *one* random
+    /// number to every coordinate, so the chain can only move along the
+    /// diagonal. It is nearly always a forgotten `dim`, but it can be meant
+    /// (a common shift), so a warning, not an error.
+    fn shared_random_number(&mut self, vector: &Ty, scalar: &Expr, scalar_ty: &Ty, span: Span) {
+        if !matches!(vector, Ty::Vector(_)) || !scalar_ty.is_scalar() {
+            return;
+        }
+        let Some(rng) = scalar_rng_call(scalar) else {
+            return;
+        };
+        self.warnings.push(LapError::new(
+            &self.file,
+            span,
+            format!(
+                "this adds the same random number (one `{rng}()` draw) to every element of \
+                 the vector, so all of them move together. help: did you mean \
+                 `{rng}(dim)`, one draw per element?"
+            ),
+        ));
     }
 
     /// JAX step 9: a batch context value (`data_size`, `batch_size`), only
@@ -2361,6 +2388,21 @@ fn literal(e: &Expr) -> Option<f64> {
         ExprKind::Real(x) => Some(*x),
         ExprKind::Int(i) => Some(*i as f64),
         ExprKind::Unary(UnOp::Neg, x) => literal(x).map(|v| -v),
+        _ => None,
+    }
+}
+
+/// The `_rng` call a scalar expression is built directly from: the call
+/// itself, or the call scaled, shifted by a constant, negated or
+/// parenthesized (`eps * std_normal_rng()`, `-normal_rng(0, s)`). Only
+/// calls without arguments or with scalar arguments reach here as scalars.
+fn scalar_rng_call(e: &Expr) -> Option<&str> {
+    match &e.kind {
+        ExprKind::Call { name, .. } if name.ends_with("_rng") => Some(name),
+        ExprKind::Unary(_, x) => scalar_rng_call(x),
+        ExprKind::Binary(BinOp::Mul | BinOp::Div, a, b) => {
+            scalar_rng_call(a).or_else(|| scalar_rng_call(b))
+        }
         _ => None,
     }
 }
@@ -3425,5 +3467,35 @@ mod tests {
             "{errs:#?}"
         );
         assert!(jax_errors(&src(rec, "0")).is_empty());
+    }
+
+    /// Rough edge 56a: one scalar random number added to a whole vector.
+    #[test]
+    fn one_random_number_added_to_every_parameter_is_a_warning() {
+        let warnings = |step: &str| -> Vec<String> {
+            run(&kernel(step), None)
+                .unwrap()
+                .warnings
+                .iter()
+                .map(|w| w.to_string())
+                .collect()
+        };
+        for bad in [
+            "    propose(q + eps * std_normal_rng(), 0);",
+            "    propose(q - std_normal_rng() * eps, 0);",
+            "    propose(eps * normal_rng(0, 1) + q, 0);",
+        ] {
+            let w = warnings(bad);
+            assert_eq!(w.len(), 1, "{bad}: {w:?}");
+            assert!(w[0].contains("std_normal_rng(dim)") || w[0].contains("normal_rng(dim)"), "{}", w[0]);
+            assert!(w[0].contains("same random number"), "{}", w[0]);
+        }
+        for good in [
+            "    propose(q + eps * std_normal_rng(dim), 0);",
+            "    real s = eps * std_normal_rng();\n    propose(q, s);",
+            "    propose(q + eps, 0);",
+        ] {
+            assert_eq!(warnings(good), Vec::<String>::new(), "{good}");
+        }
     }
 }
