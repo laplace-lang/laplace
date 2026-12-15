@@ -364,6 +364,17 @@ pub enum MonomorphizeError {
     RecursiveHigherOrder { function: String, location: String },
 
     #[error(
+        "the higher-order function `{function}` is defined more than once\n  --> {first}\n  \
+         --> {second}\n  help: a higher-order function cannot be overloaded in this version -- \
+         give each definition its own name"
+    )]
+    DuplicateHigherOrder {
+        function: String,
+        first: String,
+        second: String,
+    },
+
+    #[error(
         "`{function}` calls the higher-order function `{callee}`\n  --> {location}\n  help: \
          calling one higher-order function from inside another is not supported in this \
          version -- move the call into an ordinary function"
@@ -786,6 +797,29 @@ impl SymbolTable {
                 return_sizes: Vec::new(),
                 is_higher_order: true,
             });
+        }
+
+        // Rough edges 13 and 20: with two definitions of one
+        // higher-order name, one used to be dropped without a word. An
+        // ordinary function may be overloaded; a higher-order one may not
+        // (and neither may share its name with an ordinary one).
+        for hof in &hofs {
+            let unit = &units[hof.unit];
+            let other = signatures[hof.unit]
+                .iter()
+                .find(|sig| sig.name == hof.source_name && sig.header_offset != hof.header_offset);
+            if let Some(other) = other {
+                let (a, b) = if other.header_offset < hof.header_offset {
+                    (other.header_offset, hof.header_offset)
+                } else {
+                    (hof.header_offset, other.header_offset)
+                };
+                return Err(MonomorphizeError::DuplicateHigherOrder {
+                    function: hof.source_name.clone(),
+                    first: location(unit, a),
+                    second: location(unit, b),
+                });
+            }
         }
 
         let table = SymbolTable {
@@ -1320,6 +1354,37 @@ mod tests {
     );
 
     // ---- the core case -----------------------------------------------
+
+    #[test]
+    fn a_higher_order_function_defined_twice_is_an_error_naming_both() {
+        // Rough edges 13 and 20: the second definition used to vanish.
+        let source = concat!(
+            "functions {\n",
+            "  real one(real x) { return x; }\n",
+            "  real ap(real x, func(real) -> real f) { return f(x); }\n",
+            "  real ap(real x, func(real) -> real f) { return f(x) + 100; }\n",
+            "}\n",
+            "model {\n",
+            "  target += ap(1, one);\n",
+            "}\n",
+        );
+        let err = run(&[project(source, &[])]).unwrap_err();
+        assert!(matches!(err, MonomorphizeError::DuplicateHigherOrder { .. }), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("model.laplace:3:3") && text.contains("model.laplace:4:3"), "{text}");
+        // An ordinary function of the same name is no way out.
+        let source = source.replace("real ap(real x, func(real) -> real f) { return f(x) + 100; }", "real ap(real x) { return x; }");
+        assert!(matches!(
+            run(&[project(&source, &[])]).unwrap_err(),
+            MonomorphizeError::DuplicateHigherOrder { .. }
+        ));
+    }
+
+    #[test]
+    fn ordinary_overloads_stay_allowed() {
+        let source = "functions {\n  real f(real x) { return x; }\n  real f(vector x) { return sum(x); }\n}\n";
+        assert!(run(&[project(source, &[])]).is_ok());
+    }
 
     #[test]
     fn a_user_hof_is_specialized_and_its_call_site_rewritten() {

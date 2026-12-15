@@ -38,6 +38,17 @@ pub enum PackageError {
     LaplaceLib(#[from] LaplaceLibError),
 
     #[error(
+        "{kind} `{name}` is defined twice\n  --> {first}\n  --> {second}\n  help: a {kind} \
+         cannot be overloaded -- delete one definition or rename it"
+    )]
+    DuplicateDefinition {
+        kind: &'static str,
+        name: String,
+        first: String,
+        second: String,
+    },
+
+    #[error(
         "{path} imports `{import}`, but `{package}`'s laplace.toml does not list it under \
          [dependencies] -- a library must declare every package it imports"
     )]
@@ -189,6 +200,30 @@ pub fn read_package_sources(package_dir: &Path) -> Result<PackageSources, Packag
         }
         body.push('\n');
     }
+
+    // Rough edges 13 and 20: two definitions of one template or macro
+    // name used to leave one of them silently unused.
+    let defined = |kind, list: Vec<(&String, &String, usize)>| {
+        for (i, (name, file, line)) in list.iter().enumerate() {
+            if let Some((_, first_file, first_line)) = list[..i].iter().find(|o| o.0 == *name) {
+                return Err(PackageError::DuplicateDefinition {
+                    kind,
+                    name: name.to_string(),
+                    first: format!("{first_file}:{first_line}"),
+                    second: format!("{file}:{line}"),
+                });
+            }
+        }
+        Ok(())
+    };
+    defined(
+        "template",
+        templates.iter().map(|t| (&t.def.name, &t.file, t.line)).collect(),
+    )?;
+    defined(
+        "macro",
+        macros.iter().map(|m| (&m.def.name, &m.file, m.line)).collect(),
+    )?;
 
     imports.sort();
     imports.dedup();
@@ -435,6 +470,32 @@ mod tests {
 
     fn manifest_toml(body: &str) -> String {
         body.to_string()
+    }
+
+    #[test]
+    fn a_template_or_macro_defined_twice_is_an_error_naming_both_lines() {
+        // Rough edges 13 and 20: the first definition used to win silently.
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "a.laplacelib",
+            "pub @template tt($a: ident) {\n  parameters { real $a; }\n}\n",
+        );
+        write(
+            tmp.path(),
+            "b.laplacelib",
+            "pub @template tt($a: ident) {\n  parameters { real<lower=0> $a; }\n}\n",
+        );
+        let err = read_package_sources(tmp.path()).unwrap_err().to_string();
+        assert!(err.contains("template `tt` is defined twice"), "{err}");
+        assert!(err.contains("a.laplacelib:1") && err.contains("b.laplacelib:1"), "{err}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mac = "pub @macro mm($p: ident) : stmt in model {\n  $p ~ normal(0, 1);\n}\n";
+        write(tmp.path(), "a.laplacelib", &format!("{mac}\n{mac}"));
+        let err = read_package_sources(tmp.path()).unwrap_err().to_string();
+        assert!(err.contains("macro `mm` is defined twice"), "{err}");
+        assert!(err.contains("a.laplacelib:1") && err.contains("a.laplacelib:5"), "{err}");
     }
 
     #[test]
