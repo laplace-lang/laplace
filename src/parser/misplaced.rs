@@ -62,7 +62,7 @@ fn code_bytes(source: &str) -> Vec<bool> {
     let bytes = source.as_bytes();
     let mut code = vec![true; bytes.len()];
     let mut i = 0usize;
-    let mut blank = |code: &mut Vec<bool>, from: usize, to: usize| {
+    let blank = |code: &mut Vec<bool>, from: usize, to: usize| {
         for c in &mut code[from..to.min(bytes.len())] {
             *c = false;
         }
