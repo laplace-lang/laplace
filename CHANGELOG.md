@@ -89,6 +89,8 @@ they are marked **(output)**.
 - A target's `simplex[3] p` (or another of Stan's constrained types)
   said "syntax error: expected a type"; it now names the type and says
   what a target has. "`day` is a array[] real" reads "an array[] real".
+- `laplace doc <pkg>` and `laplace doc <pkg>::<name>` work in a kernel or
+  model package's own folder, as they already did for a function library.
 
 - **(output)** Code in front of `@expand` on the same line was silently
   deleted; it is now an error.

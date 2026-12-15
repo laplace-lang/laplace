@@ -519,3 +519,29 @@ fn the_jax_kernels_are_indexed_from_their_sources() {
     }
     assert!(entries[1].settings.iter().any(|s| s.name == "friction"));
 }
+
+/// `laplace doc <pkg>` in a model package's own folder (no lock there)
+/// describes the package itself, as it does for a function library.
+#[test]
+fn doc_works_in_a_model_packages_own_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::write(
+        dir.join("laplace.toml"),
+        "name = \"growth\"\nversion = \"0.1.0\"\nkind = \"models\"\nlaplace = \">=0.5\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    std::fs::write(
+        dir.join("models/curve.lapkernel"),
+        "functions {\n  /// A normal model.\n  real curve(vector y, real mu) {\n    return normal_lpdf(y | mu, 1);\n  }\n}\n",
+    )
+    .unwrap();
+    let project = empty_project(dir);
+    let overview = doc("growth", &project).unwrap();
+    assert!(overview.contains("growth::curve  A normal model."), "{overview}");
+    let one = doc("growth::curve", &project).unwrap();
+    assert!(one.contains("real curve(vector y, real mu)"), "{one}");
+    // Another name is still an import, with the usual message.
+    assert!(doc("other::f", &project).unwrap_err().to_string().contains("no laplace.lock"));
+}

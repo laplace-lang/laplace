@@ -1081,12 +1081,32 @@ fn package_doc(project: &Project, p: &KernelPackage) -> anyhow::Result<String> {
     Ok(laplace::docs::render_overview(&o))
 }
 
+/// The package `laplace sampler doc` describes: an import of `project`,
+/// or, in a kernel or model package's own folder (no lock there), that
+/// package itself, as `laplace doc` does for function libraries.
+fn doc_package(project: &Project, name: &str) -> Result<KernelPackage, String> {
+    resolve_import(project, name).or_else(|e| {
+        let m = laplace::manifest::read_package_manifest(&project.dir.join("laplace.toml"))
+            .map_err(|_| e.clone())?;
+        if m.name != name || m.kind == laplace::manifest::PackageKind::Functions {
+            return Err(e);
+        }
+        Ok(KernelPackage {
+            name: m.name,
+            version: m.version,
+            kind: m.kind,
+            dir: project.dir.clone(),
+            source_dir: Some(project.dir.clone()),
+        })
+    })
+}
+
 /// `laplace sampler doc <spec>`: `pkg::kernel` (a kernel package of
 /// `project`), `pkg::function` (a model package), `pkg` (either), a
 /// `.lapkernel` path, or a built-in.
 pub fn doc(spec: &str, project: &Project) -> anyhow::Result<String> {
     if let Some((package, name)) = spec.split_once("::") {
-        let p = resolve_import(project, package).map_err(anyhow::Error::msg)?;
+        let p = doc_package(project, package).map_err(anyhow::Error::msg)?;
         if p.kind == laplace::manifest::PackageKind::Models {
             return model_function_doc(&p, name);
         }
@@ -1101,7 +1121,7 @@ pub fn doc(spec: &str, project: &Project) -> anyhow::Result<String> {
         return Ok(b.doc());
     }
     if laplace::manifest::is_valid_package_name(spec) {
-        if let Ok(p) = resolve_import(project, spec) {
+        if let Ok(p) = doc_package(project, spec) {
             return package_doc(project, &p);
         }
     }

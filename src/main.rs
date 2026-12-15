@@ -581,10 +581,15 @@ fn sampler_version_mismatch(binary: &Path) -> Option<String> {
 /// it.
 fn is_kernel_package_spec(spec: &str) -> bool {
     let package = spec.split_once("::").map_or(spec, |(p, _)| p);
-    resolve::lockfile::read_lockfile(Path::new("laplace.lock"))
+    let locked = resolve::lockfile::read_lockfile(Path::new("laplace.lock"))
         .ok()
-        .and_then(|lock| lock.get(package).map(|p| !p.kind.is_functions()))
-        .unwrap_or(false)
+        .and_then(|lock| lock.get(package).map(|p| !p.kind.is_functions()));
+    // In the package's own folder (as for function libraries, rough edge
+    // 47): its laplace.toml says what it is.
+    locked.unwrap_or_else(|| {
+        manifest::read_package_manifest(Path::new("laplace.toml"))
+            .is_ok_and(|m| m.name == package && !m.kind.is_functions())
+    })
 }
 
 fn find_on_path(program: &str) -> Option<PathBuf> {
