@@ -86,6 +86,9 @@ they are marked **(output)**.
   static. A `.lapsampler` with a `target { }` no longer gets the
   CPU-backend note that `mala()` does not adapt (a target runs only on
   JAX, where it does).
+- A target's `simplex[3] p` (or another of Stan's constrained types)
+  said "syntax error: expected a type"; it now names the type and says
+  what a target has. "`day` is a array[] real" reads "an array[] real".
 
 - **(output)** Code in front of `@expand` on the same line was silently
   deleted; it is now an error.

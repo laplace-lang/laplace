@@ -814,6 +814,25 @@ mod tests {
         }
     }
 
+    /// Stan's constrained types name themselves, not "expected a type".
+    #[test]
+    fn a_stan_only_type_is_named() {
+        let d = dir("simplex", MODEL);
+        let errs = load(
+            &d,
+            "    data { int<lower=0> N; vector[N] y; }
+    parameters { simplex[3] mu; real<lower=0> sigma; }
+    log_density = ./model.lapkernel::m(y, mu, sigma);",
+        )
+        .unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains(
+                "s.lapsampler:4:18: `simplex` is a Stan type that a target does not have"
+            )),
+            "{errs:?}"
+        );
+    }
+
     /// `a[group]` (Stan's multiple indexing) in a target: a vector read
     /// at an array of data indices, lowered to one gather. Not assignable,
     /// and the indices must be a variable.

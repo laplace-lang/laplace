@@ -374,7 +374,11 @@ pub fn check_target(
                         if !p.accepts(t) {
                             c.err(
                                 call_span,
-                                format!("`{n}` is a {t}, but `{entry}` takes a {p} as `{pname}`"),
+                                format!(
+                                    "`{n}` is {}, but `{entry}` takes {} as `{pname}`",
+                                    with_article(&t.to_string()),
+                                    with_article(&p.to_string())
+                                ),
                             );
                         }
                     }
@@ -3674,4 +3678,10 @@ mod tests {
             assert_eq!(warnings(good), Vec::<String>::new(), "{good}");
         }
     }
+}
+
+/// "a vector", "an array[] real", "an int".
+fn with_article(t: &str) -> String {
+    let an = t.starts_with(|c: char| "aeiou".contains(c));
+    format!("{} {t}", if an { "an" } else { "a" })
 }

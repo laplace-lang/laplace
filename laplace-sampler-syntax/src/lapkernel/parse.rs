@@ -186,6 +186,20 @@ pub fn parse(file: &str, src: &str) -> Result<KernelFile, LapError> {
 /// JAX step 5: the declarations in `src[start..end]` (a `.lapsampler`'s
 /// `target { data { ... } }`), with spans in `src`'s own lines and columns:
 /// everything outside the range is blanked before parsing.
+/// Stan's constrained container types, which a target does not have.
+const STAN_ONLY_TYPES: &[&str] = &[
+    "simplex",
+    "unit_vector",
+    "sum_to_zero_vector",
+    "ordered",
+    "positive_ordered",
+    "cholesky_factor_corr",
+    "cholesky_factor_cov",
+    "corr_matrix",
+    "cov_matrix",
+    "row_vector",
+];
+
 pub fn parse_decls(file: &str, src: &str, start: usize, end: usize) -> Result<Vec<Decl>, LapError> {
     let blanked: String = src
         .char_indices()
@@ -214,6 +228,25 @@ pub fn parse_decls(file: &str, src: &str, start: usize, end: usize) -> Result<Ve
                 "an array in a target's data takes its length from the data: write `array[] int y`, \
                  without a length"
                     .to_string(),
+            );
+        }
+        // Stan's constrained types are not target types (yet): name the
+        // type instead of "expected a type".
+        let word: String = blanked[at.min(blanked.len())..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if STAN_ONLY_TYPES.contains(&word.as_str()) {
+            return LapError::new(
+                file,
+                Span { line, col },
+                format!(
+                    "`{word}` is a Stan type that a target does not have in this release: a \
+                     target's types are int, real, vector, matrix and array[] of those, with \
+                     <lower=...> and <upper=...>. help: declare the unconstrained values and \
+                     transform them in the function (with the log Jacobian), or keep this \
+                     model in Stan"
+                ),
             );
         }
         let e = e.renamed_rules(rule_name);
