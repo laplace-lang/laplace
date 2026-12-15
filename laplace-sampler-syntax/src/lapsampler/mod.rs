@@ -951,7 +951,10 @@ impl SamplerFile {
         // JAX step 9: a batch kernel needs batched data, and a batched
         // target is only worth having with a kernel that reads batches.
         let batched = target.as_ref().is_some_and(|t| t.batch.is_some());
-        for l in &ast.lines {
+        // A target with errors of its own has already said what is wrong:
+        // no second error claiming there is no target.
+        let target_failed = ast.target.is_some() && target.is_none();
+        for l in ast.lines.iter().filter(|_| !target_failed) {
             let mut ls = vec![];
             leaves(&l.kernel, &mut ls);
             for (key, sp) in ls {

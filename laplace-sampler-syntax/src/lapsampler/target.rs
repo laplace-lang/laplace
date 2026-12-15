@@ -814,6 +814,27 @@ mod tests {
         }
     }
 
+    /// A batched target with a mistake reports that mistake only, not also
+    /// "sgld uses batches: ... this sampler has no target".
+    #[test]
+    fn a_broken_batched_target_is_one_error_not_two() {
+        let d = dir(
+            "batch_cascade",
+            "functions {\n  real p(real mu) { return normal_lpdf(mu | 0, 1); }\n  \
+             real l(vector y, real mu) { return normal_lpdf(y | mu, 1); }\n}\n",
+        );
+        let src = "sampler s {\n  target {\n    data { int<lower=1> N; batch(10) { vector[N] y; } }\n    \
+                   parameters { real mu; }\n    log_prior = ./model.lapkernel::p(mu);\n    \
+                   log_likelihood = ./model.lapkernel::p(mu);\n  }\n  kernel { rest : sgld(); }\n}\n";
+        let errs: Vec<String> = SamplerFile::from_source("s.lapsampler", src.to_string(), &d)
+            .unwrap_err()
+            .iter()
+            .map(|e| e.to_string())
+            .collect();
+        assert!(errs.iter().any(|e| e.contains("takes none of the batched data")), "{errs:?}");
+        assert!(!errs.iter().any(|e| e.contains("uses batches")), "{errs:?}");
+    }
+
     /// Stan's constrained types name themselves, not "expected a type".
     #[test]
     fn a_stan_only_type_is_named() {
