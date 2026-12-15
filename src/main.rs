@@ -1001,18 +1001,56 @@ fn cmd_build(
         );
     }
 
+    // `#include` lines are copied as they are, and Stan resolves them
+    // against its include paths, not against the file that has them: name
+    // the folder they were written relative to (rough edge 37).
+    let source_dir = file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    // Only the model's own: `--split-functions` writes `#include` lines
+    // for files it puts next to the output, which already resolve.
+    let includes = generated.source.lines().any(|l| {
+        l.trim_start().strip_prefix("#include").is_some_and(|rest| {
+            let name = rest
+                .trim()
+                .trim_matches(|c| c == '"' || c == '<' || c == '>');
+            !generated.function_files.iter().any(|f| f.file_name == name)
+        })
+    });
+    if includes {
+        println!(
+            "note: {} keeps the model's `#include` lines; Stan looks for those files in its \
+             include paths, so compile with `{}` among them -- `stanc --include-paths={}`, or \
+             `cmdstan_model(..., include_paths = \"{}\")` in cmdstanr",
+            output_path.display(),
+            source_dir.display(),
+            source_dir.display(),
+            source_dir.display(),
+        );
+    }
+
     if validate {
-        validate::validate(&stanc_command(), &output_path, &generated)?;
+        let extra = if includes { vec![source_dir] } else { vec![] };
+        validate::validate_with_includes(&stanc_command(), &output_path, &generated, &extra)?;
         println!("stanc: OK");
     }
 
     Ok(())
 }
 
-/// Which `stanc` binary/command to invoke for `--validate`. Overridable via
-/// `LAPLACE_STANC` so tests never depend on a real stanc install.
+/// Which `stanc` binary/command to invoke for `--validate`: `LAPLACE_STANC`
+/// (so tests never depend on a real stanc install), else CmdStan's own
+/// `bin/stanc` when CmdStan is found, else `stanc` on PATH -- the same
+/// order `laplace test --no-run` uses.
 fn stanc_command() -> String {
-    env::var("LAPLACE_STANC").unwrap_or_else(|_| "stanc".to_string())
+    env::var("LAPLACE_STANC").unwrap_or_else(|_| {
+        testing::cmdstan::find_cmdstan(None, home_dir().as_deref())
+            .map(|root| root.join("bin").join("stanc"))
+            .filter(|stanc| stanc.is_file())
+            .map_or_else(|| "stanc".to_string(), |stanc| stanc.display().to_string())
+    })
 }
 
 fn default_output_path(file: &Path) -> PathBuf {

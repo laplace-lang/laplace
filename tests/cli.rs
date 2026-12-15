@@ -2915,7 +2915,8 @@ fn a_macro_expansion_that_would_redeclare_a_name_is_refused() {
         stderr(&out)
     );
 
-    // And against itself, when an element is repeated.
+    // And a repeated element, which is refused before it can collide
+    // with itself (rough edge 27).
     p.write_project_file(
         "model.laplace",
         concat!(
@@ -2927,7 +2928,7 @@ fn a_macro_expansion_that_would_redeclare_a_name_is_refused() {
     let out = p.run(&["build", "model.laplace"]);
     assert!(!out.status.success());
     assert!(
-        stderr(&out).contains("`alpha_z` is declared twice"),
+        stderr(&out).contains("names `alpha` twice"),
         "{}",
         stderr(&out)
     );
@@ -2998,4 +2999,51 @@ fn a_project_with_no_expand_statements_is_unaffected_by_macros() {
         .status
         .success());
     stanc_accepts(&p, "build/model.stan");
+}
+
+/// Rough edge 37: a model's own `#include` is copied as it is into
+/// `build/`, where Stan does not look for it. `--validate` passes the
+/// source's folder as an include path too, and the build says so.
+#[test]
+fn build_validate_resolves_the_models_own_includes() {
+    let mut project = setup();
+    fs::create_dir_all(project.dir.join("parts")).unwrap();
+    project.write_project_file(
+        "parts/x.stanfunctions",
+        "real twice(real x) { return 2 * x; }\n",
+    );
+    project.write_project_file(
+        "model.laplace",
+        "functions {\n#include parts/x.stanfunctions\n}\nparameters { real a; }\nmodel { a ~ normal(twice(1), 1); }\n",
+    );
+    let args_file = project.dir.join("stanc_args.txt");
+    let script = project.dir.join("recording_stanc.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+            args_file.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    project.extra_env.push((
+        "LAPLACE_STANC".to_string(),
+        script.to_string_lossy().to_string(),
+    ));
+
+    let out = project.run(&["build", "model.laplace", "--validate"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("keeps the model's `#include` lines"),
+        "{}",
+        stdout(&out)
+    );
+    let args = fs::read_to_string(&args_file).unwrap();
+    assert!(
+        args.lines().any(|a| a == "--include-paths=build,."),
+        "{args}"
+    );
 }

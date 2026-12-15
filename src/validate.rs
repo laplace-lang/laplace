@@ -48,13 +48,32 @@ pub fn validate(
     path: &Path,
     generated: &GeneratedStan,
 ) -> Result<(), ValidateError> {
+    validate_with_includes(command, path, generated, &[])
+}
+
+/// [`validate`] with more include paths after the output's own directory:
+/// `laplace build` adds the source file's directory, so an `#include` the
+/// model wrote relative to itself still resolves (rough edge 37).
+pub fn validate_with_includes(
+    command: &str,
+    path: &Path,
+    generated: &GeneratedStan,
+    extra: &[PathBuf],
+) -> Result<(), ValidateError> {
     let include_dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    let mut includes = vec![include_dir.display().to_string()];
+    for dir in extra {
+        let dir = dir.display().to_string();
+        if !includes.contains(&dir) {
+            includes.push(dir);
+        }
+    }
     let scratch = tempfile::tempdir().map_err(ValidateError::Scratch)?;
     let output = Command::new(command)
-        .arg(format!("--include-paths={}", include_dir.display()))
+        .arg(format!("--include-paths={}", includes.join(",")))
         .arg(format!(
             "--o={}",
             scratch.path().join("model.hpp").display()
