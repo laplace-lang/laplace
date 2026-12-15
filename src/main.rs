@@ -1465,7 +1465,13 @@ fn cmd_test(path: Option<PathBuf>, options: &TestOptions<'_>) -> Result<(), CliE
     let package_dir = release::find_package_dir(&start)?;
     let manifest = manifest::read_package_manifest(&package_dir.join("laplace.toml"))?;
     match manifest.kind {
-        manifest::PackageKind::Functions => {}
+        manifest::PackageKind::Functions => {
+            if let Ok(sources) = package::read_package_sources(&package_dir) {
+                if let Some(w) = package::unread_warning(&sources.unread) {
+                    eprintln!("warning: {w}");
+                }
+            }
+        }
         manifest::PackageKind::Models => {
             if options.no_run || options.cmdstan.is_some() {
                 return Err(CliError::Message(

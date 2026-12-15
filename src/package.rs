@@ -38,6 +38,25 @@ pub enum PackageError {
     LaplaceLib(#[from] LaplaceLibError),
 
     #[error(
+        "{file} has a `functions {{ }}` block, which a package's `.stan` file cannot have\n  \
+         help: a package's `.stan` file holds bare function definitions -- delete the \
+         `functions {{` line and its closing `}}`, or rename the file to `.laplacelib`, \
+         which may keep the wrapper"
+    )]
+    StanFileHasFunctionsBlock { file: String },
+
+    #[error(
+        "package `{package}` lists `{export}` in `exports`, but no file it reads defines it\n  \
+         read: {read}{hint}"
+    )]
+    ExportNotFound {
+        package: String,
+        export: String,
+        read: String,
+        hint: String,
+    },
+
+    #[error(
         "{kind} `{name}` is defined twice\n  --> {first}\n  --> {second}\n  help: a {kind} \
          cannot be overloaded -- delete one definition or rename it"
     )]
@@ -104,6 +123,12 @@ pub struct PackageSources {
     pub templates: Vec<LocatedTemplate>,
     /// Every `@macro` the package defines, with where it was written.
     pub macros: Vec<LocatedMacro>,
+    /// Source-looking files laplace does *not* read, relative to the
+    /// package directory: `.stanfunctions` files, and `.laplacelib` files
+    /// in subfolders (rough edges 38 and 45). Only the files directly in
+    /// the package directory with `.stan` or `.laplacelib` are read; these
+    /// are reported so their functions do not silently go missing.
+    pub unread: Vec<String>,
     /// A `.laplacelib` name with both a `pub` and a non-`pub` definition,
     /// as `(name, item kind)`. Reported as an error by
     /// [`load_with_manifest`], which knows the package's name.
@@ -187,6 +212,12 @@ pub fn read_package_sources(package_dir: &Path) -> Result<PackageSources, Packag
                 segments: parsed.segments,
             });
         } else {
+            if crate::parser::blocks::find_top_level_blocks(&text)
+                .iter()
+                .any(|b| b.kind == crate::parser::blocks::BlockKind::Functions)
+            {
+                return Err(PackageError::StanFileHasFunctionsBlock { file });
+            }
             body.push_str(&text);
             origin.files.push(FileOrigin {
                 file,
@@ -247,7 +278,58 @@ pub fn read_package_sources(package_dir: &Path) -> Result<PackageSources, Packag
         public_items,
         templates,
         macros,
+        unread: unread_sources(package_dir),
         inconsistent: first_inconsistent_visibility(&seen),
+    })
+}
+
+/// See [`PackageSources::unread`]. Sorted; folders laplace writes or reads
+/// for other purposes (`build`, `tests`, `kernels`, `models`) and hidden
+/// ones are skipped.
+fn unread_sources(package_dir: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, top: bool, out: &mut Vec<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                let skipped = name.starts_with('.')
+                    || (top && matches!(name.as_str(), "build" | "tests" | "kernels" | "models"));
+                if !skipped {
+                    walk(root, &path, false, out);
+                }
+            } else if kind.is_file() {
+                let ext = path.extension().and_then(|e| e.to_str());
+                let unread =
+                    ext == Some("stanfunctions") || (!top && ext == Some(LAPLACELIB_EXTENSION));
+                if unread {
+                    let rel = path.strip_prefix(root).unwrap_or(&path);
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(package_dir, package_dir, true, &mut out);
+    out.sort();
+    out
+}
+
+/// One line saying which files of a package are not read, for warnings.
+pub fn unread_warning(unread: &[String]) -> Option<String> {
+    (!unread.is_empty()).then(|| {
+        format!(
+            "{} {} not read -- laplace reads only the `.stan` and `.laplacelib` files directly \
+             in the package folder, so {} functions do not exist for users",
+            unread.join(", "),
+            if unread.len() == 1 { "is" } else { "are" },
+            if unread.len() == 1 { "its" } else { "their" },
+        )
     })
 }
 
@@ -411,6 +493,30 @@ pub fn load_with_manifest(
 
     let exported = public_names(name, &sources, pkg_manifest)?;
     let signatures = extract_signatures(&sources.body);
+    if let Some(export) = pkg_manifest
+        .exports
+        .iter()
+        .find(|e| !signatures.iter().any(|s| &s.name == *e))
+    {
+        let read: Vec<&str> = sources
+            .origin
+            .files
+            .iter()
+            .map(|f| f.file.as_str())
+            .collect();
+        return Err(PackageError::ExportNotFound {
+            package: name.to_string(),
+            export: export.clone(),
+            read: if read.is_empty() {
+                "no source files".to_string()
+            } else {
+                read.join(", ")
+            },
+            hint: unread_warning(&sources.unread)
+                .map(|w| format!("\n  note: {w}"))
+                .unwrap_or_default(),
+        });
+    }
     Ok(InstalledPackage {
         name: name.to_string(),
         version: pkg_manifest.version.clone(),
@@ -476,6 +582,60 @@ mod tests {
 
     fn manifest_toml(body: &str) -> String {
         body.to_string()
+    }
+
+    #[test]
+    fn a_stan_file_wrapped_in_functions_is_an_error_that_says_so() {
+        // Rough edge 38: it used to be "declares export `twice`, but no
+        // such function was found".
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "h.stan",
+            "functions {\n  real twice(real x) { return 2 * x; }\n}\n",
+        );
+        let err = read_package_sources(tmp.path()).unwrap_err().to_string();
+        assert!(err.contains("h.stan has a `functions { }` block"), "{err}");
+    }
+
+    #[test]
+    fn files_that_are_not_read_are_listed_and_named_by_a_missing_export() {
+        // Rough edges 38 and 45.
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "h.stanfunctions",
+            "real twice(real x) { return 2 * x; }\n",
+        );
+        fs::create_dir_all(tmp.path().join("src")).unwrap();
+        write(
+            tmp.path(),
+            "src/two.laplacelib",
+            "pub real thrice(real x) { return 3 * x; }\n",
+        );
+        fs::create_dir_all(tmp.path().join("tests")).unwrap();
+        write(tmp.path(), "tests/a.laplacelib", "");
+        write(tmp.path(), "one.stan", "real once(real x) { return x; }\n");
+        let sources = read_package_sources(tmp.path()).unwrap();
+        assert_eq!(
+            sources.unread,
+            vec!["h.stanfunctions", "src/two.laplacelib"]
+        );
+
+        let manifest: PackageManifest =
+            toml::from_str("name = \"h\"\nversion = \"0.1.0\"\nexports = [\"twice\"]\n").unwrap();
+        let err = load_with_manifest(tmp.path(), "h", &manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("lists `twice` in `exports`, but no file it reads defines it"),
+            "{err}"
+        );
+        assert!(err.contains("read: one.stan"), "{err}");
+        assert!(
+            err.contains("h.stanfunctions, src/two.laplacelib are not read"),
+            "{err}"
+        );
     }
 
     #[test]

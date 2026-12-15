@@ -476,6 +476,7 @@ fn validate_package(
 
     let sources =
         package::read_package_sources(dir).map_err(|e| ReleaseError::Package(Box::new(e)))?;
+    warnings.extend(package::unread_warning(&sources.unread));
     if !sources.laplacelib_items.is_empty() && sources.public_items.is_empty() {
         problems.push(
             "no `.laplacelib` item is marked `pub`, so the package would export nothing -- \
