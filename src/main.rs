@@ -1519,13 +1519,18 @@ fn sampler_binary_for(package: &str, what: &str, doing: &str) -> Result<PathBuf,
     let binary = find_on_path(SAMPLER_BINARY).ok_or_else(|| {
         CliError::Message(format!(
             "`{package}` is a {what} package: `{doing}` runs its tests with the `laplace-sample` \
-             binary, which is not on PATH\n  help: install it (`cargo install --path \
-             laplace-sample`){}",
+             binary, which is not on PATH\n  help: install it (`cargo install --locked --git \
+             https://github.com/laplace-lang/laplace --tag v{ver} laplace-sample`){}",
             if what == "model" {
-                ", and the laplace-jax runtime (`pip install laplace-jax`)"
+                format!(
+                    ", and the laplace-jax runtime (`pip install \"laplace-jax @ \
+                     git+https://github.com/laplace-lang/laplace@v{ver}#subdirectory=laplace-jax\"`)",
+                    ver = env!("CARGO_PKG_VERSION")
+                )
             } else {
-                ""
-            }
+                String::new()
+            },
+            ver = env!("CARGO_PKG_VERSION")
         ))
     })?;
     warn_on_sampler_version_mismatch(&binary);

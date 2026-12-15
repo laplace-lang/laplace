@@ -58,7 +58,7 @@ pub enum JaxTarget<'a> {
 pub const STAN_WARNING: &str = "warning: a Stan model on the JAX backend runs through BridgeStan, \
 on the CPU: every evaluation leaves JAX, so there is no speedup and the CPU backend (drop \
 --backend jax) is faster. This path is for conformance testing. help: for the GPU, write \
-the log density in JAX (--target file.py:function)";
+the model as a `target { }` in a .lapsampler, or as a JAX function (--target file.py:function)";
 
 /// How a draw reaches the CSV: as it is (a Python target), constrained by
 /// the Stan model, or by a `target { }`'s transforms.
@@ -892,11 +892,14 @@ pub fn collect(cfg: &serde_json::Value) -> anyhow::Result<Collected> {
     })
 }
 
+/// laplace-jax is not on PyPI yet, so the hint installs it from the
+/// compiler's release tag, the same version by construction.
 pub(crate) fn install_help() -> String {
     format!(
         "the JAX backend runs `$LAPLACE_PYTHON -m laplace_jax.cli` (else python3); that \
-         Python needs jax and laplace-jax {v}: `pip install laplace-jax=={v}` (add \
-         \"jax[cuda12]\" for an NVIDIA GPU)",
+         Python needs jax and laplace-jax {v}: `pip install \
+         \"laplace-jax @ git+https://github.com/laplace-lang/laplace@v{v}#subdirectory=laplace-jax\"` \
+         (add \"jax[cuda12]\" for an NVIDIA GPU)",
         v = crate::VERSION
     )
 }
