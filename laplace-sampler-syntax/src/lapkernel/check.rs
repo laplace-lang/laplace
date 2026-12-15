@@ -2502,6 +2502,12 @@ fn show_number(v: f64) -> String {
     format!("{v}")
 }
 
+/// "a vector", "an array[] real", "an int".
+fn with_article(t: &str) -> String {
+    let an = t.starts_with(|c: char| "aeiou".contains(c));
+    format!("{} {t}", if an { "an" } else { "a" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::parse::parse;
@@ -3678,10 +3684,4 @@ mod tests {
             assert_eq!(warnings(good), Vec::<String>::new(), "{good}");
         }
     }
-}
-
-/// "a vector", "an array[] real", "an int".
-fn with_article(t: &str) -> String {
-    let an = t.starts_with(|c: char| "aeiou".contains(c));
-    format!("{} {t}", if an { "an" } else { "a" })
 }
