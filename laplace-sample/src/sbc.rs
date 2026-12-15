@@ -148,7 +148,7 @@ fn replicate(
     let mut built = sampler.build_chain(dyn_t, &params, s.warmup, draws)?;
     let mut out = vec![0.0; 2 + J];
     let mut below = vec![0usize; 2 + J];
-    let mut kept: Vec<Vec<f64>> = vec![Vec::with_capacity(L); 2 + J];
+    let mut kept: Vec<Vec<f64>> = (0..2 + J).map(|_| Vec::with_capacity(L)).collect();
     let mut i = 0u64;
     let mut rng = chain_rng(s.seed, 1 + r as u64);
     let init = crate::optimize::start(
@@ -224,7 +224,7 @@ fn replicate_population(
     let o = o?;
     let members = &o.draws[0];
     let mut below = vec![0usize; 2 + J];
-    let mut kept: Vec<Vec<f64>> = vec![Vec::with_capacity(L); 2 + J];
+    let mut kept: Vec<Vec<f64>> = (0..2 + J).map(|_| Vec::with_capacity(L)).collect();
     for l in 0..L {
         let x = &members[l % n][l];
         for (k, v) in x.iter().take(2 + J).enumerate() {
@@ -523,7 +523,7 @@ pub fn run_sbc_jax(kernel: &crate::jax::JaxKernel, s: SbcSettings) -> anyhow::Re
         )?;
         let mut out = vec![0.0; 2 + J];
         let mut below = vec![0usize; 2 + J];
-        let mut kept: Vec<Vec<f64>> = vec![Vec::with_capacity(L); 2 + J];
+        let mut kept: Vec<Vec<f64>> = (0..2 + J).map(|_| Vec::with_capacity(L)).collect();
         for q in chain {
             model.param_constrain::<&StanLibrary>(q, true, false, &mut out, None)?;
             for (k, v) in out.iter().enumerate() {
