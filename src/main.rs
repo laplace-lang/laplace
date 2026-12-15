@@ -49,6 +49,7 @@ enum Command {
     },
     /// Compile a .laplace file to .stan
     Build {
+        /// The .laplace file to compile
         file: PathBuf,
         /// Output file (default: build/<name>.stan). An existing directory,
         /// or a path ending in `/`, means `<dir>/<name>.stan`.
@@ -79,19 +80,24 @@ enum Command {
     /// Add a dependency (optionally pinned to `<pkg>@<version>`), resolving
     /// it and updating laplace.toml + laplace.lock. Pass `--git <url>` with
     /// `--tag <tag>` or `--rev <rev>` to add a git dependency instead of
-    /// resolving from the local registry, and `--subdir <path>` if that
+    /// resolving from the package index, and `--subdir <path>` if that
     /// repository keeps the package below its top level. Pass `--path <dir>`
     /// to depend on a local directory instead, re-read on every
     /// install/build/doc so edits show up without a version bump.
     Add {
+        /// The package's name, optionally with a version range: `stats`,
+        /// `stats@1.2`
         package: String,
+        /// A git repository to take the package from (with --tag or --rev)
         #[arg(long, conflicts_with = "path")]
         git: Option<String>,
         /// A local package directory (relative to the project)
         #[arg(long)]
         path: Option<String>,
+        /// With --git: the tag to pin
         #[arg(long)]
         tag: Option<String>,
+        /// With --git: the commit to pin
         #[arg(long)]
         rev: Option<String>,
         /// Directory inside the git repository (or --path directory)
@@ -107,6 +113,7 @@ enum Command {
     /// it allows -- a direct dependency, or one another library brings in.
     /// Without a package, every locked package
     Update {
+        /// The package to update (default: every locked package)
         package: Option<String>,
         /// Use the local copy of the package index as it is, without
         /// updating it
@@ -116,6 +123,7 @@ enum Command {
     /// Remove a dependency from laplace.toml, and from laplace.lock along
     /// with every package only it needed
     Remove {
+        /// The dependency to remove
         package: String,
         /// Use the local copy of the package index as it is, without
         /// updating it
@@ -180,6 +188,7 @@ enum Command {
     Yank {
         /// `<package>@<version>`
         spec: String,
+        /// Restore a yanked version instead
         #[arg(long)]
         undo: bool,
     },
@@ -246,6 +255,7 @@ enum Command {
     /// Show what the package index records about a registered package:
     /// repository, owners, license, authors, every version
     Info {
+        /// The registered package's name
         package: String,
         /// Use the local copy of the package index as it is, without
         /// updating it
@@ -255,6 +265,7 @@ enum Command {
     /// Print the compiler version (`--verbose` adds the commit, build date,
     /// target and the directories laplace reads and writes)
     Version {
+        /// Also print the commit, build date, target and directories
         #[arg(short, long)]
         verbose: bool,
     },
@@ -289,10 +300,13 @@ enum RegistryCommand {
     /// Write a new entry with no versions, in canonical form (the approve
     /// workflow turns a registration issue into one)
     NewEntry {
+        /// The package's name
         #[arg(long)]
         name: String,
+        /// The package's git repository
         #[arg(long)]
         repo: String,
+        /// The directory inside the repository holding laplace.toml
         #[arg(long)]
         subdir: Option<String>,
         /// A GitHub login allowed to publish (repeatable)
@@ -304,14 +318,16 @@ enum RegistryCommand {
         /// The registration date, YYYY-MM-DD
         #[arg(long)]
         date: String,
+        /// The SPDX license expression
         #[arg(long)]
         license: Option<String>,
-        /// Repeatable
+        /// An author (repeatable)
         #[arg(long = "author")]
         authors: Vec<String>,
+        /// A one-line description
         #[arg(long)]
         description: Option<String>,
-        /// Repeatable
+        /// A credit line (repeatable)
         #[arg(long = "credit")]
         credits: Vec<String>,
         /// The index checkout (default: the current directory)

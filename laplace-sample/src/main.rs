@@ -16,7 +16,7 @@ use laplace_sample::sample::{check_sampler, display, sample, SampleArgs};
 #[command(
     name = "laplace-sample",
     version,
-    about = "Custom samplers for laplace models (BridgeStan backend)"
+    about = "Custom samplers for laplace models, on the CPU (through BridgeStan) or on JAX"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -87,8 +87,8 @@ enum Command {
         /// Where the chains run: `cpu` (this program, the default) or `jax`
         /// (experimental: every chain at once in JAX, on a GPU if JAX has
         /// one; needs the Python package laplace-jax, run with
-        /// $LAPLACE_PYTHON, else python3). The kernel must be rwm, mala, a
-        /// .lapkernel marked `: jax`, or a .lapsampler with one kernel line
+        /// $LAPLACE_PYTHON, else python3). The kernel must be rwm, mala, sgld,
+        /// sghmc, a .lapkernel marked `: jax`, or a .lapsampler with one kernel line
         /// (`rest : <kernel>`). A .lapsampler's `target { }` runs only here
         #[arg(long, default_value = "cpu", value_parser = ["cpu", "jax"])]
         backend: String,
@@ -125,6 +125,7 @@ enum NewWhat {
     /// laplace.toml, kernels/<name>.lapkernel, tests/<name>.test.toml and
     /// README.md. Inside one: only the kernel and its test file.
     Kernel {
+        /// The kernel's name
         name: String,
         /// `proposal` (ends in propose(), Metropolis-Hastings) or `direct`
         /// (ends in move())
@@ -141,6 +142,7 @@ enum NewWhat {
     /// tests/<name>.test.toml and README.md. Inside one: only the model
     /// and its tests.
     Model {
+        /// The model function's name
         name: String,
         /// The new package's name, when creating one (default: the
         /// model's name). Inside a model package it must be that package.
@@ -154,9 +156,11 @@ enum SamplerAction {
     /// Check a .lapsampler: syntax, every kernel resolves (built-ins,
     /// local .lapkernel files and library kernels, which are checked too),
     /// settings, the adapt() contracts. With --model, also that every model
-    /// parameter is in exactly one block (coverage, D2). Given a .lapkernel,
+    /// parameter is in exactly one block. A .lapsampler with a `target { }`
+    /// needs no model: the target is checked instead. Given a .lapkernel,
     /// check that one kernel.
     Check {
+        /// A .lapsampler or .lapkernel file
         file: PathBuf,
         /// The model whose parameters the blocks must cover (.laplace or
         /// .stan); compiled with BridgeStan, cached
@@ -167,15 +171,22 @@ enum SamplerAction {
         data: Option<PathBuf>,
     },
     /// A kernel's documentation: doc comments, tuning values with their
-    /// @adapt tags, and whether its step ends in propose() or move().
-    /// `<package>::<kernel>` (an installed kernel package; `laplace doc`
-    /// forwards here) or a .lapkernel file.
-    Doc { spec: String },
-    /// Experimental (JAX step 2): compile a kernel marked `: jax` to a
-    /// Python module for the laplace-jax runtime. Prints it, or writes it
-    /// to --out.
+    /// @adapt tags, and whether its step ends in propose() or move(). Also
+    /// a model package's functions (`laplace doc` forwards here for kernel
+    /// and model packages).
+    Doc {
+        /// `<package>::<kernel>`, `<package>::<function>`, `<package>`, a
+        /// built-in kernel, or a .lapkernel file
+        spec: String,
+    },
+    /// Experimental: compile a kernel marked `: jax` to the Python module
+    /// the laplace-jax runtime runs. Prints it, or writes it to --out. For
+    /// reading what JAX will run; `laplace sample --backend jax` does this
+    /// itself.
     EmitJax {
+        /// The .lapkernel file
         kernel: PathBuf,
+        /// Write the module to this file instead of printing it
         #[arg(short, long)]
         out: Option<PathBuf>,
     },

@@ -98,6 +98,10 @@ they are marked **(output)**.
 - The CSV header of a batched target names both halves and the batch size
   used (`# laplace_target = prior + lik, batches of 50 (...)`), not only
   the prior, so a run can be repeated from its files.
+- Every command-line argument has a help text, and the help no longer
+  says "local registry" (`laplace add` resolves from the package index),
+  "(BridgeStan backend)" for `laplace-sample`, or internal plan names.
+  `--backend` lists sgld and sghmc among the JAX kernels.
 
 - **(output)** Code in front of `@expand` on the same line was silently
   deleted; it is now an error.
