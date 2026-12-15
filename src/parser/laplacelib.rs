@@ -188,6 +188,16 @@ pub enum LaplaceLibError {
     },
 
     #[error("{error}\n  --> {path}:{line}:{column}\n  help: {help}")]
+    Misplaced {
+        path: PathBuf,
+        line: usize,
+        column: usize,
+        help: String,
+        #[source]
+        error: crate::parser::misplaced::Misplaced,
+    },
+
+    #[error("{error}\n  --> {path}:{line}:{column}\n  help: {help}")]
     UnknownDirective {
         path: PathBuf,
         line: usize,
@@ -224,6 +234,19 @@ pub fn parse(path: &Path, source: &str) -> Result<LaplaceLibFile, LaplaceLibErro
             line,
             column,
             help: error.help(),
+            error,
+        });
+    }
+
+    if let Err(error) =
+        crate::parser::misplaced::check(source, crate::parser::misplaced::Dialect::Library)
+    {
+        let (line, column) = line_col(source, error.offset);
+        return Err(LaplaceLibError::Misplaced {
+            path: path.to_path_buf(),
+            line,
+            column,
+            help: error.help.clone(),
             error,
         });
     }

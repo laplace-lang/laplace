@@ -29,6 +29,12 @@ pub enum LibraryBlockError {
     UnclosedBlock { start: usize },
 
     #[error(
+        "a second `library {{ }}` block, on line {line} (the first is on line {first})\n  help: \
+         a model has one `library {{ }}` block; move these imports into the first one"
+    )]
+    SecondBlock { line: usize, first: usize },
+
+    #[error(
         "malformed import statement `{statement}`: expected `import <name>` or `import <name>@<version>`"
     )]
     MalformedImport { statement: String },
@@ -58,6 +64,18 @@ pub fn parse_library_block(source: &str) -> Result<Option<LibraryBlock>, Library
     let Some((keyword_start, open_brace)) = find_library_block_header(source) else {
         return Ok(None);
     };
+    // Rough edge 3: a second block used to be copied into the output.
+    let libraries: Vec<_> = crate::parser::blocks::find_top_level_blocks(source)
+        .into_iter()
+        .filter(|b| b.kind == crate::parser::blocks::BlockKind::Library)
+        .collect();
+    if let [first, second, ..] = libraries.as_slice() {
+        let line = |at: usize| source[..at].matches('\n').count() + 1;
+        return Err(LibraryBlockError::SecondBlock {
+            line: line(second.byte_range.start),
+            first: line(first.byte_range.start),
+        });
+    }
 
     let close_brace =
         find_matching_brace(source, open_brace).ok_or(LibraryBlockError::UnclosedBlock {
@@ -222,6 +240,18 @@ fn parse_one_import(statement: &str) -> Result<ImportStatement, LibraryBlockErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_library_block_is_an_error() {
+        let src = "library {\n  import a\n}\ndata { }\nlibrary {\n  import b\n}\n";
+        assert_eq!(
+            parse_library_block(src).unwrap_err(),
+            LibraryBlockError::SecondBlock { line: 5, first: 1 }
+        );
+        // One in a comment does not count.
+        let src = "library {\n  import a\n}\n// library { import b }\n";
+        assert!(parse_library_block(src).is_ok());
+    }
 
     #[test]
     fn no_library_block_returns_none() {

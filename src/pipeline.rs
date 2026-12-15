@@ -102,6 +102,16 @@ pub enum PipelineError {
     },
 
     #[error("{error}\n  --> {name}:{line}:{column}\n  help: {help}")]
+    Misplaced {
+        name: String,
+        line: usize,
+        column: usize,
+        help: String,
+        #[source]
+        error: crate::parser::misplaced::Misplaced,
+    },
+
+    #[error("{error}\n  --> {name}:{line}:{column}\n  help: {help}")]
     UnknownDirective {
         name: String,
         line: usize,
@@ -146,6 +156,19 @@ pub fn compile(request: CompileRequest<'_>) -> Result<GeneratedStan, PipelineErr
                         line,
                         column,
                         help: error.help(),
+                        error,
+                    });
+                }
+                if let Err(error) = crate::parser::misplaced::check(
+                    source,
+                    crate::parser::misplaced::Dialect::Model,
+                ) {
+                    let (line, column) = line_col(source, error.offset);
+                    return Err(PipelineError::Misplaced {
+                        name: source_name.clone(),
+                        line,
+                        column,
+                        help: error.help.clone(),
                         error,
                     });
                 }
