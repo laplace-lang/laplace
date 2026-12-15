@@ -849,18 +849,18 @@ fn builtin_entry(b: BuiltIn) -> KernelEntry {
 pub fn jax_kernel_entries() -> Vec<KernelEntry> {
     crate::builtin_kernels::JAX_KERNELS
         .iter()
-        .map(|(name, src)| {
+        .map(|(name, src)| (name, src, "built-in, JAX backend"))
+        .chain(
+            crate::builtin_kernels::POPULATION_KERNELS
+                .iter()
+                .map(|(name, src)| (name, src, "built-in, population")),
+        )
+        .map(|(name, src, label)| {
             let file = PathBuf::from(format!("{name}.lapkernel"));
             match LapKernelFile::from_source(&format!("{name}.lapkernel"), src.to_string()) {
                 Ok(f) => KernelEntry {
                     file: None,
-                    ..file_entry(
-                        &f,
-                        name.to_string(),
-                        KernelOrigin::BuiltIn,
-                        file,
-                        "built-in, JAX backend",
-                    )
+                    ..file_entry(&f, name.to_string(), KernelOrigin::BuiltIn, file, label)
                 },
                 Err(e) => failed(name.to_string(), KernelOrigin::BuiltIn, file, e),
             }

@@ -1,0 +1,7 @@
+// Rough edge 55: the shipped demcz, by name.
+sampler shipped_demcz {
+  kernel {
+    rest : adapt(demcz());
+  }
+  population { size = 8; shared_archive { } }
+}

@@ -2514,6 +2514,17 @@ mod tests {
         format!("kernel k : jax uses batches {{\n  step {{\n{step}\n  }}\n}}\n")
     }
 
+    /// Rough edge 55: the shipped population kernels check.
+    #[test]
+    fn the_shipped_population_kernels_check() {
+        for (name, src) in crate::builtin_kernels::POPULATION_KERNELS {
+            let k = parse(&format!("{name}.lapkernel"), src).unwrap();
+            let c = check(name, &k, Some(4), &Registry::standard())
+                .unwrap_or_else(|e| panic!("{name}: {e:#?}"));
+            assert!(c.uses_population, "{name}");
+        }
+    }
+
     #[test]
     fn the_built_in_sg_kernels_check() {
         for (name, src) in crate::builtin_kernels::JAX_KERNELS {

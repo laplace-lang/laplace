@@ -1,0 +1,7 @@
+// Rough edge 55: the shipped demc, by name.
+sampler shipped_demc {
+  kernel {
+    rest : adapt(demc());
+  }
+  population { size = 20; }
+}

@@ -405,7 +405,7 @@ fn leaves(k: &KExpr, out: &mut Vec<(String, Span)>) {
         }
         // JAX step 9: sgld and sghmc are .lapkernel sources under their names.
         KExpr::BuiltIn { name, span, .. } => {
-            if crate::builtin_kernels::jax_kernel(name).is_some() {
+            if crate::builtin_kernels::shipped_kernel(name).is_some() {
                 out.push((name.clone(), *span));
             }
         }
@@ -1016,10 +1016,11 @@ fn check_kexpr(
 ) {
     match k {
         KExpr::BuiltIn { name, args, span } => match BuiltIn::parse(name) {
-            Err(_) if crate::builtin_kernels::jax_kernel(name).is_some() => {
+            Err(_) if crate::builtin_kernels::shipped_kernel(name).is_some() => {
                 // JAX step 9: a JAX-only kernel, by name; its arguments are
-                // its tuning values, as for any .lapkernel.
-                let src = crate::builtin_kernels::jax_kernel(name).unwrap();
+                // its tuning values, as for any .lapkernel. Rough edge 55:
+                // the population kernels demc and demcz too.
+                let src = crate::builtin_kernels::shipped_kernel(name).unwrap();
                 let loaded = LapKernelFile::from_source(&format!("{name}.lapkernel"), src.to_string());
                 load_kernel(c, name, loaded, args, *span, kernels);
             }
@@ -1041,7 +1042,7 @@ fn check_kexpr(
             Err(_) => c.err(
                 *span,
                 format!(
-                    "unknown kernel `{name}`: the built-in kernels are nuts, rwm, mala and hmc (and sgld and sghmc on the JAX backend); a local kernel is a \
+                    "unknown kernel `{name}`: the built-in kernels are nuts, rwm, mala and hmc, demc and demcz for a population (and sgld and sghmc on the JAX backend); a local kernel is a \
                      path such as ./kernels/{name}.lapkernel; a library kernel is <package>::{name}"
                 ),
             ),
