@@ -69,8 +69,8 @@ enum Command {
         /// target_accept, max_depth. rwm, mala: step_size, target_accept,
         /// adapt. hmc: the same plus steps, jitter. A .lapkernel file: its
         /// int and real tuning values, adapt, and target_accept if it has
-        /// an @adapt(step_size) value (default: the tag's). Not for a
-        /// .lapsampler, whose settings are in the file.
+        /// an @adapt(step_size) value (default: the tag's). A .lapsampler:
+        /// the first kernel in the file.
         #[arg(long = "set", value_name = "KEY=VALUE")]
         set: Vec<String>,
         /// Directory for the CSV files (`<model>-<chain>.csv`)
