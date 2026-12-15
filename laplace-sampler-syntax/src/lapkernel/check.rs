@@ -648,6 +648,36 @@ impl<'r> Checker<'r> {
                     if let Some(t) = self.expr(e) {
                         self.assignable(&ty, &t, e.span, &format!("tuning value `{}`", d.name));
                     }
+                    // Rough edge 56: `real<lower=0> eps = -1;` was accepted.
+                    // Only when both are plain numbers: anything else is
+                    // checked when the run starts.
+                    let value = literal_number(e);
+                    let below = d.bounds.lower.as_ref().and_then(literal_number);
+                    let above = d.bounds.upper.as_ref().and_then(literal_number);
+                    if let Some(v) = value {
+                        if let Some(lo) = below.filter(|&lo| v < lo) {
+                            self.err(
+                                e.span,
+                                format!(
+                                    "the default {} of `{}` is below its own lower bound {}",
+                                    show_number(v),
+                                    d.name,
+                                    show_number(lo)
+                                ),
+                            );
+                        }
+                        if let Some(hi) = above.filter(|&hi| v > hi) {
+                            self.err(
+                                e.span,
+                                format!(
+                                    "the default {} of `{}` is above its own upper bound {}",
+                                    show_number(v),
+                                    d.name,
+                                    show_number(hi)
+                                ),
+                            );
+                        }
+                    }
                 }
                 None if adapt == Some(AdaptKind::Metric) => {} // all ones, or the identity
                 None => self.err(
@@ -2407,6 +2437,20 @@ fn scalar_rng_call(e: &Expr) -> Option<&str> {
     }
 }
 
+/// The value of a numeric literal, with any number of unary minus signs.
+fn literal_number(e: &Expr) -> Option<f64> {
+    match &e.kind {
+        ExprKind::Int(i) => Some(*i as f64),
+        ExprKind::Real(r) => Some(*r),
+        ExprKind::Unary(UnOp::Neg, inner) => literal_number(inner).map(|v| -v),
+        _ => None,
+    }
+}
+
+fn show_number(v: f64) -> String {
+    format!("{v}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::parse::parse;
@@ -3205,6 +3249,20 @@ mod tests {
             one_error(src, None),
             "3:5: tuning value `eps` needs a default (`= ...`); --set can override it"
         );
+    }
+
+    #[test]
+    fn a_tuning_default_outside_its_own_bounds_is_an_error() {
+        let src =
+            "kernel k {\n  tuning {\n    real<lower=0> eps = -1;\n  }\n  step { move(q); }\n}\n";
+        assert_eq!(
+            one_error(src, None),
+            "3:25: the default -1 of `eps` is below its own lower bound 0"
+        );
+        let src = "kernel k {\n  tuning {\n    real<lower=0, upper=1> a = 1.5;\n  }\n  step { move(q); }\n}\n";
+        assert!(one_error(src, None).contains("is above its own upper bound 1"));
+        let src = "kernel k {\n  tuning {\n    real<lower=0, upper=1> a = 1;\n  }\n  step { move(q); }\n}\n";
+        assert!(run(src, None).is_ok());
     }
 
     // ---- structure -------------------------------------------------------------

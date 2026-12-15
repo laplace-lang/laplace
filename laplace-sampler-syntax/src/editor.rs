@@ -286,9 +286,11 @@ mod tests {
             None,
         );
         assert_eq!(ds.len(), 1);
+        // The missing `;` is reported where it belongs, at the end of
+        // `move(q)` (rough edge 56).
         assert_eq!(
             (ds[0].file.as_str(), ds[0].line, ds[0].column),
-            ("k.lapkernel", 4, 3)
+            ("k.lapkernel", 3, 12)
         );
         assert!(
             ds[0].message.starts_with("syntax error"),

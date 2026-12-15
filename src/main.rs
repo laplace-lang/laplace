@@ -1461,9 +1461,10 @@ fn sampler_release_gate(plan: &release::ReleasePlan, skip: bool) -> Result<(), C
     }
     Err(CliError::Message(format!(
         "not released: {} did not pass the must-pass sampler tests (the tables above say which target and \
-         why)\n  help: fix the kernel, or give it more draws in its tests/<kernel>.test.toml if it did not \
-         converge (a population kernel runs through its tests/<kernel>.lapsampler and is judged by \
-         nested R-hat); --skip-sampler-tests releases without the gate",
+         why)\n  help: fix the kernel, or give it more draws if it did not converge, in the test \
+         file named after it (kernels/NAME.lapkernel reads tests/NAME.test.toml; a population \
+         kernel runs through tests/NAME.lapsampler and is judged by nested R-hat); \
+         --skip-sampler-tests releases without the gate",
         failed.join(", ")
     )))
 }

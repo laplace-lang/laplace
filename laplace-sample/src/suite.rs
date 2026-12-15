@@ -379,6 +379,23 @@ pub fn conventional_config(kernel_file: &Path) -> PathBuf {
         .join(format!("{stem}.test.toml"))
 }
 
+/// The test file a run of `name` (the kernel or sampler as given on the
+/// command line) reads, for messages: its real path when `name` is a
+/// file, else the general form (rough edge 56: it used to say
+/// `tests/<kernel>.test.toml` literally).
+pub fn config_hint(name: &str) -> String {
+    let path = Path::new(name);
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("lapkernel") | Some("lapsampler") => {
+            let config = conventional_config(path);
+            // `kernels/../tests/x.test.toml` reads better without the `..`.
+            let shown = config.to_string_lossy().replace("kernels/../", "");
+            shown.strip_prefix("./").unwrap_or(&shown).to_string()
+        }
+        _ => "the kernel's tests/<name>.test.toml".to_string(),
+    }
+}
+
 /// Where a population kernel's test sampler is by convention (C4, Q39):
 /// `<package>/tests/<name>.lapsampler` for
 /// `<package>/kernels/<name>.lapkernel`, beside its test file. A
@@ -1027,8 +1044,8 @@ pub fn failure_summary(rows: &[Row]) -> String {
         .join(", ");
     if unconverged == failed.len() {
         format!(
-            "{} must-pass target{} did not converge ({names}): give {} more draws in \
-             tests/<kernel>.test.toml, as shown above",
+            "{} must-pass target{} did not converge ({names}): give {} more draws in the \
+             kernel's test file, as shown above",
             failed.len(),
             if failed.len() == 1 { "" } else { "s" },
             if failed.len() == 1 { "it" } else { "them" },
@@ -1047,6 +1064,7 @@ fn ratio(a: Option<f64>, b: Option<f64>) -> String {
 
 /// The pass/fail table and what to do about anything that did not pass.
 pub fn render(name: &str, rows: &[Row]) -> String {
+    let config = config_hint(name);
     let mut out = format!("laplace sampler test: {name}\n\n");
     out += &format!(
         "{:<17} {:<12} {:<17} {:>6} {:>7} {:>7} {:>10} {:>10} {:>9} {:>9} {:>8} {:>8}\n",
@@ -1147,7 +1165,7 @@ pub fn render(name: &str, rows: &[Row]) -> String {
             Verdict::DidNotConverge => {
                 out += &format!(
                     "\n{} did not converge ({} chains x {} draws, thin {}): the run says nothing either way. \
-                     Give it more draws in tests/<kernel>.test.toml:\n  [targets.{}]\n  draws = {}\n  thin = {}\n",
+                     Give it more draws in {config}:\n  [targets.{}]\n  draws = {}\n  thin = {}\n",
                     r.target,
                     c.chains,
                     c.draws,

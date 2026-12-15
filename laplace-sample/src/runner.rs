@@ -495,7 +495,17 @@ impl Sampler {
             }
             Sampler::BuiltIn(s) => s.settings_text(),
             Sampler::File(f) => {
-                let mut items: Vec<String> = vec![format!("adapt:{}", f.adapt)];
+                // Rough edge 56: a kernel with no @adapt tag adapts
+                // nothing, whatever `adapt` says.
+                let adapts = f.adapt
+                    && [
+                        AdaptKind::StepSize,
+                        AdaptKind::Metric,
+                        AdaptKind::TrajectoryLength,
+                    ]
+                    .into_iter()
+                    .any(|k| f.file.has_adapt(k));
+                let mut items: Vec<String> = vec![format!("adapt:{adapts}")];
                 if let Some(t) = f.target_accept {
                     items.push(format!("target_accept:{t}"));
                 }
@@ -636,6 +646,35 @@ mod tests {
         assert_eq!(
             s.settings_text(),
             "adapt:true jitter:true step_size:1 steps:20 target_accept:0.8"
+        );
+    }
+
+    #[test]
+    fn a_kernel_with_nothing_to_adapt_says_adapt_false() {
+        // Rough edge 56: `# laplace_settings` said `adapt:true` anyway.
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.lapkernel");
+        std::fs::write(
+            &plain,
+            "kernel plain {\n  tuning {\n    real<lower=0> eps = 0.5;\n  }\n  step {\n    \
+             propose(q + eps * std_normal_rng(dim), 0);\n  }\n}\n",
+        )
+        .unwrap();
+        let s = Sampler::from_arg(plain.to_str().unwrap(), &[]).unwrap();
+        assert_eq!(s.settings_text(), "adapt:false");
+        let tagged = dir.path().join("tagged.lapkernel");
+        std::fs::write(
+            &tagged,
+            "kernel tagged {\n  tuning {\n    real<lower=0> eps = 0.5 @adapt(step_size, \
+             target_accept = 0.234);\n  }\n  step {\n    propose(q + eps * \
+             std_normal_rng(dim), 0);\n  }\n}\n",
+        )
+        .unwrap();
+        let s = Sampler::from_arg(tagged.to_str().unwrap(), &[]).unwrap();
+        assert!(
+            s.settings_text().starts_with("adapt:true"),
+            "{}",
+            s.settings_text()
         );
     }
 
