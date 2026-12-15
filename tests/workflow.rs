@@ -3185,3 +3185,39 @@ fn release_can_tag_the_current_version_once() {
         stderr(&out)
     );
 }
+
+/// Rough edge 9: an error inside a path library names the file its author
+/// edits, not the cached copy under ~/.laplace/path-packages/.
+#[test]
+fn an_error_in_a_path_library_names_the_authors_file() {
+    let env = setup();
+    let pkg = env.dir("curves-lib");
+    write(
+        &pkg.join("laplace.toml"),
+        "name = \"curves\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &pkg.join("curves.laplacelib"),
+        "pub real twice(real t) { return 2 * t; }\n",
+    );
+    let project = env.dir("project");
+    write(
+        &project.join("model.laplace"),
+        "library {\n  import curves\n}\nmodel {\n}\n",
+    );
+    let out = env.run_in(&project, &["add", "curves", "--path", "../curves-lib"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    write(
+        &pkg.join("curves.laplacelib"),
+        "pub real twice(real t) { return 2 * t; }\npub nonsense\n",
+    );
+    let out = env.run_in(&project, &["build", "model.laplace"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("--> ../curves-lib/curves.laplacelib:2:1"),
+        "{err}"
+    );
+    assert!(!err.contains("path-packages"), "{err}");
+}

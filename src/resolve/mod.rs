@@ -11,7 +11,7 @@
 mod git;
 pub mod graph;
 pub mod lockfile;
-mod path;
+pub mod path;
 
 /// `path+<dir>` lock sources: the directory, relative to the project.
 pub use path::parse_path_source;

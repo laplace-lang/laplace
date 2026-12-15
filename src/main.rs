@@ -324,10 +324,38 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", with_author_paths(err.to_string()));
             ExitCode::FAILURE
         }
     }
+}
+
+/// Rough edge 9: an error inside a `--path` library names its cached copy
+/// (`~/.laplace/path-packages/<name>/<hash>/...`), which is not the file
+/// its author edits. Point at the library's own folder instead, spelled as
+/// laplace.lock spells it. Best effort: without a readable lock in the
+/// current folder the text is left as it is.
+fn with_author_paths(text: String) -> String {
+    let Ok(lock) = resolve::lockfile::read_lockfile(Path::new("laplace.lock")) else {
+        return text;
+    };
+    let Ok(project) = env::current_dir() else {
+        return text;
+    };
+    let cache_root = default_cache_root();
+    let mut text = text;
+    for pkg in &lock.packages {
+        let Some(relative) = resolve::path::parse_path_source(&pkg.source) else {
+            continue;
+        };
+        let Ok(root) = project.join(relative).canonicalize() else {
+            continue;
+        };
+        let cached = resolve::path::cache_dir(&cache_root, &pkg.name, &root);
+        let shown = if relative.is_empty() { "." } else { relative };
+        text = text.replace(&cached.display().to_string(), shown);
+    }
+    text
 }
 
 /// `self-update --check`'s exit status when a newer release exists.
