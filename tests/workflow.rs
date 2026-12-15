@@ -3152,3 +3152,36 @@ fn laplace_test_in_a_kernel_package_runs_the_must_pass_tier() {
         "{err}"
     );
 }
+
+/// Rough edge 41: `laplace init` writes 0.1.0, so the first release of a
+/// package is 0.1.0. That tags the current commit and changes nothing
+/// else; once the tag exists, releasing 0.1.0 again is refused.
+#[test]
+fn release_can_tag_the_current_version_once() {
+    let env = setup();
+    let (work, bare) = release_repo(&env);
+    let head = git(&work, &["rev-parse", "HEAD"]);
+
+    let out = env.run_in(&work, &["release", "0.1.0", "--dry-run"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("its first release"),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(remote_tags(&bare), "");
+
+    let out = env.run_in(&work, &["release", "0.1.0"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(git(&work, &["rev-parse", "HEAD"]), head, "no new commit");
+    assert_eq!(remote_tags(&bare), "0.1.0");
+    assert_eq!(git(&bare, &["rev-parse", "0.1.0^{commit}"]), head);
+
+    let out = env.run_in(&work, &["release", "0.1.0"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("0.1.0 is already released (tag `0.1.0`)"),
+        "{}",
+        stderr(&out)
+    );
+}

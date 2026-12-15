@@ -44,6 +44,12 @@ pub enum ReleaseError {
     )]
     NotNewer { current: String, new: String },
 
+    #[error(
+        "{version} is already released (tag `{tag}`) -- a release must move the version \
+         forward: `laplace release patch`, `minor` or `major`"
+    )]
+    AlreadyReleased { version: String, tag: String },
+
     #[error("{} is not inside a git repository", .0.display())]
     NotARepo(PathBuf),
 
@@ -172,12 +178,16 @@ pub fn plan(package_dir: &Path, bump: &str) -> Result<ReleasePlan, ReleaseError>
         )])
     })?;
     let new = bumped(&current, bump)?;
-    if new <= current {
+    // Rough edge 41: `laplace init` writes 0.1.0, so a first release of
+    // 0.1.0 must be possible. Releasing the current version is allowed
+    // when it has no tag yet (checked below, once the tags are fetched).
+    if new < current {
         return Err(ReleaseError::NotNewer {
             current: current.to_string(),
             new: new.to_string(),
         });
     }
+    let first_of_current = new == current;
 
     let mut warnings = Vec::new();
     validate_package(package_dir, &pkg_manifest, &mut warnings)?;
@@ -227,6 +237,27 @@ pub fn plan(package_dir: &Path, bump: &str) -> Result<ReleasePlan, ReleaseError>
         .collect();
     let (prefix, tag_reason) = tag_prefix(&local_tags);
     let tag = format!("{prefix}{new}");
+    if first_of_current {
+        // Either spelling of the tag means this version was released.
+        for spelling in [format!("v{new}"), new.to_string()] {
+            let remote_has = !git(
+                &repo,
+                &[
+                    "ls-remote",
+                    "--tags",
+                    &remote,
+                    &format!("refs/tags/{spelling}"),
+                ],
+            )?
+            .is_empty();
+            if local_tags.contains(&spelling) || remote_has {
+                return Err(ReleaseError::AlreadyReleased {
+                    version: new.to_string(),
+                    tag: spelling,
+                });
+            }
+        }
+    }
     if local_tags.contains(&tag) {
         return Err(ReleaseError::TagExists {
             tag,
@@ -252,16 +283,28 @@ pub fn plan(package_dir: &Path, bump: &str) -> Result<ReleasePlan, ReleaseError>
             m.strip_prefix(root).ok().map(Path::to_path_buf)
         })
         .unwrap_or_else(|| manifest_path.clone());
-    let steps = vec![
-        format!(
-            "set version = \"{new}\" in {} (was {current})",
-            relative_manifest.display()
-        ),
-        format!("commit it: \"release {new}\""),
-        format!("tag the commit `{tag}`"),
-        format!("push branch `{branch}` to `{remote}`"),
-        format!("push tag `{tag}` to `{remote}`"),
-    ];
+    let steps = if first_of_current {
+        vec![
+            format!(
+                "keep version = \"{new}\" in {} (its first release)",
+                relative_manifest.display()
+            ),
+            format!("tag the current commit `{tag}`"),
+            format!("push branch `{branch}` to `{remote}`"),
+            format!("push tag `{tag}` to `{remote}`"),
+        ]
+    } else {
+        vec![
+            format!(
+                "set version = \"{new}\" in {} (was {current})",
+                relative_manifest.display()
+            ),
+            format!("commit it: \"release {new}\""),
+            format!("tag the commit `{tag}`"),
+            format!("push branch `{branch}` to `{remote}`"),
+            format!("push tag `{tag}` to `{remote}`"),
+        ]
+    };
 
     let kernels = if pkg_manifest.kind.is_kernels() {
         package::kernel_names(package_dir)
@@ -298,6 +341,23 @@ pub fn plan(package_dir: &Path, bump: &str) -> Result<ReleasePlan, ReleaseError>
 
 /// Carry out a [`plan`].
 pub fn execute(plan: &ReleasePlan) -> Result<(), ReleaseError> {
+    let message = format!("release {}", plan.new);
+    if plan.new == plan.current {
+        // A first release of the version laplace.toml already has: nothing
+        // to change or commit, only the tag.
+        git(&plan.repo, &["tag", "-a", &plan.tag, "-m", &message])?;
+        git(&plan.repo, &["push", "--quiet", &plan.remote, &plan.branch])?;
+        git(
+            &plan.repo,
+            &[
+                "push",
+                "--quiet",
+                &plan.remote,
+                &format!("refs/tags/{}", plan.tag),
+            ],
+        )?;
+        return Ok(());
+    }
     let text = std::fs::read_to_string(&plan.manifest_path).map_err(|source| ReleaseError::Io {
         path: plan.manifest_path.clone(),
         source,
@@ -312,7 +372,6 @@ pub fn execute(plan: &ReleasePlan) -> Result<(), ReleaseError> {
     })?;
 
     let manifest = plan.manifest_path.to_string_lossy().into_owned();
-    let message = format!("release {}", plan.new);
     git(&plan.repo, &["add", "--", &manifest])?;
     git(&plan.repo, &["commit", "--quiet", "-m", &message])?;
     git(&plan.repo, &["tag", "-a", &plan.tag, "-m", &message])?;

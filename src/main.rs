@@ -1288,10 +1288,17 @@ fn cmd_release(
     for warning in &plan.warnings {
         eprintln!("warning: {warning}");
     }
-    println!(
-        "releasing {} {} -> {} (tag `{}`: {})",
-        plan.package, plan.current, plan.new, plan.tag, plan.tag_reason
-    );
+    if plan.new == plan.current {
+        println!(
+            "releasing {} {} (tag `{}`: {})",
+            plan.package, plan.new, plan.tag, plan.tag_reason
+        );
+    } else {
+        println!(
+            "releasing {} {} -> {} (tag `{}`: {})",
+            plan.package, plan.current, plan.new, plan.tag, plan.tag_reason
+        );
+    }
     let verb = if dry_run { "would" } else { "will" };
     for (i, step) in plan.steps.iter().enumerate() {
         println!("  {}. {verb} {step}", i + 1);
