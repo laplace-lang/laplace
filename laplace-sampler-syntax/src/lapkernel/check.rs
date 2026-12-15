@@ -3487,7 +3487,11 @@ mod tests {
         ] {
             let w = warnings(bad);
             assert_eq!(w.len(), 1, "{bad}: {w:?}");
-            assert!(w[0].contains("std_normal_rng(dim)") || w[0].contains("normal_rng(dim)"), "{}", w[0]);
+            assert!(
+                w[0].contains("std_normal_rng(dim)") || w[0].contains("normal_rng(dim)"),
+                "{}",
+                w[0]
+            );
             assert!(w[0].contains("same random number"), "{}", w[0]);
         }
         for good in [

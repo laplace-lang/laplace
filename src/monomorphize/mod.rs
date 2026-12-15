@@ -1369,11 +1369,20 @@ mod tests {
             "}\n",
         );
         let err = run(&[project(source, &[])]).unwrap_err();
-        assert!(matches!(err, MonomorphizeError::DuplicateHigherOrder { .. }), "{err:?}");
+        assert!(
+            matches!(err, MonomorphizeError::DuplicateHigherOrder { .. }),
+            "{err:?}"
+        );
         let text = err.to_string();
-        assert!(text.contains("model.laplace:3:3") && text.contains("model.laplace:4:3"), "{text}");
+        assert!(
+            text.contains("model.laplace:3:3") && text.contains("model.laplace:4:3"),
+            "{text}"
+        );
         // An ordinary function of the same name is no way out.
-        let source = source.replace("real ap(real x, func(real) -> real f) { return f(x) + 100; }", "real ap(real x) { return x; }");
+        let source = source.replace(
+            "real ap(real x, func(real) -> real f) { return f(x) + 100; }",
+            "real ap(real x) { return x; }",
+        );
         assert!(matches!(
             run(&[project(&source, &[])]).unwrap_err(),
             MonomorphizeError::DuplicateHigherOrder { .. }

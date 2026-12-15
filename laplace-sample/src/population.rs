@@ -302,6 +302,12 @@ impl Plan<'_> {
     fn n(&self) -> u64 {
         self.pop.size
     }
+    /// The archive of a `d`-dimensional block, as the run uses it: the
+    /// resolved settings with `thin` raised by [`covering_thin`].
+    fn archive_size(&self, d: usize) -> ArchiveSize {
+        let s = self.pop.archive.expect("archived").resolve(d);
+        covering_thin(s, self.n(), self.run.warmup)
+    }
     fn members(&self) -> u64 {
         self.populations * self.n()
     }
@@ -619,11 +625,11 @@ fn worker(w: usize, plan: &Plan, shared: &Shared) {
         }
     }
     // Every worker sees the same lines, so all fail here together.
-    if let Some(a) = plan.pop.archive {
+    if plan.pop.archive.is_some() {
         for l in lines.iter().filter(|l| l.archived) {
             if let Err(e) = check_archive(
                 &plan.pop,
-                &a.resolve(l.indices.len()),
+                &plan.archive_size(l.indices.len()),
                 &blocks[l.line].label,
             ) {
                 shared.fail(ours[0], e);
@@ -813,6 +819,22 @@ fn worker(w: usize, plan: &Plan, shared: &Shared) {
     }
 }
 
+/// Rough edge 62: a full archive drops its oldest entries, so with a small
+/// `thin` it covers only the end of warmup, and a peak the members left
+/// early can vanish for good (99.7% of the draws at one of two peaks
+/// instead of 70%). The number of entries is known before the run, so
+/// `thin` is raised until `max` entries span at least the second half of
+/// warmup. The first half may still be dropped: that mixed better on the
+/// C4 measurements (Q40). `thin` is never lowered.
+pub fn covering_thin(s: ArchiveSize, members: u64, warmup: u64) -> ArchiveSize {
+    let half = warmup - warmup / 2;
+    let needed = (members * half).div_ceil(s.max.max(1));
+    ArchiveSize {
+        thin: s.thin.max(needed).max(1),
+        ..s
+    }
+}
+
 /// The resolved archive must hold its seed: at least `initial` entries and
 /// at least the population.
 pub fn check_archive(pop: &PopulationSettings, s: &ArchiveSize, label: &str) -> anyhow::Result<()> {
@@ -844,7 +866,16 @@ fn population_warnings(plan: &Plan, lines: &[PopLine], blocks: &[Block]) {
         if !l.archived {
             continue;
         }
-        let s = plan.pop.archive.expect("archived").resolve(d as usize);
+        let asked = plan.pop.archive.expect("archived").resolve(d as usize);
+        let s = plan.archive_size(d as usize);
+        if s.thin > asked.thin {
+            eprintln!(
+                "note: block `{label}`: the shared archive appends every {} warmup steps instead \
+                 of every {}, so that its {} entries cover at least the second half of warmup; \
+                 with fewer, a peak visited only early could be forgotten for good",
+                s.thin, asked.thin, s.max
+            );
+        }
         let grown = plan.n() * (plan.run.warmup / s.thin);
         if s.initial.max(plan.n()) + grown > s.max {
             eprintln!(
@@ -1035,9 +1066,9 @@ fn header_lines(plan: &Plan, k: u64, j: u64, lines: &[PopLine], blocks: &[Block]
         ),
         format!("laplace_population_adapt = {}", plan.pop.adapt.word()),
     ];
-    if let Some(a) = plan.pop.archive {
+    if plan.pop.archive.is_some() {
         for l in lines.iter().filter(|l| l.archived) {
-            let s = a.resolve(l.indices.len());
+            let s = plan.archive_size(l.indices.len());
             out.push(format!(
                 "laplace_population_shared_archive = initial {}, thin {}, max {} (block {})",
                 s.initial, s.thin, s.max, blocks[l.line].label
@@ -1129,7 +1160,7 @@ impl Coordinator {
                 .map(|b| Arc::new(Value::Matrix(DMatrix::zeros(b.dim(), 0))))
                 .collect();
             for l in lines.iter().filter(|l| l.archived) {
-                let size = plan.pop.archive.expect("archived").resolve(l.indices.len());
+                let size = plan.archive_size(l.indices.len());
                 let starts = positions(plan, shared, k, &l.indices);
                 let a = Archive::seed(size, &starts, &mut rng);
                 published[l.line] = Arc::new(Value::Matrix(a.matrix()));
@@ -1265,6 +1296,23 @@ mod tests {
         // Never smaller than the population.
         let c = Archive::seed(size(2, 10, 100), &starts, &mut rng);
         assert_eq!(c.len(), 3);
+    }
+
+    /// Rough edge 62: `thin = 10; max = 300`, 16 members, 1000 warmup kept
+    /// only the last ~190 steps. `thin` rises until `max` entries span the
+    /// second half of warmup, and never falls.
+    #[test]
+    fn the_archive_thin_rises_to_cover_the_second_half_of_warmup() {
+        let s = covering_thin(size(30, 10, 300), 16, 1000);
+        assert_eq!(s.thin, 27);
+        assert_eq!((s.initial, s.max), (30, 300));
+        // 16 members x 500 / 27 = 296 entries <= 300.
+        assert!(16 * (500 / s.thin) <= 300);
+        // Already covering: unchanged.
+        assert_eq!(covering_thin(size(30, 50, 300), 16, 1000).thin, 50);
+        assert_eq!(covering_thin(size(30, 10, 1000), 4, 1000).thin, 10);
+        // No warmup: nothing to cover.
+        assert_eq!(covering_thin(size(30, 10, 300), 16, 0).thin, 10);
     }
 
     /// C4 (Q40): the default `max` is C2's rule and does not grow with

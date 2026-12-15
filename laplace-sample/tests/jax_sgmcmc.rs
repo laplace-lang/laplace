@@ -254,7 +254,11 @@ fn sgld_and_sghmc_stay_bounded_on_a_neural_network() {
         .map(|i| {
             // Evenly over [-2, -0.6] and [0.6, 2]: nothing in the gap.
             let u = i as f64 / (n - 1) as f64;
-            if u < 0.5 { -2.0 + 2.8 * u } else { 0.6 + 2.8 * (u - 0.5) }
+            if u < 0.5 {
+                -2.0 + 2.8 * u
+            } else {
+                0.6 + 2.8 * (u - 0.5)
+            }
         })
         .collect();
     let ys: Vec<f64> = xs

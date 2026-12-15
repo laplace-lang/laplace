@@ -266,7 +266,10 @@ pub fn expand(
                 // collision; one that does not, silently doubled.
                 let key = |e: &str| e.split_whitespace().collect::<String>();
                 for (i, element) in elements.iter().enumerate() {
-                    if elements[..i].iter().any(|earlier| key(earlier) == key(element)) {
+                    if elements[..i]
+                        .iter()
+                        .any(|earlier| key(earlier) == key(element))
+                    {
                         return Err(MacroExpandError::RepeatedElement {
                             param: param.name.clone(),
                             element: element.clone(),
@@ -668,19 +671,28 @@ mod tests {
         // nothing, where `[a, a]` gave `a` two priors.
         let source = "transformed parameters {\n  @expand stats::z_scores([a, a], 2.0);\n}\n";
         let err = error(source, &[macro_source(Z_SCORES, &[])]);
-        assert!(matches!(err, MacroExpandError::RepeatedElement { .. }), "{err:?}");
+        assert!(
+            matches!(err, MacroExpandError::RepeatedElement { .. }),
+            "{err:?}"
+        );
         let err = error(
             "model {\n  @expand stats::priors([a, b, a ], normal(0, 1));\n}\n",
             &[macro_source(PRIORS, &[])],
         );
-        assert!(matches!(err, MacroExpandError::RepeatedElement { .. }), "{err:?}");
+        assert!(
+            matches!(err, MacroExpandError::RepeatedElement { .. }),
+            "{err:?}"
+        );
         assert!(err.to_string().contains("names `a` twice"), "{err}");
         // Spacing does not hide a repetition.
         let err = error(
             "model {\n  @expand stats::priors([x[1], x[ 1 ]], normal(0, 1));\n}\n",
             &[macro_source(PRIORS, &[])],
         );
-        assert!(matches!(err, MacroExpandError::RepeatedElement { .. }), "{err:?}");
+        assert!(
+            matches!(err, MacroExpandError::RepeatedElement { .. }),
+            "{err:?}"
+        );
     }
 
     #[test]

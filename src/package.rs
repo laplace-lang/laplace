@@ -218,11 +218,17 @@ pub fn read_package_sources(package_dir: &Path) -> Result<PackageSources, Packag
     };
     defined(
         "template",
-        templates.iter().map(|t| (&t.def.name, &t.file, t.line)).collect(),
+        templates
+            .iter()
+            .map(|t| (&t.def.name, &t.file, t.line))
+            .collect(),
     )?;
     defined(
         "macro",
-        macros.iter().map(|m| (&m.def.name, &m.file, m.line)).collect(),
+        macros
+            .iter()
+            .map(|m| (&m.def.name, &m.file, m.line))
+            .collect(),
     )?;
 
     imports.sort();
@@ -488,14 +494,20 @@ mod tests {
         );
         let err = read_package_sources(tmp.path()).unwrap_err().to_string();
         assert!(err.contains("template `tt` is defined twice"), "{err}");
-        assert!(err.contains("a.laplacelib:1") && err.contains("b.laplacelib:1"), "{err}");
+        assert!(
+            err.contains("a.laplacelib:1") && err.contains("b.laplacelib:1"),
+            "{err}"
+        );
 
         let tmp = tempfile::tempdir().unwrap();
         let mac = "pub @macro mm($p: ident) : stmt in model {\n  $p ~ normal(0, 1);\n}\n";
         write(tmp.path(), "a.laplacelib", &format!("{mac}\n{mac}"));
         let err = read_package_sources(tmp.path()).unwrap_err().to_string();
         assert!(err.contains("macro `mm` is defined twice"), "{err}");
-        assert!(err.contains("a.laplacelib:1") && err.contains("a.laplacelib:5"), "{err}");
+        assert!(
+            err.contains("a.laplacelib:1") && err.contains("a.laplacelib:5"),
+            "{err}"
+        );
     }
 
     #[test]

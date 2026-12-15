@@ -44,7 +44,9 @@ impl ChainHealth {
 /// Read one CSV written by `laplace-sample`.
 pub fn read(path: &Path) -> anyhow::Result<ChainHealth> {
     let text = std::fs::read_to_string(path)?;
-    let mut lines = text.lines().filter(|l| !l.starts_with('#') && !l.is_empty());
+    let mut lines = text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty());
     let Some(head) = lines.next() else {
         return Ok(ChainHealth {
             path: path.to_path_buf(),
@@ -211,7 +213,11 @@ mod tests {
         // `accept_stat__` is NaN for kernels it does not apply to, and a
         // generated quantity may be -inf (a log of 0).
         let d = dir("nan");
-        let p = write(&d, "m-1.csv", "lp__,accept_stat__,ll\n-1,NaN,-inf\n-2,NaN,-inf\n");
+        let p = write(
+            &d,
+            "m-1.csv",
+            "lp__,accept_stat__,ll\n-1,NaN,-inf\n-2,NaN,-inf\n",
+        );
         assert_eq!(check(&[p], false).unwrap(), Vec::<String>::new());
     }
 
@@ -227,8 +233,16 @@ mod tests {
         let w = check(&[fine.clone(), frozen.clone()], false).unwrap();
         assert_eq!(w.len(), 1);
         assert!(w[0].contains("1 of 2 chain(s)"), "{}", w[0]);
-        assert!(w[0].contains("m-2.csv (moved in 0 of 200 draws)"), "{}", w[0]);
+        assert!(
+            w[0].contains("m-2.csv (moved in 0 of 200 draws)"),
+            "{}",
+            w[0]
+        );
         let w = check(&[fine, frozen], true).unwrap();
-        assert!(w[0].contains("member(s)") && w[0].contains("adapt = per_member"), "{}", w[0]);
+        assert!(
+            w[0].contains("member(s)") && w[0].contains("adapt = per_member"),
+            "{}",
+            w[0]
+        );
     }
 }
