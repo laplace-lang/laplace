@@ -3227,3 +3227,58 @@ fn with_model_named(p: &Project, package: &str, model: &str) {
     p.write_project_file("model.laplace", model);
     assert!(p.run(&["add", package]).status.success());
 }
+
+/// Rough edges 23 and 29: `laplace doc` shows templates and macros.
+#[test]
+fn doc_shows_templates_and_macros() {
+    let p = setup();
+    p.write_package_file(
+        "groups",
+        "1.0.0",
+        "laplace.toml",
+        "name = \"groups\"\nversion = \"1.0.0\"\n",
+    );
+    p.write_package_file(
+        "groups",
+        "1.0.0",
+        "groups.laplacelib",
+        concat!(
+            "// @laplace\n// @brief One standard normal parameter.\n",
+            "pub @template v($a: ident) {\n  parameters { real $a; }\n}\n\n",
+            "// @laplace\n// @brief The same prior on each.\n",
+            "pub @macro shared(each $xs: ident, $d: expr) : stmt in model {\n  $xs ~ $d;\n}\n\n",
+            "@template hidden($a: ident) {\n  parameters { real $a; }\n}\n",
+        ),
+    );
+    with_model_named(&p, "groups", "library {\n  import groups\n}\n");
+    assert!(p.run(&["install"]).status.success());
+
+    let out = p.run(&["doc", "groups"]);
+    let text = stdout(&out);
+    assert!(
+        text.contains("templates\n  groups::v  One standard normal parameter."),
+        "{text}"
+    );
+    assert!(
+        text.contains("macros\n  groups::shared  The same prior on each."),
+        "{text}"
+    );
+    assert!(!text.contains("hidden"), "{text}");
+
+    let out = p.run(&["doc", "groups::v"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).starts_with("@use groups::v($a: ident);\n"),
+        "{}",
+        stdout(&out)
+    );
+    let out = p.run(&["doc", "groups::shared"]);
+    assert!(
+        stdout(&out)
+            .starts_with("@expand groups::shared(each $xs: ident, $d: expr) : stmt in model\n"),
+        "{}",
+        stdout(&out)
+    );
+    let out = p.run(&["doc", "groups::hidden"]);
+    assert!(!out.status.success());
+}

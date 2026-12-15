@@ -34,14 +34,51 @@ pub struct PackageDocs {
     /// `pub` keyword, so its functions are all documented as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub private: Vec<String>,
+    /// The public templates and macros, sorted by name (rough edges 23
+    /// and 29: `laplace doc` used to know only functions).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<ItemDoc>,
+}
+
+/// A template or macro, as `laplace doc` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemDoc {
+    pub name: String,
+    /// `template` or `macro`.
+    pub kind: String,
+    /// The header without the name's package: `ncp($name: ident, $N:
+    /// expr)`, or for a macro `shared(each $xs: ident, $d: expr) : stmt
+    /// in model`.
+    pub header: String,
+    pub doc: Option<Doc>,
+}
+
+impl ItemDoc {
+    /// How a model writes it: `@use stats::ncp(...)`.
+    pub fn usage(&self, package: &str) -> String {
+        let directive = if self.kind == "template" {
+            "@use"
+        } else {
+            "@expand"
+        };
+        format!("{directive} {package}::{}", self.header)
+    }
+}
+
+/// What `laplace doc <pkg>::<name>` found.
+#[derive(Debug, Clone)]
+pub enum Found {
+    Functions(Vec<FunctionSig>),
+    Item(ItemDoc),
 }
 
 /// Bump whenever doc extraction changes what it produces for the same
 /// source. 1: a plain comment glued above `// @laplace` no longer hides the
 /// doc block. 2: `private` records which `.laplacelib` items are not
 /// `pub`, so a sidecar written before `pub` existed is rebuilt rather
-/// than trusted to know what is public.
-pub const DOCS_FORMAT: u32 = 2;
+/// than trusted to know what is public. 3: `items` holds the templates
+/// and macros, and doc tags match whole words.
+pub const DOCS_FORMAT: u32 = 3;
 
 #[derive(Debug, Error)]
 pub enum DocsError {
@@ -126,12 +163,38 @@ pub fn write_sidecar(
         .cloned()
         .collect();
 
+    let mut items: Vec<ItemDoc> = sources
+        .templates
+        .iter()
+        .filter(|t| t.def.visibility == crate::parser::visibility::Visibility::Public)
+        .map(|t| ItemDoc {
+            name: t.def.name.clone(),
+            kind: "template".to_string(),
+            header: format!("{};", t.def.signature()),
+            doc: t.def.doc.clone(),
+        })
+        .chain(
+            sources
+                .macros
+                .iter()
+                .filter(|m| m.def.visibility == crate::parser::visibility::Visibility::Public)
+                .map(|m| ItemDoc {
+                    name: m.def.name.clone(),
+                    kind: "macro".to_string(),
+                    header: m.def.signature().trim_matches('`').to_string(),
+                    doc: m.def.doc.clone(),
+                }),
+        )
+        .collect();
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+
     let docs = PackageDocs {
         package: name.to_string(),
         version: version.to_string(),
         format: DOCS_FORMAT,
         functions,
         private,
+        items,
     };
     write_docs_json(&package_dir.join("docs.json"), &docs)?;
     Ok(docs)
@@ -190,6 +253,59 @@ pub fn lookup(
         });
     }
     Ok(overloads)
+}
+
+/// `laplace doc <pkg>::<name>`: a function's overloads, or else a public
+/// template or macro of that name.
+pub fn lookup_any(
+    lockfile_path: &Path,
+    cache_root: &Path,
+    package: &str,
+    name: &str,
+) -> Result<Found, DocsError> {
+    match lookup(lockfile_path, cache_root, package, name) {
+        Ok(overloads) => Ok(Found::Functions(overloads)),
+        Err(DocsError::FunctionNotFound { .. }) => {
+            let installed = installed_docs(lockfile_path, cache_root, package)?;
+            installed
+                .docs
+                .items
+                .into_iter()
+                .find(|i| i.name == name)
+                .map(Found::Item)
+                .ok_or(DocsError::FunctionNotFound {
+                    package: package.to_string(),
+                    func: name.to_string(),
+                })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// A template or macro as terminal text.
+pub fn render_item(package: &str, item: &ItemDoc) -> String {
+    let what = if item.kind == "template" {
+        "template: write it at the top level of a model, outside every block"
+    } else {
+        "statement macro: write it on its own line inside one of those blocks"
+    };
+    format!(
+        "{}\n({what})\n{}",
+        item.usage(package),
+        doc_body(item.doc.as_ref())
+    )
+}
+
+/// A template or macro as a standalone HTML page.
+pub fn render_html_item(package: &str, item: &ItemDoc) -> String {
+    let usage = item.usage(package);
+    let body = format!(
+        "<h1>{}</h1>\n<p>{}</p>\n{}",
+        html_escape(&usage),
+        html_escape(&item.kind),
+        html_doc_body(item.doc.as_ref())
+    );
+    wrap_html(&format!("{package}::{}", item.name), &body)
 }
 
 /// An installed package as `laplace doc` sees it: its lock entry, its
@@ -260,6 +376,8 @@ pub struct PackageOverview {
     /// in a kernel package's `kernels` or a model package's
     /// `model functions`.
     pub section: &'static str,
+    /// Public templates and macros: `(kind, name, brief)`, sorted by name.
+    pub items: Vec<(String, String, Option<String>)>,
 }
 
 pub fn package_overview(
@@ -303,6 +421,18 @@ pub fn package_overview(
         credits: manifest.credits,
         functions,
         section: "functions",
+        items: installed
+            .docs
+            .items
+            .iter()
+            .map(|i| {
+                (
+                    i.kind.clone(),
+                    i.name.clone(),
+                    i.doc.as_ref().and_then(|d| d.brief.clone()),
+                )
+            })
+            .collect(),
     })
 }
 
@@ -354,6 +484,25 @@ pub fn render_overview(o: &PackageOverview) -> String {
         match brief {
             Some(brief) => out.push_str(&format!("  {qualified:<width$}  {brief}\n")),
             None => out.push_str(&format!("  {qualified}\n")),
+        }
+    }
+    for (kind, heading) in [("template", "templates"), ("macro", "macros")] {
+        let items: Vec<_> = o.items.iter().filter(|i| i.0 == kind).collect();
+        if items.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n{heading}\n"));
+        let width = items
+            .iter()
+            .map(|(_, name, _)| o.name.len() + 2 + name.len())
+            .max()
+            .unwrap_or(0);
+        for (_, name, brief) in items {
+            let qualified = format!("{}::{name}", o.name);
+            match brief {
+                Some(brief) => out.push_str(&format!("  {qualified:<width$}  {brief}\n")),
+                None => out.push_str(&format!("  {qualified}\n")),
+            }
         }
     }
     out
@@ -411,6 +560,25 @@ pub fn render_html_overview(o: &PackageOverview) -> String {
         ));
     }
     body.push_str("</ul>\n");
+    for (kind, heading) in [("template", "Templates"), ("macro", "Macros")] {
+        let items: Vec<_> = o.items.iter().filter(|i| i.0 == kind).collect();
+        if items.is_empty() {
+            continue;
+        }
+        body.push_str(&format!("<h2>{heading}</h2>\n<ul>\n"));
+        for (_, name, brief) in items {
+            body.push_str(&format!(
+                "<li><code>{}::{}</code>{}</li>\n",
+                html_escape(&o.name),
+                html_escape(name),
+                brief
+                    .as_ref()
+                    .map(|b| format!(" — {}", html_escape(b)))
+                    .unwrap_or_default()
+            ));
+        }
+        body.push_str("</ul>\n");
+    }
     wrap_html(&format!("{} {}", o.name, o.version), &body)
 }
 

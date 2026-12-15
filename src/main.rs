@@ -1351,11 +1351,16 @@ fn cmd_doc(spec: &str, html: bool, output: Option<PathBuf>) -> Result<(), CliErr
 
     let (text, page) = match spec.split_once("::") {
         Some((package, func)) => {
-            let overloads = docs::lookup(&lockfile_path, &cache_root, package, func)?;
-            (
-                docs::render_overloads(package, &overloads),
-                docs::render_html_overloads(package, &overloads),
-            )
+            match docs::lookup_any(&lockfile_path, &cache_root, package, func)? {
+                docs::Found::Functions(overloads) => (
+                    docs::render_overloads(package, &overloads),
+                    docs::render_html_overloads(package, &overloads),
+                ),
+                docs::Found::Item(item) => (
+                    docs::render_item(package, &item),
+                    docs::render_html_item(package, &item),
+                ),
+            }
         }
         None if manifest::is_valid_package_name(spec) => {
             let overview = docs::package_overview(&lockfile_path, &cache_root, spec)?;

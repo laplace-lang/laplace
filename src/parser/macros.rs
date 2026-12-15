@@ -99,6 +99,8 @@ pub struct MacroDef {
     pub keyword_offset: usize,
     /// Placeholders declared but never used, for a warning.
     pub unused: Vec<String>,
+    /// The `@laplace` comment directly above, for `laplace doc`.
+    pub doc: Option<crate::parser::signatures::Doc>,
 }
 
 impl MacroDef {
@@ -436,6 +438,11 @@ pub fn find_macros(
             range: attached_comment_start(source, keyword)..end,
             keyword_offset: keyword,
             unused: Vec::new(),
+            doc: crate::parser::template::doc_above(
+                source,
+                attached_comment_start(source, keyword),
+                keyword,
+            ),
         };
         macros.push(validate(definition)?);
         search_from = close_brace + 1;

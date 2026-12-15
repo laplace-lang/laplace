@@ -423,6 +423,13 @@ fn line_starts(text: &str) -> Vec<usize> {
     starts
 }
 
+/// The `@laplace` doc in a run of `//` comment lines (the text directly
+/// above a template or macro), if it has one.
+pub fn doc_in_comment(text: &str) -> Option<Doc> {
+    let lines: Vec<String> = text.lines().map(str::to_string).collect();
+    parse_doc_block(&lines)
+}
+
 /// If `comment_lines` contains a `// @laplace` marker, parse everything after
 /// the last such marker into a `Doc`. Ordinary comment lines glued on above
 /// the marker (a section banner, a maintainer's note) are not documentation

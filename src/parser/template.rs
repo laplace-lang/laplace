@@ -105,9 +105,21 @@ pub struct TemplateDef {
     pub keyword_offset: usize,
     /// Placeholders declared but never used, for a warning.
     pub unused: Vec<String>,
+    /// The `@laplace` comment directly above, for `laplace doc`.
+    pub doc: Option<crate::parser::signatures::Doc>,
 }
 
 impl TemplateDef {
+    /// The header as a reader would write it: `ncp($name: ident, $N: expr)`.
+    pub fn signature(&self) -> String {
+        let params: Vec<String> = self
+            .params
+            .iter()
+            .map(|p| format!("${}: {}", p.name, p.kind))
+            .collect();
+        format!("{}({})", self.name, params.join(", "))
+    }
+
     /// The names this template declares, as written -- placeholder
     /// tokens, not yet substituted.
     pub fn declared_tokens(&self) -> Vec<String> {
@@ -379,6 +391,7 @@ pub fn find_templates(
             range: start..end,
             keyword_offset: keyword,
             unused: Vec::new(),
+            doc: doc_above(source, start, keyword),
         };
         templates.push(validate(template)?);
         search_from = close_brace + 1;
@@ -569,12 +582,23 @@ pub fn find_use_statements(source: &str) -> Result<Vec<UseStatement>, TemplateEr
     Ok(statements)
 }
 
+/// The `@laplace` doc in the comment lines between `start` (from
+/// [`attached_comment_start`]) and the line of `keyword`.
+pub(crate) fn doc_above(
+    source: &str,
+    start: usize,
+    keyword: usize,
+) -> Option<crate::parser::signatures::Doc> {
+    let line_start = source[..keyword].rfind('\n').map_or(0, |i| i + 1);
+    crate::parser::signatures::doc_in_comment(&source[start.min(line_start)..line_start])
+}
+
 /// Where the item starting at `at` really begins: the first line of
 /// the `//` comment block directly above it, if there is one.
 ///
 /// A comment only counts when nothing but whitespace separates it from
 /// the item, matching how a function's doc comment attaches.
-fn attached_comment_start(source: &str, at: usize) -> usize {
+pub(crate) fn attached_comment_start(source: &str, at: usize) -> usize {
     let mut start = source[..at].rfind('\n').map_or(0, |i| i + 1);
     loop {
         let Some(previous_end) = source[..start].strip_suffix('\n') else {
