@@ -158,6 +158,9 @@ pub struct InitSummary {
     /// Whether `tests/example.laplacetest` was written (only when the
     /// package had no `tests/` directory yet).
     pub wrote_example_test: bool,
+    /// Whether `build/` was added to the package's `.gitignore` (written
+    /// when there was none, appended to when it did not mention `build`).
+    pub ignored_build: bool,
     pub scan: SourceScan,
 }
 
@@ -261,14 +264,46 @@ pub fn init_with(dir: &Path, detected: &Detected) -> Result<InitSummary, InitErr
         )?;
     }
 
+    let ignored_build = ignore_build_dir(dir)?;
+
     Ok(InitSummary {
         name,
         renamed_from,
         wrote_exports,
         gaps: metadata_gaps(&doc, detected),
         wrote_example_test,
+        ignored_build,
         scan,
     })
+}
+
+/// `laplace test` writes `build/tests/<pkg>.stan` into the package, which
+/// is output, not source: keep it out of git (rough edge 46). Adds a line
+/// to an existing `.gitignore` that does not already name `build`, and
+/// never rewrites anything already there.
+fn ignore_build_dir(dir: &Path) -> std::io::Result<bool> {
+    let path = dir.join(".gitignore");
+    let existing = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let names_build = existing.lines().any(|l| {
+        matches!(
+            l.trim(),
+            "build" | "build/" | "/build" | "/build/" | "build/*" | "/build/*"
+        )
+    });
+    if names_build {
+        return Ok(false);
+    }
+    let mut text = existing;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str("/build/\n");
+    fs::write(&path, text)?;
+    Ok(true)
 }
 
 /// The `tests/example.laplacetest` that `init` scaffolds: it passes as
@@ -538,6 +573,40 @@ real jitter(real epsilon) {
         assert_eq!(manifest.name, "gps");
         assert_eq!(manifest.version, "0.1.0");
         assert_eq!(manifest.exports, vec!["rbf_cov".to_string()]);
+    }
+
+    #[test]
+    fn init_keeps_build_out_of_git_without_touching_an_existing_ignore() {
+        // Rough edge 46: `laplace test` writes into build/.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("gps");
+        fs::create_dir_all(&dir).unwrap();
+        write_stan(&dir, "gps.stan", DOCUMENTED_AND_UNDOCUMENTED);
+        assert!(init_with(&dir, &Detected::default()).unwrap().ignored_build);
+        assert_eq!(
+            fs::read_to_string(dir.join(".gitignore")).unwrap(),
+            "/build/\n"
+        );
+
+        let dir = tmp.path().join("stats");
+        fs::create_dir_all(&dir).unwrap();
+        write_stan(&dir, "stats.stan", DOCUMENTED_AND_UNDOCUMENTED);
+        fs::write(dir.join(".gitignore"), "*.hpp").unwrap();
+        assert!(init_with(&dir, &Detected::default()).unwrap().ignored_build);
+        assert_eq!(
+            fs::read_to_string(dir.join(".gitignore")).unwrap(),
+            "*.hpp\n/build/\n"
+        );
+
+        let dir = tmp.path().join("curves");
+        fs::create_dir_all(&dir).unwrap();
+        write_stan(&dir, "curves.stan", DOCUMENTED_AND_UNDOCUMENTED);
+        fs::write(dir.join(".gitignore"), "build/\n").unwrap();
+        assert!(!init_with(&dir, &Detected::default()).unwrap().ignored_build);
+        assert_eq!(
+            fs::read_to_string(dir.join(".gitignore")).unwrap(),
+            "build/\n"
+        );
     }
 
     #[test]

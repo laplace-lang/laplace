@@ -1040,7 +1040,11 @@ fn resolve_install_and_lock(
         let locked = LockedPackage {
             name: resolved.name.clone(),
             version: resolved.version.to_string(),
-            checksum: checksum_dir(&package_dir)?,
+            checksum: if path::parse_path_source(&source).is_some() {
+                path_checksum(&package_dir)?
+            } else {
+                checksum_dir(&package_dir)?
+            },
             source,
             fetch: None,
             dependencies: resolved.dependencies.clone(),
@@ -1586,7 +1590,7 @@ fn sync_path_package(
     // locked; the whole point of a path dependency is that it moves on.
     // Sync against what is there now.
     let current = LockedPackage {
-        checksum: checksum_dir(&root)?,
+        checksum: path_checksum(&root)?,
         ..locked.clone()
     };
     let dest = path::cache_dir(cache_root, &locked.name, &root);
@@ -1930,14 +1934,32 @@ pub fn checksum_dir(dir: &Path) -> Result<String, ResolveError> {
     checksum_dir_skipping(dir, &[])
 }
 
+/// The top-level folder `laplace build` and `laplace test` write into. It
+/// is output, not source.
+const BUILD_DIR: &str = "build";
+
+/// [`checksum_dir`] for a *path* package: its top-level `build/` is left
+/// out, so running `laplace test` in the library does not make every
+/// project using it by path re-sync it (rough edge 46). Only path
+/// packages: a registry or git version's checksum is recorded in locks
+/// and in the index and must not change, and a published tree has no
+/// `build/` worth keeping anyway.
+fn path_checksum(dir: &Path) -> Result<String, ResolveError> {
+    checksum_files(dir, |rel| !rel.starts_with(BUILD_DIR))
+}
+
 /// [`checksum_dir`], ignoring the top-level files named in `skip`.
 fn checksum_dir_skipping(dir: &Path, skip: &[&str]) -> Result<String, ResolveError> {
+    checksum_files(dir, |rel| !skip.iter().any(|name| rel == Path::new(name)))
+}
+
+fn checksum_files(dir: &Path, keep: impl Fn(&Path) -> bool) -> Result<String, ResolveError> {
     let mut files = Vec::new();
     collect_files_relative(dir, dir, &mut files).map_err(|source| ResolveError::Io {
         path: dir.to_path_buf(),
         source,
     })?;
-    files.retain(|rel| !skip.iter().any(|name| rel == Path::new(name)));
+    files.retain(|rel| keep(rel));
     files.sort();
 
     let mut hasher = Sha256::new();
@@ -2310,6 +2332,27 @@ mod tests {
         let b = checksum_dir(&pkg_dir).unwrap();
         assert_eq!(a, b);
         assert!(a.starts_with("sha256:"));
+    }
+
+    #[test]
+    fn a_path_packages_build_folder_is_not_part_of_its_checksum() {
+        // Rough edge 46: `laplace test` in a library writes build/, which
+        // made every project using it by path re-sync it.
+        let f = fixture();
+        let pkg_dir = write_package(&f.registry_root, "gps", "1.0.0", &["rbf_cov"]);
+        let path_before = path_checksum(&pkg_dir).unwrap();
+        let full_before = checksum_dir(&pkg_dir).unwrap();
+        // Without build/, both agree: nothing recorded so far changes.
+        assert_eq!(path_before, full_before);
+        fs::create_dir_all(pkg_dir.join("build/tests")).unwrap();
+        fs::write(pkg_dir.join("build/tests/gps.stan"), "model {}\n").unwrap();
+        assert_eq!(path_checksum(&pkg_dir).unwrap(), path_before);
+        // A published version's checksum is unchanged in meaning.
+        assert_ne!(checksum_dir(&pkg_dir).unwrap(), full_before);
+        // A nested folder called build is source and still counts.
+        fs::create_dir_all(pkg_dir.join("src/build")).unwrap();
+        fs::write(pkg_dir.join("src/build/x.stan"), "\n").unwrap();
+        assert_ne!(path_checksum(&pkg_dir).unwrap(), path_before);
     }
 
     #[test]

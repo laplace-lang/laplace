@@ -714,6 +714,9 @@ fn cmd_init(update: bool, prune: bool) -> Result<(), CliError> {
              `laplace test`"
         );
     }
+    if summary.ignored_build {
+        println!("added /build/ to .gitignore -- `laplace test` writes its output there");
+    }
     Ok(())
 }
 
