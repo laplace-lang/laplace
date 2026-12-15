@@ -103,9 +103,19 @@ enum Command {
         #[arg(long)]
         offline: bool,
     },
-    /// Re-resolve a dependency to the latest version matching its existing
-    /// range in laplace.toml
+    /// Re-resolve a dependency to the latest version every requirement on
+    /// it allows -- a direct dependency, or one another library brings in.
+    /// Without a package, every locked package
     Update {
+        package: Option<String>,
+        /// Use the local copy of the package index as it is, without
+        /// updating it
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Remove a dependency from laplace.toml, and from laplace.lock along
+    /// with every package only it needed
+    Remove {
         package: String,
         /// Use the local copy of the package index as it is, without
         /// updating it
@@ -394,7 +404,8 @@ fn run_command(command: Command) -> Result<(), CliError> {
             subdir.as_deref(),
             offline,
         ),
-        Command::Update { package, offline } => cmd_update(&package, offline),
+        Command::Update { package, offline } => cmd_update(package.as_deref(), offline),
+        Command::Remove { package, offline } => cmd_remove(&package, offline),
         Command::Doc { spec, html, output } => cmd_doc(&spec, html, output),
         Command::Release {
             version,
@@ -862,6 +873,7 @@ fn cmd_build(
 
     let lockfile_path = PathBuf::from("laplace.lock");
     let cache_root = default_cache_root();
+    warn_about_a_stale_lock(&lockfile_path, false)?;
     let lock = resolve::lockfile::read_lockfile(&lockfile_path)?;
     let roots = lock.root_names();
 
@@ -1100,6 +1112,7 @@ fn cmd_install(locked: bool) -> Result<(), CliError> {
     let registry = Registry::new(registry_root());
     let cache_root = default_cache_root();
 
+    warn_about_a_stale_lock(&lockfile_path, true)?;
     let installed = resolve::install(&lockfile_path, &registry, &cache_root, locked)?;
     print_notes(&installed.notes);
     println!(
@@ -1107,6 +1120,39 @@ fn cmd_install(locked: bool) -> Result<(), CliError> {
         installed.packages.len(),
         pluralize(installed.packages.len(), "package", "packages"),
     );
+    Ok(())
+}
+
+/// Rough edges 43 and 44: say when laplace.lock no longer matches
+/// laplace.toml. Without a lock while laplace.toml lists dependencies,
+/// `install` (`missing_is_error`) fails rather than install nothing.
+/// Best effort otherwise: a laplace.toml this cannot read is the business
+/// of the commands that resolve.
+fn warn_about_a_stale_lock(lockfile_path: &Path, missing_is_error: bool) -> Result<(), CliError> {
+    let Ok(project) = manifest::read_project_manifest(Path::new("laplace.toml")) else {
+        return Ok(());
+    };
+    if !lockfile_path.exists() {
+        if missing_is_error && !project.dependencies.is_empty() {
+            return Err(CliError::Message(format!(
+                "laplace.toml lists {} but there is no laplace.lock, so there is nothing to \
+                 install\n  help: run `laplace update` to resolve and lock them (`install` \
+                 only restores what a lock pins)",
+                project
+                    .dependencies
+                    .keys()
+                    .map(|n| format!("`{n}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        return Ok(());
+    }
+    if let Ok(lock) = resolve::lockfile::read_lockfile(lockfile_path) {
+        for warning in resolve::stale_lock_warnings(&project, &lock) {
+            eprintln!("warning: {warning}");
+        }
+    }
     Ok(())
 }
 
@@ -1210,11 +1256,23 @@ fn cmd_add(
     Ok(())
 }
 
-fn cmd_update(package: &str, offline: bool) -> Result<(), CliError> {
+fn cmd_update(package: Option<&str>, offline: bool) -> Result<(), CliError> {
     let project_manifest_path = PathBuf::from("laplace.toml");
     let lockfile_path = PathBuf::from("laplace.lock");
     let registry = resolving_registry(offline);
     let cache_root = default_cache_root();
+
+    let Some(package) = package else {
+        let relocked = resolve::update_all(
+            &project_manifest_path,
+            &lockfile_path,
+            &registry,
+            &cache_root,
+        )?;
+        print_notes(&relocked.notes);
+        print_lock_changes(&relocked.changes, "everything is up to date");
+        return Ok(());
+    };
 
     let resolved = resolve::update(
         &project_manifest_path,
@@ -1227,6 +1285,35 @@ fn cmd_update(package: &str, offline: bool) -> Result<(), CliError> {
     let locked = resolved.locked;
     println!("updated {} to {}", locked.name, locked.version);
     Ok(())
+}
+
+fn cmd_remove(package: &str, offline: bool) -> Result<(), CliError> {
+    let relocked = resolve::remove(
+        Path::new("laplace.toml"),
+        Path::new("laplace.lock"),
+        &resolving_registry(offline),
+        &default_cache_root(),
+        package,
+    )?;
+    print_notes(&relocked.notes);
+    println!("removed {package} from laplace.toml");
+    print_lock_changes(&relocked.changes, "laplace.lock is unchanged");
+    Ok(())
+}
+
+/// One line per package whose locked version changed.
+fn print_lock_changes(changes: &[resolve::LockChange], none: &str) {
+    if changes.is_empty() {
+        println!("{none}");
+    }
+    for (name, old, new) in changes {
+        match (old, new) {
+            (Some(old), Some(new)) => println!("updated {name} {old} -> {new}"),
+            (None, Some(new)) => println!("added {name}@{new}"),
+            (Some(old), None) => println!("removed {name}@{old} from laplace.lock"),
+            (None, None) => {}
+        }
+    }
 }
 
 fn cmd_doc(spec: &str, html: bool, output: Option<PathBuf>) -> Result<(), CliError> {

@@ -3047,3 +3047,128 @@ fn build_validate_resolves_the_models_own_includes() {
         "{args}"
     );
 }
+
+/// Rough edge 42: a fix to a package another library brings in can be
+/// taken with `laplace update <it>`, or `laplace update` for everything.
+#[test]
+fn update_moves_a_transitive_package_and_update_alone_moves_everything() {
+    let p = setup();
+    write_chain(&p, "1.0.0", "^1.0");
+    assert!(p.run(&["add", "regression"]).status.success());
+    p.write_package("stats", "1.0.1", &["mean_"], STATS_STAN);
+
+    let out = p.run(&["update", "stats"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("updated stats to 1.0.1"),
+        "{}",
+        stdout(&out)
+    );
+    let toml = p.read_project_file("laplace.toml");
+    assert!(
+        !toml.contains("stats"),
+        "still not a direct dependency: {toml}"
+    );
+
+    p.write_package("stats", "1.0.2", &["mean_"], STATS_STAN);
+    let out = p.run(&["update"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("updated stats 1.0.1 -> 1.0.2"),
+        "{}",
+        stdout(&out)
+    );
+    let out = p.run(&["update"]);
+    assert!(
+        stdout(&out).contains("everything is up to date"),
+        "{}",
+        stdout(&out)
+    );
+
+    let out = p.run(&["update", "nothing"]);
+    assert!(!out.status.success());
+}
+
+/// Rough edge 43: `laplace remove` takes a library out of laplace.toml and
+/// laplace.lock, with everything only it needed; also after a hand edit.
+#[test]
+fn remove_drops_a_library_and_what_only_it_needed() {
+    let p = setup();
+    write_chain(&p, "1.0.0", "^1.0");
+    p.write_package("gps", "1.0.0", &["rbf_cov"], GPS_STAN);
+    assert!(p.run(&["add", "regression"]).status.success());
+    assert!(p.run(&["add", "gps"]).status.success());
+
+    let out = p.run(&["remove", "regression"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("removed regression@1.0.0 from laplace.lock"),
+        "{text}"
+    );
+    assert!(
+        text.contains("removed stats@1.0.0 from laplace.lock"),
+        "{text}"
+    );
+    let lock = p.read_project_file("laplace.lock");
+    assert!(
+        !lock.contains("regression") && !lock.contains("stats"),
+        "{lock}"
+    );
+    assert!(lock.contains("name = \"gps\""), "{lock}");
+    assert!(!p.read_project_file("laplace.toml").contains("regression"));
+
+    // Deleted by hand: build warns, and `remove` still cleans the lock.
+    p.write_project_file("laplace.toml", "[dependencies]\n");
+    p.write_project_file("model.laplace", "model {\n}\n");
+    let out = p.run(&["build", "model.laplace"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("laplace.lock still has `gps`, which laplace.toml no longer lists"),
+        "{}",
+        stderr(&out)
+    );
+    let out = p.run(&["remove", "gps"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!p.read_project_file("laplace.lock").contains("gps"));
+
+    let out = p.run(&["remove", "gps"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("nothing to remove"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// Rough edge 44: `install` without a lock is an error, and a range edited
+/// by hand is pointed out.
+#[test]
+fn install_without_a_lock_fails_and_a_hand_edited_range_is_pointed_out() {
+    let p = setup();
+    p.write_package("gps", "1.0.0", &["rbf_cov"], GPS_STAN);
+    p.write_package("gps", "2.0.0", &["rbf_cov"], GPS_STAN);
+    p.write_project_file("laplace.toml", "[dependencies]\ngps = \"^1.0\"\n");
+    let out = p.run(&["install"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("there is no laplace.lock"), "{err}");
+    assert!(err.contains("laplace update"), "{err}");
+
+    assert!(p.run(&["update"]).status.success());
+    p.write_project_file("laplace.toml", "[dependencies]\ngps = \"^2.0\"\n");
+    let out = p.run(&["install"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("laplace.toml asks for `gps` ^2.0, but laplace.lock has 1.0.0"),
+        "{}",
+        stderr(&out)
+    );
+    let out = p.run(&["update", "gps"]);
+    assert!(
+        stdout(&out).contains("updated gps to 2.0.0"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(!stderr(&p.run(&["install"])).contains("warning"));
+}

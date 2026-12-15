@@ -130,6 +130,12 @@ pub enum ResolveError {
     NotADependency { package: String },
 
     #[error(
+        "`{package}` is not in laplace.toml's [dependencies], so there is nothing to remove{}",
+        " -- a package another library brings in goes away when nothing needs it any more"
+    )]
+    NotADirectDependency { package: String },
+
+    #[error(
         "`{package}` is a git or path dependency in laplace.toml -- use `laplace update \
          {package}` to refresh it, not `laplace add {package}`"
     )]
@@ -970,12 +976,31 @@ impl PackageProvider for RegistryProvider<'_> {
 /// locked package is preferred at its locked version, so one `add` does not
 /// silently bump the rest of the graph. `pinned` overrides that for an
 /// explicit `add pkg@version`.
+/// Which locked packages a re-resolve may move off their locked version.
+/// Every other one keeps its version whenever the requirements allow.
+#[derive(Debug, Clone, Copy)]
+enum Free<'a> {
+    None,
+    One(&'a str),
+    All,
+}
+
+impl Free<'_> {
+    fn frees(&self, name: &str) -> bool {
+        match self {
+            Free::None => false,
+            Free::One(one) => *one == name,
+            Free::All => true,
+        }
+    }
+}
+
 fn resolve_install_and_lock(
     project_manifest: &manifest::ProjectManifest,
     lockfile_path: &Path,
     registry: &Registry,
     cache_root: &Path,
-    free: Option<&str>,
+    free: Free<'_>,
     pinned: &BTreeMap<String, Version>,
 ) -> Result<(Lockfile, Vec<Note>), ResolveError> {
     let project_dir = project_dir(lockfile_path)?;
@@ -984,7 +1009,7 @@ fn resolve_install_and_lock(
     let previous = lockfile::read_lockfile(lockfile_path)?;
     let mut preferred: BTreeMap<String, Version> = BTreeMap::new();
     for pkg in &previous.packages {
-        if Some(pkg.name.as_str()) == free {
+        if free.frees(&pkg.name) {
             continue;
         }
         if let Ok(version) = Version::parse(&pkg.version) {
@@ -1397,7 +1422,7 @@ pub fn add(
         lockfile_path,
         registry,
         cache_root,
-        Some(package),
+        Free::One(package),
         &pinned,
     )?;
     notes.extend(registry_compiler_gate(&mut project_manifest, &lock));
@@ -1426,7 +1451,12 @@ pub fn update(
     package: &str,
 ) -> Result<Resolved, ResolveError> {
     let mut project_manifest = manifest::read_project_manifest(project_manifest_path)?;
-    if !project_manifest.dependencies.contains_key(package) {
+    // A package another library brings in may be updated too (rough edge
+    // 42): it moves within what every library that needs it allows.
+    let locked_now = lockfile::read_lockfile(lockfile_path)?
+        .get(package)
+        .is_some();
+    if !project_manifest.dependencies.contains_key(package) && !locked_now {
         return Err(ResolveError::NotADependency {
             package: package.to_string(),
         });
@@ -1437,7 +1467,7 @@ pub fn update(
         lockfile_path,
         registry,
         cache_root,
-        Some(package),
+        Free::One(package),
         &BTreeMap::new(),
     )?;
     if let Some(note) = registry_compiler_gate(&mut project_manifest, &lock) {
@@ -1446,6 +1476,146 @@ pub fn update(
     }
     Ok(Resolved {
         locked: locked_for(&lock, package)?.clone(),
+        notes,
+    })
+}
+
+/// Where `laplace.lock` no longer says what `laplace.toml` asks for, as
+/// one-line warnings with the command that fixes each (rough edges 43, 44).
+/// `install` and `build` print them and otherwise go on using the lock as
+/// it is: they never resolve, so a hand edit of laplace.toml changes
+/// nothing until `add`, `update` or `remove` runs.
+pub fn stale_lock_warnings(project: &manifest::ProjectManifest, lock: &Lockfile) -> Vec<String> {
+    let mut out = Vec::new();
+    let roots = lock.root_names();
+    for (name, dep) in &project.dependencies {
+        if !roots.contains(name) && lock.get(name).is_none() {
+            out.push(format!(
+                "laplace.toml lists `{name}`, but laplace.lock does not -- run `laplace update \
+                 {name}` to lock it"
+            ));
+            continue;
+        }
+        let (Some(range), Some(locked)) = (dep.as_range(), lock.get(name)) else {
+            continue;
+        };
+        let (Ok(req), Ok(version)) = (
+            semver::VersionReq::parse(range),
+            Version::parse(&locked.version),
+        ) else {
+            continue;
+        };
+        if !req.matches(&version) {
+            out.push(format!(
+                "laplace.toml asks for `{name}` {range}, but laplace.lock has {} -- run \
+                 `laplace update {name}`",
+                locked.version
+            ));
+        }
+    }
+    // A lock written before `root` existed cannot tell direct from
+    // transitive, so only a lock that records its roots is checked here.
+    for name in &lock.root {
+        if !project.dependencies.contains_key(name) {
+            out.push(format!(
+                "laplace.lock still has `{name}`, which laplace.toml no longer lists -- run \
+                 `laplace remove {name}`"
+            ));
+        }
+    }
+    out
+}
+
+/// What [`update_all`] and [`remove`] changed in the lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relocked {
+    /// `(name, old version, new version)`, sorted by name: `None` for a
+    /// package that was not locked before / is not locked any more.
+    pub changes: Vec<LockChange>,
+    pub notes: Vec<Note>,
+}
+
+/// One entry of [`Relocked::changes`].
+pub type LockChange = (String, Option<String>, Option<String>);
+
+fn lock_changes(before: &Lockfile, after: &Lockfile) -> Vec<LockChange> {
+    let mut names: Vec<&str> = before
+        .packages
+        .iter()
+        .chain(&after.packages)
+        .map(|p| p.name.as_str())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let old = before.get(name).map(|p| p.version.clone());
+            let new = after.get(name).map(|p| p.version.clone());
+            (old != new).then(|| (name.to_string(), old, new))
+        })
+        .collect()
+}
+
+/// `laplace update` with no package: every locked package may move to the
+/// newest version its requirements allow (rough edge 42).
+pub fn update_all(
+    project_manifest_path: &Path,
+    lockfile_path: &Path,
+    registry: &Registry,
+    cache_root: &Path,
+) -> Result<Relocked, ResolveError> {
+    let mut project_manifest = manifest::read_project_manifest(project_manifest_path)?;
+    let before = lockfile::read_lockfile(lockfile_path)?;
+    let (lock, mut notes) = resolve_install_and_lock(
+        &project_manifest,
+        lockfile_path,
+        registry,
+        cache_root,
+        Free::All,
+        &BTreeMap::new(),
+    )?;
+    if let Some(note) = registry_compiler_gate(&mut project_manifest, &lock) {
+        manifest::write_project_manifest(project_manifest_path, &project_manifest)?;
+        notes.push(note);
+    }
+    Ok(Relocked {
+        changes: lock_changes(&before, &lock),
+        notes,
+    })
+}
+
+/// `laplace remove <pkg>`: drop a direct dependency from `laplace.toml`
+/// and re-lock, which also drops every package only it needed (rough edge
+/// 43). Nothing else moves.
+pub fn remove(
+    project_manifest_path: &Path,
+    lockfile_path: &Path,
+    registry: &Registry,
+    cache_root: &Path,
+    package: &str,
+) -> Result<Relocked, ResolveError> {
+    let mut project_manifest = manifest::read_project_manifest(project_manifest_path)?;
+    let before = lockfile::read_lockfile(lockfile_path)?;
+    // Also after a hand edit already took it out of laplace.toml: what is
+    // left to remove is the lock's copy.
+    let in_manifest = project_manifest.dependencies.remove(package).is_some();
+    if !in_manifest && !before.root.iter().any(|r| r == package) {
+        return Err(ResolveError::NotADirectDependency {
+            package: package.to_string(),
+        });
+    }
+    let (lock, notes) = resolve_install_and_lock(
+        &project_manifest,
+        lockfile_path,
+        registry,
+        cache_root,
+        Free::None,
+        &BTreeMap::new(),
+    )?;
+    manifest::write_project_manifest(project_manifest_path, &project_manifest)?;
+    Ok(Relocked {
+        changes: lock_changes(&before, &lock),
         notes,
     })
 }
@@ -1488,7 +1658,7 @@ pub fn add_git(
         lockfile_path,
         registry,
         cache_root,
-        Some(package),
+        Free::One(package),
         &BTreeMap::new(),
     )?;
     notes.extend(registry_compiler_gate(&mut project_manifest, &lock));
@@ -1530,7 +1700,7 @@ pub fn add_path(
         lockfile_path,
         registry,
         cache_root,
-        Some(package),
+        Free::One(package),
         &BTreeMap::new(),
     )?;
     notes.extend(registry_compiler_gate(&mut project_manifest, &lock));
