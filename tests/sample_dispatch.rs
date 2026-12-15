@@ -73,7 +73,13 @@ fn missing_sampler_binary_prints_an_install_hint() {
         err.contains("`laplace sample` needs the `laplace-sample` binary"),
         "{err}"
     );
-    assert!(err.contains("cargo install --path laplace-sample"), "{err}");
+    // Rough edge 49: the command that needs no checkout comes first.
+    let tag = format!("--tag v{} laplace-sample", env!("CARGO_PKG_VERSION"));
+    assert!(
+        err.contains("cargo install --locked --git https://github.com/laplace-lang/laplace")
+            && err.contains(&tag),
+        "{err}"
+    );
 }
 
 #[test]

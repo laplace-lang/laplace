@@ -3282,3 +3282,31 @@ fn doc_shows_templates_and_macros() {
     let out = p.run(&["doc", "groups::hidden"]);
     assert!(!out.status.success());
 }
+
+/// Rough edge 47: `laplace doc <pkg>` works in the package's own folder,
+/// and writes nothing there.
+#[test]
+fn doc_works_in_the_packages_own_folder() {
+    let p = setup();
+    p.write_project_file("laplace.toml", "name = \"curves\"\nversion = \"0.1.0\"\n");
+    p.write_project_file(
+        "curves.laplacelib",
+        "// @laplace\n// @brief Doubles.\npub real twice(real x) {\n  return 2 * x;\n}\n",
+    );
+    let out = p.run(&["doc", "curves"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("curves::twice  Doubles."),
+        "{}",
+        stdout(&out)
+    );
+    let out = p.run(&["doc", "curves::twice"]);
+    assert!(
+        stdout(&out).starts_with("curves::twice(x: real) -> real"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(!p.project_file_exists("docs.json"));
+    // Another name is still not found.
+    assert!(!p.run(&["doc", "other"]).status.success());
+}

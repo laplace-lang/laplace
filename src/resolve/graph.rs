@@ -212,7 +212,9 @@ pub enum GraphError {
     PackageUnavailable { package: String },
 
     #[error(
-        "cannot pick one version of `{package}`: {}{}",
+        "cannot pick one version of `{package}`, no version satisfies every requirement:{}{}\n  \
+         help: loosen the range in laplace.toml, or `laplace update` the package that asks for the \
+         other one",
         format_requirers(.requirers),
         format_available(.available),
     )]

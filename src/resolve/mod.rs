@@ -97,7 +97,10 @@ pub enum ResolveError {
     #[error("no version of `{package}` in the registry satisfies `{range}`")]
     NoMatchingVersion { package: String, range: String },
 
-    #[error("registry package at {path} declares name `{found}`, expected `{expected}`")]
+    #[error(
+        "the package at {path} is named `{found}`, but it was added as `{expected}`\n  help: \
+         use its own name (`{found}`), or change `name` in that laplace.toml"
+    )]
     PackageNameMismatch {
         path: PathBuf,
         expected: String,

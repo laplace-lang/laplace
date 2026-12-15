@@ -150,6 +150,14 @@ pub fn write_sidecar(
     name: &str,
     version: &str,
 ) -> Result<PackageDocs, DocsError> {
+    let docs = extract_docs(package_dir, name, version)?;
+    write_docs_json(&package_dir.join("docs.json"), &docs)?;
+    Ok(docs)
+}
+
+/// What [`write_sidecar`] writes, without writing it: used on a package's
+/// own folder, where a new file would change its checksum.
+fn extract_docs(package_dir: &Path, name: &str, version: &str) -> Result<PackageDocs, DocsError> {
     let sources = crate::package::read_package_sources(package_dir)
         .map_err(|source| DocsError::Package(Box::new(source)))?;
 
@@ -196,7 +204,6 @@ pub fn write_sidecar(
         private,
         items,
     };
-    write_docs_json(&package_dir.join("docs.json"), &docs)?;
     Ok(docs)
 }
 
@@ -321,8 +328,21 @@ fn installed_docs(
     cache_root: &Path,
     package: &str,
 ) -> Result<InstalledDocs, DocsError> {
-    let lock = lockfile::read_lockfile(lockfile_path)?;
-    let Some(locked) = lock.packages.iter().find(|p| p.name == package) else {
+    let lock = match lockfile::read_lockfile(lockfile_path) {
+        Ok(lock) => Some(lock),
+        Err(e) => match own_package_docs(lockfile_path, package)? {
+            Some(docs) => return Ok(docs),
+            None => return Err(e.into()),
+        },
+    };
+    let Some(locked) = lock
+        .iter()
+        .flat_map(|l| l.packages.iter())
+        .find(|p| p.name == package)
+    else {
+        if let Some(docs) = own_package_docs(lockfile_path, package)? {
+            return Ok(docs);
+        }
         return Err(DocsError::PackageNotInLockfile {
             package: package.to_string(),
         });
@@ -356,6 +376,40 @@ fn installed_docs(
         manifest,
         docs,
     })
+}
+
+/// Rough edge 47: `laplace doc curves` run in the folder of `curves`
+/// itself, where its author would try it. The package is read from its
+/// own sources, and nothing is written there.
+fn own_package_docs(
+    lockfile_path: &Path,
+    package: &str,
+) -> Result<Option<InstalledDocs>, DocsError> {
+    let dir = lockfile_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let manifest_path = dir.join("laplace.toml");
+    let Ok(manifest) = crate::manifest::read_package_manifest(&manifest_path) else {
+        return Ok(None);
+    };
+    if manifest.name != package {
+        return Ok(None);
+    }
+    let docs = extract_docs(dir, &manifest.name, &manifest.version)?;
+    Ok(Some(InstalledDocs {
+        locked: lockfile::LockedPackage {
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            checksum: String::new(),
+            source: format!("path+{}", dir.display()),
+            fetch: None,
+            dependencies: Vec::new(),
+            kind: manifest.kind,
+        },
+        manifest: Some(manifest),
+        docs,
+    }))
 }
 
 /// `laplace doc <pkg>`: what the package is, who wrote it, under what

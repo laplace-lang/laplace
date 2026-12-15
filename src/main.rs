@@ -596,11 +596,15 @@ fn find_on_path(program: &str) -> Option<PathBuf> {
 
 #[derive(Debug, thiserror::Error)]
 enum CliError {
+    // Rough edge 49: most users have no checkout, so the command that
+    // needs none comes first.
     #[error(
         "`laplace {0}` needs the `laplace-sample` binary, which is not on PATH.\n\
-         Sampling is optional and installed separately. From a laplace checkout:\n    \
-         cargo install --path laplace-sample --root ~/.local --force\n\
-         `laplace build` and the package commands do not need it."
+         Sampling is optional and installed separately, with Rust's cargo:\n    \
+         cargo install --locked --git https://github.com/laplace-lang/laplace --tag v{ver} laplace-sample\n\
+         (from a laplace checkout: `cargo install --locked --path laplace-sample --root ~/.local --force`)\n\
+         `laplace build` and the package commands do not need it.",
+        ver = env!("CARGO_PKG_VERSION")
     )]
     SamplerMissing(String),
     #[error(transparent)]
@@ -1422,15 +1426,20 @@ fn cmd_release(
             plan.package, plan.current, plan.new, plan.tag, plan.tag_reason
         );
     }
-    let verb = if dry_run { "would" } else { "will" };
-    for (i, step) in plan.steps.iter().enumerate() {
-        println!("  {}. {verb} {step}", i + 1);
-    }
+    // Rough edge 47: "will commit" used to be printed while it committed.
+    // A dry run says what it would do; a real release says what it did,
+    // once it has.
     if dry_run {
+        for (i, step) in plan.steps.iter().enumerate() {
+            println!("  {}. would {step}", i + 1);
+        }
         println!("dry run: nothing was changed");
         return Ok(());
     }
     release::execute(&plan)?;
+    for (i, step) in plan.steps.iter().enumerate() {
+        println!("  {}. done: {step}", i + 1);
+    }
     println!(
         "released {} {} -- depend on it with `laplace add {} --git <url> --tag {}`",
         plan.package, plan.new, plan.package, plan.tag
@@ -1673,7 +1682,13 @@ fn cmd_test(path: Option<PathBuf>, options: &TestOptions<'_>) -> Result<(), CliE
         return finish_tests(true, coverage_ok, &program.package);
     }
     let file = testing::write_program(&package_dir, program)?;
-    println!("wrote {}", file.display());
+    // Relative to where the command was run, as `laplace build` prints it
+    // (rough edge 47).
+    let shown = env::current_dir()
+        .ok()
+        .and_then(|cwd| file.strip_prefix(&cwd).ok().map(Path::to_path_buf))
+        .unwrap_or_else(|| file.clone());
+    println!("wrote {}", shown.display());
     if program.tests.is_empty() {
         println!(
             "no test of `{}` has a name containing {:?}",
