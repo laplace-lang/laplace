@@ -322,6 +322,29 @@ pub fn build_program(inputs: ProgramInputs<'_>) -> Result<(TestProgram, Coverage
         if let Err(e) = crate::parser::directives::check_directives(text) {
             return Err(at(file, text, e.offset, e.to_string(), Some(e.help())));
         }
+        // Rough edge 39: `@expand odd::set(x);` in a test body used to be
+        // read as a call to a function `set`.
+        let mask = crate::parser::brace_match::CodeMask::new(text);
+        let in_block_comment = |at: usize| {
+            text[..at]
+                .rfind("/*")
+                .is_some_and(|open| !text[open..at].contains("*/"))
+        };
+        for word in ["@expand", "@use"] {
+            let found = text
+                .match_indices(word)
+                .map(|(at, _)| at)
+                .find(|&at| mask.is_real(at) && !in_block_comment(at));
+            if let Some(offset) = found {
+                return Err(at(
+                    file,
+                    text,
+                    offset,
+                    crate::parser::laplacetest::NO_TEMPLATES_YET.to_string(),
+                    Some(crate::parser::laplacetest::NO_TEMPLATES_HELP.to_string()),
+                ));
+            }
+        }
         for test in &source.parsed.tests {
             let (line, _) = line_col(text, test.offset);
             if let Some((other_file, other_line)) = seen_names.insert(&test.name, (file, line)) {
@@ -920,6 +943,26 @@ test "a one-liner" { expect_true(stats::twice(0) == 0); }
             err.contains("`stats::shrink_lp` cannot be called from a test"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_template_or_macro_in_a_test_says_it_is_not_supported_yet() {
+        for tests in [
+            "test \"t\" {\n  real x = 1;\n  @expand stats::set(x);\n}\n",
+            "@use stats::v(a);\ntest \"t\" { }\n",
+            "/* @use in a comment is fine */ test \"t\" {\n  // so is @expand\n  @expand stats::set(x);\n}\n",
+        ] {
+            let err = prepare_err(&[("a.laplacetest", tests)]);
+            assert!(
+                err.contains("templates and macros cannot be used in a test yet"),
+                "{err}"
+            );
+        }
+        let err = prepare_err(&[(
+            "a.laplacetest",
+            "/* @use */ test \"t\" {\n  // @expand\n  @expand stats::set(x);\n}\n",
+        )]);
+        assert!(err.contains("tests/a.laplacetest:3:3"), "{err}");
     }
 
     #[test]
