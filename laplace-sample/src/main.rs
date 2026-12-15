@@ -629,10 +629,8 @@ fn sampler_test(
             if suite::passed(&rows) {
                 ExitCode::SUCCESS
             } else {
-                println!(
-                    "\nresult: a must-pass target did not pass (or the sampler runs on none of them: test its \
-                     kernels instead)"
-                );
+                // Rough edge 63: say which of the two happened.
+                println!("\nresult: {}", suite::failure_summary(&rows));
                 ExitCode::FAILURE
             }
         }

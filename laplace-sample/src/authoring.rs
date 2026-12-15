@@ -216,15 +216,18 @@ kernel = \"{name}\"
 # Wrap it in adapt() when testing (it has @adapt tags).
 adapt = true
 
+# A random walk needs many steps per independent draw: 1000 draws leave
+# every must-pass target \"did not converge\". Lower these once your
+# kernel mixes faster (fewer draws = a faster `laplace test`).
 [defaults]
 warmup = 1000
-draws = 1000
-thin = 1
+draws = 100000
+thin = 100
 
 # Per-target overrides, e.g. a slow-mixing kernel on the correlated target:
 # [targets.corr_gauss_10]
-# draws = 10000
-# thin = 10
+# draws = 200000
+# thin = 200
 "
     )
 }
@@ -236,9 +239,11 @@ fn readme(package: &str, kernel: &str) -> String {
 Sampler kernels for laplace models, used from a `.lapsampler` file.
 
 ```text
-library {{ import {package} }}
-kernel {{
-  rest : adapt({package}::{kernel})
+sampler fit {{
+  library {{ import {package}; }}
+  kernel {{
+    rest : adapt({package}::{kernel})
+  }}
 }}
 ```
 

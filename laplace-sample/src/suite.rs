@@ -999,6 +999,45 @@ pub fn passed(rows: &[Row]) -> bool {
         })
 }
 
+/// Why [`passed`] said no, in one line: no must-pass target ran at all,
+/// or which did not pass and how.
+pub fn failure_summary(rows: &[Row]) -> String {
+    let must: Vec<&Row> = rows.iter().filter(|r| r.tier == Tier::MustPass).collect();
+    if !must.iter().any(|r| r.outcome.is_ok()) {
+        return "the sampler runs on none of the must-pass targets: test its kernels instead"
+            .to_string();
+    }
+    let failed: Vec<&Row> = must
+        .iter()
+        .copied()
+        .filter(|r| r.outcome.as_ref().is_ok_and(|o| o.verdict != Verdict::Pass))
+        .collect();
+    let unconverged = failed
+        .iter()
+        .filter(|r| {
+            r.outcome
+                .as_ref()
+                .is_ok_and(|o| o.verdict == Verdict::DidNotConverge)
+        })
+        .count();
+    let names = failed
+        .iter()
+        .map(|r| r.target)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if unconverged == failed.len() {
+        format!(
+            "{} must-pass target{} did not converge ({names}): give {} more draws in \
+             tests/<kernel>.test.toml, as shown above",
+            failed.len(),
+            if failed.len() == 1 { "" } else { "s" },
+            if failed.len() == 1 { "it" } else { "them" },
+        )
+    } else {
+        format!("a must-pass target did not pass ({names})")
+    }
+}
+
 fn ratio(a: Option<f64>, b: Option<f64>) -> String {
     match (a, b) {
         (Some(a), Some(b)) if b > 0.0 && a.is_finite() => format!("{:.2}", a / b),
@@ -1201,7 +1240,15 @@ mod tests {
         .unwrap();
         let text = std::fs::read_to_string(tmp.path().join("k/tests/k.test.toml")).unwrap();
         let c = TestConfig::parse("k.test.toml", &text).unwrap();
-        assert_eq!(c.counts("std_normal_10"), Counts::default());
+        // Rough edge 63: enough draws for the random walk it scaffolds.
+        assert_eq!(
+            c.counts("std_normal_10"),
+            Counts {
+                draws: 100_000,
+                thin: 100,
+                ..Counts::default()
+            }
+        );
         assert_eq!(
             conventional_config(&tmp.path().join("k/kernels/k.lapkernel")),
             tmp.path().join("k/kernels/../tests/k.test.toml")
@@ -1272,5 +1319,19 @@ mod tests {
             row(Tier::MustPass, Err("n/a".into())),
             row(Tier::MustPass, ok(Verdict::Pass))
         ]));
+
+        // Rough edge 63: the summary says which of the two happened.
+        let summary = failure_summary(&[row(Tier::MustPass, ok(Verdict::DidNotConverge))]);
+        assert!(
+            summary.contains("1 must-pass target did not converge (t)"),
+            "{summary}"
+        );
+        let summary = failure_summary(&[row(Tier::MustPass, Err("n/a".into()))]);
+        assert!(
+            summary.contains("runs on none of the must-pass targets"),
+            "{summary}"
+        );
+        let summary = failure_summary(&[row(Tier::MustPass, ok(Verdict::Fail))]);
+        assert_eq!(summary, "a must-pass target did not pass (t)");
     }
 }
