@@ -39,6 +39,9 @@ pub enum LibraryBlockError {
     )]
     MalformedImport { statement: String },
 
+    #[error("`{name}` is imported twice\n  help: delete one of the two `import {name}` lines")]
+    DuplicateImport { name: String },
+
     #[error("import statement `{statement}` has no package name")]
     EmptyPackageName { statement: String },
 
@@ -151,7 +154,16 @@ pub fn parse_import_statements(body: &str) -> Result<Vec<ImportStatement>, Libra
         if statement.is_empty() {
             continue;
         }
-        imports.push(parse_one_import(statement)?);
+        let import = parse_one_import(statement)?;
+        // Rough edge 7: a repeated import used to surface as "two
+        // different packages named ... were handed to codegen".
+        if imports
+            .iter()
+            .any(|i: &ImportStatement| i.name == import.name)
+        {
+            return Err(LibraryBlockError::DuplicateImport { name: import.name });
+        }
+        imports.push(import);
     }
     Ok(imports)
 }
@@ -240,6 +252,17 @@ fn parse_one_import(statement: &str) -> Result<ImportStatement, LibraryBlockErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_import_written_twice_is_an_error() {
+        let src = "library {\n  import curves\n  import curves\n}\n";
+        assert_eq!(
+            parse_library_block(src).unwrap_err(),
+            LibraryBlockError::DuplicateImport {
+                name: "curves".to_string()
+            }
+        );
+    }
 
     #[test]
     fn a_second_library_block_is_an_error() {

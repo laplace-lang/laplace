@@ -3172,3 +3172,25 @@ fn install_without_a_lock_fails_and_a_hand_edited_range_is_pointed_out() {
     );
     assert!(!stderr(&p.run(&["install"])).contains("warning"));
 }
+
+/// Rough edge 22: a template written as a call says it is a template.
+#[test]
+fn a_template_called_like_a_function_says_to_use_it() {
+    let p = templates_project();
+    with_model(
+        &p,
+        concat!(
+            "library {\n  import stats\n}\n",
+            "parameters {\n  real a;\n}\n",
+            "model {\n  a ~ normal(stats::ncp(theta, 3), 1);\n}\n",
+        ),
+    );
+    let out = p.run(&["build", "model.laplace"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("`stats::ncp` is a template, not a function"),
+        "{err}"
+    );
+    assert!(err.contains("write `@use stats::ncp(...);`"), "{err}");
+}

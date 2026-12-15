@@ -244,6 +244,23 @@ pub enum CodegenError {
     FunctionNotExported { package: String, func: String },
 
     #[error(
+        "`{package}::{func}` is a {kind}, not a function\n  --> {location}\n  help: write \
+         {how} {package}::{func}(...);` -- {}",
+        if *kind == "template" {
+            "at the top level of the model, outside every block"
+        } else {
+            "on its own line, inside the block where the statements belong"
+        }
+    )]
+    CalledLikeAFunction {
+        package: String,
+        func: String,
+        kind: &'static str,
+        how: &'static str,
+        location: String,
+    },
+
+    #[error(
         "`{package}::{func}` is private to package `{package}`\n  --> {location}\n  help: {how} \
          This build uses the installed `{package}@{version}`; if a newer release made `{func}` \
          public, run `laplace update {package}`"
@@ -965,6 +982,25 @@ fn check_exported(
             },
             location: location(),
             version: target.version.clone(),
+        });
+    }
+    // Rough edge 22: a template or macro written as a call.
+    if target.templates.iter().any(|t| t.def.name == call.func) {
+        return Err(CodegenError::CalledLikeAFunction {
+            package: call.package.clone(),
+            func: call.func.clone(),
+            kind: "template",
+            how: "`@use",
+            location: location(),
+        });
+    }
+    if target.macros.iter().any(|m| m.def.name == call.func) {
+        return Err(CodegenError::CalledLikeAFunction {
+            package: call.package.clone(),
+            func: call.func.clone(),
+            kind: "macro",
+            how: "`@expand",
+            location: location(),
         });
     }
     Err(CodegenError::FunctionNotExported {
