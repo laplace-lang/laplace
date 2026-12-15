@@ -459,9 +459,15 @@ pub fn check_sampler(
     }
     if let Some(t) = &f.target {
         // The target is the model: its parameters are declared right there.
+        let density = match &t.batch {
+            None => format!("log_density = {}(...)", t.entry),
+            Some(b) => format!(
+                "log_prior = {}(...), log_likelihood = {}(...) on batches of {}",
+                t.entry, b.likelihood, b.size
+            ),
+        };
         out += &format!(
-            "\ntarget: log_density = {}(...), {} data and {} parameter declaration(s); runs with --backend jax",
-            t.entry,
+            "\ntarget: {density}, {} data and {} parameter declaration(s); runs with --backend jax",
             t.data.len(),
             t.parameters.len()
         );
