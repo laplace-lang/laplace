@@ -493,12 +493,7 @@ test it with `laplace test` in the package directory",
                     t,
                     precision.as_deref().unwrap_or("float64"),
                 ) {
-                    Ok(paths) => {
-                        for p in paths {
-                            println!("{}", display(&p));
-                        }
-                        ExitCode::SUCCESS
-                    }
+                    Ok(paths) => finish_sample(&args, &paths),
                     Err(e) => {
                         eprintln!("error: {e:#}");
                         ExitCode::FAILURE
@@ -512,17 +507,36 @@ test it with `laplace test` in the package directory",
                 return ExitCode::FAILURE;
             }
             match sample(&args) {
-                Ok(paths) => {
-                    for p in paths {
-                        println!("{}", display(&p));
-                    }
-                    ExitCode::SUCCESS
-                }
+                Ok(paths) => finish_sample(&args, &paths),
                 Err(e) => {
                     eprintln!("error: {e:#}");
                     ExitCode::FAILURE
                 }
             }
+        }
+    }
+}
+
+/// Print the CSV paths, then read them back for what a normal-looking
+/// file can hide (rough edges 57 and 60): absurd values fail the command,
+/// chains that never moved are a warning.
+fn finish_sample(args: &SampleArgs, paths: &[PathBuf]) -> ExitCode {
+    for p in paths {
+        println!("{}", display(p));
+    }
+    let population = Sampler::from_arg(&args.sampler, &args.set)
+        .map(|s| s.population().is_some())
+        .unwrap_or(false);
+    match laplace_sample::health::check(paths, population) {
+        Ok(warnings) => {
+            for w in warnings {
+                eprintln!("warning: {w}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
         }
     }
 }

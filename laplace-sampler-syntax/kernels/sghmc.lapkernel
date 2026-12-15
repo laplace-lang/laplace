@@ -45,10 +45,10 @@ kernel sghmc : jax(float32) uses batches {
       (real lpp, vector[dim] gp) = log_density_grad_batch(q + sd .* z);
       if (is_inf(lpp) == 0 && is_nan(lpp) == 0) {
         real w = 1.0 / fmin(iteration, 200);
-        curv = curv + w * (-(gp - g0) .* z ./ sd - curv);
+        curv = curv + w * (square((gp - g0) ./ sd) - curv);
         zz = zz + w * (square(z) - zz);
         for (j in 1:dim) {
-          if (curv[j] > 0) m[j] = zz[j] / curv[j];
+          if (curv[j] > 0) m[j] = sqrt(zz[j] / curv[j]);
         }
       }
       if (iteration <= 10) {
