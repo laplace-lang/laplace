@@ -1120,6 +1120,15 @@ pub fn doc(spec: &str, project: &Project) -> anyhow::Result<String> {
     if let Ok(b) = BuiltIn::parse(spec) {
         return Ok(b.doc());
     }
+    // Rough edge 68: the kernels built in by name but written as
+    // `.lapkernel` (demc, demcz, sgld, sghmc) are documented from their
+    // sources, like a kernel file.
+    if let Some(entry) = jax_kernel_entries().into_iter().find(|e| e.name == spec) {
+        return match entry.error {
+            Some(e) => anyhow::bail!("built-in kernel `{spec}` does not load: {e}"),
+            None => Ok(entry.doc),
+        };
+    }
     if laplace::manifest::is_valid_package_name(spec) {
         if let Ok(p) = doc_package(project, spec) {
             return package_doc(project, &p);

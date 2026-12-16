@@ -84,6 +84,10 @@ they are marked **(output)**.
 
 ### Fixed
 
+- `laplace sampler list` lists `demc`, `demcz`, `sgld` and `sghmc` with
+  their tuning values and what they need, and `laplace sampler doc
+  <kernel>` documents them; both used to know only nuts, rwm, mala and hmc
+  (rough edge 68).
 - Mistakes in a library added with `--path` are reported in its own
   folder (`--> ../lib2/lib2.laplacelib:2:21`), not in the cached copy
   under `~/.laplace/path-packages/`, where an edit is lost on the next

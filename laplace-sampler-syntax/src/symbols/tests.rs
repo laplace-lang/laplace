@@ -545,3 +545,21 @@ fn doc_works_in_a_model_packages_own_folder() {
     // Another name is still an import, with the usual message.
     assert!(doc("other::f", &project).unwrap_err().to_string().contains("no laplace.lock"));
 }
+
+/// Rough edge 68: the kernels built in by name but written as `.lapkernel`
+/// are documented like the others, from their sources.
+#[test]
+fn doc_knows_the_shipped_kernels() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = empty_project(tmp.path());
+    for (name, says) in [
+        ("demc", "Differential-evolution"),
+        ("demcz", "DE-MC-Z"),
+        ("sgld", "Langevin"),
+        ("sghmc", "Hamiltonian"),
+    ] {
+        let text = doc(name, &project).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(text.contains(says), "{name}: {text}");
+        assert!(text.contains("Tuning values"), "{name}: {text}");
+    }
+}
