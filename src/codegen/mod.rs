@@ -240,8 +240,15 @@ pub enum CodegenError {
     )]
     MissingDependency { package: String, dependency: String },
 
-    #[error("`{package}::{func}(` is called, but `{package}` defines no `{func}`")]
-    FunctionNotExported { package: String, func: String },
+    #[error(
+        "`{package}::{func}(` is called, but `{package}` defines no `{func}`\n  --> \
+         {location}\n  help: `laplace doc {package}` lists what it provides"
+    )]
+    FunctionNotExported {
+        package: String,
+        func: String,
+        location: String,
+    },
 
     #[error(
         "`{package}::{func}` is a {kind}, not a function\n  --> {location}\n  help: write \
@@ -290,9 +297,15 @@ pub enum CodegenError {
     },
 
     #[error(
-        "`{package}::{func}(` is called, but `{package}` was not imported in the `library {{ }}` block"
+        "`{package}::{func}(` is called, but `{package}` was not imported in the `library {{ }}` \
+         block\n  --> {location}\n  help: add `import {package}` to the `library {{ }}` block \
+         (and `laplace add {package}` first if the project does not have it yet)"
     )]
-    UnknownPackageReference { package: String, func: String },
+    UnknownPackageReference {
+        package: String,
+        func: String,
+        location: String,
+    },
 
     #[error(
         "package `{in_package}` calls `{package}::{func}(`, but `{in_package}` does not import \
@@ -829,9 +842,11 @@ fn generate_impl(
         }
 
         if !direct.contains(call.package.as_str()) {
+            let (line, column) = line_col(source, call.range.start);
             return Err(CodegenError::UnknownPackageReference {
                 package: call.package,
                 func: call.func,
+                location: format!("{}:{line}:{column}", options.display_name()),
             });
         }
         let target = by_name
@@ -1080,6 +1095,7 @@ fn check_exported(
     Err(CodegenError::FunctionNotExported {
         package: call.package.clone(),
         func: call.func.clone(),
+        location: location(),
     })
 }
 
@@ -1912,6 +1928,7 @@ model {
             CodegenError::FunctionNotExported {
                 package: "gps".to_string(),
                 func: "nope".to_string(),
+                location: "<source>:5:12".to_string(),
             }
         );
     }
@@ -2156,6 +2173,7 @@ model {
             CodegenError::FunctionNotExported {
                 package: "gps".to_string(),
                 func: "secret_helper".to_string(),
+                location: "<source>:5:12".to_string(),
             }
         );
     }
@@ -2169,6 +2187,7 @@ model {
             CodegenError::UnknownPackageReference {
                 package: "gps".to_string(),
                 func: "rbf_cov".to_string(),
+                location: "<source>:2:12".to_string(),
             }
         );
     }
@@ -2642,6 +2661,7 @@ model {
             CodegenError::UnknownPackageReference {
                 package: "stats".to_string(),
                 func: "mean_".to_string(),
+                location: "<source>:5:12".to_string(),
             }
         );
     }

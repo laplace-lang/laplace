@@ -84,6 +84,9 @@ they are marked **(output)**.
 
 ### Fixed
 
+- `pkg::name(` calls to a function the package does not have, or to a
+  package the model does not import, now say where the call is and what
+  to do (rough edge 66).
 - `laplace.toml` messages (rough edge 63): `laplace = "0.4"` on a newer
   compiler said "update the compiler"; it now says that a bare range means
   `^0.4` and suggests `laplace = ">=0.4"`. A wrong key in a dependency
