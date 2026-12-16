@@ -137,6 +137,16 @@ pub struct PackageSources {
 
 /// Read and combine every source file in `package_dir`.
 pub fn read_package_sources(package_dir: &Path) -> Result<PackageSources, PackageError> {
+    read_package_sources_as(package_dir, None)
+}
+
+/// [`read_package_sources`], with error messages naming `display_dir`
+/// instead of `package_dir` when it is given: the user's own folder for a
+/// path dependency, read from its cached copy (rough edge 67).
+pub fn read_package_sources_as(
+    package_dir: &Path,
+    display_dir: Option<&Path>,
+) -> Result<PackageSources, PackageError> {
     let mut paths: Vec<PathBuf> = fs::read_dir(package_dir)
         .map_err(|source| PackageError::Io {
             path: package_dir.to_path_buf(),
@@ -180,7 +190,11 @@ pub fn read_package_sources(package_dir: &Path) -> Result<PackageSources, Packag
         let base = body.len();
 
         if path.extension().and_then(|ext| ext.to_str()) == Some(LAPLACELIB_EXTENSION) {
-            let parsed = laplacelib::parse(path, &text)?;
+            let shown = match display_dir {
+                Some(dir) => dir.join(&file),
+                None => path.clone(),
+            };
+            let parsed = laplacelib::parse(&shown, &text)?;
             imports.extend(parsed.imports.iter().map(|i| i.name.clone()));
             for item in &parsed.items {
                 laplacelib_items.push(item.name.clone());
@@ -470,8 +484,23 @@ pub fn check_kernel_package(package_dir: &Path, m: &PackageManifest) -> Result<(
 /// declares would leave the resolver with no version range to work from, so
 /// it is rejected here rather than failing mysteriously later.
 pub fn load(package_dir: &Path, name: &str) -> Result<InstalledPackage, PackageError> {
-    let pkg_manifest = manifest::read_package_manifest(&package_dir.join("laplace.toml"))?;
-    load_with_manifest(package_dir, name, &pkg_manifest)
+    load_as(package_dir, None, name)
+}
+
+/// [`load`], with error messages naming `display_dir` instead of
+/// `package_dir` when it is given (see [`read_package_sources_as`]).
+pub fn load_as(
+    package_dir: &Path,
+    display_dir: Option<&Path>,
+    name: &str,
+) -> Result<InstalledPackage, PackageError> {
+    let manifest_path = package_dir.join("laplace.toml");
+    let pkg_manifest = manifest::read_package_manifest(&manifest_path).map_err(|e| match display_dir
+    {
+        Some(dir) => e.shown_at(&dir.join("laplace.toml")),
+        None => e,
+    })?;
+    load_with_manifest_as(package_dir, display_dir, name, &pkg_manifest)
 }
 
 pub fn load_with_manifest(
@@ -479,12 +508,22 @@ pub fn load_with_manifest(
     name: &str,
     pkg_manifest: &PackageManifest,
 ) -> Result<InstalledPackage, PackageError> {
-    let sources = read_package_sources(package_dir)?;
+    load_with_manifest_as(package_dir, None, name, pkg_manifest)
+}
+
+fn load_with_manifest_as(
+    package_dir: &Path,
+    display_dir: Option<&Path>,
+    name: &str,
+    pkg_manifest: &PackageManifest,
+) -> Result<InstalledPackage, PackageError> {
+    let mut sources = read_package_sources_as(package_dir, display_dir)?;
+    sources.origin.display_dir = display_dir.map(|d| d.display().to_string());
 
     for import in &sources.imports {
         if !pkg_manifest.dependencies.contains_key(import) {
             return Err(PackageError::UndeclaredImport {
-                path: package_dir.to_path_buf(),
+                path: display_dir.unwrap_or(package_dir).to_path_buf(),
                 package: name.to_string(),
                 import: import.clone(),
             });

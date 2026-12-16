@@ -790,6 +790,7 @@ pub real helper(real x) {{
         );
         let parsed = parse_str(source).unwrap();
         let origin = PackageOrigin {
+            display_dir: None,
             files: vec![FileOrigin {
                 file: "stats.laplacelib".to_string(),
                 body_range: 0..parsed.body.len(),
@@ -809,6 +810,7 @@ pub real helper(real x) {{
         let source = "real a() {\n  return 1;\n}\n\npub real b() {\n  return 2;\n}\n";
         let parsed = parse_str(source).unwrap();
         let origin = PackageOrigin {
+            display_dir: None,
             files: vec![FileOrigin {
                 file: "stats.laplacelib".to_string(),
                 body_range: 0..parsed.body.len(),

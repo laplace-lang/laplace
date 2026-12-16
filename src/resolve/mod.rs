@@ -2063,7 +2063,11 @@ fn install_into(
         source,
     })?;
 
-    crate::docs::write_sidecar(&dest, &pkg.name, &pkg.version)
+    // A path package's mistakes are reported in the folder the user
+    // edits, not in this copy (rough edge 67). Its source is relative to
+    // the project, where every command runs.
+    let display = path::parse_path_source(&pkg.source).map(PathBuf::from);
+    crate::docs::write_sidecar_as(&dest, display.as_deref(), &pkg.name, &pkg.version)
         .map_err(|source| ResolveError::Docs(Box::new(source)))?;
     Ok(outcome)
 }

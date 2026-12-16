@@ -1394,7 +1394,12 @@ fn location(unit: &Unit, offset: usize) -> String {
         + 1;
     match &unit.origin {
         UnitOrigin::Package { name, files, .. } => match files.locate(&unit.text, offset) {
-            Some(at) => format!("{name}/{}:{}:{}", at.file, at.line, column),
+            Some(at) => format!(
+                "{}:{}:{}",
+                files.display_file(name, at.file),
+                at.line,
+                column
+            ),
             None => name.clone(),
         },
         UnitOrigin::Project { file } => {

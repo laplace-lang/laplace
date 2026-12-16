@@ -1105,7 +1105,12 @@ fn package_location(pkg: &InstalledPackage, offset: usize) -> String {
         Some(at) => {
             let line_start = pkg.source[..offset].rfind('\n').map_or(0, |i| i + 1);
             let column = pkg.source[line_start..offset].chars().count() + 1;
-            format!("{}/{}:{}:{}", pkg.name, at.file, at.line, column)
+            format!(
+                "{}:{}:{}",
+                pkg.origin.display_file(&pkg.name, at.file),
+                at.line,
+                column
+            )
         }
         None => format!("{} {}", pkg.name, pkg.version),
     }

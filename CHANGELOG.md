@@ -84,6 +84,10 @@ they are marked **(output)**.
 
 ### Fixed
 
+- Mistakes in a library added with `--path` are reported in its own
+  folder (`--> ../lib2/lib2.laplacelib:2:21`), not in the cached copy
+  under `~/.laplace/path-packages/`, where an edit is lost on the next
+  build (rough edge 67). Provenance comments are unchanged.
 - `pkg::name(` calls to a function the package does not have, or to a
   package the model does not import, now say where the call is and what
   to do (rough edge 66).

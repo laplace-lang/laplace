@@ -150,7 +150,19 @@ pub fn write_sidecar(
     name: &str,
     version: &str,
 ) -> Result<PackageDocs, DocsError> {
-    let docs = extract_docs(package_dir, name, version)?;
+    write_sidecar_as(package_dir, None, name, version)
+}
+
+/// [`write_sidecar`], with error messages naming `display_dir` (the
+/// user's own folder of a path dependency) instead of the cache copy
+/// (rough edge 67).
+pub fn write_sidecar_as(
+    package_dir: &Path,
+    display_dir: Option<&Path>,
+    name: &str,
+    version: &str,
+) -> Result<PackageDocs, DocsError> {
+    let docs = extract_docs_as(package_dir, display_dir, name, version)?;
     write_docs_json(&package_dir.join("docs.json"), &docs)?;
     Ok(docs)
 }
@@ -158,7 +170,16 @@ pub fn write_sidecar(
 /// What [`write_sidecar`] writes, without writing it: used on a package's
 /// own folder, where a new file would change its checksum.
 fn extract_docs(package_dir: &Path, name: &str, version: &str) -> Result<PackageDocs, DocsError> {
-    let sources = crate::package::read_package_sources(package_dir)
+    extract_docs_as(package_dir, None, name, version)
+}
+
+fn extract_docs_as(
+    package_dir: &Path,
+    display_dir: Option<&Path>,
+    name: &str,
+    version: &str,
+) -> Result<PackageDocs, DocsError> {
+    let sources = crate::package::read_package_sources_as(package_dir, display_dir)
         .map_err(|source| DocsError::Package(Box::new(source)))?;
 
     let mut functions = extract_signatures(&sources.body);

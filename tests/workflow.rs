@@ -578,6 +578,37 @@ fn a_path_dependency_is_locked_relative_to_the_project_and_builds() {
 }
 
 #[test]
+fn mistakes_in_a_path_package_are_reported_in_its_own_folder() {
+    // Rough edge 67: they used to point at the cached copy under
+    // ~/.laplace/path-packages/, where an edit is lost on the next sync.
+    let env = setup();
+    let lib = env.dir("lib2");
+    write(&lib.join("laplace.toml"), "name = \"lib2\"\nversion = \"0.1.0\"\n");
+    write(&lib.join("lib2.laplacelib"), "pub real f(real x) {\n  return x;\n}\n");
+    let project = env.dir("project");
+    write(
+        &project.join("model.laplace"),
+        "library {\n  import lib2\n}\nparameters {\n  real x;\n}\nmodel {\n  x ~ normal(lib2::f(0), 1);\n}\n",
+    );
+    let out = env.run_in(&project, &["add", "lib2", "--path", "../lib2"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let broken = "pub @template t($n: ident) {\n  parameters { real scale; }\n}\npub real f(real x) {\n  return x;\n}\n";
+    write(&lib.join("lib2.laplacelib"), broken);
+    let out = env.run_in(&project, &["build", "model.laplace"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("--> ../lib2/lib2.laplacelib:2:21"), "{err}");
+    assert!(!err.contains("path-packages"), "{err}");
+
+    // `add` reads the sources too, and says the same.
+    let out = env.run_in(&project, &["update", "lib2"]);
+    let err = stderr(&out);
+    assert!(err.contains("--> ../lib2/lib2.laplacelib:2:21"), "{err}");
+    assert!(!err.contains("path-packages"), "{err}");
+}
+
+#[test]
 fn edits_to_a_path_package_show_up_in_the_next_build_and_doc() {
     let env = setup();
     let pkg = local_gps(&env, "gps-lib");

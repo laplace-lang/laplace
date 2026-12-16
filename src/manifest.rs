@@ -496,6 +496,65 @@ pub enum ManifestError {
     },
 }
 
+impl ManifestError {
+    /// The same error, naming `path` as the file it is about: for a path
+    /// dependency read from its cached copy, the user's own file (rough
+    /// edge 67).
+    pub fn shown_at(self, path: &Path) -> Self {
+        use ManifestError::*;
+        let p = path.to_path_buf();
+        match self {
+            Io { source, .. } => Io { path: p, source },
+            Parse { source, .. } => Parse { path: p, source },
+            Serialize { source, .. } => Serialize { path: p, source },
+            CompilerTooOld {
+                required, running, ..
+            } => CompilerTooOld {
+                path: p,
+                required,
+                running,
+            },
+            CompilerTooNew {
+                required,
+                running,
+                help,
+                ..
+            } => CompilerTooNew {
+                path: p,
+                required,
+                running,
+                help,
+            },
+            KernelPackageNeedsCompilerRequirement {
+                kind,
+                since,
+                requirement,
+                found,
+                ..
+            } => KernelPackageNeedsCompilerRequirement {
+                path: p,
+                kind,
+                since,
+                requirement,
+                found,
+            },
+            InvalidCompilerRequirement { value, source, .. } => InvalidCompilerRequirement {
+                path: p,
+                value,
+                source,
+            },
+            InvalidPackageVersion {
+                version, source, ..
+            } => InvalidPackageVersion {
+                path: p,
+                version,
+                source,
+            },
+            other => other,
+        }
+    }
+}
+
 /// Check a manifest's `laplace = "<range>"` against the running compiler.
 /// `None` (no key) accepts every compiler.
 pub fn check_compiler_requirement(

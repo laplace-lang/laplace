@@ -994,7 +994,14 @@ fn cmd_build(
                 locked.name, locked.version
             )));
         }
-        installed.push(package::load(&package_dir, &locked.name)?);
+        // A path dependency is read from its cached copy, but its errors
+        // name the folder the user edits (rough edge 67).
+        let display = resolve::path::parse_path_source(&locked.source).map(PathBuf::from);
+        installed.push(package::load_as(
+            &package_dir,
+            display.as_deref(),
+            &locked.name,
+        )?);
     }
 
     let options = CodegenOptions {
