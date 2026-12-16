@@ -2729,6 +2729,50 @@ fn a_macro_expands_in_place_once_per_list_element() {
 }
 
 #[test]
+fn use_and_expand_both_need_a_semicolon_and_their_errors_say_where() {
+    // Rough edge 65: `@expand` used to accept a missing `;` that `@use`
+    // refused, and neither statement's parse errors printed a location.
+    let p = macros_project();
+    for (model, message, location) in [
+        (
+            concat!(
+                "library {\n  import stats\n}\n",
+                "parameters {\n  real alpha;\n}\n",
+                "model {\n  @expand stats::priors([alpha], normal(0, 1))\n}\n",
+            ),
+            "`@expand pkg::macro(...)` must end with `;`",
+            "--> model.laplace:8:3",
+        ),
+        (
+            concat!(
+                "library {\n  import stats\n}\n",
+                "parameters {\n  real alpha;\n}\n",
+                "model {\n  @use stats::ncp(theta, 3);\n}\n",
+            ),
+            "`@use` inside a block",
+            "--> model.laplace:8:3",
+        ),
+        (
+            concat!(
+                "library {\n  import stats\n}\n",
+                "@use stats::ncp(theta, 3)\n",
+                "parameters {\n  real alpha;\n}\n",
+            ),
+            "`@use pkg::template(...)` must end with `;`",
+            "--> model.laplace:4:1",
+        ),
+    ] {
+        with_model(&p, model);
+        let out = p.run(&["build", "model.laplace"]);
+        assert!(!out.status.success());
+        let err = stderr(&out);
+        assert!(err.contains(message), "{err}");
+        assert!(err.contains(location), "{err}");
+        assert!(err.contains("help:"), "{err}");
+    }
+}
+
+#[test]
 fn a_declaring_macro_builds_one_name_per_element_and_calls_its_own_helper() {
     let p = macros_project();
     with_model(

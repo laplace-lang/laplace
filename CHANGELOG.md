@@ -54,6 +54,10 @@ they are marked **(output)**.
 
 ### Changed
 
+- `@expand pkg::macro(...)` must end with `;`, as `@use` already had to
+  (rough edge 65). A missing `;` is an error with its location and a
+  `help:`. The parse errors of `@use` and `@expand` lines (such as
+  "`@use` inside a block") now say where they are.
 - **(output)** `sgld` and `sghmc` precondition by the mean *squared*
   curvature from warmup (they exploded on a neural network; regression
   results are unchanged).

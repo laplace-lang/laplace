@@ -202,6 +202,9 @@ pub enum MacroError {
     #[error("`@expand` must be the first thing on its line, but `{before}` comes before it")]
     ExpandNotFirstOnLine { before: String, offset: usize },
 
+    #[error("`@expand pkg::macro(...)` must end with `;`")]
+    ExpandWithoutSemicolon { offset: usize },
+
     #[error("macro `{name}`: `{kind}` is not a macro kind")]
     UnknownKind {
         name: String,
@@ -264,6 +267,7 @@ impl MacroError {
             | MacroError::MalformedExpand { offset }
             | MacroError::UnqualifiedExpand { offset, .. }
             | MacroError::ExpandNotFirstOnLine { offset, .. }
+            | MacroError::ExpandWithoutSemicolon { offset }
             | MacroError::UnknownKind { offset, .. }
             | MacroError::UnknownTarget { offset, .. }
             | MacroError::NoTargets { offset, .. }
@@ -287,6 +291,9 @@ impl MacroError {
             }
             MacroError::UnqualifiedExpand { name, .. } => {
                 format!("macros live in packages, so name the package: `@expand pkg::{name}(...);`")
+            }
+            MacroError::ExpandWithoutSemicolon { .. } => {
+                "add the `;` after the closing parenthesis, as for `@use`".to_string()
             }
             MacroError::ExpandNotFirstOnLine { .. } => {
                 "the expansion replaces its whole line, so put `@expand` on a line of its own; \
@@ -602,8 +609,11 @@ pub fn find_expand_statements(source: &str) -> Result<Vec<ExpandStatement>, Macr
         }
         let indent = keyword - line_start;
         let mut end = skip_space(source, close_paren + 1);
+        // Rough edge 65: required, as it is for `@use`.
         if bytes.get(end) == Some(&b';') {
             end += 1;
+        } else {
+            return Err(MacroError::ExpandWithoutSemicolon { offset: keyword });
         }
         while end < bytes.len() && matches!(bytes[end], b' ' | b'\t' | b'\r') {
             end += 1;
@@ -980,6 +990,14 @@ mod tests {
         let err = find_expand_statements("model {\n  a ~ normal(0, 1); @expand s::m([b], 1);\n}\n")
             .unwrap_err();
         assert!(err.to_string().contains("`a ~ normal(0, 1);`"), "{err}");
+    }
+
+    #[test]
+    fn expand_without_a_semicolon_is_an_error() {
+        let source = "model {\n  @expand s::m([b], 1)\n}\n";
+        let err = find_expand_statements(source).unwrap_err();
+        assert!(matches!(err, MacroError::ExpandWithoutSemicolon { .. }), "{err:?}");
+        assert_eq!(&source[err.offset()..err.offset() + 7], "@expand");
     }
 
     #[test]

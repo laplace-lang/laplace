@@ -344,6 +344,15 @@ pub enum CodegenError {
     #[error(transparent)]
     Template(Box<crate::parser::template::TemplateError>),
 
+    /// A `@use` or `@expand` line of the model that does not parse, with
+    /// where it is (rough edge 65: these used to print no location).
+    #[error("{message}\n  --> {location}\n  help: {help}")]
+    ModelDirective {
+        message: String,
+        location: String,
+        help: String,
+    },
+
     #[error(transparent)]
     Expand(Box<expand_blocks::BlockExpandError>),
 
@@ -609,7 +618,17 @@ fn generate_impl(
     // the defining package's scope. Expressed as edits on the original
     // source, so every later pass still works in the user's own
     // coordinates and an error still points at the line they wrote.
-    let use_statements = crate::parser::template::find_use_statements(source)?;
+    let locate = |offset: usize| {
+        let (line, column) = crate::parser::origin::line_col(source, offset);
+        format!("{}:{line}:{column}", options.display_name())
+    };
+    let use_statements = crate::parser::template::find_use_statements(source).map_err(|e| {
+        CodegenError::ModelDirective {
+            message: e.to_string(),
+            location: locate(e.offset()),
+            help: e.help(),
+        }
+    })?;
     let templates: Vec<TemplateSource> = ordered
         .iter()
         .flat_map(|pkg| {
@@ -637,7 +656,14 @@ fn generate_impl(
     // Then statement macros, which expand in place. After templates,
     // because a template may declare the variable a macro then uses,
     // and so that a macro cannot quietly collide with one.
-    let expand_statements = crate::parser::macros::find_expand_statements(source)?;
+    let expand_statements =
+        crate::parser::macros::find_expand_statements(source).map_err(|e| {
+            CodegenError::ModelDirective {
+                message: e.to_string(),
+                location: locate(e.offset()),
+                help: e.help(),
+            }
+        })?;
     let macros: Vec<MacroSource> = ordered
         .iter()
         .flat_map(|pkg| {
