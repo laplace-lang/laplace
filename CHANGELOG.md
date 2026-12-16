@@ -80,6 +80,15 @@ they are marked **(output)**.
 
 ### Fixed
 
+- `laplace.toml` messages (rough edge 63): `laplace = "0.4"` on a newer
+  compiler said "update the compiler"; it now says that a bare range means
+  `^0.4` and suggests `laplace = ">=0.4"`. A wrong key in a dependency
+  table (`{ path = ..., tag = ... }`) names the key instead of "did not
+  match any variant of untagged enum Dependency", and `{ version = "1.2" }`
+  says to write `"1.2"`. A package `version` with fewer than three numbers
+  is an error naming its laplace.toml. Unknown top-level keys are a
+  warning with a "did you mean". The first `laplace add` into a new
+  laplace.toml writes inline dependency tables, like every later one.
 - JAX targets: a loop over a data array (`for (n in 1:size(group))`)
   failed with "Reverse-mode differentiation does not work for
   lax.fori_loop with dynamic start/stop": a data array's length is now

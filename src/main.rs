@@ -916,6 +916,7 @@ fn cmd_build(
     validate: bool,
     split_functions: bool,
 ) -> Result<(), CliError> {
+    warn_unknown_manifest_keys();
     manifest::check_project_compiler_requirement(Path::new("laplace.toml"))?;
     let source = fs::read_to_string(file)?;
     let library_block = parse_library_block(&source)?;
@@ -1160,6 +1161,7 @@ fn pluralize(count: usize, singular: &'static str, plural: &'static str) -> &'st
 }
 
 fn cmd_install(locked: bool) -> Result<(), CliError> {
+    warn_unknown_manifest_keys();
     manifest::check_project_compiler_requirement(Path::new("laplace.toml"))?;
     let lockfile_path = PathBuf::from("laplace.lock");
     let registry = Registry::new(registry_root());
@@ -1211,6 +1213,14 @@ fn warn_about_a_stale_lock(lockfile_path: &Path, missing_is_error: bool) -> Resu
 
 /// Print what the resolver noticed: information to stdout, warnings to
 /// stderr.
+/// Rough edge 63: a misspelled top-level key in laplace.toml is ignored,
+/// so say so.
+fn warn_unknown_manifest_keys() {
+    for warning in manifest::unknown_key_warnings(Path::new("laplace.toml")) {
+        eprintln!("warning: {warning}");
+    }
+}
+
 fn print_notes(notes: &[resolve::Note]) {
     for note in notes {
         if note.is_warning() {
@@ -1230,6 +1240,7 @@ fn cmd_add(
     subdir: Option<&str>,
     offline: bool,
 ) -> Result<(), CliError> {
+    warn_unknown_manifest_keys();
     let project_manifest_path = PathBuf::from("laplace.toml");
     let lockfile_path = PathBuf::from("laplace.lock");
     let cache_root = default_cache_root();
@@ -1310,6 +1321,7 @@ fn cmd_add(
 }
 
 fn cmd_update(package: Option<&str>, offline: bool) -> Result<(), CliError> {
+    warn_unknown_manifest_keys();
     let project_manifest_path = PathBuf::from("laplace.toml");
     let lockfile_path = PathBuf::from("laplace.lock");
     let registry = resolving_registry(offline);
@@ -1341,6 +1353,7 @@ fn cmd_update(package: Option<&str>, offline: bool) -> Result<(), CliError> {
 }
 
 fn cmd_remove(package: &str, offline: bool) -> Result<(), CliError> {
+    warn_unknown_manifest_keys();
     let relocked = resolve::remove(
         Path::new("laplace.toml"),
         Path::new("laplace.lock"),
