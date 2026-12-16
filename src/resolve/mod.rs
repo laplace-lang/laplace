@@ -208,6 +208,11 @@ pub enum ResolveError {
     #[error(transparent)]
     Docs(Box<crate::docs::DocsError>),
 
+    /// A function library that does not load: what a build of a model
+    /// importing it would report, found when it is added (rough edge 70).
+    #[error(transparent)]
+    Package(Box<crate::package::PackageError>),
+
     #[error(transparent)]
     Graph(Box<GraphError>),
 
@@ -2034,6 +2039,16 @@ fn install_into(
         })?;
     }
 
+    // Rough edge 70: check a function library the way a build will, before
+    // it is cached, so `laplace add` refuses it instead of the next
+    // `laplace build`. A path package's errors name the user's folder,
+    // relative to the project, where every command runs (rough edge 67).
+    let display = path::parse_path_source(&pkg.source).map(PathBuf::from);
+    if pkg_manifest.kind.is_functions() {
+        crate::package::load_as(package_dir, display.as_deref(), &pkg.name)
+            .map_err(|e| ResolveError::Package(Box::new(e)))?;
+    }
+
     let dest = dest.to_path_buf();
     let outcome = if dest.is_dir() {
         if cached_checksum(&dest)?.as_deref() == Some(pkg.checksum.as_str())
@@ -2063,10 +2078,6 @@ fn install_into(
         source,
     })?;
 
-    // A path package's mistakes are reported in the folder the user
-    // edits, not in this copy (rough edge 67). Its source is relative to
-    // the project, where every command runs.
-    let display = path::parse_path_source(&pkg.source).map(PathBuf::from);
     crate::docs::write_sidecar_as(&dest, display.as_deref(), &pkg.name, &pkg.version)
         .map_err(|source| ResolveError::Docs(Box::new(source)))?;
     Ok(outcome)

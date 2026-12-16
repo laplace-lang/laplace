@@ -54,6 +54,12 @@ they are marked **(output)**.
 
 ### Changed
 
+- `laplace add` (and `update`, `install`) checks a function library the
+  way a build would before it is cached: `exports` naming a `.laplacelib`
+  item, `pub` on only some overloads, and an import missing from the
+  library's `[dependencies]` are refused there, and nothing is locked.
+  They used to pass `add` and fail the next `laplace build` (rough
+  edge 70).
 - `@expand pkg::macro(...)` must end with `;`, as `@use` already had to
   (rough edge 65). A missing `;` is an error with its location and a
   `help:`. The parse errors of `@use` and `@expand` lines (such as

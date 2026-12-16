@@ -1112,14 +1112,13 @@ fn a_laplacelib_importing_something_its_manifest_omits_fails_clearly() {
         "library {\n  import sneaky\n}\nmodel {\n}\n",
     );
 
-    assert!(p.run(&["add", "sneaky"]).status.success());
-    assert!(p.run(&["install"]).status.success());
-
-    let out = p.run(&["build", "model.laplace"]);
+    // Rough edge 70: refused when it is added, not at the next build.
+    let out = p.run(&["add", "sneaky"]);
     assert!(!out.status.success());
     let err = stderr(&out);
     assert!(err.contains("stats"), "{err}");
     assert!(err.contains("[dependencies]"), "{err}");
+    assert!(!p.dir.join("laplace.lock").exists());
 }
 
 #[test]
@@ -1587,13 +1586,11 @@ fn listing_a_laplacelib_item_in_exports_says_to_use_pub_instead() {
         "model.laplace",
         "library {\n  import stats\n}\nmodel {\n}\n",
     );
-    assert!(p.run(&["add", "stats"]).status.success());
-    assert!(p.run(&["install"]).status.success());
-
     // The manifest and the source disagree about what is public, which
-    // is caught when the package is loaded for a build.
-    let out = p.run(&["build", "model.laplace"]);
+    // is caught when the package is added (rough edge 70).
+    let out = p.run(&["add", "stats"]);
     assert!(!out.status.success());
+    assert!(!p.dir.join("laplace.lock").exists());
     let err = stderr(&out);
     assert!(err.contains("lists `mean_` under `exports`"), "{err}");
     assert!(err.contains("`.laplacelib`"), "{err}");
@@ -1616,11 +1613,10 @@ fn marking_only_one_overload_pub_is_an_error() {
         "pub real h(real x) {\n  return x;\n}\n\nreal h(vector x) {\n  return x[1];\n}\n",
     );
     p.write_project_file("model.laplace", "library {\n  import over\n}\nmodel {\n}\n");
-    assert!(p.run(&["add", "over"]).status.success());
-    assert!(p.run(&["install"]).status.success());
-
-    let out = p.run(&["build", "model.laplace"]);
+    // Caught when it is added (rough edge 70).
+    let out = p.run(&["add", "over"]);
     assert!(!out.status.success());
+    assert!(!p.dir.join("laplace.lock").exists());
     let err = stderr(&out);
     assert!(err.contains("`h`"), "{err}");
     assert!(err.contains("mark every definition"), "{err}");
