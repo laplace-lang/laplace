@@ -84,6 +84,8 @@ they are marked **(output)**.
 
 ### Fixed
 
+- `laplace doc` on an undocumented template or macro says "this template"
+  or "this macro", not "this function" (rough edge 69).
 - `laplace sampler list` lists `demc`, `demcz`, `sgld` and `sghmc` with
   their tuning values and what they need, and `laplace sampler doc
   <kernel>` documents them; both used to know only nuts, rwm, mala and hmc

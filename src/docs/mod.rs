@@ -320,7 +320,7 @@ pub fn render_item(package: &str, item: &ItemDoc) -> String {
     format!(
         "{}\n({what})\n{}",
         item.usage(package),
-        doc_body(item.doc.as_ref())
+        doc_body(item.doc.as_ref(), &item.kind)
     )
 }
 
@@ -331,7 +331,7 @@ pub fn render_html_item(package: &str, item: &ItemDoc) -> String {
         "<h1>{}</h1>\n<p>{}</p>\n{}",
         html_escape(&usage),
         html_escape(&item.kind),
-        html_doc_body(item.doc.as_ref())
+        html_doc_body(item.doc.as_ref(), &item.kind)
     );
     wrap_html(&format!("{package}::{}", item.name), &body)
 }
@@ -696,7 +696,7 @@ pub fn render_overloads(package: &str, sigs: &[FunctionSig]) -> String {
             out.push_str(&signature_line(package, sig));
             out.push('\n');
         }
-        out.push_str(&doc_body(doc));
+        out.push_str(&doc_body(doc, "function"));
     }
     out
 }
@@ -721,15 +721,19 @@ pub fn render(package: &str, sig: &FunctionSig) -> String {
     format!(
         "{}\n{}",
         signature_line(package, sig),
-        doc_body(sig.doc.as_ref())
+        doc_body(sig.doc.as_ref(), "function")
     )
 }
 
-/// The part of [`render`] below the signature line.
-fn doc_body(doc: Option<&Doc>) -> String {
+/// The part of [`render`] below the signature line. `what` is `function`,
+/// `template` or `macro` (rough edge 69: a template used to be called a
+/// function here).
+fn doc_body(doc: Option<&Doc>, what: &str) -> String {
     let mut out = String::new();
     let Some(doc) = doc else {
-        out.push_str("\n(no @laplace documentation available for this function)\n");
+        out.push_str(&format!(
+            "\n(no @laplace documentation available for this {what})\n"
+        ));
         return out;
     };
     if doc.is_empty() {
@@ -809,15 +813,17 @@ pub fn render_html_overloads(package: &str, sigs: &[FunctionSig]) -> String {
                 html_escape(&signature_line(package, sig))
             ));
         }
-        body.push_str(&html_doc_body(doc));
+        body.push_str(&html_doc_body(doc, "function"));
     }
     wrap_html(&title, &body)
 }
 
-fn html_doc_body(doc: Option<&Doc>) -> String {
+fn html_doc_body(doc: Option<&Doc>, what: &str) -> String {
     let mut body = String::new();
     let Some(doc) = doc else {
-        body.push_str("<p><em>no @laplace documentation available for this function</em></p>\n");
+        body.push_str(&format!(
+            "<p><em>no @laplace documentation available for this {what}</em></p>\n"
+        ));
         return body;
     };
 
@@ -1401,5 +1407,25 @@ real jitter(real epsilon) {
             text.contains("has no @brief, @param, @return or @example yet"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn an_undocumented_template_or_macro_is_called_what_it_is() {
+        // Rough edge 69: it used to say "for this function".
+        for kind in ["template", "macro"] {
+            let item = ItemDoc {
+                name: "t".into(),
+                kind: kind.into(),
+                header: "t($n: ident)".into(),
+                doc: None,
+            };
+            let text = render_item("pkg", &item);
+            assert!(
+                text.contains(&format!("no @laplace documentation available for this {kind}")),
+                "{text}"
+            );
+            let html = render_html_item("pkg", &item);
+            assert!(html.contains(&format!("available for this {kind}")), "{html}");
+        }
     }
 }
