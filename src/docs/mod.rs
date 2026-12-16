@@ -1421,11 +1421,16 @@ real jitter(real epsilon) {
             };
             let text = render_item("pkg", &item);
             assert!(
-                text.contains(&format!("no @laplace documentation available for this {kind}")),
+                text.contains(&format!(
+                    "no @laplace documentation available for this {kind}"
+                )),
                 "{text}"
             );
             let html = render_html_item("pkg", &item);
-            assert!(html.contains(&format!("available for this {kind}")), "{html}");
+            assert!(
+                html.contains(&format!("available for this {kind}")),
+                "{html}"
+            );
         }
     }
 }

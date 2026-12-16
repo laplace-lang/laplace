@@ -890,8 +890,14 @@ fn check_summarizes_a_target() {
     )
     .unwrap();
     let out = crate::sample::check_sampler(&s, None, None).unwrap();
-    assert!(out.contains("target: log_density = m(...), 2 data and 1 parameter"), "{out}");
-    assert!(!out.contains("blocks not checked") && !out.contains("does not adapt"), "{out}");
+    assert!(
+        out.contains("target: log_density = m(...), 2 data and 1 parameter"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("blocks not checked") && !out.contains("does not adapt"),
+        "{out}"
+    );
     // A batched target names both halves.
     std::fs::write(
         &s,

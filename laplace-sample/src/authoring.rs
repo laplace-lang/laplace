@@ -29,8 +29,7 @@ pub fn list(project: &Project) -> String {
     // Rough edge 68: the kernels built in by name but written as
     // `.lapkernel` were missing here.
     for entry in laplace_sampler_syntax::symbols::jax_kernel_entries() {
-        let where_ = if laplace_sampler_syntax::builtin_kernels::jax_kernel(&entry.name).is_some()
-        {
+        let where_ = if laplace_sampler_syntax::builtin_kernels::jax_kernel(&entry.name).is_some() {
             "JAX backend, needs a target with batch(n)"
         } else if laplace_sampler_syntax::builtin_kernels::population_kernel(&entry.name)
             .is_some_and(|src| src.contains("shared_archive"))
@@ -607,7 +606,10 @@ mod tests {
         ] {
             assert!(none.contains(line), "{line}\n{none}");
         }
-        assert!(none.contains("needs population { shared_archive { } }"), "{none}");
+        assert!(
+            none.contains("needs population { shared_archive { } }"),
+            "{none}"
+        );
         write_lockfile(
             &dir.join("laplace.lock"),
             &Lockfile {

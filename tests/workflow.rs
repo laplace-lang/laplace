@@ -583,8 +583,14 @@ fn mistakes_in_a_path_package_are_reported_in_its_own_folder() {
     // ~/.laplace/path-packages/, where an edit is lost on the next sync.
     let env = setup();
     let lib = env.dir("lib2");
-    write(&lib.join("laplace.toml"), "name = \"lib2\"\nversion = \"0.1.0\"\n");
-    write(&lib.join("lib2.laplacelib"), "pub real f(real x) {\n  return x;\n}\n");
+    write(
+        &lib.join("laplace.toml"),
+        "name = \"lib2\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &lib.join("lib2.laplacelib"),
+        "pub real f(real x) {\n  return x;\n}\n",
+    );
     let project = env.dir("project");
     write(
         &project.join("model.laplace"),

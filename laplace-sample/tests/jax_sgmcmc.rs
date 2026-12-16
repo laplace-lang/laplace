@@ -198,7 +198,9 @@ fn sgld_and_sghmc_recover_a_linear_regression() {
         // be repeated from its files.
         let first = std::fs::read_to_string(d.join(stdout.lines().next().unwrap())).unwrap();
         assert!(
-            first.contains("\n# laplace_target = prior + lik, batches of 50 (./model.lapkernel, sha256: "),
+            first.contains(
+                "\n# laplace_target = prior + lik, batches of 50 (./model.lapkernel, sha256: "
+            ),
             "{first}"
         );
         let beta = draws(&d, &stdout);

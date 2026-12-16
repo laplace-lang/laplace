@@ -539,11 +539,17 @@ fn doc_works_in_a_model_packages_own_folder() {
     .unwrap();
     let project = empty_project(dir);
     let overview = doc("growth", &project).unwrap();
-    assert!(overview.contains("growth::curve  A normal model."), "{overview}");
+    assert!(
+        overview.contains("growth::curve  A normal model."),
+        "{overview}"
+    );
     let one = doc("growth::curve", &project).unwrap();
     assert!(one.contains("real curve(vector y, real mu)"), "{one}");
     // Another name is still an import, with the usual message.
-    assert!(doc("other::f", &project).unwrap_err().to_string().contains("no laplace.lock"));
+    assert!(doc("other::f", &project)
+        .unwrap_err()
+        .to_string()
+        .contains("no laplace.lock"));
 }
 
 /// Rough edge 68: the kernels built in by name but written as `.lapkernel`

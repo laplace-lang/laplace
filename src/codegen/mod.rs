@@ -669,14 +669,13 @@ fn generate_impl(
     // Then statement macros, which expand in place. After templates,
     // because a template may declare the variable a macro then uses,
     // and so that a macro cannot quietly collide with one.
-    let expand_statements =
-        crate::parser::macros::find_expand_statements(source).map_err(|e| {
-            CodegenError::ModelDirective {
-                message: e.to_string(),
-                location: locate(e.offset()),
-                help: e.help(),
-            }
-        })?;
+    let expand_statements = crate::parser::macros::find_expand_statements(source).map_err(|e| {
+        CodegenError::ModelDirective {
+            message: e.to_string(),
+            location: locate(e.offset()),
+            help: e.help(),
+        }
+    })?;
     let macros: Vec<MacroSource> = ordered
         .iter()
         .flat_map(|pkg| {

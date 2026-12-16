@@ -831,7 +831,11 @@ mod tests {
             .iter()
             .map(|e| e.to_string())
             .collect();
-        assert!(errs.iter().any(|e| e.contains("takes none of the batched data")), "{errs:?}");
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("takes none of the batched data")),
+            "{errs:?}"
+        );
         assert!(!errs.iter().any(|e| e.contains("uses batches")), "{errs:?}");
     }
 

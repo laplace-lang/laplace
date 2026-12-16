@@ -495,11 +495,11 @@ pub fn load_as(
     name: &str,
 ) -> Result<InstalledPackage, PackageError> {
     let manifest_path = package_dir.join("laplace.toml");
-    let pkg_manifest = manifest::read_package_manifest(&manifest_path).map_err(|e| match display_dir
-    {
-        Some(dir) => e.shown_at(&dir.join("laplace.toml")),
-        None => e,
-    })?;
+    let pkg_manifest =
+        manifest::read_package_manifest(&manifest_path).map_err(|e| match display_dir {
+            Some(dir) => e.shown_at(&dir.join("laplace.toml")),
+            None => e,
+        })?;
     load_with_manifest_as(package_dir, display_dir, name, &pkg_manifest)
 }
 

@@ -996,7 +996,10 @@ mod tests {
     fn expand_without_a_semicolon_is_an_error() {
         let source = "model {\n  @expand s::m([b], 1)\n}\n";
         let err = find_expand_statements(source).unwrap_err();
-        assert!(matches!(err, MacroError::ExpandWithoutSemicolon { .. }), "{err:?}");
+        assert!(
+            matches!(err, MacroError::ExpandWithoutSemicolon { .. }),
+            "{err:?}"
+        );
         assert_eq!(&source[err.offset()..err.offset() + 7], "@expand");
     }
 

@@ -77,7 +77,11 @@ impl<'de> Deserialize<'de> for Dependency {
             )),
             other => {
                 let kind = other.type_str();
-                let article = if kind.starts_with(['a', 'i']) { "an" } else { "a" };
+                let article = if kind.starts_with(['a', 'i']) {
+                    "an"
+                } else {
+                    "a"
+                };
                 Err(D::Error::custom(format!(
                     "a dependency is a version range (`\"^1.0\"`) or a table with `git` or \
                      `path`, not {article} {kind}"
@@ -973,7 +977,10 @@ mod tests {
     #[test]
     fn a_bare_range_that_a_newer_compiler_fails_says_so_instead_of_update() {
         let err = requirement_error("0.4", "0.5.0");
-        assert!(err.contains("ends before this compiler (laplace 0.5.0)"), "{err}");
+        assert!(
+            err.contains("ends before this compiler (laplace 0.5.0)"),
+            "{err}"
+        );
         assert!(err.contains("means `^0.4`"), "{err}");
         assert!(err.contains("`laplace = \">=0.4\"`"), "{err}");
         assert!(!err.contains("self-update"), "{err}");
@@ -1001,14 +1008,20 @@ mod tests {
     #[test]
     fn a_wrong_key_in_a_path_dependency_is_named() {
         let err = parse_deps("[dependencies]\nc = { path = \"../c\", tag = \"x\" }\n").unwrap_err();
-        assert!(err.contains("path dependency: unknown field `tag`"), "{err}");
+        assert!(
+            err.contains("path dependency: unknown field `tag`"),
+            "{err}"
+        );
         assert!(!err.contains("untagged"), "{err}");
     }
 
     #[test]
     fn a_cargo_style_version_table_says_to_write_the_range() {
         let err = parse_deps("[dependencies]\nc = { version = \"1.2\" }\n").unwrap_err();
-        assert!(err.contains("write `\"1.2\"` instead of the table"), "{err}");
+        assert!(
+            err.contains("write `\"1.2\"` instead of the table"),
+            "{err}"
+        );
         let err = parse_deps("[dependencies]\nc = { foo = 1 }\n").unwrap_err();
         assert!(err.contains("needs `git`"), "{err}");
         let err = parse_deps("[dependencies]\nc = 3\n").unwrap_err();
@@ -1034,14 +1047,21 @@ mod tests {
         fs::write(&path, "name = \"c\"\nversion = \"0.2\"\n").unwrap();
         let err = read_package_manifest(&path).unwrap_err().to_string();
         assert!(err.contains(&path.display().to_string()), "{err}");
-        assert!(err.contains("`version = \"0.2\"` is not a valid version"), "{err}");
+        assert!(
+            err.contains("`version = \"0.2\"` is not a valid version"),
+            "{err}"
+        );
     }
 
     #[test]
     fn unknown_top_level_keys_are_warned_about_with_a_suggestion() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("laplace.toml");
-        fs::write(&path, "naem = \"x\"\nzzz = 1\nlaplace = \">=0.1\"\n[dependencies]\n").unwrap();
+        fs::write(
+            &path,
+            "naem = \"x\"\nzzz = 1\nlaplace = \">=0.1\"\n[dependencies]\n",
+        )
+        .unwrap();
         let warnings = unknown_key_warnings(&path);
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings[0].contains("`naem`") && warnings[0].contains("did you mean `name`?"));
