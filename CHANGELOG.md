@@ -90,6 +90,12 @@ they are marked **(output)**.
 
 ### Fixed
 
+- `laplace publish` names the tag when the released `laplace.toml` has
+  no `license` or `authors` ("laplace.toml at tag 1.0.1 has no
+  license"). When the working copy has them but the tag does not, it
+  says that the tag is what gets published and suggests `laplace release
+  patch`; it used to say only "laplace.toml has no `license`", next to a
+  `laplace.toml` that has one (rough edge 71).
 - `laplace doc` on an undocumented template or macro says "this template"
   or "this macro", not "this function" (rough edge 69).
 - `laplace sampler list` lists `demc`, `demcz`, `sgld` and `sghmc` with

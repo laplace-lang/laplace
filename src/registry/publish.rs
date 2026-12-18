@@ -285,7 +285,7 @@ pub fn plan(package_dir: &Path, index: &Index, scratch: &Path) -> Result<Plan, P
     }
 
     problems.extend(dependency_problems(&released, index));
-    problems.extend(metadata_problems(&released));
+    problems.extend(metadata_problems(&released, &local, &tag));
 
     let record = IndexVersion {
         version: version.clone(),
@@ -378,24 +378,50 @@ fn dependency_problems(released: &PackageManifest, index: &Index) -> Vec<String>
     problems
 }
 
-fn metadata_problems(released: &PackageManifest) -> Vec<String> {
+/// What the index requires of the released manifest. That is the one at
+/// `tag`, not the working copy: when only the working copy has what is
+/// missing (added after the release), say so, since then the fix is a new
+/// release rather than an edit.
+fn metadata_problems(
+    released: &PackageManifest,
+    local: &PackageManifest,
+    tag: &str,
+) -> Vec<String> {
     let mut problems = Vec::new();
+    let mut missing = Vec::new();
     match released.license.as_deref() {
-        None => problems.push(
-            "laplace.toml has no `license`; the index requires one (an SPDX expression such \
-             as \"MIT\")"
-                .to_string(),
-        ),
+        None => {
+            problems.push(format!(
+                "laplace.toml at tag `{tag}` has no `license`; the index requires one (an SPDX \
+                 expression such as \"MIT\")"
+            ));
+            if local.license.is_some() {
+                missing.push("`license`");
+            }
+        }
         Some(license) => {
             if let Err(e) = crate::metadata::validate_license(license) {
                 problems.push(format!(
-                    "`license = \"{license}\"` is not an SPDX expression: {e}"
+                    "`license = \"{license}\"` at tag `{tag}` is not an SPDX expression: {e}"
                 ));
             }
         }
     }
     if released.authors.is_empty() {
-        problems.push("laplace.toml has no `authors`; the index requires at least one".into());
+        problems.push(format!(
+            "laplace.toml at tag `{tag}` has no `authors`; the index requires at least one"
+        ));
+        if !local.authors.is_empty() {
+            missing.push("`authors`");
+        }
+    }
+    if !missing.is_empty() {
+        problems.push(format!(
+            "your working copy has {} now, but what gets published is what tag `{tag}` holds, \
+             and a tag is not moved\n    help: release a new version that includes them, then \
+             publish that: laplace release patch",
+            missing.join(" and ")
+        ));
     }
     problems
 }
@@ -806,11 +832,38 @@ mod tests {
     #[test]
     fn metadata_is_required() {
         let m = PackageManifest::new("stats", "1.0.0", vec![]);
-        let problems = metadata_problems(&m);
+        let problems = metadata_problems(&m, &m, "v1.0.0");
         assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(
+            problems[0].contains("at tag `v1.0.0` has no `license`"),
+            "{problems:?}"
+        );
         let mut m = m;
         m.license = Some("MIT".into());
         m.authors = vec!["A".into()];
-        assert!(metadata_problems(&m).is_empty());
+        assert!(metadata_problems(&m, &m, "v1.0.0").is_empty());
+    }
+
+    #[test]
+    fn metadata_added_after_the_tag_points_at_a_new_release() {
+        let released = PackageManifest::new("stats", "1.0.1", vec![]);
+        let mut local = released.clone();
+        local.license = Some("MIT".into());
+        local.authors = vec!["A".into()];
+        let problems = metadata_problems(&released, &local, "1.0.1");
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert_eq!(
+            problems[2],
+            "your working copy has `license` and `authors` now, but what gets published is \
+             what tag `1.0.1` holds, and a tag is not moved\n    help: release a new version \
+             that includes them, then publish that: laplace release patch"
+        );
+        // Only the one the working copy actually has is named.
+        local.license = None;
+        let problems = metadata_problems(&released, &local, "1.0.1");
+        assert!(
+            problems[2].starts_with("your working copy has `authors` now"),
+            "{problems:?}"
+        );
     }
 }
