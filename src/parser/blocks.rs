@@ -22,6 +22,9 @@ pub enum BlockKind {
     TransformedParameters,
     Model,
     GeneratedQuantities,
+    /// laplace's own last block: runs once over the whole posterior.
+    /// Never reaches stage 1's `.stan`; see `crate::posterior`.
+    PosteriorQuantities,
 }
 
 impl BlockKind {
@@ -39,6 +42,7 @@ impl BlockKind {
             BlockKind::TransformedParameters,
             BlockKind::Model,
             BlockKind::GeneratedQuantities,
+            BlockKind::PosteriorQuantities,
         ]
         .into_iter()
         .find(|kind| kind.keyword() == normalized)
@@ -57,6 +61,7 @@ impl BlockKind {
             BlockKind::TransformedParameters => 5,
             BlockKind::Model => 6,
             BlockKind::GeneratedQuantities => 7,
+            BlockKind::PosteriorQuantities => 8,
         }
     }
 
@@ -71,6 +76,7 @@ impl BlockKind {
             BlockKind::TransformedParameters => "transformed parameters",
             BlockKind::Model => "model",
             BlockKind::GeneratedQuantities => "generated quantities",
+            BlockKind::PosteriorQuantities => "posterior quantities",
         }
     }
 }
@@ -163,7 +169,7 @@ fn end_of_identifier(bytes: &[u8], from: usize) -> usize {
 
 /// If a block keyword starts at `at`, return it and the byte offset just
 /// past it. Handles the two-word keywords (`transformed data`,
-/// `transformed parameters`, `generated quantities`).
+/// `transformed parameters`, `generated quantities`, `posterior quantities`).
 fn match_block_keyword(source: &str, mask: &CodeMask, at: usize) -> Option<(BlockKind, usize)> {
     let bytes = source.as_bytes();
     let word_end = end_of_identifier(bytes, at);
@@ -181,7 +187,7 @@ fn match_block_keyword(source: &str, mask: &CodeMask, at: usize) -> Option<(Bloc
         return Some((kind, word_end));
     }
 
-    if word != "transformed" && word != "generated" {
+    if word != "transformed" && word != "generated" && word != "posterior" {
         return None;
     }
 
@@ -198,6 +204,7 @@ fn match_block_keyword(source: &str, mask: &CodeMask, at: usize) -> Option<(Bloc
         ("transformed", "data") => Some((BlockKind::TransformedData, next_end)),
         ("transformed", "parameters") => Some((BlockKind::TransformedParameters, next_end)),
         ("generated", "quantities") => Some((BlockKind::GeneratedQuantities, next_end)),
+        ("posterior", "quantities") => Some((BlockKind::PosteriorQuantities, next_end)),
         _ => None,
     }
 }

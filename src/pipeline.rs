@@ -29,6 +29,9 @@
 //!    before mangling within it.
 //! 7. [`Pass::MangleAndCodegen`] -- `pkg::item` to `pkg__item`, splice,
 //!    emit.
+//! 8. [`Pass::SplitStages`] -- take the `posterior quantities` block out
+//!    of the compiled text, for stage 2. Last, so the block's body has
+//!    been through every pass above like the rest of the program.
 
 use thiserror::Error;
 
@@ -48,6 +51,7 @@ pub enum Pass {
     ReResolve,
     Monomorphize,
     MangleAndCodegen,
+    SplitStages,
 }
 
 impl Pass {
@@ -60,13 +64,14 @@ impl Pass {
             Pass::ReResolve => "re-resolve names introduced by expansion",
             Pass::Monomorphize => "monomorphize higher-order functions",
             Pass::MangleAndCodegen => "mangle names and generate Stan",
+            Pass::SplitStages => "split off the posterior quantities block (stage 2)",
         }
     }
 }
 
 /// Every pass, in execution order. The single source of truth for what
 /// runs when.
-pub const PASSES: [Pass; 7] = [
+pub const PASSES: [Pass; 8] = [
     Pass::Parse,
     Pass::Resolve,
     Pass::ExpandTemplates,
@@ -74,6 +79,7 @@ pub const PASSES: [Pass; 7] = [
     Pass::ReResolve,
     Pass::Monomorphize,
     Pass::MangleAndCodegen,
+    Pass::SplitStages,
 ];
 
 /// What to compile.
@@ -119,6 +125,16 @@ pub enum PipelineError {
         help: String,
         #[source]
         error: UnknownDirective,
+    },
+
+    #[error("{error}\n  --> {name}:{line}:{column}\n  help: {help}")]
+    Posterior {
+        name: String,
+        line: usize,
+        column: usize,
+        help: String,
+        #[source]
+        error: crate::posterior::PosteriorError,
     },
 
     #[error(transparent)]
@@ -169,6 +185,16 @@ pub fn compile(request: CompileRequest<'_>) -> Result<GeneratedStan, PipelineErr
                         line,
                         column,
                         help: error.help.clone(),
+                        error,
+                    });
+                }
+                if let Err(error) = crate::posterior::check(source) {
+                    let (line, column) = line_col(source, error.offset());
+                    return Err(PipelineError::Posterior {
+                        name: source_name.clone(),
+                        line,
+                        column,
+                        help: error.help(),
                         error,
                     });
                 }
@@ -238,6 +264,12 @@ pub fn compile(request: CompileRequest<'_>) -> Result<GeneratedStan, PipelineErr
                     installed,
                     &options,
                 )?);
+            }
+
+            Pass::SplitStages => {
+                if let Some(generated) = generated.as_mut() {
+                    crate::posterior::split_stages(generated);
+                }
             }
         }
     }
@@ -396,8 +428,66 @@ mod tests {
     fn every_pass_but_re_resolve_now_does_something() {
         // A reminder, not a rule: `ReResolve` is the one pass still
         // waiting for a reason to exist.
-        assert_eq!(PASSES.len(), 7);
+        assert_eq!(PASSES.len(), 8);
         assert_eq!(PASSES[4], Pass::ReResolve);
+    }
+
+    #[test]
+    fn splitting_the_stages_runs_last() {
+        assert_eq!(PASSES.last(), Some(&Pass::SplitStages));
+    }
+
+    #[test]
+    fn the_posterior_block_leaves_stage_1_with_its_calls_mangled() {
+        let stats = InstalledPackage::leaf(
+            "stats",
+            "1.0.0",
+            "real mean_(array[] real x) {\n  return mean(x);\n}\n",
+            vec!["mean_".to_string()],
+        );
+        let source = concat!(
+            "library {\n  import stats\n}\n\n",
+            "parameters {\n  real mu;\n}\n",
+            "model {\n  mu ~ normal(0, 1);\n}\n\n",
+            "posterior quantities {\n  real m = stats::mean_(mu);\n}\n",
+        );
+        let installed = vec![stats];
+        let generated = compile(request(source, &installed)).unwrap();
+        assert!(
+            !generated.source.contains("posterior"),
+            "{}",
+            generated.source
+        );
+        assert!(generated.source.ends_with("mu ~ normal(0, 1);\n}\n"));
+        let block = generated.posterior.expect("the block is kept for stage 2");
+        assert_eq!(block.body, "\n  real m = stats__mean_(mu);\n");
+        assert_eq!(block.source_line, Some(12));
+        // Every line left in stage 1 still maps back where it did.
+        assert_eq!(
+            generated.source_lines.len(),
+            generated.source.lines().count()
+        );
+    }
+
+    #[test]
+    fn stage_1_without_the_block_is_what_the_program_alone_compiles_to() {
+        let body = "parameters {\n  real mu;\n}\nmodel {\n  mu ~ normal(0, 1);\n}\n";
+        let with = format!("{body}\nposterior quantities {{\n  real m = mean(mu);\n}}\n");
+        let a = compile(request(body, &[])).unwrap();
+        let b = compile(request(&with, &[])).unwrap();
+        assert_eq!(a.source, b.source);
+        assert_eq!(a.source_lines, b.source_lines);
+        assert!(a.posterior.is_none());
+    }
+
+    #[test]
+    fn a_misplaced_posterior_block_is_reported_in_the_entry_file() {
+        let source = "model {\n}\nposterior quantities [thin = 2] {\n}\n";
+        let err = compile(request(source, &[])).unwrap_err();
+        let rendered = err.to_string();
+        assert!(matches!(err, PipelineError::Posterior { .. }), "{err:?}");
+        assert!(rendered.contains("model.laplace:3:1"), "{rendered}");
+        assert!(rendered.contains("laplace posterior --thin"), "{rendered}");
     }
 
     #[test]

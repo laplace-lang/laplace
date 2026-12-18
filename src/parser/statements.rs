@@ -61,6 +61,7 @@ impl StatementKind {
                     | BlockKind::TransformedParameters
                     | BlockKind::Model
                     | BlockKind::GeneratedQuantities
+                    | BlockKind::PosteriorQuantities
             ),
             // `data` and `parameters` declare; they do not compute.
             StatementKind::Statement => matches!(
@@ -69,6 +70,7 @@ impl StatementKind {
                     | BlockKind::TransformedParameters
                     | BlockKind::Model
                     | BlockKind::GeneratedQuantities
+                    | BlockKind::PosteriorQuantities
             ),
             StatementKind::Sampling | StatementKind::TargetIncrement => {
                 matches!(block, BlockKind::Model)
@@ -101,7 +103,9 @@ impl Statement {
         !self.draws_random
             || matches!(
                 block,
-                BlockKind::TransformedData | BlockKind::GeneratedQuantities
+                BlockKind::TransformedData
+                    | BlockKind::GeneratedQuantities
+                    | BlockKind::PosteriorQuantities
             )
     }
 
