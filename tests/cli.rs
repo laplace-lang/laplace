@@ -1194,8 +1194,11 @@ fn stanc_accepts_the_split_output_when_stanc_is_available() {
         .status
         .success());
 
-    // The .stan file, whose #include must resolve relative to its own dir.
+    // The .stan file, whose #include must resolve from the folder the
+    // build note names as the include path.
     let out = Command::new(&stanc)
+        .arg(format!("--include-paths={}", p.dir.join("build").display()))
+        .arg(format!("--o={}", p.dir.join("out.hpp").display()))
         .arg(p.dir.join("build").join("model.stan"))
         .output()
         .expect("failed to run stanc");
@@ -3349,4 +3352,159 @@ fn doc_works_in_the_packages_own_folder() {
     assert!(!p.project_file_exists("docs.json"));
     // Another name is still not found.
     assert!(!p.run(&["doc", "other"]).status.success());
+}
+
+// ---------------------------------------------------------------------------
+// posterior quantities: stage 2 next to stage 1
+// ---------------------------------------------------------------------------
+
+const SHIFT_STAN: &str = r#"// @laplace
+// @brief Shift every element by `by`.
+vector shift(vector x, real by) {
+  return x + by;
+}
+"#;
+
+const POSTERIOR_MODEL: &str = r#"library {
+  import shift
+}
+
+data {
+  int<lower=1> N;
+  vector[N] x;
+}
+
+parameters {
+  real alpha;
+  real<lower=0> rho;
+}
+
+model {
+  x ~ normal(shift::shift(rep_vector(0, N), alpha), rho);
+}
+
+posterior quantities {
+  vector[N] x_mean = shift::shift(x, mean(alpha) + mean(rho));
+  real best = max(@lp);
+}
+"#;
+
+fn posterior_project() -> Project {
+    let p = setup();
+    p.write_package("shift", "1.0.0", &["shift"], SHIFT_STAN);
+    p.write_project_file("model.laplace", POSTERIOR_MODEL);
+    assert!(p.run(&["add", "shift"]).status.success());
+    assert!(p.run(&["install"]).status.success());
+    p
+}
+
+#[test]
+fn build_writes_stage_2_and_its_manifest_next_to_stage_1() {
+    let p = posterior_project();
+    let out = p.run(&["build", "model.laplace"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("wrote build/model.posterior.stan"), "{text}");
+    assert!(text.contains("wrote build/model.posterior.json"), "{text}");
+
+    let stage1 = p.read_project_file("build/model.stan");
+    assert!(!stage1.contains("posterior"), "{stage1}");
+    assert!(stage1.ends_with("x ~ normal(shift__shift(rep_vector(0, N), alpha), rho);\n}\n"));
+
+    let stage2 = p.read_project_file("build/model.posterior.stan");
+    assert!(stage2.contains("vector shift__shift(vector x"), "{stage2}");
+    assert!(
+        stage2.contains("  int<lower=1> laplace__draws;\n"),
+        "{stage2}"
+    );
+    assert!(stage2.contains("  array[laplace__draws] real laplace__lp;\n"));
+    assert!(stage2.contains("  array[laplace__draws] real alpha;\n"));
+    assert!(stage2.contains(
+        "generated quantities {\n  vector[N] x_mean = shift__shift(x, mean(alpha) + mean(rho));\n  real best = max(laplace__lp);\n}\n"
+    ));
+
+    let manifest = p.read_project_file("build/model.posterior.json");
+    assert!(
+        manifest.contains("\"stage1\": \"model.stan\""),
+        "{manifest}"
+    );
+    assert!(manifest.contains("\"column\": \"lp__\""), "{manifest}");
+    assert!(manifest.contains("\"outputs\": [\n    \"x_mean\",\n    \"best\"\n  ]"));
+}
+
+#[test]
+fn build_check_covers_stage_2_and_the_manifest() {
+    let p = posterior_project();
+    assert!(p.run(&["build", "model.laplace"]).status.success());
+    assert!(p
+        .run(&["build", "model.laplace", "--check"])
+        .status
+        .success());
+
+    for file in ["build/model.posterior.stan", "build/model.posterior.json"] {
+        let good = p.read_project_file(file);
+        p.write_project_file(file, "// tampered\n");
+        let out = p.run(&["build", "model.laplace", "--check"]);
+        assert!(!out.status.success(), "{file}");
+        assert!(stderr(&out).contains(file), "{}", stderr(&out));
+        p.write_project_file(file, &good);
+    }
+}
+
+#[test]
+fn split_functions_stage_2_includes_the_same_stanfunctions_file() {
+    let p = posterior_project();
+    let out = p.run(&["build", "model.laplace", "--split-functions"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let stage1 = p.read_project_file("build/model.stan");
+    let stage2 = p.read_project_file("build/model.posterior.stan");
+    assert!(
+        stage1.contains("#include \"shift.stanfunctions\""),
+        "{stage1}"
+    );
+    assert!(
+        stage2.contains("#include \"shift.stanfunctions\""),
+        "{stage2}"
+    );
+    assert!(!stage2.contains("return x + by;"), "{stage2}");
+}
+
+#[test]
+fn a_model_without_the_block_writes_no_stage_2() {
+    let p = setup();
+    p.write_project_file("model.laplace", "parameters {\n  real mu;\n}\nmodel {\n}\n");
+    let out = p.run(&["build", "model.laplace"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("posterior"), "{}", stdout(&out));
+    assert!(!p.project_file_exists("build/model.posterior.stan"));
+    assert!(!p.project_file_exists("build/model.posterior.json"));
+}
+
+#[test]
+fn stanc_accepts_both_stages_when_stanc_is_available() {
+    let Some(stanc) = real_stanc() else {
+        eprintln!("skipping: no stanc on PATH (set LAPLACE_TEST_STANC to point at one)");
+        return;
+    };
+    let p = posterior_project();
+    for split in [false, true] {
+        let mut args = vec!["build", "model.laplace"];
+        if split {
+            args.push("--split-functions");
+        }
+        assert!(p.run(&args).status.success());
+        for file in ["model.stan", "model.posterior.stan"] {
+            let out = Command::new(&stanc)
+                .arg(format!("--include-paths={}", p.dir.join("build").display()))
+                .arg(format!("--o={}", p.dir.join("out.hpp").display()))
+                .arg(p.dir.join("build").join(file))
+                .output()
+                .expect("failed to run stanc");
+            assert!(
+                out.status.success(),
+                "stanc rejected {file} (split: {split}):\n{}",
+                stderr(&out)
+            );
+        }
+    }
 }

@@ -137,6 +137,16 @@ pub enum PipelineError {
         error: crate::posterior::PosteriorError,
     },
 
+    #[error("{error}\n  --> {name}:{line}:{column}\n  help: {help}")]
+    Stage2 {
+        name: String,
+        line: usize,
+        column: usize,
+        help: String,
+        #[source]
+        error: Box<crate::posterior::Stage2Error>,
+    },
+
     #[error(transparent)]
     LibraryBlock(#[from] LibraryBlockError),
 
@@ -268,7 +278,15 @@ pub fn compile(request: CompileRequest<'_>) -> Result<GeneratedStan, PipelineErr
 
             Pass::SplitStages => {
                 if let Some(generated) = generated.as_mut() {
-                    crate::posterior::split_stages(generated);
+                    crate::posterior::split_stages(generated).map_err(|located| {
+                        PipelineError::Stage2 {
+                            name: source_name.clone(),
+                            line: located.line.unwrap_or(0),
+                            column: located.column,
+                            help: located.error.help(),
+                            error: Box::new(located.error),
+                        }
+                    })?;
                 }
             }
         }
@@ -459,13 +477,46 @@ mod tests {
             generated.source
         );
         assert!(generated.source.ends_with("mu ~ normal(0, 1);\n}\n"));
-        let block = generated.posterior.expect("the block is kept for stage 2");
-        assert_eq!(block.body, "\n  real m = stats__mean_(mu);\n");
-        assert_eq!(block.source_line, Some(12));
+        let stage2 = generated
+            .posterior
+            .as_ref()
+            .expect("the block becomes stage 2");
+        let program = &stage2.program;
+        assert!(
+            program
+                .source
+                .ends_with("generated quantities {\n  real m = stats__mean_(mu);\n}\n"),
+            "{}",
+            program.source
+        );
+        // stage 1's functions come along, with the package's own.
+        assert!(program.source.contains("real stats__mean_(array[] real x)"));
+        assert!(program
+            .source
+            .contains("  array[laplace__draws] real mu;\n"));
+        // The body's lines map back to the block's.
+        let header = program.source.lines().count() - 2;
+        assert_eq!(program.source_lines[header - 1], Some(12));
+        assert_eq!(program.source_lines[header], Some(13));
+        assert_eq!(program.source_lines.len(), program.source.lines().count());
         // Every line left in stage 1 still maps back where it did.
         assert_eq!(
             generated.source_lines.len(),
             generated.source.lines().count()
+        );
+    }
+
+    #[test]
+    fn a_stage_2_error_points_at_the_model_line() {
+        let source = "parameters {\n  real mu;\n}\nmodel {\n}\n\
+                      posterior quantities {\n  real x = 1;\n  real mu = 2;\n}\n";
+        let err = compile(request(source, &[])).unwrap_err();
+        assert!(matches!(err, PipelineError::Stage2 { .. }), "{err:?}");
+        let rendered = err.to_string();
+        assert!(rendered.contains("model.laplace:8:8"), "{rendered}");
+        assert!(
+            rendered.contains("already declared in `parameters`"),
+            "{rendered}"
         );
     }
 

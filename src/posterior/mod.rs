@@ -15,14 +15,23 @@
 //!   every other pass, so the body arrives with `pkg::f` calls already
 //!   mangled, templates expanded and higher-order functions specialized.
 //!
+//! - [`stage2`]: builds the stage 2 program and its manifest from the
+//!   block, also in `SplitStages`; [`lift`] is the type rewrite it uses.
+//!
 //! Like the rest of laplace, nothing here parses Stan: the block is found
 //! by the same shallow scanner as every other block.
+
+pub mod lift;
+pub mod stage2;
 
 use thiserror::Error;
 
 use crate::codegen::GeneratedStan;
 use crate::parser::blocks::{find_top_level_blocks, BlockKind};
 use crate::parser::brace_match::{is_ident_char, CodeMask};
+use crate::parser::directives::directive_uses;
+
+pub use stage2::{Manifest, PosteriorStage, Stage2Error};
 
 /// A `posterior quantities` block written where it cannot go.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -35,6 +44,9 @@ pub enum PosteriorError {
 
     #[error("`posterior quantities` must be the last block, but `{block}` comes after it")]
     NotLast { offset: usize, block: &'static str },
+
+    #[error("`@lp` can only be used inside the `posterior quantities` block")]
+    LpOutside { offset: usize },
 }
 
 impl PosteriorError {
@@ -43,7 +55,8 @@ impl PosteriorError {
         match self {
             PosteriorError::Header { offset }
             | PosteriorError::Duplicate { offset }
-            | PosteriorError::NotLast { offset, .. } => *offset,
+            | PosteriorError::NotLast { offset, .. }
+            | PosteriorError::LpOutside { offset } => *offset,
         }
     }
 
@@ -59,23 +72,17 @@ impl PosteriorError {
             PosteriorError::NotLast { .. } => {
                 "move the `posterior quantities` block to the end of the file".to_string()
             }
+            PosteriorError::LpOutside { .. } => "`@lp` is the log density (`lp__`) of every draw, \
+                 which only exists once sampling is done; in `generated quantities` there is no \
+                 such value, and in `model` it is `target()`"
+                .to_string(),
         }
     }
 }
 
-/// The block's body, taken out of stage 1 for stage 2.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PosteriorBlock {
-    /// The body as compiled, between the braces: calls already mangled,
-    /// template pieces already spliced in.
-    pub body: String,
-    /// Line of the model's own file the block was written on, if the
-    /// header line came from it.
-    pub source_line: Option<usize>,
-}
-
 /// Check where `posterior quantities` is written in a `.laplace` source:
-/// at most once, as the last block, and always followed by `{`.
+/// at most once, as the last block, and always followed by `{`. `@lp`
+/// may only be used inside it.
 pub fn check(source: &str) -> Result<(), PosteriorError> {
     let blocks = find_top_level_blocks(source);
 
@@ -109,6 +116,16 @@ pub fn check(source: &str) -> Result<(), PosteriorError> {
         }
     }
 
+    let posterior = blocks
+        .iter()
+        .find(|b| b.kind == BlockKind::PosteriorQuantities);
+    for (word, offset) in directive_uses(source) {
+        let inside = posterior.is_some_and(|b| b.body_range.contains(&offset));
+        if word == "lp" && !inside {
+            return Err(PosteriorError::LpOutside { offset });
+        }
+    }
+
     let mut seen = None;
     for block in &blocks {
         if block.kind == BlockKind::PosteriorQuantities {
@@ -128,29 +145,48 @@ pub fn check(source: &str) -> Result<(), PosteriorError> {
     Ok(())
 }
 
-/// Take the `posterior quantities` block out of compiled stage 1 text.
+/// A stage 2 error, located in the model's own file.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LocatedStage2Error {
+    /// Line of the model's file, if the offending text came from it
+    /// (not from a template piece), else the block's header line.
+    pub line: Option<usize>,
+    pub column: usize,
+    pub error: Stage2Error,
+}
+
+/// Take the `posterior quantities` block out of compiled stage 1 text,
+/// and build stage 2 from it.
 ///
 /// A program without the block is left exactly as it was, byte for byte.
 /// With it, the block and the blank lines before it go; anything after it
 /// (a trailing comment) stays. `source_lines` is kept in step, so error
 /// lines from stanc still map back to the model's own file.
-pub fn split_stages(generated: &mut GeneratedStan) {
+pub fn split_stages(generated: &mut GeneratedStan) -> Result<(), LocatedStage2Error> {
     let text = &generated.source;
     let Some(block) = find_top_level_blocks(text)
         .into_iter()
         .find(|b| b.kind == BlockKind::PosteriorQuantities)
     else {
-        return;
+        return Ok(());
     };
 
-    let line_of = |byte: usize| text[..byte].matches('\n').count();
-    let source_line = generated
-        .source_lines
-        .get(line_of(block.byte_range.start))
-        .copied()
-        .flatten();
-    let body = text[block.body_range.clone()].to_string();
+    let stage2 = stage2::emit(generated, &block).map_err(|error| {
+        let (line, column) = crate::parser::origin::line_col(text, error.offset());
+        let header = text[..block.byte_range.start].matches('\n').count();
+        LocatedStage2Error {
+            line: generated
+                .source_lines
+                .get(line - 1)
+                .copied()
+                .flatten()
+                .or_else(|| generated.source_lines.get(header).copied().flatten()),
+            column,
+            error,
+        }
+    })?;
 
+    let line_of = |byte: usize| text[..byte].matches('\n').count();
     let before = text[..block.byte_range.start].trim_end();
     let after = &text[block.byte_range.end..];
     let after_trimmed = after.trim_start();
@@ -171,7 +207,8 @@ pub fn split_stages(generated: &mut GeneratedStan) {
 
     generated.source = stage1;
     generated.source_lines = lines;
-    generated.posterior = Some(PosteriorBlock { body, source_line });
+    generated.posterior = Some(Box::new(stage2));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -212,6 +249,18 @@ mod tests {
     }
 
     #[test]
+    fn at_lp_is_only_for_the_posterior_block() {
+        check("parameters { real mu; }\nposterior quantities { real m = max(@lp); }\n").unwrap();
+        let source = "parameters { real mu; }\ngenerated quantities { real l = @lp; }\n";
+        assert_eq!(err(source), PosteriorError::LpOutside { offset: 56 });
+        // ...even when the program has the block.
+        let source = "model { target += @lp; }\nposterior quantities { }\n";
+        assert_eq!(err(source), PosteriorError::LpOutside { offset: 18 });
+        // In a comment it is nothing.
+        check("model { } // @lp\n").unwrap();
+    }
+
+    #[test]
     fn a_second_block_is_refused_where_it_starts() {
         let source = "model { }\nposterior quantities { }\nposterior quantities { }\n";
         assert_eq!(err(source), PosteriorError::Duplicate { offset: 35 });
@@ -246,7 +295,7 @@ mod tests {
         let text = "data {\n  int N;\n}\n\nmodel {\n}\n";
         let mut g = generated(text);
         let before = g.clone();
-        split_stages(&mut g);
+        split_stages(&mut g).unwrap();
         assert_eq!(g, before);
     }
 
@@ -254,19 +303,22 @@ mod tests {
     fn the_block_is_taken_out_with_the_blank_lines_before_it() {
         let text = "model {\n}\n\nposterior quantities {\n  real m = mean(mu);\n}\n";
         let mut g = generated(text);
-        split_stages(&mut g);
+        split_stages(&mut g).unwrap();
         assert_eq!(g.source, "model {\n}\n");
         assert_eq!(g.source_lines, vec![Some(1), Some(2)]);
-        let block = g.posterior.unwrap();
-        assert_eq!(block.body, "\n  real m = mean(mu);\n");
-        assert_eq!(block.source_line, Some(4));
+        let program = g.posterior.unwrap().program;
+        assert!(program
+            .source
+            .ends_with("generated quantities {\n  real m = mean(mu);\n}\n"));
+        let n = program.source_lines.len();
+        assert_eq!(&program.source_lines[n - 3..], &[Some(4), Some(5), Some(6)]);
     }
 
     #[test]
     fn a_trailing_comment_stays_and_keeps_its_line() {
         let text = "model {\n}\nposterior quantities {\n}\n// end\n";
         let mut g = generated(text);
-        split_stages(&mut g);
+        split_stages(&mut g).unwrap();
         assert_eq!(g.source, "model {\n}\n\n// end\n");
         assert_eq!(g.source_lines, vec![Some(1), Some(2), None, Some(5)]);
     }

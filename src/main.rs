@@ -1027,6 +1027,27 @@ fn cmd_build(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
 
+    // Stage 2 of a model with `posterior quantities`, and its manifest,
+    // go next to stage 1: `model.stan` -> `model.posterior.stan` and
+    // `model.posterior.json`.
+    let stage2 = generated.posterior.as_deref().map(|stage| {
+        let stem = output_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "model".to_string());
+        let stage2_path = output_dir.join(format!("{stem}.posterior.stan"));
+        let manifest_path = output_dir.join(format!("{stem}.posterior.json"));
+        let file_name = |p: &Path| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        };
+        let manifest = stage
+            .manifest
+            .to_json(&file_name(&output_path), &file_name(&stage2_path));
+        (stage, stage2_path, manifest_path, manifest)
+    });
+
     if check {
         let existing = fs::read_to_string(&output_path).unwrap_or_default();
         if existing != generated.source {
@@ -1038,6 +1059,14 @@ fn cmd_build(
                 return Err(CliError::CheckFailed(path));
             }
         }
+        if let Some((stage, stage2_path, manifest_path, manifest)) = &stage2 {
+            if fs::read_to_string(stage2_path).unwrap_or_default() != stage.program.source {
+                return Err(CliError::CheckFailed(stage2_path.clone()));
+            }
+            if fs::read_to_string(manifest_path).unwrap_or_default() != *manifest {
+                return Err(CliError::CheckFailed(manifest_path.clone()));
+            }
+        }
         println!("{} is up to date", output_path.display());
         return Ok(());
     }
@@ -1046,6 +1075,10 @@ fn cmd_build(
     fs::write(&output_path, &generated.source)?;
     for file in &generated.function_files {
         fs::write(output_dir.join(&file.file_name), &file.contents)?;
+    }
+    if let Some((stage, stage2_path, manifest_path, manifest)) = &stage2 {
+        fs::write(stage2_path, &stage.program.source)?;
+        fs::write(manifest_path, manifest)?;
     }
 
     let lines = generated.source.lines().count();
@@ -1062,6 +1095,19 @@ fn cmd_build(
         },
     );
 
+    if let Some((stage, stage2_path, manifest_path, _)) = &stage2 {
+        let lines = stage.program.source.lines().count();
+        let lifted = stage.manifest.variables.len();
+        println!(
+            "wrote {} ({} {}, stage 2: posterior quantities over {} {})",
+            stage2_path.display(),
+            lines,
+            pluralize(lines, "line", "lines"),
+            lifted,
+            pluralize(lifted, "variable", "variables"),
+        );
+        println!("wrote {}", manifest_path.display());
+    }
     for file in &generated.function_files {
         let path = output_dir.join(&file.file_name);
         println!("wrote {} ({})", path.display(), file.packages.join(", "),);
@@ -1110,6 +1156,14 @@ fn cmd_build(
     if validate {
         let extra = if includes { vec![source_dir] } else { vec![] };
         validate::validate_with_includes(&stanc_command(), &output_path, &generated, &extra)?;
+        if let Some((stage, stage2_path, _, _)) = &stage2 {
+            validate::validate_with_includes(
+                &stanc_command(),
+                stage2_path,
+                &stage.program,
+                &extra,
+            )?;
+        }
         println!("stanc: OK");
     }
 

@@ -149,6 +149,16 @@ pub fn check(source: &str, dialect: Dialect) -> Result<(), Misplaced> {
                 i += 2;
                 continue;
             }
+            b'@' if dialect == Dialect::Library && word_at(i + 1) == "lp" => {
+                return Err(Misplaced {
+                    message: "`@lp` cannot be used in a `.laplacelib`".to_string(),
+                    help: "`@lp` is the log density of every draw, and exists only inside a \
+                           model's `posterior quantities` block; take it as an \
+                           `array[] real` argument instead"
+                        .to_string(),
+                    offset: i,
+                });
+            }
             b'@' if dialect == Dialect::Model => {
                 let word = word_at(i + 1);
                 if word == "template" || word == "macro" {
@@ -213,6 +223,13 @@ mod tests {
     fn message(source: &str, dialect: Dialect) -> String {
         let e = check(source, dialect).unwrap_err();
         format!("{} | {} | {}", e.message, e.help, e.offset)
+    }
+
+    #[test]
+    fn at_lp_has_no_meaning_in_a_library() {
+        let e = check("pub real f() { return @lp; }\n", Dialect::Library).unwrap_err();
+        assert_eq!(e.offset, 22);
+        assert!(e.help.contains("posterior quantities"), "{}", e.help);
     }
 
     #[test]

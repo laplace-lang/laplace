@@ -442,7 +442,7 @@ pub struct GeneratedStan {
     pub source_name: String,
     /// The `posterior quantities` block, once
     /// `pipeline::Pass::SplitStages` has taken it out of `source`.
-    pub posterior: Option<crate::posterior::PosteriorBlock>,
+    pub posterior: Option<Box<crate::posterior::PosteriorStage>>,
 }
 
 impl GeneratedStan {
