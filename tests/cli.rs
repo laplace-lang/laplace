@@ -3508,3 +3508,153 @@ fn stanc_accepts_both_stages_when_stanc_is_available() {
         }
     }
 }
+
+const POSTERIOR_SMALL: &str = "data {\n  int N;\n}\nparameters {\n  real mu;\n  vector[N] b;\n}\n\
+model {\n  mu ~ normal(0, 1);\n  b ~ normal(0, 1);\n}\n\
+posterior quantities {\n  real mu_mean = mean(mu);\n  vector[N] b_mean = rep_vector(0, N);\n  \
+for (s in 1:size(b)) b_mean += b[s] / size(b);\n  real best = max(@lp);\n}\n";
+
+const POSTERIOR_CSV_1: &str =
+    "# seed = 3\nlp__,accept_stat__,mu,b.1,b.2\n-1,1,1,10,20\n-2,1,2,30,40\n";
+const POSTERIOR_CSV_2: &str = "# seed = 9\nlp__,accept_stat__,mu,b.1,b.2\n-3,1,3,50,60\n";
+
+fn posterior_small() -> Project {
+    let p = setup();
+    p.write_project_file("model.laplace", POSTERIOR_SMALL);
+    p.write_project_file("data.json", "{\"N\": 2}\n");
+    fs::create_dir_all(p.dir.join("out")).unwrap();
+    p.write_project_file("out/model-1.csv", POSTERIOR_CSV_1);
+    p.write_project_file("out/model-2.csv", POSTERIOR_CSV_2);
+    let out = p.run(&["build", "model.laplace"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    p
+}
+
+#[test]
+fn posterior_emit_data_only_writes_stage_2_data() {
+    let p = posterior_small();
+    let out = p.run(&[
+        "posterior",
+        "build/model.posterior.json",
+        "--draws",
+        "out/model-1.csv",
+        "out/model-2.csv",
+        "--data",
+        "data.json",
+        "--emit-data-only",
+        "stage2.json",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("wrote stage2.json (3 draws from 2 files)"));
+    assert_eq!(
+        p.read_project_file("stage2.json"),
+        "{\n\"N\": 2,\n\"laplace__draws\": 3,\n\"laplace__lp\": [-1,-2,-3],\n\
+         \"mu\": [1,2,3],\n\"b\": [[10,20],[30,40],[50,60]]\n}\n"
+    );
+}
+
+#[test]
+fn posterior_explains_what_it_needs() {
+    let p = posterior_small();
+    // The model instead of the manifest.
+    let out = p.run(&["posterior", "model.laplace", "--draws", "out/model-1.csv"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("help: laplace posterior build/model.posterior.json"),
+        "{}",
+        stderr(&out)
+    );
+    // The model's data, which stage 2 reads too.
+    let out = p.run(&[
+        "posterior",
+        "build/model.posterior.json",
+        "--draws",
+        "out/model-1.csv",
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("stage 2 reads the model's data (`N`)"),
+        "{}",
+        stderr(&out)
+    );
+    // No CmdStan.
+    let mut p = p;
+    p.extra_env
+        .push(("CMDSTAN".to_string(), "/nonexistent".to_string()));
+    let out = p.run(&[
+        "posterior",
+        "build/model.posterior.json",
+        "--draws",
+        "out/model-1.csv",
+        "--data",
+        "data.json",
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("--emit-data-only"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn removing_the_block_removes_the_old_stage_2() {
+    let p = posterior_small();
+    assert!(p.project_file_exists("build/model.posterior.stan"));
+    let without = POSTERIOR_SMALL
+        .split("posterior quantities")
+        .next()
+        .unwrap()
+        .to_string();
+    p.write_project_file("model.laplace", &without);
+    let out = p.run(&["build", "model.laplace"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("removed build/model.posterior.stan"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(!p.project_file_exists("build/model.posterior.stan"));
+    assert!(!p.project_file_exists("build/model.posterior.json"));
+
+    // A file of the same name that laplace did not write stays.
+    p.write_project_file("build/model.posterior.stan", "// mine\n");
+    p.write_project_file("build/model.posterior.json", "{}\n");
+    assert!(p.run(&["build", "model.laplace"]).status.success());
+    assert!(p.project_file_exists("build/model.posterior.stan"));
+}
+
+/// The real thing: `LAPLACE_TEST_CMDSTAN=~/.cmdstan/cmdstan-2.39.0 cargo
+/// test --test cli posterior_runs_stage_2_with_cmdstan`. Compiles stage 2.
+#[test]
+fn posterior_runs_stage_2_with_cmdstan() {
+    let Some(root) = std::env::var_os("LAPLACE_TEST_CMDSTAN") else {
+        eprintln!("skipped: set LAPLACE_TEST_CMDSTAN to a CmdStan installation to run");
+        return;
+    };
+    let p = posterior_small();
+    let root = root.to_string_lossy().to_string();
+    let out = p.run(&[
+        "posterior",
+        "build/model.posterior.json",
+        "--draws",
+        "out/model-1.csv",
+        "out/model-2.csv",
+        "--data",
+        "data.json",
+        "--cmdstan",
+        &root,
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("wrote out/model-posterior.json (3 quantities over 3 draws)"),
+        "{}",
+        stdout(&out)
+    );
+    let result = p.read_project_file("out/model-posterior.json");
+    assert!(
+        result.starts_with("{\n  \"mu_mean\": 2,\n  \"b_mean\": [30,40],\n  \"best\": -1,\n"),
+        "{result}"
+    );
+    assert!(result.contains("\"seed\": 3,"), "{result}");
+}

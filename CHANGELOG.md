@@ -15,6 +15,18 @@ they are marked **(output)**.
 
 ### Added
 
+- **`posterior quantities` (experimental, compiler 0.6.0).** A last block
+  that runs once over the whole posterior: inside it, every parameter,
+  transformed parameter and generated quantity is an array over draws, and
+  `@lp` is the log density of each draw. `laplace build` writes it as a
+  second plain Stan program, `build/<model>.posterior.stan`, with a
+  manifest, `build/<model>.posterior.json`; the model's own `.stan` is
+  unchanged. `laplace posterior <manifest> --draws <csv>... --data <file>`
+  runs it with CmdStan over stage 1's draws (any CmdStan-shaped CSV:
+  CmdStan, cmdstanr, CmdStanPy, `laplace sample`) and writes the results as
+  JSON (`--thin`, `--seed`, `--emit-data-only` to run stage 2 elsewhere).
+  `laplace sample` runs it by itself, through BridgeStan, and writes
+  `<output dir>/<model>-posterior.json`.
 - `laplace remove <pkg>` drops a direct dependency and re-locks with
   nothing else moving. `laplace update` without a package updates
   everything, and `laplace update <pkg>` accepts any locked package, also
@@ -89,6 +101,16 @@ they are marked **(output)**.
   passes its own tests.
 
 ### Fixed
+
+- Declarations of `column_stochastic_matrix` and `row_stochastic_matrix`
+  (laplace listed them as `stochastic_column_matrix` /
+  `stochastic_row_matrix`, which are not Stan's names) and of
+  `sum_to_zero_matrix`, and statements declaring several names
+  (`real a, b;`), are now recognised: name collisions with template and
+  macro expansions are caught for them.
+- `laplace sample` on a `.stan` file whose name has a `.` before the
+  extension (`my.model.stan`) failed to build; BridgeStan cut the name at
+  the first dot.
 
 - `laplace publish` names the tag when the released `laplace.toml` has
   no `license` or `authors` ("laplace.toml at tag 1.0.1 has no

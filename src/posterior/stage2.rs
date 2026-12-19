@@ -29,7 +29,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::codegen::GeneratedStan;
@@ -140,7 +140,7 @@ pub struct Manifest {
 }
 
 /// One lifted variable.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestVariable {
     /// The stage 2 data variable.
     pub name: String,
@@ -158,7 +158,7 @@ pub struct ManifestVariable {
 }
 
 /// A size stage 2 takes as data.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestSize {
     pub name: String,
     pub variable: String,

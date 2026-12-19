@@ -21,6 +21,7 @@
 //! Like the rest of laplace, nothing here parses Stan: the block is found
 //! by the same shallow scanner as every other block.
 
+pub mod draws;
 pub mod lift;
 pub mod stage2;
 

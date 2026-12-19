@@ -225,6 +225,38 @@ enum Command {
         #[arg(long)]
         require_coverage: bool,
     },
+    /// Run a model's `posterior quantities` block over stage 1's draws:
+    /// read the CmdStan CSV files, write stage 2's data, run stage 2 once
+    /// with CmdStan, and write the block's results as JSON. Experimental
+    Posterior {
+        /// The manifest `laplace build` wrote: build/<model>.posterior.json
+        manifest: PathBuf,
+        /// Stage 1's CSV files, one per chain (CmdStan, cmdstanr,
+        /// CmdStanPy or `laplace sample`), pooled in this order
+        #[arg(long, required = true, num_args = 1..)]
+        draws: Vec<PathBuf>,
+        /// The model's data, as for stage 1 (JSON)
+        #[arg(long)]
+        data: Option<PathBuf>,
+        /// Keep every k-th draw of each chain
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+        thin: u64,
+        /// Where to write the results (default:
+        /// <folder of the first CSV>/<model>-posterior.json)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Only write stage 2's data to this file and stop, to run stage 2
+        /// with another Stan interface
+        #[arg(long, value_name = "FILE")]
+        emit_data_only: Option<PathBuf>,
+        /// The CmdStan installation (default: `CMDSTAN`, else the newest
+        /// ~/.cmdstan/cmdstan-<version>)
+        #[arg(long, value_name = "DIR")]
+        cmdstan: Option<PathBuf>,
+        /// Seed for `_rng` calls in the block (default: the first CSV's)
+        #[arg(long)]
+        seed: Option<u64>,
+    },
     /// Update the laplace compiler itself to the latest release (or
     /// `--version X`). Explicit only: laplace never checks for updates on
     /// its own.
@@ -524,6 +556,25 @@ fn run_command(command: Command) -> Result<(), CliError> {
             cmd_version(verbose);
             Ok(())
         }
+        Command::Posterior {
+            manifest,
+            draws,
+            data,
+            thin,
+            output,
+            emit_data_only,
+            cmdstan,
+            seed,
+        } => cmd_posterior(&PosteriorOptions {
+            manifest: &manifest,
+            draws: &draws,
+            data: data.as_deref(),
+            thin: thin as usize,
+            output: output.as_deref(),
+            emit_data_only: emit_data_only.as_deref(),
+            cmdstan: cmdstan.as_deref(),
+            seed,
+        }),
         Command::SelfUpdate { .. } => unreachable!("handled in run()"),
         Command::External(_) => unreachable!("handled in run()"),
     }
@@ -1079,6 +1130,27 @@ fn cmd_build(
     if let Some((stage, stage2_path, manifest_path, manifest)) = &stage2 {
         fs::write(stage2_path, &stage.program.source)?;
         fs::write(manifest_path, manifest)?;
+    } else {
+        // The block is gone: a stage 2 from an earlier build would be run
+        // by `laplace sample` as if it were current. Only laplace's own
+        // files are removed, recognised by their first bytes.
+        let stem = output_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let old_stage2 = output_dir.join(format!("{stem}.posterior.stan"));
+        let old_manifest = output_dir.join(format!("{stem}.posterior.json"));
+        let ours = fs::read_to_string(&old_stage2).is_ok_and(|t| t.starts_with("// stage 2 of "))
+            && fs::read_to_string(&old_manifest).is_ok_and(|t| t.starts_with("{\n  \"format\": "));
+        if ours {
+            fs::remove_file(&old_stage2)?;
+            fs::remove_file(&old_manifest)?;
+            println!(
+                "removed {} and {} (the model has no `posterior quantities` block any more)",
+                old_stage2.display(),
+                old_manifest.display()
+            );
+        }
     }
 
     let lines = generated.source.lines().count();
@@ -1167,6 +1239,252 @@ fn cmd_build(
         println!("stanc: OK");
     }
 
+    Ok(())
+}
+
+struct PosteriorOptions<'a> {
+    manifest: &'a Path,
+    draws: &'a [PathBuf],
+    data: Option<&'a Path>,
+    thin: usize,
+    output: Option<&'a Path>,
+    emit_data_only: Option<&'a Path>,
+    cmdstan: Option<&'a Path>,
+    seed: Option<u64>,
+}
+
+/// `laplace posterior`: stage 1's draws in, the block's results out.
+fn cmd_posterior(options: &PosteriorOptions<'_>) -> Result<(), CliError> {
+    use laplace::posterior::draws::{self, ManifestFile};
+
+    let manifest_path = options.manifest;
+    if manifest_path.extension().is_some_and(|e| e == "laplace") {
+        let stem = manifest_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        return Err(CliError::Message(format!(
+            "`laplace posterior` takes the manifest `laplace build` writes, not the model\n  \
+             help: laplace posterior build/{stem}.posterior.json --draws ..."
+        )));
+    }
+    let read = |path: &Path| {
+        fs::read_to_string(path)
+            .map_err(|e| CliError::Message(format!("cannot read {}: {e}", path.display())))
+    };
+    let manifest = ManifestFile::parse(manifest_path, &read(manifest_path)?)
+        .map_err(|e| CliError::Message(e.to_string()))?;
+    let build_dir = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let stage2_path = build_dir.join(&manifest.stage2);
+    let stage2_source = read(&stage2_path)?;
+
+    let columns = draws::csv_columns(&manifest);
+    let mut chains = Vec::with_capacity(options.draws.len());
+    for path in options.draws {
+        chains.push(
+            draws::read_csv(path, &read(path)?, &columns)
+                .map_err(|e| CliError::Message(e.to_string()))?,
+        );
+    }
+    let needed = draws::model_data_names(&manifest, &stage2_source);
+    if options.data.is_none() && !needed.is_empty() {
+        return Err(CliError::Message(format!(
+            "stage 2 reads the model's data ({}), like stage 1\n  help: pass the same data \
+             file: --data <file>.json",
+            needed
+                .iter()
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    let user_data = options.data.map(read).transpose()?;
+    let data = draws::stage2_data(
+        &manifest,
+        &stage2_source,
+        &chains,
+        user_data.as_deref(),
+        options.thin,
+    )
+    .map_err(|e| CliError::Message(e.to_string()))?;
+    for warning in &data.warnings {
+        eprintln!("warning: {warning}");
+    }
+
+    if let Some(path) = options.emit_data_only {
+        fs::write(path, &data.json)?;
+        println!(
+            "wrote {} ({} draws from {} {})",
+            path.display(),
+            data.draws,
+            chains.len(),
+            pluralize(chains.len(), "file", "files")
+        );
+        return Ok(());
+    }
+
+    let root = testing::cmdstan::find_cmdstan(options.cmdstan, home_dir().as_deref()).ok_or_else(
+        || {
+            CliError::Message(
+                "`laplace posterior` runs stage 2 with CmdStan, and none was found\n  help: set \
+                 CMDSTAN or pass --cmdstan <dir> (cmdstanr's `install_cmdstan()` puts it in \
+                 ~/.cmdstan); or write the data with --emit-data-only <file> and run stage 2 \
+                 with any Stan interface"
+                    .to_string(),
+            )
+        },
+    )?;
+    let canonical = stage2_path
+        .canonicalize()
+        .unwrap_or_else(|_| stage2_path.clone());
+    // `~/.laplace/cache/posterior/<stage 2 file>-<hash of its path>/`: one
+    // build per stage 2 file, outside the project.
+    let work_dir = {
+        use sha2::{Digest, Sha256};
+        let hash = format!(
+            "{:x}",
+            Sha256::digest(canonical.to_string_lossy().as_bytes())
+        );
+        laplace_home().join("cache").join("posterior").join(format!(
+            "{}-{}",
+            manifest.stage2,
+            &hash[..12]
+        ))
+    };
+    let backend = testing::cmdstan::CmdStan {
+        root: root.clone(),
+        work_dir: work_dir.clone(),
+    };
+    if backend.needs_build(&stage2_path) {
+        eprintln!(
+            "Compiling {} with CmdStan ({}); cached afterwards",
+            stage2_path.display(),
+            root.display()
+        );
+    }
+    let exe = backend
+        .build(&stage2_path, std::slice::from_ref(&build_dir))
+        .map_err(|e| match e {
+            testing::cmdstan::BackendError::Compile { output, .. } => CliError::Message(format!(
+                "stage 2 ({}) does not compile with CmdStan:\n{output}",
+                stage2_path.display()
+            )),
+            other => CliError::Message(other.to_string()),
+        })?;
+
+    let seed = options
+        .seed
+        .or_else(|| chains.first().and_then(|c| c.seed))
+        .unwrap_or(1);
+    let data_path = work_dir.join("data.json");
+    let output_csv = work_dir.join("output.csv");
+    fs::write(&data_path, &data.json)?;
+    let run = std::process::Command::new(&exe)
+        .current_dir(&work_dir)
+        .args([
+            "sample",
+            "algorithm=fixed_param",
+            "num_samples=1",
+            "num_warmup=0",
+        ])
+        .arg("data")
+        .arg(format!("file={}", data_path.display()))
+        .args(["random", &format!("seed={seed}")])
+        .arg("output")
+        .arg(format!("file={}", output_csv.display()))
+        // Stage 2's results are what the user reads: all the digits.
+        .arg("sig_figs=18")
+        .output()
+        .map_err(|e| CliError::Message(format!("could not run {}: {e}", exe.display())))?;
+    if !run.status.success() {
+        let staged = work_dir.join(&manifest.stage2);
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        )
+        .replace(
+            &staged.display().to_string(),
+            &stage2_path.display().to_string(),
+        );
+        let said: Vec<&str> = said.lines().filter(|l| !l.trim().is_empty()).collect();
+        // CmdStan prints its whole configuration first; what went wrong
+        // is on the `Exception` / `Error` lines when it says so.
+        let errors: Vec<&str> = said
+            .iter()
+            .copied()
+            .filter(|l| l.contains("Exception") || l.contains("Error"))
+            .collect();
+        let tail = if errors.is_empty() {
+            &said[said.len().saturating_sub(15)..]
+        } else {
+            &errors[..]
+        };
+        return Err(CliError::Message(format!(
+            "stage 2 failed:\n{}",
+            tail.join("\n")
+        )));
+    }
+
+    let outputs: Vec<&str> = manifest.outputs.iter().map(String::as_str).collect();
+    let row = draws::read_csv(&output_csv, &read(&output_csv)?, &outputs)
+        .map_err(|e| CliError::Message(e.to_string()))?;
+    let values = row.rows.first().cloned().unwrap_or_default();
+    use sha2::{Digest, Sha256};
+    let provenance = draws::Provenance {
+        source: manifest.source.clone(),
+        stage2: stage2_path.display().to_string(),
+        stage2_sha256: format!("{:x}", Sha256::digest(stage2_source.as_bytes())),
+        draw_files: options
+            .draws
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect(),
+        draws: data.draws,
+        thin: options.thin,
+        seed,
+        runner: format!(
+            "CmdStan ({})",
+            root.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| root.display().to_string())
+        ),
+    };
+    let result = draws::render_output(&manifest, &row.columns, &values, &provenance)
+        .map_err(|e| CliError::Message(e.to_string()))?;
+
+    let output = match options.output {
+        Some(path) => path.to_path_buf(),
+        None => {
+            let stem = Path::new(&manifest.source)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "model".to_string());
+            let name = format!("{stem}-posterior.json");
+            match options.draws[0]
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                Some(dir) => dir.join(name),
+                None => PathBuf::from(name),
+            }
+        }
+    };
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&output, result)?;
+    println!(
+        "wrote {} ({} {} over {} draws)",
+        output.display(),
+        manifest.outputs.len(),
+        pluralize(manifest.outputs.len(), "quantity", "quantities"),
+        data.draws
+    );
     Ok(())
 }
 
