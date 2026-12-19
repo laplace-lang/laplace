@@ -9,9 +9,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use laplace_sampler_syntax::lapkernel::builtins::Registry;
-use laplace_sampler_syntax::lapkernel::file::LapKernelFile;
-use laplace_sampler_syntax::lapkernel::jax_emit::{self, LOWERED};
+use laplace_sampler_syntax::lapis::builtins::Registry;
+use laplace_sampler_syntax::lapis::file::LapisFile;
+use laplace_sampler_syntax::lapis::jax_emit::{self, LOWERED};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -38,11 +38,11 @@ fn emit_marked_src(name: &str, src: &str) -> Result<String, String> {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("jax_kernels_{}_{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let p = dir.join(format!("{name}.lapkernel"));
+    let p = dir.join(format!("{name}.lapis"));
     std::fs::write(&p, marked).unwrap();
-    let f = LapKernelFile::load(&p).map_err(|e| format!("{e:#}"))?;
+    let f = LapisFile::load(&p).map_err(|e| format!("{e:#}"))?;
     let c = f.check(None).map_err(|e| format!("{e:#}"))?;
-    jax_emit::emit(&c, &Registry::standard(), &format!("{name}.lapkernel")).map_err(|es| {
+    jax_emit::emit(&c, &Registry::standard(), &format!("{name}.lapis")).map_err(|es| {
         es.iter()
             .map(|e| e.message.clone())
             .collect::<Vec<_>>()
@@ -82,7 +82,7 @@ const KERNELS: &[&str] = &[
 ];
 
 fn kernel_path(k: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("{k}.lapkernel"))
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("{k}.lapis"))
 }
 
 /// The runtime is released at the compiler's version: emitted modules ask
@@ -225,7 +225,7 @@ for name in sys.argv[2:]:
 fn adaptation_matches_the_rust_backend() {
     use laplace_sample::adapt::Adapt;
     use laplace_sample::kernel::{InvMetric, Kernel};
-    use laplace_sample::lapkernel::kernel::{InterpretedKernel, LapKernelFile as RustFile};
+    use laplace_sample::lapis::kernel::{InterpretedKernel, LapisFile as RustFile};
     use laplace_sample::runner::{chain_rng, run_chain, Init};
     use laplace_sample::target::analytic::DiagGaussian;
     use std::sync::Arc;
@@ -392,7 +392,7 @@ sample(small_demcz, lambda x: -0.5 * jnp.sum(x * x), random_inits(jax.random.key
     assert!(
         last.contains("ChainError: kernel `demcz`")
             && last.contains("chain 1, iteration 6 (warmup)")
-            && last.contains("demcz.lapkernel:35:")
+            && last.contains("demcz.lapis:35:")
             && last.contains("append(): `archive` is full"),
         "{err}"
     );
@@ -404,7 +404,7 @@ sample(small_demcz, lambda x: -0.5 * jnp.sum(x * x), random_inits(jax.random.key
 #[ignore = "needs LAPLACE_PYTHON with jax"]
 fn loops_with_break_and_continue_match_the_rust_backend() {
     use laplace_sample::kernel::Kernel;
-    use laplace_sample::lapkernel::kernel::{InterpretedKernel, LapKernelFile as RustFile};
+    use laplace_sample::lapis::kernel::{InterpretedKernel, LapisFile as RustFile};
     use laplace_sample::runner::{chain_rng, run_chain, Init};
     use laplace_sample::target::analytic::DiagGaussian;
     use std::sync::Arc;
@@ -439,7 +439,7 @@ fn loops_with_break_and_continue_match_the_rust_backend() {
     // Rust.
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("jax_loops");
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("loops.lapkernel");
+    let path = dir.join("loops.lapis");
     std::fs::write(&path, src).unwrap();
     let mut k = InterpretedKernel::new(Arc::new(RustFile::load(&path).unwrap()), 2, &[]).unwrap();
     let mut rust = vec![];
@@ -523,10 +523,10 @@ fn cli(dir: &Path, args: &[&str]) -> (bool, String, String) {
 fn the_jax_cli_refuses_what_it_cannot_do() {
     let d = cli_dir("refuse");
     // A kernel that does not declare float32 (the shipped mala does).
-    let mala = std::fs::read_to_string(repo().join("laplace-sample/kernels/mala.lapkernel"))
+    let mala = std::fs::read_to_string(repo().join("laplace-sample/kernels/mala.lapis"))
         .unwrap()
         .replace("kernel mala : jax(float32) {", "kernel mala : jax {");
-    std::fs::write(d.join("mala64.lapkernel"), mala).unwrap();
+    std::fs::write(d.join("mala64.lapis"), mala).unwrap();
     let fixture = kernel_path("tests/fixtures/hmc_diag");
     let fixture = fixture.to_str().unwrap();
     for (args, want) in [
@@ -628,7 +628,7 @@ fn the_jax_cli_refuses_what_it_cannot_do() {
                 "--target",
                 "gauss.py:logdensity",
                 "--sampler",
-                "mala64.lapkernel",
+                "mala64.lapis",
                 "--precision",
                 "float32",
             ],
@@ -737,7 +737,7 @@ fn the_jax_cli_reports_errors_from_the_run() {
     let src = std::fs::read_to_string(kernel_path("tests/fixtures/demcz"))
         .unwrap()
         .replace("array[] ", "array[<= 10 * dim + 3] ");
-    std::fs::write(d.join("demcz.lapkernel"), regex_mark(&src)).unwrap();
+    std::fs::write(d.join("demcz.lapis"), regex_mark(&src)).unwrap();
     let (ok, _, err) = cli(
         &d,
         &[
@@ -747,7 +747,7 @@ fn the_jax_cli_reports_errors_from_the_run() {
             "--target",
             "gauss.py:logdensity",
             "--sampler",
-            "demcz.lapkernel",
+            "demcz.lapis",
             "--chains",
             "2",
             "--seed",
@@ -778,7 +778,7 @@ fn the_jax_cli_reports_errors_from_the_run() {
 fn evaluation_counts_match_the_rust_backend() {
     use laplace_sample::adapt::Adapt;
     use laplace_sample::kernel::Kernel;
-    use laplace_sample::lapkernel::kernel::{InterpretedKernel, LapKernelFile as RustFile};
+    use laplace_sample::lapis::kernel::{InterpretedKernel, LapisFile as RustFile};
     use laplace_sample::runner::{chain_rng, run_chain, Init};
     use laplace_sample::target::analytic::DiagGaussian;
     use std::sync::Arc;
@@ -973,7 +973,7 @@ fn the_jax_cli_runs_float32_when_asked() {
 fn the_trajectory_length_matches_the_rust_backend() {
     use laplace_sample::adapt::Adapt;
     use laplace_sample::kernel::Kernel;
-    use laplace_sample::lapkernel::kernel::{InterpretedKernel, LapKernelFile as RustFile};
+    use laplace_sample::lapis::kernel::{InterpretedKernel, LapisFile as RustFile};
     use laplace_sample::runner::{chain_rng, run_chain, Init};
     use laplace_sample::target::analytic::DiagGaussian;
     use std::sync::Arc;
@@ -1048,7 +1048,7 @@ print(float(r.tuning["eps"].mean()), float(r.tuning["L"].mean()), float(r.tuning
 fn the_jax_cli_records_the_trajectory_length() {
     let d = cli_dir("length");
     let src = std::fs::read_to_string(kernel_path("tests/fixtures/mclmc")).unwrap();
-    std::fs::write(d.join("mclmc.lapkernel"), regex_mark(&src)).unwrap();
+    std::fs::write(d.join("mclmc.lapis"), regex_mark(&src)).unwrap();
     let (ok, _, err) = cli(
         &d,
         &[
@@ -1058,7 +1058,7 @@ fn the_jax_cli_records_the_trajectory_length() {
             "--target",
             "gauss.py:logdensity",
             "--sampler",
-            "mclmc.lapkernel",
+            "mclmc.lapis",
             "--chains",
             "2",
             "--seed",
@@ -1417,17 +1417,31 @@ fn sbc_runs_on_the_jax_backend_and_catches_a_broken_kernel() {
         .unwrap()
         .replace("kernel broken_mala {", "kernel broken_mala : jax {");
     assert!(broken.contains(": jax"));
-    std::fs::write(d.join("broken_mala.lapkernel"), broken).unwrap();
-    let sbc = |k: &str| {
+    std::fs::write(d.join("broken_mala.lapis"), broken).unwrap();
+    let sbc = |k: &str, thin: &str| {
         cli(
             &d,
-            &["sampler", "test", k, "--sbc", "200", "--backend", "jax"],
+            &[
+                "sampler",
+                "test",
+                k,
+                "--sbc",
+                "200",
+                "--backend",
+                "jax",
+                "--sbc-thin",
+                thin,
+            ],
         )
     };
-    let (ok, out, err) = sbc("mala");
+    let (ok, out, err) = sbc("mala", "4");
     assert!(ok, "{out}\n{err}");
     assert!(out.contains("ranks are uniform"), "{out}");
-    let (ok, out, err) = sbc("broken_mala.lapkernel");
+    // Without its correction the kernel also mixes slowly: at the default
+    // thinning its kept draws are dependent, which (rough edge 64) is
+    // INCONCLUSIVE rather than a verdict. Thinned enough to be independent,
+    // the wrong target shows.
+    let (ok, out, err) = sbc("broken_mala.lapis", "28");
     assert!(!ok, "{out}\n{err}");
     assert!(out.contains("ranks are NOT uniform"), "{out}\n{err}");
 }
