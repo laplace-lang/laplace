@@ -1270,19 +1270,8 @@ fn registry_compiler_gate(
         return None;
     }
     let current = project_manifest.laplace.clone();
-    let already = current
-        .as_deref()
-        .and_then(|r| VersionReq::parse(r).ok())
-        .is_some_and(|r| manifest::excludes_compilers_before(&r, &REGISTRY_SINCE));
-    if already {
-        return None;
-    }
-    let to = match &current {
-        Some(range) if VersionReq::parse(range).is_ok() => {
-            format!("{range}, {REGISTRY_REQUIREMENT}")
-        }
-        _ => REGISTRY_REQUIREMENT.to_string(),
-    };
+    let to =
+        manifest::raised_requirement(current.as_deref(), &REGISTRY_SINCE, REGISTRY_REQUIREMENT)?;
     project_manifest.laplace = Some(to.clone());
     Some(Note::CompilerRequirementRaised { from: current, to })
 }

@@ -360,6 +360,7 @@ mod tests {
     #[test]
     fn a_stanc_error_line_is_mapped_to_the_models_own_line() {
         let generated = GeneratedStan {
+            posterior: None,
             source: String::new(),
             package_line_ranges: vec![],
             function_files: vec![],
@@ -388,6 +389,7 @@ mod tests {
     #[test]
     fn validate_reports_a_clear_error_when_the_command_is_missing() {
         let generated = GeneratedStan {
+            posterior: None,
             source: String::new(),
             package_line_ranges: vec![],
             function_files: vec![],

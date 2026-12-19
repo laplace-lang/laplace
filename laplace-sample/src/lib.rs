@@ -27,6 +27,7 @@ pub mod model;
 pub mod model_tests;
 pub mod optimize;
 pub mod population;
+pub mod posterior;
 pub mod profile;
 pub mod runner;
 pub mod sample;

@@ -181,21 +181,41 @@ impl CmdStan {
     }
 }
 
+impl CmdStan {
+    /// Stage `program` and build it with `make`, returning the executable.
+    /// `include_paths` are where its `#include` files are (stanc does not
+    /// look next to the staged copy's original).
+    pub fn build(
+        &self,
+        program: &Path,
+        include_paths: &[PathBuf],
+    ) -> Result<PathBuf, BackendError> {
+        let staged = self.stage(program)?;
+        let exe = staged.with_extension("");
+        let mut make = Command::new("make");
+        make.arg("-C").arg(&self.root);
+        if !include_paths.is_empty() {
+            let paths: Vec<String> = include_paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            make.arg(format!("STANCFLAGS=--include-paths={}", paths.join(",")));
+        }
+        let make = self.output(make.arg(&exe), "make")?;
+        if !make.status.success() {
+            return Err(self.compile_error(&make, &staged, program));
+        }
+        Ok(exe)
+    }
+}
+
 impl TestBackend for CmdStan {
     fn describe(&self) -> String {
         format!("CmdStan ({})", self.root.display())
     }
 
     fn run(&self, program: &Path) -> Result<RunOutput, BackendError> {
-        let staged = self.stage(program)?;
-        let exe = staged.with_extension("");
-        let make = self.output(
-            Command::new("make").arg("-C").arg(&self.root).arg(&exe),
-            "make",
-        )?;
-        if !make.status.success() {
-            return Err(self.compile_error(&make, &staged, program));
-        }
+        let exe = self.build(program, &[])?;
         let run = self.output(
             Command::new(&exe)
                 .current_dir(&self.work_dir)

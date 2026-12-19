@@ -240,6 +240,11 @@ pub fn check(
         if !use_.is_value_reference() || loop_vars.contains(&use_.name) {
             continue;
         }
+        // `@lp` is laplace's own word, not a variable: where it may
+        // appear is checked by the `.laplacelib` parser.
+        if use_.range.start > 0 && scanned.as_bytes()[use_.range.start - 1] == b'@' {
+            continue;
+        }
         return Err(BodyError::CapturedVariable {
             owner: described,
             name: name.to_string(),

@@ -1194,8 +1194,11 @@ fn stanc_accepts_the_split_output_when_stanc_is_available() {
         .status
         .success());
 
-    // The .stan file, whose #include must resolve relative to its own dir.
+    // The .stan file, whose #include must resolve from the folder the
+    // build note names as the include path.
     let out = Command::new(&stanc)
+        .arg(format!("--include-paths={}", p.dir.join("build").display()))
+        .arg(format!("--o={}", p.dir.join("out.hpp").display()))
         .arg(p.dir.join("build").join("model.stan"))
         .output()
         .expect("failed to run stanc");
@@ -3349,4 +3352,309 @@ fn doc_works_in_the_packages_own_folder() {
     assert!(!p.project_file_exists("docs.json"));
     // Another name is still not found.
     assert!(!p.run(&["doc", "other"]).status.success());
+}
+
+// ---------------------------------------------------------------------------
+// posterior quantities: stage 2 next to stage 1
+// ---------------------------------------------------------------------------
+
+const SHIFT_STAN: &str = r#"// @laplace
+// @brief Shift every element by `by`.
+vector shift(vector x, real by) {
+  return x + by;
+}
+"#;
+
+const POSTERIOR_MODEL: &str = r#"library {
+  import shift
+}
+
+data {
+  int<lower=1> N;
+  vector[N] x;
+}
+
+parameters {
+  real alpha;
+  real<lower=0> rho;
+}
+
+model {
+  x ~ normal(shift::shift(rep_vector(0, N), alpha), rho);
+}
+
+posterior quantities {
+  vector[N] x_mean = shift::shift(x, mean(alpha) + mean(rho));
+  real best = max(@lp);
+}
+"#;
+
+fn posterior_project() -> Project {
+    let p = setup();
+    p.write_package("shift", "1.0.0", &["shift"], SHIFT_STAN);
+    p.write_project_file("model.laplace", POSTERIOR_MODEL);
+    assert!(p.run(&["add", "shift"]).status.success());
+    assert!(p.run(&["install"]).status.success());
+    p
+}
+
+#[test]
+fn build_writes_stage_2_and_its_manifest_next_to_stage_1() {
+    let p = posterior_project();
+    let out = p.run(&["build", "model.laplace"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("wrote build/model.posterior.stan"), "{text}");
+    assert!(text.contains("wrote build/model.posterior.json"), "{text}");
+
+    let stage1 = p.read_project_file("build/model.stan");
+    assert!(!stage1.contains("posterior"), "{stage1}");
+    assert!(stage1.ends_with("x ~ normal(shift__shift(rep_vector(0, N), alpha), rho);\n}\n"));
+
+    let stage2 = p.read_project_file("build/model.posterior.stan");
+    assert!(stage2.contains("vector shift__shift(vector x"), "{stage2}");
+    assert!(
+        stage2.contains("  int<lower=1> laplace__draws;\n"),
+        "{stage2}"
+    );
+    assert!(stage2.contains("  array[laplace__draws] real laplace__lp;\n"));
+    assert!(stage2.contains("  array[laplace__draws] real alpha;\n"));
+    assert!(stage2.contains(
+        "generated quantities {\n  vector[N] x_mean = shift__shift(x, mean(alpha) + mean(rho));\n  real best = max(laplace__lp);\n}\n"
+    ));
+
+    let manifest = p.read_project_file("build/model.posterior.json");
+    assert!(
+        manifest.contains("\"stage1\": \"model.stan\""),
+        "{manifest}"
+    );
+    assert!(manifest.contains("\"column\": \"lp__\""), "{manifest}");
+    assert!(manifest.contains("\"outputs\": [\n    \"x_mean\",\n    \"best\"\n  ]"));
+}
+
+#[test]
+fn build_check_covers_stage_2_and_the_manifest() {
+    let p = posterior_project();
+    assert!(p.run(&["build", "model.laplace"]).status.success());
+    assert!(p
+        .run(&["build", "model.laplace", "--check"])
+        .status
+        .success());
+
+    for file in ["build/model.posterior.stan", "build/model.posterior.json"] {
+        let good = p.read_project_file(file);
+        p.write_project_file(file, "// tampered\n");
+        let out = p.run(&["build", "model.laplace", "--check"]);
+        assert!(!out.status.success(), "{file}");
+        assert!(stderr(&out).contains(file), "{}", stderr(&out));
+        p.write_project_file(file, &good);
+    }
+}
+
+#[test]
+fn split_functions_stage_2_includes_the_same_stanfunctions_file() {
+    let p = posterior_project();
+    let out = p.run(&["build", "model.laplace", "--split-functions"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let stage1 = p.read_project_file("build/model.stan");
+    let stage2 = p.read_project_file("build/model.posterior.stan");
+    assert!(
+        stage1.contains("#include \"shift.stanfunctions\""),
+        "{stage1}"
+    );
+    assert!(
+        stage2.contains("#include \"shift.stanfunctions\""),
+        "{stage2}"
+    );
+    assert!(!stage2.contains("return x + by;"), "{stage2}");
+}
+
+#[test]
+fn a_model_without_the_block_writes_no_stage_2() {
+    let p = setup();
+    p.write_project_file("model.laplace", "parameters {\n  real mu;\n}\nmodel {\n}\n");
+    let out = p.run(&["build", "model.laplace"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("posterior"), "{}", stdout(&out));
+    assert!(!p.project_file_exists("build/model.posterior.stan"));
+    assert!(!p.project_file_exists("build/model.posterior.json"));
+}
+
+#[test]
+fn stanc_accepts_both_stages_when_stanc_is_available() {
+    let Some(stanc) = real_stanc() else {
+        eprintln!("skipping: no stanc on PATH (set LAPLACE_TEST_STANC to point at one)");
+        return;
+    };
+    let p = posterior_project();
+    for split in [false, true] {
+        let mut args = vec!["build", "model.laplace"];
+        if split {
+            args.push("--split-functions");
+        }
+        assert!(p.run(&args).status.success());
+        for file in ["model.stan", "model.posterior.stan"] {
+            let out = Command::new(&stanc)
+                .arg(format!("--include-paths={}", p.dir.join("build").display()))
+                .arg(format!("--o={}", p.dir.join("out.hpp").display()))
+                .arg(p.dir.join("build").join(file))
+                .output()
+                .expect("failed to run stanc");
+            assert!(
+                out.status.success(),
+                "stanc rejected {file} (split: {split}):\n{}",
+                stderr(&out)
+            );
+        }
+    }
+}
+
+const POSTERIOR_SMALL: &str = "data {\n  int N;\n}\nparameters {\n  real mu;\n  vector[N] b;\n}\n\
+model {\n  mu ~ normal(0, 1);\n  b ~ normal(0, 1);\n}\n\
+posterior quantities {\n  real mu_mean = mean(mu);\n  vector[N] b_mean = rep_vector(0, N);\n  \
+for (s in 1:size(b)) b_mean += b[s] / size(b);\n  real best = max(@lp);\n}\n";
+
+const POSTERIOR_CSV_1: &str =
+    "# seed = 3\nlp__,accept_stat__,mu,b.1,b.2\n-1,1,1,10,20\n-2,1,2,30,40\n";
+const POSTERIOR_CSV_2: &str = "# seed = 9\nlp__,accept_stat__,mu,b.1,b.2\n-3,1,3,50,60\n";
+
+fn posterior_small() -> Project {
+    let p = setup();
+    p.write_project_file("model.laplace", POSTERIOR_SMALL);
+    p.write_project_file("data.json", "{\"N\": 2}\n");
+    fs::create_dir_all(p.dir.join("out")).unwrap();
+    p.write_project_file("out/model-1.csv", POSTERIOR_CSV_1);
+    p.write_project_file("out/model-2.csv", POSTERIOR_CSV_2);
+    let out = p.run(&["build", "model.laplace"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    p
+}
+
+#[test]
+fn posterior_emit_data_only_writes_stage_2_data() {
+    let p = posterior_small();
+    let out = p.run(&[
+        "posterior",
+        "build/model.posterior.json",
+        "--draws",
+        "out/model-1.csv",
+        "out/model-2.csv",
+        "--data",
+        "data.json",
+        "--emit-data-only",
+        "stage2.json",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("wrote stage2.json (3 draws from 2 files)"));
+    assert_eq!(
+        p.read_project_file("stage2.json"),
+        "{\n\"N\": 2,\n\"laplace__draws\": 3,\n\"laplace__lp\": [-1,-2,-3],\n\
+         \"mu\": [1,2,3],\n\"b\": [[10,20],[30,40],[50,60]]\n}\n"
+    );
+}
+
+#[test]
+fn posterior_explains_what_it_needs() {
+    let p = posterior_small();
+    // The model instead of the manifest.
+    let out = p.run(&["posterior", "model.laplace", "--draws", "out/model-1.csv"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("help: laplace posterior build/model.posterior.json"),
+        "{}",
+        stderr(&out)
+    );
+    // The model's data, which stage 2 reads too.
+    let out = p.run(&[
+        "posterior",
+        "build/model.posterior.json",
+        "--draws",
+        "out/model-1.csv",
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("stage 2 reads the model's data (`N`)"),
+        "{}",
+        stderr(&out)
+    );
+    // No CmdStan.
+    let mut p = p;
+    p.extra_env
+        .push(("CMDSTAN".to_string(), "/nonexistent".to_string()));
+    let out = p.run(&[
+        "posterior",
+        "build/model.posterior.json",
+        "--draws",
+        "out/model-1.csv",
+        "--data",
+        "data.json",
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("--emit-data-only"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn removing_the_block_removes_the_old_stage_2() {
+    let p = posterior_small();
+    assert!(p.project_file_exists("build/model.posterior.stan"));
+    let without = POSTERIOR_SMALL
+        .split("posterior quantities")
+        .next()
+        .unwrap()
+        .to_string();
+    p.write_project_file("model.laplace", &without);
+    let out = p.run(&["build", "model.laplace"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("removed build/model.posterior.stan"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(!p.project_file_exists("build/model.posterior.stan"));
+    assert!(!p.project_file_exists("build/model.posterior.json"));
+
+    // A file of the same name that laplace did not write stays.
+    p.write_project_file("build/model.posterior.stan", "// mine\n");
+    p.write_project_file("build/model.posterior.json", "{}\n");
+    assert!(p.run(&["build", "model.laplace"]).status.success());
+    assert!(p.project_file_exists("build/model.posterior.stan"));
+}
+
+/// The real thing: `LAPLACE_TEST_CMDSTAN=~/.cmdstan/cmdstan-2.39.0 cargo
+/// test --test cli posterior_runs_stage_2_with_cmdstan`. Compiles stage 2.
+#[test]
+fn posterior_runs_stage_2_with_cmdstan() {
+    let Some(root) = std::env::var_os("LAPLACE_TEST_CMDSTAN") else {
+        eprintln!("skipped: set LAPLACE_TEST_CMDSTAN to a CmdStan installation to run");
+        return;
+    };
+    let p = posterior_small();
+    let root = root.to_string_lossy().to_string();
+    let out = p.run(&[
+        "posterior",
+        "build/model.posterior.json",
+        "--draws",
+        "out/model-1.csv",
+        "out/model-2.csv",
+        "--data",
+        "data.json",
+        "--cmdstan",
+        &root,
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("wrote out/model-posterior.json (3 quantities over 3 draws)"),
+        "{}",
+        stdout(&out)
+    );
+    let result = p.read_project_file("out/model-posterior.json");
+    assert!(
+        result.starts_with("{\n  \"mu_mean\": 2,\n  \"b_mean\": [30,40],\n  \"best\": -1,\n"),
+        "{result}"
+    );
+    assert!(result.contains("\"seed\": 3,"), "{result}");
 }

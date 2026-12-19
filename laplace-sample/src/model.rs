@@ -245,11 +245,22 @@ pub fn prepare_with(
     toolchain: &[String],
     compile: impl FnOnce(&Path, &Path) -> anyhow::Result<PathBuf>,
 ) -> anyhow::Result<Prepared> {
-    let stem = stan
+    // The staged copy's name, which BridgeStan turns into the library's:
+    // anything but letters, digits and `_` becomes `_`, since BridgeStan
+    // cuts a name at its first `.` (`m.posterior.stan` would build `m.so`).
+    let stem: String = stan
         .file_stem()
         .ok_or_else(|| anyhow::anyhow!("{}: no file name", stan.display()))?
         .to_string_lossy()
-        .into_owned();
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
     let key = cache_key_with(stan, toolchain)?;
     let dir = cache.join(&key);
     let library = dir.join(format!("{stem}_model.so"));
@@ -280,8 +291,11 @@ pub fn prepare_with(
             return Err(e);
         }
     };
+    // Compared canonically: a cache path reached through `..` (a HOME
+    // written that way) is the same file BridgeStan names without it.
+    let expected = staging.join(format!("{stem}_model.so"));
     anyhow::ensure!(
-        built == staging.join(format!("{stem}_model.so")),
+        built.canonicalize().ok() == expected.canonicalize().ok() && expected.is_file(),
         "compiler wrote {} instead of the expected library",
         built.display()
     );

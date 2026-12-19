@@ -39,6 +39,7 @@ pub const TYPE_KEYWORDS: &[&str] = &[
     "array",
     "cholesky_factor_corr",
     "cholesky_factor_cov",
+    "column_stochastic_matrix",
     "complex",
     "complex_matrix",
     "complex_row_vector",
@@ -50,10 +51,10 @@ pub const TYPE_KEYWORDS: &[&str] = &[
     "ordered",
     "positive_ordered",
     "real",
+    "row_stochastic_matrix",
     "row_vector",
     "simplex",
-    "stochastic_column_matrix",
-    "stochastic_row_matrix",
+    "sum_to_zero_matrix",
     "sum_to_zero_vector",
     "tuple",
     "unit_vector",
@@ -111,6 +112,19 @@ pub struct Declaration {
     pub depth: usize,
 }
 
+/// One declaration statement, with its type: `array[N] real<lower=0> a, b;`
+/// declares `a` and `b` with the type text `array[N] real<lower=0>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedDeclaration {
+    /// Byte range of the type, from its first keyword to the end of its
+    /// last constraint or size.
+    pub type_range: Range<usize>,
+    /// Every name the statement declares, in order. Never empty.
+    pub names: Vec<Declaration>,
+    /// Brace depth, as in [`Declaration::depth`].
+    pub depth: usize,
+}
+
 /// One identifier occurrence, and whether it is being called.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentUse {
@@ -137,6 +151,17 @@ impl IdentUse {
 /// at any nesting depth are reported, with the depth, so a caller can
 /// pick the ones that matter to it.
 pub fn declarations(text: &str) -> Vec<Declaration> {
+    typed_declarations(text)
+        .into_iter()
+        .flat_map(|d| d.names)
+        .collect()
+}
+
+/// Every declaration statement in `text`, with its type text.
+///
+/// Like [`declarations`], but one entry per statement, so a caller can
+/// read or rewrite the type that several names share.
+pub fn typed_declarations(text: &str) -> Vec<TypedDeclaration> {
     let mask = CodeMask::new(text);
     let bytes = text.as_bytes();
     let mut found = Vec::new();
@@ -180,23 +205,38 @@ pub fn declarations(text: &str) -> Vec<Declaration> {
     found
 }
 
-fn try_declaration(text: &str, range: Range<usize>, depth: usize, out: &mut Vec<Declaration>) {
+fn try_declaration(text: &str, range: Range<usize>, depth: usize, out: &mut Vec<TypedDeclaration>) {
     if range.start >= range.end {
         return;
     }
-    if let Some(declaration) = parse_declaration(&text[range.clone()], range.start, depth) {
+    if let Some(declaration) = parse_typed_declaration(&text[range.clone()], range.start, depth) {
         out.push(declaration);
     }
 }
 
-/// Parse one statement as a declaration, if that is what it is.
+/// Parse one statement as a declaration, if that is what it is, and
+/// return the first name it declares.
 ///
 /// `base` is the statement's offset in the enclosing text, so the
 /// recorded range is absolute.
 pub fn parse_declaration(statement: &str, base: usize, depth: usize) -> Option<Declaration> {
+    parse_typed_declaration(statement, base, depth)?
+        .names
+        .into_iter()
+        .next()
+}
+
+/// Parse one statement as a declaration, with its type and every name
+/// it declares (`real a, b = 1, c;` declares three).
+pub fn parse_typed_declaration(
+    statement: &str,
+    base: usize,
+    depth: usize,
+) -> Option<TypedDeclaration> {
     let mask = CodeMask::new(statement);
     let bytes = statement.as_bytes();
     let mut at = skip_trivia(statement, &mask, 0);
+    let type_start = at;
 
     // A type keyword, or nothing to do here.
     let (keyword, after) = word_at(statement, at)?;
@@ -204,6 +244,7 @@ pub fn parse_declaration(statement: &str, base: usize, depth: usize) -> Option<D
         return None;
     }
     at = after;
+    let mut type_end = at;
 
     // `array[...] <element type> name`: the element type is another
     // declaration prefix, so take the keyword chain as far as it goes.
@@ -213,9 +254,11 @@ pub fn parse_declaration(statement: &str, base: usize, depth: usize) -> Option<D
             // Constraints, then sizes: `<lower=0>[N]`.
             Some(b'<') => {
                 at = matching(statement, at, b'<', b'>')? + 1;
+                type_end = at;
             }
             Some(b'[') => {
                 at = matching(statement, at, b'[', b']')? + 1;
+                type_end = at;
             }
             _ => {
                 let Some((word, after)) = word_at(statement, at) else {
@@ -223,6 +266,7 @@ pub fn parse_declaration(statement: &str, base: usize, depth: usize) -> Option<D
                 };
                 if TYPE_KEYWORDS.contains(&word) {
                     at = after;
+                    type_end = at;
                     continue;
                 }
                 break;
@@ -230,33 +274,65 @@ pub fn parse_declaration(statement: &str, base: usize, depth: usize) -> Option<D
         }
     }
 
-    // What is left is the declared name. In a template body it may be a
-    // placeholder token rather than a plain identifier, so the run of
-    // name characters includes `$`, `{` and `}` and the caller decides
-    // whether that is acceptable.
-    at = skip_trivia(statement, &mask, at);
-    let start = at;
-    let mut end = at;
-    while end < bytes.len() && is_name_byte(bytes[end]) {
-        end += 1;
-    }
-    if end == start {
-        return None;
+    // What is left is the declared names, separated by commas. In a
+    // template body a name may be a placeholder token rather than a
+    // plain identifier, so the run of name characters includes `$`, `{`
+    // and `}` and the caller decides whether that is acceptable.
+    let mut names = Vec::new();
+    loop {
+        at = skip_trivia(statement, &mask, at);
+        let start = at;
+        let mut end = at;
+        while end < bytes.len() && is_name_byte(bytes[end]) {
+            end += 1;
+        }
+        if end == start {
+            return None;
+        }
+        names.push(Declaration {
+            name: statement[start..end].to_string(),
+            range: base + start..base + end,
+            depth,
+        });
+
+        // Anything after a name must be an initializer, an index, a
+        // comma before the next name, or nothing -- not another word,
+        // which would mean this was never a declaration.
+        let rest = skip_trivia(statement, &mask, end);
+        match bytes.get(rest) {
+            None => break,
+            Some(b',') => at = rest + 1,
+            Some(b'=' | b'[') => match next_top_level_comma(statement, &mask, rest) {
+                Some(comma) => at = comma + 1,
+                None => break,
+            },
+            Some(_) => return None,
+        }
     }
 
-    // Anything after the name must be an initializer, an index, or
-    // nothing -- not another word, which would mean this was never a
-    // declaration.
-    let rest = skip_trivia(statement, &mask, end);
-    if rest < bytes.len() && !matches!(bytes[rest], b'=' | b'[') {
-        return None;
-    }
-
-    Some(Declaration {
-        name: statement[start..end].to_string(),
-        range: base + start..base + end,
+    Some(TypedDeclaration {
+        type_range: base + type_start..base + type_end,
+        names,
         depth,
     })
+}
+
+/// The next `,` at bracket depth 0 from `from`, if any: the end of one
+/// initializer in `real a = f(x, y), b;`.
+fn next_top_level_comma(text: &str, mask: &CodeMask, from: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, byte) in text.bytes().enumerate().skip(from) {
+        if !mask.is_real(i) {
+            continue;
+        }
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => return Some(i),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The variables a `for` header introduces: `for (i in 1:N)` declares
@@ -396,6 +472,34 @@ mod tests {
 
     fn names(text: &str) -> Vec<String> {
         declarations(text).into_iter().map(|d| d.name).collect()
+    }
+
+    #[test]
+    fn one_statement_can_declare_several_names() {
+        assert_eq!(names("real a, b;"), ["a", "b"]);
+        assert_eq!(
+            names("real a = f(x, y), b, c = {1, 2}[1];"),
+            ["a", "b", "c"]
+        );
+        let typed = typed_declarations("  array[N] real<lower=0> a, b;");
+        assert_eq!(typed.len(), 1);
+        assert_eq!(
+            &"  array[N] real<lower=0> a, b;"[typed[0].type_range.clone()],
+            "array[N] real<lower=0>"
+        );
+        // A comma not followed by a name is not a declaration.
+        assert!(names("real a, ;").is_empty());
+    }
+
+    #[test]
+    fn stans_stochastic_and_sum_to_zero_matrices_are_declarations() {
+        assert_eq!(
+            names(
+                "column_stochastic_matrix[3, 3] a; row_stochastic_matrix[3, 3] b; \
+                 sum_to_zero_matrix[3, 3] c;"
+            ),
+            ["a", "b", "c"]
+        );
     }
 
     #[test]

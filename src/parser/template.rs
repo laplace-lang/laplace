@@ -77,6 +77,7 @@ pub fn is_template_block(kind: BlockKind) -> bool {
             | BlockKind::TransformedParameters
             | BlockKind::Model
             | BlockKind::GeneratedQuantities
+            | BlockKind::PosteriorQuantities
     )
 }
 
@@ -295,6 +296,7 @@ const TEMPLATE_BLOCK_NAMES: &[&str] = &[
     "transformed parameters",
     "model",
     "generated quantities",
+    "posterior quantities",
 ];
 
 /// Find every `@template` definition in a `.laplacelib` source.

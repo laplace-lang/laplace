@@ -544,10 +544,42 @@ fn finish_sample(args: &SampleArgs, paths: &[PathBuf]) -> ExitCode {
             for w in warnings {
                 eprintln!("warning: {w}");
             }
-            ExitCode::SUCCESS
+            posterior_quantities(args, paths)
         }
         Err(e) => {
             eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// A model with a `posterior quantities` block: run stage 2 over the
+/// chains just written. The result's path goes to stderr, so stdout stays
+/// the list of CSV files.
+fn posterior_quantities(args: &SampleArgs, paths: &[PathBuf]) -> ExitCode {
+    let Some(manifest) = laplace_sample::posterior::manifest_for(&args.model) else {
+        return ExitCode::SUCCESS;
+    };
+    eprintln!(
+        "Running the posterior quantities block over {} draw files",
+        paths.len()
+    );
+    match laplace_sample::posterior::run(&manifest, paths, args.data.as_deref(), &args.output_dir) {
+        Ok(path) => {
+            eprintln!("wrote {}", display(&path));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!(
+                "error: posterior quantities: {e:#}\n  note: the draws are written; once fixed, \
+                 run the block alone with `laplace posterior {} --draws <csv files>{}`",
+                manifest.display(),
+                if args.data.is_some() {
+                    " --data <file>"
+                } else {
+                    ""
+                }
+            );
             ExitCode::FAILURE
         }
     }

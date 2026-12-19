@@ -25,7 +25,7 @@ use crate::parser::brace_match::is_ident_char;
 /// Every `@` word laplace gives a meaning to in `.laplace` and
 /// `.laplacelib` sources. Where each one is *allowed* is checked by the
 /// construct's own parser; this list only decides which words exist.
-pub const KNOWN_DIRECTIVES: &[&str] = &["use", "expand", "template", "macro", "wait"];
+pub const KNOWN_DIRECTIVES: &[&str] = &["use", "expand", "template", "macro", "wait", "lp"];
 
 #[derive(Debug, Error, PartialEq, Eq)]
 #[error("`@{word}` is not a laplace construct")]
@@ -54,7 +54,23 @@ impl UnknownDirective {
 /// [`KNOWN_DIRECTIVES`]. An `@` not followed by an identifier is left
 /// alone; it is not a directive, and stanc reports it.
 pub fn check_directives(source: &str) -> Result<(), UnknownDirective> {
+    match directive_uses(source)
+        .into_iter()
+        .find(|(word, _)| !KNOWN_DIRECTIVES.contains(word))
+    {
+        Some((word, offset)) => Err(UnknownDirective {
+            word: word.to_string(),
+            offset,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Every `@<word>` in `source` outside comments and strings, with the
+/// byte offset of its `@`, in order.
+pub fn directive_uses(source: &str) -> Vec<(&str, usize)> {
     let bytes = source.as_bytes();
+    let mut found = Vec::new();
     let mut i = 0usize;
 
     while i < bytes.len() {
@@ -81,14 +97,8 @@ pub fn check_directives(source: &str) -> Result<(), UnknownDirective> {
                     end += 1;
                 }
                 let word = &source[start..end];
-                if !word.is_empty()
-                    && !word.starts_with(|c: char| c.is_ascii_digit())
-                    && !KNOWN_DIRECTIVES.contains(&word)
-                {
-                    return Err(UnknownDirective {
-                        word: word.to_string(),
-                        offset: i,
-                    });
+                if !word.is_empty() && !word.starts_with(|c: char| c.is_ascii_digit()) {
+                    found.push((word, i));
                 }
                 i = end.max(start);
             }
@@ -96,7 +106,7 @@ pub fn check_directives(source: &str) -> Result<(), UnknownDirective> {
         }
     }
 
-    Ok(())
+    found
 }
 
 fn memchr_from(bytes: &[u8], from: usize, target: u8) -> Option<usize> {

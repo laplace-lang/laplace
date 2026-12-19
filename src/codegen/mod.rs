@@ -440,6 +440,9 @@ pub struct GeneratedStan {
     pub source_lines: Vec<Option<usize>>,
     /// The model's file name as given to codegen, for those lines.
     pub source_name: String,
+    /// The `posterior quantities` block, once
+    /// `pipeline::Pass::SplitStages` has taken it out of `source`.
+    pub posterior: Option<Box<crate::posterior::PosteriorStage>>,
 }
 
 impl GeneratedStan {
@@ -994,6 +997,7 @@ fn generate_impl(
                 .collect(),
             source_lines,
             source_name: options.display_name().to_string(),
+            posterior: None,
         },
         source_map,
     ))

@@ -120,6 +120,10 @@ pub struct ReleasePlan {
     /// A model package: the release gate runs its tests on the JAX
     /// backend (JAX step 7).
     pub models: bool,
+    /// The `laplace` requirement the release writes along with the
+    /// version, when the package needs a newer compiler than it says (its
+    /// templates or macros use `posterior quantities`).
+    pub compiler_requirement: Option<String>,
 }
 
 /// Find the package directory: `dir` itself if it holds a `laplace.toml`,
@@ -191,6 +195,33 @@ pub fn plan(package_dir: &Path, bump: &str) -> Result<ReleasePlan, ReleaseError>
 
     let mut warnings = Vec::new();
     validate_package(package_dir, &pkg_manifest, &mut warnings)?;
+
+    // A template piece or macro for `posterior quantities` is not
+    // understood by a compiler before 0.6: the release says so in
+    // `laplace`, so those compilers stop at the gate with "self-update".
+    let compiler_requirement =
+        package::load_with_manifest(package_dir, &pkg_manifest.name, &pkg_manifest)
+            .ok()
+            .filter(uses_posterior_quantities)
+            .and_then(|_| {
+                manifest::raised_requirement(
+                    pkg_manifest.laplace.as_deref(),
+                    &manifest::POSTERIOR_SINCE,
+                    manifest::POSTERIOR_REQUIREMENT,
+                )
+            });
+    if let (Some(to), true) = (&compiler_requirement, first_of_current) {
+        return Err(ReleaseError::Invalid(vec![format!(
+            "a template or macro contributes to `posterior quantities`, which needs laplace \
+             {POSTERIOR}, but laplace.toml says {} -- set `laplace = \"{to}\"` and commit it \
+             (a first release of the current version changes no file)",
+            pkg_manifest
+                .laplace
+                .as_deref()
+                .map_or("nothing".to_string(), |r| format!("`laplace = \"{r}\"`")),
+            POSTERIOR = manifest::POSTERIOR_REQUIREMENT,
+        )]));
+    }
 
     // -- git state ------------------------------------------------------
     let repo = PathBuf::from(
@@ -295,10 +326,18 @@ pub fn plan(package_dir: &Path, bump: &str) -> Result<ReleasePlan, ReleaseError>
         ]
     } else {
         vec![
-            format!(
-                "set version = \"{new}\" in {} (was {current})",
-                relative_manifest.display()
-            ),
+            match &compiler_requirement {
+                None => format!(
+                    "set version = \"{new}\" in {} (was {current})",
+                    relative_manifest.display()
+                ),
+                Some(to) => format!(
+                    "set version = \"{new}\" (was {current}) and laplace = \"{to}\" in {} \
+                     (a template or macro uses `posterior quantities`, which needs laplace {})",
+                    relative_manifest.display(),
+                    manifest::POSTERIOR_REQUIREMENT
+                ),
+            },
             format!("commit it: \"release {new}\""),
             format!("tag the commit `{tag}`"),
             format!("push branch `{branch}` to `{remote}`"),
@@ -323,6 +362,7 @@ pub fn plan(package_dir: &Path, bump: &str) -> Result<ReleasePlan, ReleaseError>
         vec![]
     };
     Ok(ReleasePlan {
+        compiler_requirement,
         kernels,
         models: pkg_manifest.kind.is_models(),
         package: pkg_manifest.name,
@@ -337,6 +377,20 @@ pub fn plan(package_dir: &Path, bump: &str) -> Result<ReleasePlan, ReleaseError>
         warnings,
         steps,
     })
+}
+
+/// Whether a package's templates or macros contribute to
+/// `posterior quantities`.
+fn uses_posterior_quantities(package: &crate::codegen::InstalledPackage) -> bool {
+    use crate::parser::blocks::BlockKind;
+    package
+        .templates
+        .iter()
+        .any(|t| t.def.piece(BlockKind::PosteriorQuantities).is_some())
+        || package
+            .macros
+            .iter()
+            .any(|m| m.def.targets.contains(&BlockKind::PosteriorQuantities))
 }
 
 /// Carry out a [`plan`].
@@ -366,6 +420,9 @@ pub fn execute(plan: &ReleasePlan) -> Result<(), ReleaseError> {
         ReleaseError::Invalid(vec![format!("laplace.toml does not parse: {e}")])
     })?;
     doc["version"] = toml_edit::value(plan.new.to_string());
+    if let Some(requirement) = &plan.compiler_requirement {
+        doc["laplace"] = toml_edit::value(requirement.as_str());
+    }
     std::fs::write(&plan.manifest_path, doc.to_string()).map_err(|source| ReleaseError::Io {
         path: plan.manifest_path.clone(),
         source,
