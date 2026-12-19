@@ -22,6 +22,7 @@ use crate::builtin_kernels::{BuiltIn, SamplerSpec};
 use crate::lapis::ast::Span;
 use crate::lapis::check::AdaptKind;
 use crate::lapis::file::LapisFile;
+use crate::lapis::imports::{pin_problem, ImportScope};
 use crate::lapis::LapError;
 use crate::libraries::{resolve_import, KernelPackage, Project};
 use parse::{Arg, ArgValue, InitBlock, KExpr, LineTarget, PopulationBlock, SamplerAst, WordValue};
@@ -583,6 +584,8 @@ struct Scope<'a> {
     imported: Vec<String>,
     /// The imports that resolved.
     libraries: &'a [KernelPackage],
+    /// S2: where a local kernel's own `library { }` resolves.
+    project: &'a Project,
 }
 
 /// The key a `.lapis` leaf is stored under.
@@ -799,38 +802,23 @@ impl SamplerFile {
                 continue;
             }
             imported.push(imp.name.clone());
-            if let Some(v) = imp
+            if let Some(m) = imp
                 .version
                 .as_deref()
                 .filter(|v| semver::Version::parse(v).is_err())
+                .and_then(|v| pin_problem(&imp.name, v, ""))
             {
-                c.err(
-                    imp.span,
-                    format!(
-                        "invalid version in `import {name}@{v}`: a pinned import names one exact \
-                         version, e.g. `import {name}@1.2.0`",
-                        name = imp.name
-                    ),
-                );
+                c.err(imp.span, m);
                 continue;
             }
             match resolve_import(project, &imp.name) {
                 Ok(lib) => {
-                    if let Some(v) = &imp.version {
-                        if !laplace::parser::library_block::pin_matches(v, &lib.version) {
-                            c.err(
-                                imp.span,
-                                format!(
-                                    "the `library {{ }}` block imports `{name}@{v}`, but \
-                                     laplace.lock pins `{name}` at {locked} -- change the \
-                                     dependency in laplace.toml and re-lock (`laplace add` / \
-                                     `laplace update`), or drop the `@{v}` to use the locked \
-                                     version",
-                                    name = imp.name,
-                                    locked = lib.version
-                                ),
-                            );
-                        }
+                    if let Some(m) = imp
+                        .version
+                        .as_deref()
+                        .and_then(|v| pin_problem(&imp.name, v, &lib.version))
+                    {
+                        c.err(imp.span, m);
                     }
                     libraries.push(lib)
                 }
@@ -839,7 +827,7 @@ impl SamplerFile {
         }
         // target { } (JAX step 5).
         let target = ast.target.as_ref().and_then(|t| {
-            match target::check(path, t, dir, &imported, &libraries) {
+            match target::check(path, t, dir, &imported, &libraries, project) {
                 Ok(spec) => Some(spec),
                 Err(es) => {
                     c.errors.extend(es);
@@ -851,6 +839,7 @@ impl SamplerFile {
             dir,
             imported,
             libraries: &libraries,
+            project,
         };
 
         // Lines: rest at most once and last; labels unique; no repeats in a block.
@@ -1270,7 +1259,8 @@ fn check_kexpr(
                 return;
             }
             let full = scope.dir.join(path);
-            load_kernel(c, path, LapisFile::load(&full), args, *span, kernels);
+            let imports = ImportScope::project(scope.project);
+            load_kernel(c, path, LapisFile::load_in(&full, Some(&imports)), args, *span, kernels);
         }
         KExpr::Library {
             package,

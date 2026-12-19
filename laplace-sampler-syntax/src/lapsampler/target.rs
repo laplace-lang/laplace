@@ -34,10 +34,11 @@ use std::path::Path;
 use crate::lapis::ast::{BinOp, Decl, Expr, ExprKind, FunDef, Span, TypeExpr, UnOp};
 use crate::lapis::builtins::Registry;
 use crate::lapis::check::{check_target, Checked};
-use crate::lapis::file::package_functions;
+use crate::lapis::file::{package_functions, with_imports};
+use crate::lapis::imports::{resolve_file, ImportScope, Imports};
 use crate::lapis::types::{Size, Ty};
 use crate::lapis::LapError;
-use crate::libraries::KernelPackage;
+use crate::libraries::{KernelPackage, Project};
 
 use super::parse::{Density, DensitySource, TargetBlock};
 
@@ -335,6 +336,7 @@ pub fn check(
     dir: &Path,
     imported: &[String],
     libraries: &[KernelPackage],
+    project: &Project,
 ) -> Result<TargetSpec, Vec<LapError>> {
     let mut c = Ctx {
         file,
@@ -525,7 +527,7 @@ pub fn check(
     // The functions.
     let den = roles[0].1;
     let Some((functions, sources, label)) =
-        density_functions(&mut c, den, dir, imported, libraries)
+        density_functions(&mut c, den, dir, imported, libraries, project)
     else {
         return Err(c.errors);
     };
@@ -625,6 +627,7 @@ fn density_functions(
     dir: &Path,
     imported: &[String],
     libraries: &[KernelPackage],
+    project: &Project,
 ) -> Option<(Vec<FunDef>, Vec<(String, String)>, String)> {
     match &den.source {
         DensitySource::None => {
@@ -663,19 +666,33 @@ fn density_functions(
                     c.errors.push(e);
                     None
                 }
-                Ok(k) => {
+                Ok(mut k) => {
                     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
                     let own = path.file_name().map(|n| n.to_string_lossy().to_string());
                     let label = |n: &str| match parent {
                         Some(p) => p.join(n).display().to_string(),
                         None => n.to_string(),
                     };
-                    let (mut funs, package_sources, _skipped) =
-                        package_functions(parent.unwrap_or(Path::new(".")), own.as_deref(), &label);
-                    funs.extend(k.shared.iter().cloned());
+                    // S2: a project file imports the project's dependencies.
+                    let scope = ImportScope::project(project);
+                    let mut acc = Imports::default();
+                    let errors = resolve_file(&shown, &mut k, Some(&scope), &mut acc);
+                    let package = package_functions(
+                        parent.unwrap_or(Path::new(".")),
+                        own.as_deref(),
+                        &label,
+                        Some(&scope),
+                        &mut acc,
+                    );
+                    let all = with_imports(k.shared, package, acc);
+                    c.errors.extend(errors);
+                    c.errors.extend(all.errors);
+                    if !c.errors.is_empty() {
+                        return None;
+                    }
                     let mut sources = vec![(shown.clone(), src)];
-                    sources.extend(package_sources);
-                    Some((funs, sources, p.clone()))
+                    sources.extend(all.sources);
+                    Some((all.functions, sources, p.clone()))
                 }
             }
         }
@@ -691,13 +708,23 @@ fn density_functions(
             };
             let name = lib.name.clone();
             let sub = lib.functions_dir();
-            let (funs, sources, _skipped) =
-                package_functions(&lib.dir.join(sub), None, &move |f: &str| {
-                    format!("{name}/{sub}/{f}")
-                });
+            // S2: the package's files import its own dependencies.
+            let mut acc = Imports::default();
+            let package = package_functions(
+                &lib.dir.join(sub),
+                None,
+                &move |f: &str| format!("{name}/{sub}/{f}"),
+                Some(&lib.imports),
+                &mut acc,
+            );
+            let all = with_imports(vec![], package, acc);
+            if !all.errors.is_empty() {
+                c.errors.extend(all.errors);
+                return None;
+            }
             Some((
-                funs,
-                sources,
+                all.functions,
+                all.sources,
                 format!("package {} {}", lib.name, lib.version),
             ))
         }

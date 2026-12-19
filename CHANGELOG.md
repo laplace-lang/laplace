@@ -12,6 +12,23 @@ own versions are its business, tagged with `laplace release`.
 The consistency release: the language changes 1.0 needs, so that 1.0
 itself changes only documentation.
 
+### Added
+
+- **Lapis files import packages**: `library { import feats }` at the top
+  of a `.lapis` file, then `feats::f(...)` in its functions, its kernel
+  or a target's functions. A file can import model and kernel packages,
+  and call their `pub` functions. A project file imports the project's
+  direct dependencies. A package file imports its own `[dependencies]`,
+  which a kernel or model package may now have (a Stan function library
+  among them is refused). Scope is per file, as in `.laplace`: a
+  dependency of a dependency is not in scope. `import feats@1.2.0`
+  asserts the locked version. Each imported package is loaded once, with
+  its functions named `feats__f`, the compiler's own mangling, on the CPU
+  and in the JAX lowering alike; the files are part of the run's
+  provenance. `laplace test` in a model package takes the dependencies
+  from the package's own `laplace.lock`, and its coverage counts only the
+  package's own functions. The editor finds the project above the file.
+
 ### Changed
 
 - **The `.lapkernel` language is now called Lapis, extension `.lapis`.**

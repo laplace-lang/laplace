@@ -6,6 +6,7 @@ use std::path::Path;
 use super::ast::{FunDef, KernelFile};
 use super::builtins::Registry;
 use super::check::{check_in_package, AdaptKind, Checked};
+use super::imports::{lapis_files, resolve_file, ImportScope, Imports};
 use super::parse::parse;
 
 /// A parsed `.lapis` file, checked without a dimension (types and
@@ -27,30 +28,39 @@ pub struct LapisFile {
     pub package_skipped: Vec<String>,
 }
 
+/// The shared functions of a package directory, and where they come from.
+#[derive(Clone, Debug, Default)]
+pub struct PackageFunctions {
+    pub functions: Vec<FunDef>,
+    /// `(name for messages, source)`, for provenance.
+    pub sources: Vec<(String, String)>,
+    /// Files that could not be read or parsed (their own check reports
+    /// them).
+    pub skipped: Vec<String>,
+    /// S2: the imports of these files that did not resolve.
+    pub errors: Vec<super::LapError>,
+}
+
 /// The shared functions of every `.lapis` file in `dir` except
 /// `exclude` (a file name), in file-name order. `label` names a file for
 /// messages from its file name. Files that do not parse are skipped (their
-/// own check reports them) and listed.
+/// own check reports them) and listed. S2: each file's imports are
+/// resolved in `scope` into `acc`, and its `pkg::f` calls rewritten.
 pub fn package_functions(
     dir: &Path,
     exclude: Option<&str>,
     label: &dyn Fn(&str) -> String,
-) -> (Vec<FunDef>, Vec<(String, String)>, Vec<String>) {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.is_file() && laplace::package::is_lapis_path(p))
-                .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    names.sort();
-    let (mut funs, mut sources, mut skipped) = (vec![], vec![], vec![]);
-    for n in names.iter().filter(|n| Some(n.as_str()) != exclude) {
+    scope: Option<&ImportScope>,
+    acc: &mut Imports,
+) -> PackageFunctions {
+    let mut out = PackageFunctions::default();
+    for n in lapis_files(dir)
+        .iter()
+        .filter(|n| Some(n.as_str()) != exclude)
+    {
         let l = label(n);
         let Ok(src) = std::fs::read_to_string(dir.join(n)) else {
-            skipped.push(l);
+            out.skipped.push(l);
             continue;
         };
         // A cheap filter: a file with no `functions` at all shares nothing,
@@ -59,15 +69,31 @@ pub fn package_functions(
             continue;
         }
         match parse(&l, &src) {
-            Ok(k) if !k.shared.is_empty() => {
-                funs.extend(k.shared);
-                sources.push((l, src));
+            Ok(mut k) if !k.shared.is_empty() => {
+                out.errors.extend(resolve_file(&l, &mut k, scope, acc));
+                out.functions.extend(k.shared);
+                out.sources.push((l, src));
             }
             Ok(_) => {}
-            Err(_) => skipped.push(l),
+            Err(_) => out.skipped.push(l),
         }
     }
-    (funs, sources, skipped)
+    out
+}
+
+/// A file's own shared functions, `own`, with its package's (`package`)
+/// and everything they import (`acc`): what a target or a kernel can call.
+pub fn with_imports(own: Vec<FunDef>, package: PackageFunctions, acc: Imports) -> PackageFunctions {
+    let mut functions = package.functions;
+    functions.extend(own);
+    functions.extend(acc.functions);
+    let mut sources = package.sources;
+    sources.extend(acc.sources);
+    PackageFunctions {
+        functions,
+        sources,
+        ..package
+    }
 }
 
 fn errors(es: Vec<super::LapError>) -> anyhow::Error {
@@ -77,8 +103,14 @@ fn errors(es: Vec<super::LapError>) -> anyhow::Error {
 
 impl LapisFile {
     /// Read and check `path`, with the shared functions of the other
-    /// `.lapis` files in its directory (its package, A5).
+    /// `.lapis` files in its directory (its package, A5). Its imports
+    /// (S2) resolve in the current directory's project.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
+        Self::load_in(path, Some(&ImportScope::current()))
+    }
+
+    /// [`LapisFile::load`], with imports resolved in `scope`.
+    pub fn load_in(path: &Path, scope: Option<&ImportScope>) -> anyhow::Result<Self> {
         let source = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
@@ -91,45 +123,58 @@ impl LapisFile {
         Self::with_package(
             &path.display().to_string(),
             source,
-            package_functions(dir, own.as_deref(), &label),
+            Some((dir, own.as_deref(), &label)),
+            scope,
         )
     }
 
-    /// From source text, with no package: only its own functions.
+    /// From source text, with no package: only its own functions, and no
+    /// imports.
     pub fn from_source(path: &str, source: String) -> anyhow::Result<Self> {
-        Self::with_package(path, source, (vec![], vec![], vec![]))
+        Self::with_package(path, source, None, None)
     }
 
     /// From source text, with the shared functions of a package directory
     /// `dir` (an installed kernel package's `kernels/`); `own` is this
-    /// file's name there, `label` names the others.
+    /// file's name there, `label` names the others. Imports resolve in
+    /// `scope` (the package's own dependencies).
     pub fn from_source_in(
         path: &str,
         source: String,
         dir: &Path,
         own: &str,
         label: &dyn Fn(&str) -> String,
+        scope: Option<&ImportScope>,
     ) -> anyhow::Result<Self> {
-        Self::with_package(path, source, package_functions(dir, Some(own), label))
+        Self::with_package(path, source, Some((dir, Some(own), label)), scope)
     }
 
+    #[allow(clippy::type_complexity)]
     fn with_package(
         path: &str,
         source: String,
-        (package, package_sources, package_skipped): (
-            Vec<FunDef>,
-            Vec<(String, String)>,
-            Vec<String>,
-        ),
+        dir: Option<(&Path, Option<&str>, &dyn Fn(&str) -> String)>,
+        scope: Option<&ImportScope>,
     ) -> anyhow::Result<Self> {
-        let parsed = parse(path, &source).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut parsed = parse(path, &source).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut acc = Imports::default();
+        let mut errs = resolve_file(path, &mut parsed, scope, &mut acc);
+        let package = match dir {
+            Some((dir, own, label)) => package_functions(dir, own, label, scope, &mut acc),
+            None => PackageFunctions::default(),
+        };
+        let package = with_imports(vec![], package, acc);
+        errs.extend(package.errors.iter().cloned());
+        if !errs.is_empty() {
+            return Err(errors(errs));
+        }
         let me = Self {
             path: path.to_string(),
             source,
             parsed,
-            package,
-            package_sources,
-            package_skipped,
+            package: package.functions,
+            package_sources: package.sources,
+            package_skipped: package.skipped,
         };
         me.check(None)?;
         Ok(me)

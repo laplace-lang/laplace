@@ -326,6 +326,7 @@ pub fn check_target(
         uses_batches: false,
         backend: Some((jax::BACKEND.to_string(), call_span)),
         backend_option: None,
+        imports: vec![],
     };
     let mut c = Checker::new(call_file, reg, None);
     c.target = Some(entry.to_string());

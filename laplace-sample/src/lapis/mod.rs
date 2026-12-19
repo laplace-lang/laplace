@@ -8,7 +8,9 @@
 //! - [`interp`]: the interpreter (2.3);
 //! - [`kernel`]: the `Kernel` implementation (2.4).
 
-pub use laplace_sampler_syntax::lapis::{ast, builtins, check, doc, file, parse, types, LapError};
+pub use laplace_sampler_syntax::lapis::{
+    ast, builtins, check, doc, file, imports, parse, types, LapError,
+};
 
 pub mod interp;
 pub mod kernel;

@@ -898,8 +898,11 @@ Its kernels are used from a `.lapsampler` (`library { import langevin }`,
 then `langevin::mala`), run by the optional `laplace-sample` binary; a
 model cannot import a kernel package, and a function library cannot depend
 on one. A kernel package holds only `kernels/*.lapis`: no `.stan` or
-`.laplacelib` sources, no `exports`, no `[dependencies]`. A manifest
-without `kind` is a function library, exactly as before.
+`.laplacelib` sources and no `exports`. Its `[dependencies]` may name
+kernel and model packages, whose public functions its `.lapis` files call
+after `library { import pkg }` as `pkg::f(...)` (laplace 0.7); a Stan
+function library is refused. A manifest without `kind` is a function
+library, exactly as before.
 
 **Why `laplace = ">=0.3"` is required.** laplace 0.2 and older don't know
 `kind` and would quietly install a kernel package as an empty function

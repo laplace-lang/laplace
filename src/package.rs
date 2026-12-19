@@ -514,8 +514,8 @@ pub fn check_package_kind(package_dir: &Path, m: &PackageManifest) -> Result<(),
     }
 }
 
-/// What kernel and model packages share: no function sources, no
-/// `exports`, no dependencies (a `.lapis` imports nothing).
+/// What kernel and model packages share: no function sources and no
+/// `exports`.
 fn check_lapis_package(package_dir: &Path, m: &PackageManifest, what: &str) -> Result<(), String> {
     let sources = read_package_sources(package_dir).map_err(|e| e.to_string())?;
     if sources.files > 0 {
@@ -529,11 +529,9 @@ fn check_lapis_package(package_dir: &Path, m: &PackageManifest, what: &str) -> R
             "is a {what} package but lists `exports`, which only function libraries have"
         ));
     }
-    if !m.dependencies.is_empty() {
-        return Err(format!(
-            "is a {what} package with [dependencies]; a .lapis cannot import anything yet"
-        ));
-    }
+    // S2 (0.7): `[dependencies]` are what its `.lapis` files may import.
+    // That each is a kernel or model package is checked once the graph is
+    // resolved (`ResolveError::LapisPackageDependsOnFunctions`).
     Ok(())
 }
 
@@ -1018,9 +1016,8 @@ mod tests {
         with_deps
             .dependencies
             .insert("x".into(), manifest::Dependency::Range("^1".into()));
-        assert!(check_kernel_package(tmp.path(), &with_deps)
-            .unwrap_err()
-            .contains("[dependencies]"));
+        // S2 (0.7): a kernel package may import kernel and model packages.
+        assert_eq!(check_kernel_package(tmp.path(), &with_deps), Ok(()));
 
         write(
             &tmp.path().join("kernels"),

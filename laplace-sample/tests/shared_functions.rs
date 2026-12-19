@@ -119,6 +119,11 @@ fn two_kernels_share_a_helper() {
         kind: laplace::manifest::PackageKind::Kernels,
         dir: root.clone(),
         source_dir: None,
+        imports: laplace_sample::lapis::imports::ImportScope {
+            project_dir: root.clone(),
+            cache_root: root.clone(),
+            owner: Some("walks".into()),
+        },
     };
     assert_eq!(p.kernels(), ["rw", "rw2"]);
     let e = p.kernel_file("common").unwrap_err();

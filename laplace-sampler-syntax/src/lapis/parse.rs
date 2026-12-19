@@ -25,7 +25,9 @@ fn rule_name(r: &Rule) -> String {
         Rule::kw_kernel | Rule::kernel => "`kernel`".into(),
         Rule::kw_pub => "`pub`".into(),
         Rule::kw_functions => "`functions {`".into(),
-        Rule::ident => "a name".into(),
+        Rule::ident | Rule::callee => "a name".into(),
+        Rule::library_block => "`library {`".into(),
+        Rule::import_stmt => "`import`".into(),
         Rule::expr | Rule::operand | Rule::arith_expr => "an expression".into(),
         Rule::stmt => "a statement".into(),
         Rule::decl => "a declaration".into(),
@@ -190,8 +192,43 @@ pub fn parse(file: &str, src: &str) -> Result<KernelFile, LapError> {
     check_names(file, &file_pair)?;
     let mut kernel = None;
     let mut shared = vec![];
+    let mut imports: Option<(Span, Vec<Import>)> = None;
     for p in file_pair.into_inner() {
         match p.as_rule() {
+            Rule::library_block => {
+                let at = span(&p);
+                if let Some((first, _)) = &imports {
+                    return Err(LapError::new(
+                        file,
+                        at,
+                        format!(
+                            "a second `library {{ }}`: a file has one (the first is at line {}). \
+                             help: move these imports into it",
+                            first.line
+                        ),
+                    ));
+                }
+                let mut list: Vec<Import> = vec![];
+                for stmt in p.into_inner().filter(|c| c.as_rule() == Rule::import_stmt) {
+                    let sp = span(&stmt);
+                    let mut it = stmt.into_inner().skip(1);
+                    let name = it.next().expect("name").as_str().to_string();
+                    let version = it.next().map(|v| v.as_str()[1..].to_string());
+                    if list.iter().any(|i| i.name == name) {
+                        return Err(LapError::new(
+                            file,
+                            sp,
+                            format!("`{name}` is imported twice. help: delete one `import {name}`"),
+                        ));
+                    }
+                    list.push(Import {
+                        name,
+                        version,
+                        span: sp,
+                    });
+                }
+                imports = Some((at, list));
+            }
             Rule::kernel => {
                 if let Some(kw) = p.clone().into_inner().find(|c| c.as_rule() == Rule::kw_pub) {
                     return Err(LapError::new(
@@ -238,8 +275,10 @@ pub fn parse(file: &str, src: &str) -> Result<KernelFile, LapError> {
         uses_batches: false,
         backend: None,
         backend_option: None,
+        imports: vec![],
     });
     k.shared = shared;
+    k.imports = imports.map(|(_, l)| l).unwrap_or_default();
     k.docs = doc_comments(src);
     Ok(k)
 }
@@ -420,6 +459,7 @@ fn build_kernel(p: Pair<Rule>) -> KernelFile {
         uses_batches: false,
         backend: None,
         backend_option: None,
+        imports: vec![],
     };
     for s in it {
         let sec_span = span(&s);

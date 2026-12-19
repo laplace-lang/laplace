@@ -13,6 +13,7 @@ pub mod builtins;
 pub mod check;
 pub mod doc;
 pub mod file;
+pub mod imports;
 pub mod jax;
 pub mod jax_emit;
 pub mod parse;
@@ -80,6 +81,27 @@ kernel mala {
 
     fn err(src: &str) -> String {
         parse("t.lapis", src).unwrap_err().to_string()
+    }
+
+    /// S2: a file-level `library { }`, and `pkg::f(...)` kept as written
+    /// until the file's imports are resolved.
+    #[test]
+    fn a_library_block_and_qualified_calls_parse() {
+        let k = ok("functions { real a(real x) { return x; } }\nlibrary {\n  import feats@1.2.0;\n  import core\n}\nkernel k { step { move(q + feats::scale(1) * a(1)); } }");
+        let imports: Vec<(&str, Option<&str>, usize)> = k
+            .imports
+            .iter()
+            .map(|i| (i.name.as_str(), i.version.as_deref(), i.span.line))
+            .collect();
+        assert_eq!(imports, [("feats", Some("1.2.0"), 3), ("core", None, 4)]);
+        let step = format!("{:?}", k.step);
+        assert!(step.contains("name: \"feats::scale\""), "{step}");
+        // Neither word is reserved.
+        ok("kernel k { step { real library = 1; real import = 2; move(q); } }");
+        assert!(
+            err("library { import a import a }\nkernel k { step { move(q); } }")
+                .contains("`a` is imported twice"),
+        );
     }
 
     /// S3: `pub` exports a package-level function; kernels are always

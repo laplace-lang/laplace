@@ -49,6 +49,8 @@ pub struct KernelPackage {
     /// A path dependency's own directory, where its files are edited
     /// (`None` for a registry or git package).
     pub source_dir: Option<PathBuf>,
+    /// S2: where its files' `library { }` resolves: its own dependencies.
+    pub imports: crate::lapis::imports::ImportScope,
 }
 
 impl KernelPackage {
@@ -102,6 +104,7 @@ impl KernelPackage {
             &self.dir.join(KERNELS_DIR),
             &own,
             &move |f: &str| format!("{package}/{KERNELS_DIR}/{f}"),
+            Some(&self.imports),
         )
     }
 
@@ -179,6 +182,7 @@ pub fn resolve_import(project: &Project, name: &str) -> Result<KernelPackage, St
         kind: locked.kind,
         dir,
         source_dir,
+        imports: crate::lapis::imports::ImportScope::project(project).of_package(name),
     })
 }
 

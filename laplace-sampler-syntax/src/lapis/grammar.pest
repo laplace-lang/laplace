@@ -19,7 +19,17 @@ COMMENT    = _{ ("//" ~ (!"\n" ~ ANY)*) | ("/*" ~ (!"*/" ~ ANY)* ~ "*/") }
 // A5: package-level shared functions. `functions { }` blocks outside the
 // kernel are shared with every kernel in the package (the file's
 // directory); a file may hold only such blocks.
-file   = { SOI ~ shared_functions* ~ (kernel ~ shared_functions*)? ~ EOI }
+//
+// S2 (0.7): `library { import pkg }`, at most one per file (checked in
+// parse.rs), before or among those blocks: `pkg::f(...)` then calls a
+// public function of the model or kernel package `pkg`. `library` and
+// `import` are not reserved: they are keywords only here.
+file   = { SOI ~ top_item* ~ (kernel ~ top_item*)? ~ EOI }
+top_item = _{ library_block | shared_functions }
+library_block = { kw_library ~ "{" ~ import_stmt* ~ "}" }
+import_stmt   = { kw_import ~ ident ~ version_pin? ~ ";"? }
+version_pin   = ${ "@" ~ version_text }
+version_text  = @{ (ASCII_ALPHANUMERIC | "." | "-" | "+")+ }
 shared_functions = { kw_functions ~ "{" ~ fundef* ~ "}" }
 // JAX step 5: the declarations of a `.lapsampler`'s `target { data { } parameters { } }`,
 // parsed with this grammar so the two languages share their types and bounds.
@@ -135,7 +145,9 @@ tuple_idx = ${ "." ~ ASCII_DIGIT+ }
 
 primary  = _{ string_lit | real_lit | int_lit | call | ident | tuple_lit | "(" ~ expr ~ ")" }
 tuple_lit = { "(" ~ expr ~ ("," ~ expr)+ ~ ")" }
-call     = { ident ~ "(" ~ args? ~ ")" }
+call     = { callee ~ "(" ~ args? ~ ")" }
+// `f` or (S2) `pkg::f`, written without spaces.
+callee   = ${ (ident ~ "::")? ~ ident }
 args     = { expr ~ (cond_bar ~ expr)? ~ ("," ~ expr)* }
 cond_bar = { "|" ~ !"|" }
 
@@ -163,6 +175,8 @@ ident = @{ !keyword ~ (ASCII_ALPHA | "_") ~ ident_char* }
 
 kw_kernel    = @{ "kernel" ~ !ident_char }
 kw_pub       = @{ "pub" ~ !ident_char }
+kw_library   = @{ "library" ~ !ident_char }
+kw_import    = @{ "import" ~ !ident_char }
 kw_tuning    = @{ "tuning" ~ !ident_char }
 kw_state     = @{ "state" ~ !ident_char }
 kw_init      = @{ "init" ~ !ident_char }

@@ -3090,6 +3090,58 @@ fn release_of_a_lapis_package_requires_0_7_and_a_pub_function() {
     );
 }
 
+/// S2 (0.7): a model package may depend on model and kernel packages
+/// (its `.lapis` files import them), never on a Stan function library.
+#[test]
+fn a_model_package_depends_on_model_packages_only() {
+    let env = setup();
+    model_package(&env, "core", &MODEL_MANIFEST.replace("\"gp\"", "\"core\""));
+    model_package(
+        &env,
+        "gp",
+        &format!("{MODEL_MANIFEST}\n[dependencies]\ncore = {{ path = \"../core\" }}\n"),
+    );
+    let project = env.dir("project");
+    let out = env.run_in(&project, &["add", "gp", "--path", "../gp"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let lock = read(&project.join("laplace.lock"));
+    assert!(
+        lock_entry(&lock, "gp").contains("dependencies = [\"core\"]"),
+        "{lock}"
+    );
+    assert!(
+        lock_entry(&lock, "core").contains("kind = \"models\""),
+        "{lock}"
+    );
+
+    let lib = env.dir("stats");
+    write(
+        &lib.join("laplace.toml"),
+        "name = \"stats\"\nversion = \"1.0.0\"\n",
+    );
+    write(
+        &lib.join("stats.laplacelib"),
+        "pub real twice(real x) {\n  return 2 * x;\n}\n",
+    );
+    model_package(
+        &env,
+        "gp2",
+        &format!(
+            "{}\n[dependencies]\nstats = {{ path = \"../stats\" }}\n",
+            MODEL_MANIFEST.replace("\"gp\"", "\"gp2\"")
+        ),
+    );
+    let out = env.run_in(&project, &["add", "gp2", "--path", "../gp2"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains(
+            "`gp2` is a model package and depends on `stats`, which is a function library"
+        ),
+        "{}",
+        stderr(&out)
+    );
+}
+
 #[test]
 fn a_model_package_installs_and_stays_out_of_stan_code() {
     let env = setup();

@@ -1109,6 +1109,8 @@ fn doc_package(project: &Project, name: &str) -> Result<KernelPackage, String> {
             kind: m.kind,
             dir: project.dir.clone(),
             source_dir: Some(project.dir.clone()),
+            // Its own folder: its laplace.lock holds its dependencies.
+            imports: crate::lapis::imports::ImportScope::project(project),
         })
     })
 }

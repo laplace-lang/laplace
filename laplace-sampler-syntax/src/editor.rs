@@ -23,7 +23,8 @@ use std::path::Path;
 
 use crate::lapis::ast::{FunDef, TypeExpr};
 use crate::lapis::builtins::Registry;
-use crate::lapis::file::package_functions;
+use crate::lapis::file::{package_functions, with_imports};
+use crate::lapis::imports::{resolve_file, ImportScope, Imports};
 use crate::lapis::{check, parse, LapError};
 use crate::lapsampler::SamplerFile;
 pub use crate::libraries::Project;
@@ -83,16 +84,48 @@ impl From<LapError> for Diagnostic {
 /// kernel will update, if known (it only sharpens size checks); pass
 /// `None` in an editor. Sorted by position; empty means the kernel checks.
 pub fn check_lapis(path: &str, source: &str, dim: Option<usize>) -> Vec<Diagnostic> {
-    let parsed = match parse::parse(path, source) {
+    let mut parsed = match parse::parse(path, source) {
         Ok(p) => p,
         // A syntax error stops parsing: there is exactly one.
         Err(e) => return vec![e.into()],
     };
     // A5: the shared functions of the other files in its package, read
-    // from disk (only this file's text is the editor's).
-    let (package, _, _) = package_of(path);
-    let (result, warnings) =
-        check::check_with_warnings(path, &parsed, &package, dim, &Registry::standard());
+    // from disk (only this file's text is the editor's). S2: what this
+    // file and they import, from the project the file is in.
+    let scope = ImportScope::around(Path::new(path));
+    let mut acc = Imports::default();
+    let mut import_errors = resolve_file(path, &mut parsed, scope.as_ref(), &mut acc);
+    let p = Path::new(path);
+    let parent = p.parent().filter(|d| !d.as_os_str().is_empty());
+    let label = |n: &str| match parent {
+        Some(d) => d.join(n).display().to_string(),
+        None => n.to_string(),
+    };
+    let own = p.file_name().map(|n| n.to_string_lossy().to_string());
+    let package = with_imports(
+        vec![],
+        package_functions(
+            parent.unwrap_or(Path::new(".")),
+            own.as_deref(),
+            &label,
+            scope.as_ref(),
+            &mut acc,
+        ),
+        acc,
+    );
+    import_errors.extend(package.errors);
+    if !import_errors.is_empty() {
+        let mut out: Vec<Diagnostic> = import_errors.into_iter().map(Diagnostic::from).collect();
+        out.sort_by_key(|d| (d.line, d.column));
+        return out;
+    }
+    let (result, warnings) = check::check_with_warnings(
+        path,
+        &parsed,
+        &package.functions,
+        dim,
+        &Registry::standard(),
+    );
     let mut out: Vec<Diagnostic> = result
         .err()
         .unwrap_or_default()
@@ -117,7 +150,16 @@ fn package_of(path: &str) -> (Vec<FunDef>, Vec<(String, String)>, Vec<String>) {
         None => n.to_string(),
     };
     let own = p.file_name().map(|n| n.to_string_lossy().to_string());
-    package_functions(parent.unwrap_or(Path::new(".")), own.as_deref(), &label)
+    let mut acc = Imports::default();
+    let scope = ImportScope::around(p);
+    let f = package_functions(
+        parent.unwrap_or(Path::new(".")),
+        own.as_deref(),
+        &label,
+        scope.as_ref(),
+        &mut acc,
+    );
+    (f.functions, f.sources, f.skipped)
 }
 
 /// A package-level shared function (A5), for hover, completion and

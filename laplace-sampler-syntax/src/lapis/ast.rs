@@ -52,6 +52,18 @@ pub struct KernelFile {
     pub backend: Option<(String, Span)>,
     /// `: jax(float32)`: the word in parentheses and where it is written.
     pub backend_option: Option<(String, Span)>,
+    /// S2: the file's `library { import ... }`, in source order.
+    pub imports: Vec<Import>,
+}
+
+/// S2: `import name` or `import name@1.2.0` in a `.lapis` file's
+/// `library { }`. `pkg::f(...)` calls in the file name these packages.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Import {
+    pub name: String,
+    /// `@1.2.0`: an assertion that the lock pins exactly this (S5).
+    pub version: Option<String>,
+    pub span: Span,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
