@@ -7,15 +7,18 @@ project uses [Semantic Versioning](https://semver.org/).
 This file tracks *compiler* releases (the `laplace` binary). A Stan library's
 own versions are its business, tagged with `laplace release`.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-19
 
-Fixes for the rough edges found while writing the website documentation
-(branch `fix/rough-edges`). Several change compiled output or results;
-they are marked **(output)**.
+`posterior quantities` (experimental): a last block that runs once over
+the whole posterior, so decisions, summaries and other whole-posterior
+computations live in the `.laplace` file instead of an R or Python script.
+Also the fixes for the rough edges found while writing the website
+documentation; several change compiled output or results, and are marked
+**(output)**.
 
 ### Added
 
-- **`posterior quantities` (experimental, compiler 0.6.0).** A last block
+- **`posterior quantities` (experimental).** A last block
   that runs once over the whole posterior: inside it, every parameter,
   transformed parameter and generated quantity is an array over draws, and
   `@lp` is the log density of each draw. `laplace build` writes it as a
