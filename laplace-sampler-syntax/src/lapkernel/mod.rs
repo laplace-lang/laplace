@@ -280,9 +280,19 @@ kernel everything {
     }
 
     #[test]
-    fn missing_semicolon_points_at_the_next_token() {
+    fn missing_semicolon_points_at_the_line_that_lacks_it() {
+        // Rough edge 56: it used to point at the next line, with a list of
+        // what could have continued the statement.
         let e = err("kernel k {\n  step {\n    real x = 1\n    move(q);\n  }\n}\n");
-        assert!(e.starts_with("t.lapkernel:4:5: syntax error"), "{e}");
+        assert_eq!(
+            e,
+            "t.lapkernel:3:15: syntax error: missing `;` at the end of this line"
+        );
+        let e = err("kernel k {\n  step {\n    real x = f(1) // note\n\n    move(q);\n  }\n}\n");
+        assert!(
+            e.starts_with("t.lapkernel:3:18: syntax error: missing `;`"),
+            "{e}"
+        );
     }
 
     #[test]

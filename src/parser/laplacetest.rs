@@ -65,6 +65,14 @@ fn error(offset: usize, message: impl Into<String>, help: Option<&str>) -> TestP
     }
 }
 
+/// Rough edge 39: templates and macros cannot be used in a test yet.
+pub const NO_TEMPLATES_YET: &str = "templates and macros cannot be used in a test yet";
+/// The help for [`NO_TEMPLATES_YET`].
+pub const NO_TEMPLATES_HELP: &str =
+    "a test body runs inside one `{ }` scope in `transformed data`, where `@use` and \
+     `@expand` have no place to expand to; build a small model that uses them instead \
+     (`laplace build --validate`). Coverage counts functions only";
+
 const SHAPE_HELP: &str =
     "a .laplacetest file holds `test \"<name>\" { ... }` items and at most one `library { }` block";
 
@@ -84,6 +92,13 @@ pub fn parse(source: &str) -> Result<TestFile, TestParseError> {
         if bytes[i] == b'@' {
             let end = ident_end(bytes, i + 1);
             let word = &source[i + 1..end];
+            if matches!(word, "use" | "expand") {
+                return Err(error(
+                    i,
+                    NO_TEMPLATES_YET.to_string(),
+                    Some(NO_TEMPLATES_HELP),
+                ));
+            }
             return Err(error(
                 i,
                 format!("unknown test attribute `@{word}`"),

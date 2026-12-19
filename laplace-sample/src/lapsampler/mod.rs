@@ -144,7 +144,7 @@ impl SamplerRuntime for SamplerFile {
             c.err(
                 sp,
                 format!(
-                    "parameter(s) {} are in no block (D2); add them to a block or end with `rest : <kernel>`",
+                    "parameter(s) {} are in no block; add them to a block or end with `rest : <kernel>`",
                     uncovered.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")
                 ),
             );
@@ -242,10 +242,11 @@ impl Build for SamplerFile {
         let mut walk = vec![k];
         while let Some(k) = walk.pop() {
             match k {
-                KExpr::BuiltIn { name, .. } => {
-                    let b = BuiltIn::parse(name).expect("checked");
-                    sources += &builtin_source(b);
-                }
+                KExpr::BuiltIn { name, .. } => match BuiltIn::parse(name) {
+                    Ok(b) => sources += &builtin_source(b),
+                    // A shipped `.lapkernel` (demc, demcz): its own source.
+                    Err(_) => sources += &self.kernel_file(name).full_source(),
+                },
                 KExpr::Path { path, .. } => {
                     local = true;
                     sources += &self.kernel_file(path).full_source();
@@ -289,6 +290,19 @@ impl Build for SamplerFile {
     ) -> anyhow::Result<Box<dyn Kernel>> {
         let steps = |n: u64| (n as f64 * uses).round() as u64;
         Ok(match k {
+            KExpr::BuiltIn { name, args, .. }
+                if laplace_sampler_syntax::builtin_kernels::population_kernel(name).is_some() =>
+            {
+                let sets: Vec<(String, f64)> = args
+                    .iter()
+                    .filter_map(|a| Some((a.name.clone(), number(a)?)))
+                    .collect();
+                Box::new(InterpretedKernel::new(
+                    self.kernel_file(name),
+                    block.dim(),
+                    &sets,
+                )?)
+            }
             KExpr::BuiltIn { name, args, .. } => {
                 let b = BuiltIn::parse(name)?;
                 let sets: Vec<String> = args

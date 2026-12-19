@@ -98,3 +98,78 @@ fn chains_start_at_modes_recorded_in_the_header() {
     assert!(run.status.success());
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Rough edge 52: L-BFGS finds `x ~ normal(1000, 1)`'s peak exactly, where
+/// the gradient is 0 and nuts-rs refused to start ("bad initial gradient").
+/// It now starts a tiny fixed distance away, so the run still depends only
+/// on the seed.
+#[test]
+#[ignore]
+fn nuts_starts_at_an_exact_peak() {
+    let f = fixtures();
+    let tmp = std::env::temp_dir().join(format!("laplace-optimize-peak-{}", std::process::id()));
+    let run = |dir: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_laplace-sample"))
+            .arg("sample")
+            .arg(f.join("far_peak.stan"))
+            .arg("--sampler")
+            .arg(f.join("nuts_from_modes.lapsampler"))
+            .args(["--seed", "1", "--output-dir"])
+            .arg(dir)
+            .output()
+            .unwrap()
+    };
+    let out = run(&tmp.join("a"));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::fs::read_to_string(tmp.join("a/far_peak-1.csv")).unwrap();
+    let mut rows = text.lines().filter(|l| !l.starts_with('#'));
+    let head: Vec<&str> = rows.next().unwrap().split(',').collect();
+    let x = head.iter().position(|h| *h == "x").unwrap();
+    let xs: Vec<f64> = rows
+        .map(|l| l.split(',').nth(x).unwrap().parse().unwrap())
+        .collect();
+    let mean = xs.iter().sum::<f64>() / xs.len() as f64;
+    assert!((mean - 1000.0).abs() < 0.3, "{mean}");
+    // Deterministic.
+    assert!(run(&tmp.join("b")).status.success());
+    assert_eq!(
+        std::fs::read(tmp.join("a/far_peak-1.csv")).unwrap(),
+        std::fs::read(tmp.join("b/far_peak-1.csv")).unwrap()
+    );
+}
+
+/// Rough edge 53: on the bean model, a first L-BFGS step from a random
+/// start can land where the density is 0 (-inf), which used to end the
+/// start; several seeds lost all four. Each now retries from its best
+/// point with a shorter first step.
+#[test]
+#[ignore]
+fn optimize_survives_a_step_onto_a_zero_density() {
+    let f = fixtures();
+    for seed in ["1", "2", "3", "4", "5", "6"] {
+        let tmp = std::env::temp_dir().join(format!(
+            "laplace-optimize-beans-{}-{seed}",
+            std::process::id()
+        ));
+        let out = Command::new(env!("CARGO_BIN_EXE_laplace-sample"))
+            .arg("sample")
+            .arg(f.join("beans.stan"))
+            .arg("--data")
+            .arg(f.join("beans.json"))
+            .arg("--sampler")
+            .arg(f.join("nuts_from_modes.lapsampler"))
+            .args(["--seed", seed, "--output-dir"])
+            .arg(&tmp)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "seed {seed}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

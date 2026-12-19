@@ -41,7 +41,7 @@ use crate::parser::body::{self, BodyError, BodyOwner};
 use crate::parser::brace_match::{is_ident_char, CodeMask};
 use crate::parser::placeholder::{parse_declarations, PlaceholderDecl, PlaceholderError};
 use crate::parser::statements::statements;
-use crate::parser::types::{matching_paren, split_top_level_args};
+use crate::parser::types::{blank_comments, matching_paren, one_line, split_top_level_args};
 use crate::parser::visibility::Visibility;
 
 /// The keyword that introduces a macro definition.
@@ -99,6 +99,8 @@ pub struct MacroDef {
     pub keyword_offset: usize,
     /// Placeholders declared but never used, for a warning.
     pub unused: Vec<String>,
+    /// The `@laplace` comment directly above, for `laplace doc`.
+    pub doc: Option<crate::parser::signatures::Doc>,
 }
 
 impl MacroDef {
@@ -197,6 +199,12 @@ pub enum MacroError {
     #[error("`@expand` needs a package-qualified macro name, as `pkg::{name}`")]
     UnqualifiedExpand { name: String, offset: usize },
 
+    #[error("`@expand` must be the first thing on its line, but `{before}` comes before it")]
+    ExpandNotFirstOnLine { before: String, offset: usize },
+
+    #[error("`@expand pkg::macro(...)` must end with `;`")]
+    ExpandWithoutSemicolon { offset: usize },
+
     #[error("macro `{name}`: `{kind}` is not a macro kind")]
     UnknownKind {
         name: String,
@@ -258,6 +266,8 @@ impl MacroError {
             MacroError::MalformedDefinition { offset }
             | MacroError::MalformedExpand { offset }
             | MacroError::UnqualifiedExpand { offset, .. }
+            | MacroError::ExpandNotFirstOnLine { offset, .. }
+            | MacroError::ExpandWithoutSemicolon { offset }
             | MacroError::UnknownKind { offset, .. }
             | MacroError::UnknownTarget { offset, .. }
             | MacroError::NoTargets { offset, .. }
@@ -281,6 +291,15 @@ impl MacroError {
             }
             MacroError::UnqualifiedExpand { name, .. } => {
                 format!("macros live in packages, so name the package: `@expand pkg::{name}(...);`")
+            }
+            MacroError::ExpandWithoutSemicolon { .. } => {
+                "add the `;` after the closing parenthesis, as for `@use`".to_string()
+            }
+            MacroError::ExpandNotFirstOnLine { .. } => {
+                "the expansion replaces its whole line, so put `@expand` on a line of its own; \
+                 to repeat a macro in a loop, wrap it in braces: `for (...) {` on one line, \
+                 `@expand ...;` on the next"
+                    .to_string()
             }
             MacroError::UnknownKind { .. } => {
                 format!("the kinds are {}", MacroKind::all().join(", "))
@@ -426,6 +445,11 @@ pub fn find_macros(
             range: attached_comment_start(source, keyword)..end,
             keyword_offset: keyword,
             unused: Vec::new(),
+            doc: crate::parser::template::doc_above(
+                source,
+                attached_comment_start(source, keyword),
+                keyword,
+            ),
         };
         macros.push(validate(definition)?);
         search_from = close_brace + 1;
@@ -560,19 +584,36 @@ pub fn find_expand_statements(source: &str) -> Result<Vec<ExpandStatement>, Macr
             return Err(malformed());
         }
         let close_paren = matching_paren(source, open_paren).ok_or_else(malformed)?;
-        let args: Vec<String> = split_top_level_args(&source[open_paren + 1..close_paren])
-            .into_iter()
-            .map(|arg| arg.trim().to_string())
-            .filter(|arg| !arg.is_empty())
-            .collect();
+        let args: Vec<String> =
+            split_top_level_args(&blank_comments(&source[open_paren + 1..close_paren]))
+                .into_iter()
+                .map(|arg| one_line(arg.trim()))
+                .filter(|arg| !arg.is_empty())
+                .collect();
 
         // The expansion replaces the statement in place, so it takes the
         // whole line -- indentation included, which it inherits.
         let line_start = source[..keyword].rfind('\n').map_or(0, |i| i + 1);
+        // Everything before the keyword on its line is taken to be
+        // indentation and replaced along with the statement. Anything else
+        // there -- `a ~ normal(0, 1);`, a `for (...)` header, `model {` --
+        // would vanish from the output without a word, so refuse it.
+        // (Keeping it is no better: `for (i in 1:2) @expand ...` would then
+        // loop over the first statement of the expansion only.)
+        let before = source[line_start..keyword].trim();
+        if !before.is_empty() {
+            return Err(MacroError::ExpandNotFirstOnLine {
+                before: before.to_string(),
+                offset: keyword,
+            });
+        }
         let indent = keyword - line_start;
         let mut end = skip_space(source, close_paren + 1);
+        // Rough edge 65: required, as it is for `@use`.
         if bytes.get(end) == Some(&b';') {
             end += 1;
+        } else {
+            return Err(MacroError::ExpandWithoutSemicolon { offset: keyword });
         }
         while end < bytes.len() && matches!(bytes[end], b' ' | b'\t' | b'\r') {
             end += 1;
@@ -927,6 +968,46 @@ mod tests {
             found.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             vec!["a", "b"]
         );
+    }
+
+    #[test]
+    fn code_before_expand_on_its_line_is_refused_not_deleted() {
+        // Rough edge 25: the expansion replaces its whole line, so code in
+        // front of the keyword used to vanish from the output.
+        for line in [
+            "  a ~ normal(0, 1); @expand s::m([b], normal(0, 1));",
+            "  for (i in 1:2) @expand s::m([b], normal(0, 1));",
+            "model { @expand s::m([b], normal(0, 1)); }",
+        ] {
+            let source = format!("model {{\n{line}\n}}\n");
+            let err = find_expand_statements(&source).unwrap_err();
+            assert!(
+                matches!(err, MacroError::ExpandNotFirstOnLine { .. }),
+                "{line}: {err:?}"
+            );
+            assert_eq!(&source[err.offset()..err.offset() + 7], "@expand");
+        }
+        let err = find_expand_statements("model {\n  a ~ normal(0, 1); @expand s::m([b], 1);\n}\n")
+            .unwrap_err();
+        assert!(err.to_string().contains("`a ~ normal(0, 1);`"), "{err}");
+    }
+
+    #[test]
+    fn expand_without_a_semicolon_is_an_error() {
+        let source = "model {\n  @expand s::m([b], 1)\n}\n";
+        let err = find_expand_statements(source).unwrap_err();
+        assert!(
+            matches!(err, MacroError::ExpandWithoutSemicolon { .. }),
+            "{err:?}"
+        );
+        assert_eq!(&source[err.offset()..err.offset() + 7], "@expand");
+    }
+
+    #[test]
+    fn code_after_expand_on_its_line_is_kept() {
+        let source = "model {\n  @expand s::m([b], 1); a ~ normal(0, 1);\n}\n";
+        let found = find_expand_statements(source).unwrap();
+        assert_eq!(&source[found[0].range.clone()], "  @expand s::m([b], 1); ");
     }
 
     #[test]

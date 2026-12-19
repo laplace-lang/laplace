@@ -286,9 +286,11 @@ mod tests {
             None,
         );
         assert_eq!(ds.len(), 1);
+        // The missing `;` is reported where it belongs, at the end of
+        // `move(q)` (rough edge 56).
         assert_eq!(
             (ds[0].file.as_str(), ds[0].line, ds[0].column),
-            ("k.lapkernel", 4, 3)
+            ("k.lapkernel", 3, 12)
         );
         assert!(
             ds[0].message.starts_with("syntax error"),
@@ -468,7 +470,7 @@ mod tests {
         let dir = Path::new(".");
         let project = Project::current();
         let src = |init: &str| {
-            format!("sampler s {{\n  kernel {{ rest : rwm() }}\n  init {{\n    {init}\n  }}\n}}\n")
+            format!("sampler s {{\n  kernel {{ rest : adapt(rwm()) }}\n  init {{\n    {init}\n  }}\n}}\n")
         };
         for item in crate::symbols::init_items() {
             assert_eq!(
@@ -506,8 +508,15 @@ mod tests {
         assert!(opt.doc.contains("metric = hessian"));
         for (name, words) in crate::symbols::init_settings() {
             for w in *words {
+                // The word parses; rwm() has no dense metric, which is
+                // the only thing reported (rough edge 54).
                 let s = src(&format!("optimize(); {name} = {w};"));
-                assert_eq!(check_lapsampler("s.lapsampler", &s, dir, &project), vec![]);
+                let ds = check_lapsampler("s.lapsampler", &s, dir, &project);
+                assert!(
+                    ds.iter()
+                        .all(|d| d.message.contains("sets a dense metric, but no kernel")),
+                    "{ds:?}"
+                );
             }
         }
         let ds = check_lapsampler(
@@ -529,7 +538,8 @@ mod tests {
         );
         assert!(crate::symbols::sampler_sections().contains(&"init"));
         // B1: `hessian = ...;`, every word checks; another is diagnosed at it.
-        let top = |h: &str| format!("sampler s {{\n  kernel {{ rest : rwm() }}\n  {h}\n}}\n");
+        let top =
+            |h: &str| format!("sampler s {{\n  kernel {{ rest : adapt(rwm()) }}\n  {h}\n}}\n");
         for set in crate::symbols::sampler_settings() {
             assert!(set.doc.contains("Experimental") && set.doc.contains("--hessian"));
             for w in set.words {
@@ -868,7 +878,7 @@ mod tests {
             "  population { size = 5; }\n",
         ));
         assert_eq!((ds[0].0, ds[0].1), (3, 16), "{ds:?}");
-        assert!(ds[0].3.contains("at least 6 (E11)"), "{ds:?}");
+        assert!(ds[0].3.contains("at least 6"), "{ds:?}");
         // Settings: values, names, duplicates.
         for (p, want) in [
             (
@@ -904,18 +914,24 @@ mod tests {
         assert_eq!(ds.len(), 1, "{ds:?}");
         assert_eq!(ds[0].2, Severity::Warning);
         assert!(ds[0].3.contains("no kernel reads `shared_archive`"));
+        // Rough edge 54: a reader with no archive is an error now, since
+        // such a run always stops.
         let ds = check(&s(
             "adapt(./demcz.lapkernel)",
             "  population { size = 8; }\n",
         ));
-        assert_eq!(ds[0].2, Severity::Warning, "{ds:?}");
-        assert!(ds[0].3.contains("has no `shared_archive { }`"));
+        assert_eq!(ds[0].2, Severity::Error, "{ds:?}");
+        assert!(ds[0].3.contains("has no `shared_archive { }` section"));
         // Q27: not with init { optimize }.
         let ds = check(&s(
             "adapt(./demc.lapkernel)",
             "  population { size = 8; }\n  init { optimize(); }\n",
         ));
-        assert!(ds.iter().any(|d| d.3.contains("(Q27)")), "{ds:?}");
+        assert!(
+            ds.iter()
+                .any(|d| d.3.contains("cannot be combined with `population { }`")),
+            "{ds:?}"
+        );
         // Hover data.
         assert!(crate::symbols::sampler_sections().contains(&"population"));
         assert!(POPULATION_DOC.contains("Experimental") && SHARED_ARCHIVE_DOC.contains("Frozen"));

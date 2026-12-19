@@ -61,19 +61,72 @@ pub struct Optimum {
     pub stop: &'static str,
 }
 
+/// How many times a failed L-BFGS run is retried from its best point
+/// (rough edge 53), each retry's first step 10 times shorter than the last.
+pub const SHORTER_STEP_RETRIES: u32 = 4;
+
+/// Part of the message of a line search that stopped away from a mode.
+/// Such a run is retried like one that met `-inf`: from its best point,
+/// with fresh L-BFGS history (a stale curvature estimate is the usual
+/// cause: "Search direction must be a descent direction").
+const AWAY_FROM_A_MODE: &str = "away from a mode";
+
+/// The coordinates L-BFGS works in: `q = origin + scale * z`. The first
+/// run uses `q` itself (`origin` empty, `scale` 1), so a search that works
+/// is unchanged. A retry starts at `z = 0` with `scale` chosen so that the
+/// first step, which argmin's L-BFGS takes along the raw gradient, has a
+/// given length; later steps are scaled by L-BFGS itself.
+#[derive(Clone)]
+struct Frame {
+    origin: Vec<f64>,
+    scale: f64,
+}
+
+impl Frame {
+    fn identity() -> Self {
+        Frame {
+            origin: vec![],
+            scale: 1.0,
+        }
+    }
+
+    fn q(&self, z: &[f64]) -> Vec<f64> {
+        if self.origin.is_empty() {
+            return z.to_vec();
+        }
+        self.origin
+            .iter()
+            .zip(z)
+            .map(|(o, z)| o + self.scale * z)
+            .collect()
+    }
+}
+
 struct Problem<'e, 't> {
     ev: &'e RefCell<Evaluator<'t>>,
+    frame: Frame,
+    /// The best point evaluated so far (in `q`), with its cost: where a
+    /// retry starts.
+    best: &'e RefCell<Option<(Vec<f64>, f64)>>,
+    /// Whether the run ended on a point with a non-finite density.
+    hit_infinite: &'e std::cell::Cell<bool>,
 }
 
 impl CostFunction for Problem<'_, '_> {
     type Param = Vec<f64>;
     type Output = f64;
-    fn cost(&self, q: &Vec<f64>) -> Result<f64, argmin::core::Error> {
-        let (lp, _) = self.ev.borrow_mut().eval(q)?;
+    fn cost(&self, z: &Vec<f64>) -> Result<f64, argmin::core::Error> {
+        let q = self.frame.q(z);
+        let (lp, _) = self.ev.borrow_mut().eval(&q)?;
         if !lp.is_finite() {
+            self.hit_infinite.set(true);
             return Err(argmin::core::Error::msg(format!(
                 "the log density is {lp} at a point L-BFGS tried"
             )));
+        }
+        let mut best = self.best.borrow_mut();
+        if best.as_ref().is_none_or(|(_, c)| -lp < *c) {
+            *best = Some((q, -lp));
         }
         Ok(-lp)
     }
@@ -82,63 +135,151 @@ impl CostFunction for Problem<'_, '_> {
 impl Gradient for Problem<'_, '_> {
     type Param = Vec<f64>;
     type Gradient = Vec<f64>;
-    fn gradient(&self, q: &Vec<f64>) -> Result<Vec<f64>, argmin::core::Error> {
-        let (_, g) = self.ev.borrow_mut().eval(q)?;
+    fn gradient(&self, z: &Vec<f64>) -> Result<Vec<f64>, argmin::core::Error> {
+        let (_, g) = self.ev.borrow_mut().eval(&self.frame.q(z))?;
         if let Some(j) = g.iter().position(|x| !x.is_finite()) {
+            self.hit_infinite.set(true);
             return Err(argmin::core::Error::msg(format!(
                 "the gradient is not finite (coordinate {}) at a point L-BFGS tried",
                 j + 1
             )));
         }
-        Ok(g.into_iter().map(|x| -x).collect())
+        Ok(g.into_iter().map(|x| -x * self.frame.scale).collect())
     }
 }
 
 /// L-BFGS from `start` for at most `iterations` iterations: the mode, its
 /// `lp__` and the iterations used, or why it failed.
+///
+/// A step that lands on a density of `-inf` (outside a support the start
+/// was inside of), or a line search that stalls away from a mode, does not
+/// end the search (rough edge 53): like Stan, which shortens a step that
+/// fails, it goes back to the best point so far and starts again with
+/// fresh history and a first step of length 1, then 0.1, 0.01, 0.001
+/// (unconstrained units), up to [`SHORTER_STEP_RETRIES`] times.
 pub fn lbfgs(
     ev: &RefCell<Evaluator>,
     start: Vec<f64>,
     iterations: u64,
 ) -> Result<(Vec<f64>, f64, u64, &'static str), String> {
+    let best = RefCell::new(None);
+    let hit_infinite = std::cell::Cell::new(false);
+    let mut from = start;
+    let mut frame = Frame::identity();
+    let mut used = 0u64;
+    let mut retries = 0;
+    loop {
+        hit_infinite.set(false);
+        match lbfgs_run(
+            ev,
+            &best,
+            &hit_infinite,
+            frame.clone(),
+            from,
+            iterations - used,
+        ) {
+            Err((why, iters))
+                if (hit_infinite.get() || why.contains(AWAY_FROM_A_MODE))
+                    && retries < SHORTER_STEP_RETRIES
+                    && iters < iterations - used =>
+            {
+                used += iters;
+                let Some((q, _)) = best.borrow().clone() else {
+                    return Err(why);
+                };
+                let (_, g) = ev.borrow_mut().eval(&q).map_err(|e| e.to_string())?;
+                let norm = g.iter().map(|x| x * x).sum::<f64>().sqrt();
+                if !(norm.is_finite() && norm > 0.0) {
+                    return Err(why);
+                }
+                // First step = scale^2 |g|: make it 10^-retries long.
+                let length = 10f64.powi(-(retries as i32));
+                retries += 1;
+                frame = Frame {
+                    origin: q.clone(),
+                    scale: (length / norm).sqrt(),
+                };
+                from = vec![0.0; q.len()];
+            }
+            Err((why, _)) => return Err(why),
+            Ok((q, lp, iters, stop)) => return Ok((q, lp, used + iters, stop)),
+        }
+    }
+}
+
+/// A mode, its `lp__`, the iterations used and why L-BFGS stopped.
+type Found = (Vec<f64>, f64, u64, &'static str);
+
+/// One L-BFGS run in `frame`; on failure, why and the iterations it used.
+fn lbfgs_run(
+    ev: &RefCell<Evaluator>,
+    best: &RefCell<Option<(Vec<f64>, f64)>>,
+    hit_infinite: &std::cell::Cell<bool>,
+    frame: Frame,
+    start: Vec<f64>,
+    iterations: u64,
+) -> Result<Found, (String, u64)> {
+    let fail = |e: argmin::core::Error| (e.to_string(), 0u64);
     let solver = LBFGS::new(MoreThuenteLineSearch::new(), HISTORY)
         .with_tolerance_grad(TOL_GRAD)
         .and_then(|s| s.with_tolerance_cost(TOL_COST))
-        .map_err(|e| e.to_string())?;
-    let res = Executor::new(Problem { ev }, solver)
-        .configure(|s| s.param(start).max_iters(iterations))
-        .ctrlc(false)
-        .run()
-        .map_err(|e| e.to_string())?;
+        .map_err(fail)?;
+    let n_grad_before = ev.borrow().n_grad();
+    let res = Executor::new(
+        Problem {
+            ev,
+            frame: frame.clone(),
+            best,
+            hit_infinite,
+        },
+        solver,
+    )
+    .configure(|s| s.param(start).max_iters(iterations))
+    .ctrlc(false)
+    .run()
+    .map_err(|e| {
+        // An error leaves no state behind; count the gradients as
+        // iterations, which is an upper bound and keeps the budget finite.
+        let spent = ev.borrow().n_grad().saturating_sub(n_grad_before).max(1);
+        (e.to_string(), spent)
+    })?;
     let state = res.state();
     let iters = state.get_iter();
-    let q = state
+    let z = state
         .get_best_param()
         .cloned()
-        .ok_or("L-BFGS returned no point")?;
+        .ok_or(("L-BFGS returned no point".to_string(), iters))?;
+    let q = frame.q(&z);
     let lp = -state.get_best_cost();
     let reason = state.get_termination_reason();
     let stop = match reason {
         Some(TerminationReason::SolverConverged) => "converged",
         Some(TerminationReason::MaxItersReached) => {
-            return Err(format!(
-                "L-BFGS did not converge in {iterations} iterations; raise `iterations`"
+            return Err((
+                format!("L-BFGS did not converge in {iterations} iterations; raise `iterations`"),
+                iters,
             ))
         }
         Some(TerminationReason::SolverExit(why)) => {
             // More–Thuente cannot improve: fine at a mode, a failure elsewhere.
-            let (_, g) = ev.borrow_mut().eval(&q).map_err(|e| e.to_string())?;
+            let (_, g) = ev
+                .borrow_mut()
+                .eval(&q)
+                .map_err(|e| (e.to_string(), iters))?;
             let worst = g.iter().fold(0.0f64, |m, x| m.max(x.abs()));
             if worst < LINE_SEARCH_STOP_GRAD {
                 "line search stopped"
             } else {
-                return Err(format!(
-                    "L-BFGS stopped after {iters} iterations, away from a mode (largest \
-                     gradient entry {worst:.3e}): {why}"
+                return Err((
+                    format!(
+                        "L-BFGS stopped after {iters} iterations, {AWAY_FROM_A_MODE} (largest \
+                         gradient entry {worst:.3e}): {why}"
+                    ),
+                    iters,
                 ));
             }
         }
-        other => return Err(format!("L-BFGS stopped: {other:?}")),
+        other => return Err((format!("L-BFGS stopped: {other:?}"), iters)),
     };
     Ok((q, lp, iters, stop))
 }

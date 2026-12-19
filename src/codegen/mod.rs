@@ -240,18 +240,44 @@ pub enum CodegenError {
     )]
     MissingDependency { package: String, dependency: String },
 
-    #[error("`{package}::{func}(` is called, but `{package}` defines no `{func}`")]
-    FunctionNotExported { package: String, func: String },
+    #[error(
+        "`{package}::{func}(` is called, but `{package}` defines no `{func}`\n  --> \
+         {location}\n  help: `laplace doc {package}` lists what it provides"
+    )]
+    FunctionNotExported {
+        package: String,
+        func: String,
+        location: String,
+    },
 
     #[error(
-        "`{package}::{func}` is private to package `{package}`\n  --> {location}\n  help: only \
-         items marked `pub` can be used outside their package. This build uses the installed \
-         `{package}@{version}`; if a newer release made `{func}` public, run \
-         `laplace update {package}`"
+        "`{package}::{func}` is a {kind}, not a function\n  --> {location}\n  help: write \
+         {how} {package}::{func}(...);` -- {}",
+        if *kind == "template" {
+            "at the top level of the model, outside every block"
+        } else {
+            "on its own line, inside the block where the statements belong"
+        }
+    )]
+    CalledLikeAFunction {
+        package: String,
+        func: String,
+        kind: &'static str,
+        how: &'static str,
+        location: String,
+    },
+
+    #[error(
+        "`{package}::{func}` is private to package `{package}`\n  --> {location}\n  help: {how} \
+         This build uses the installed `{package}@{version}`; if a newer release made `{func}` \
+         public, run `laplace update {package}`"
     )]
     ItemIsPrivate {
         package: String,
         func: String,
+        /// How the package makes an item public, which depends on the file
+        /// that defines it (rough edge 8).
+        how: String,
         /// Already rendered as `file:line:column`.
         location: String,
         /// The installed version of `package`, which is often the real
@@ -271,9 +297,15 @@ pub enum CodegenError {
     },
 
     #[error(
-        "`{package}::{func}(` is called, but `{package}` was not imported in the `library {{ }}` block"
+        "`{package}::{func}(` is called, but `{package}` was not imported in the `library {{ }}` \
+         block\n  --> {location}\n  help: add `import {package}` to the `library {{ }}` block \
+         (and `laplace add {package}` first if the project does not have it yet)"
     )]
-    UnknownPackageReference { package: String, func: String },
+    UnknownPackageReference {
+        package: String,
+        func: String,
+        location: String,
+    },
 
     #[error(
         "package `{in_package}` calls `{package}::{func}(`, but `{in_package}` does not import \
@@ -324,6 +356,15 @@ pub enum CodegenError {
 
     #[error(transparent)]
     Template(Box<crate::parser::template::TemplateError>),
+
+    /// A `@use` or `@expand` line of the model that does not parse, with
+    /// where it is (rough edge 65: these used to print no location).
+    #[error("{message}\n  --> {location}\n  help: {help}")]
+    ModelDirective {
+        message: String,
+        location: String,
+        help: String,
+    },
 
     #[error(transparent)]
     Expand(Box<expand_blocks::BlockExpandError>),
@@ -393,6 +434,21 @@ pub struct GeneratedStan {
     /// Things worth telling the user that are not errors -- a template
     /// declaring a placeholder it never uses, say.
     pub warnings: Vec<String>,
+    /// Rough edge 36: for each line of `source` (index 0 is line 1), the
+    /// line of the model's own file it was copied from, if it was. Lines
+    /// laplace generated, or spliced in from a package, have none.
+    pub source_lines: Vec<Option<usize>>,
+    /// The model's file name as given to codegen, for those lines.
+    pub source_name: String,
+}
+
+impl GeneratedStan {
+    /// `file:line` of the model's own text that output line `line`
+    /// (1-indexed) was copied from.
+    pub fn origin_of_line(&self, line: usize) -> Option<String> {
+        let original = (*self.source_lines.get(line.checked_sub(1)?)?)?;
+        Some(format!("{}:{original}", self.source_name))
+    }
 }
 
 /// Compile a `.laplace` source file's text into final `.stan` text.
@@ -575,7 +631,17 @@ fn generate_impl(
     // the defining package's scope. Expressed as edits on the original
     // source, so every later pass still works in the user's own
     // coordinates and an error still points at the line they wrote.
-    let use_statements = crate::parser::template::find_use_statements(source)?;
+    let locate = |offset: usize| {
+        let (line, column) = crate::parser::origin::line_col(source, offset);
+        format!("{}:{line}:{column}", options.display_name())
+    };
+    let use_statements = crate::parser::template::find_use_statements(source).map_err(|e| {
+        CodegenError::ModelDirective {
+            message: e.to_string(),
+            location: locate(e.offset()),
+            help: e.help(),
+        }
+    })?;
     let templates: Vec<TemplateSource> = ordered
         .iter()
         .flat_map(|pkg| {
@@ -603,7 +669,13 @@ fn generate_impl(
     // Then statement macros, which expand in place. After templates,
     // because a template may declare the variable a macro then uses,
     // and so that a macro cannot quietly collide with one.
-    let expand_statements = crate::parser::macros::find_expand_statements(source)?;
+    let expand_statements = crate::parser::macros::find_expand_statements(source).map_err(|e| {
+        CodegenError::ModelDirective {
+            message: e.to_string(),
+            location: locate(e.offset()),
+            help: e.help(),
+        }
+    })?;
     let macros: Vec<MacroSource> = ordered
         .iter()
         .flat_map(|pkg| {
@@ -687,6 +759,7 @@ fn generate_impl(
                 range: call.range.clone(),
                 replacement: mangle(&call.package, &call.func),
                 splice_offset: None,
+                generated: false,
             });
         }
 
@@ -707,6 +780,7 @@ fn generate_impl(
                 range: sig.item_offset..sig.item_offset,
                 replacement: provenance_comment(pkg, sig),
                 splice_offset: None,
+                generated: false,
             });
         }
 
@@ -715,6 +789,7 @@ fn generate_impl(
                 range: edit.range.clone(),
                 replacement: edit.replacement.clone(),
                 splice_offset: None,
+                generated: false,
             });
         }
 
@@ -743,6 +818,7 @@ fn generate_impl(
             ),
             replacement: String::new(),
             splice_offset: None,
+            generated: false,
         });
     }
 
@@ -765,9 +841,11 @@ fn generate_impl(
         }
 
         if !direct.contains(call.package.as_str()) {
+            let (line, column) = line_col(source, call.range.start);
             return Err(CodegenError::UnknownPackageReference {
                 package: call.package,
                 func: call.func,
+                location: format!("{}:{line}:{column}", options.display_name()),
             });
         }
         let target = by_name
@@ -782,6 +860,7 @@ fn generate_impl(
             range: call.range.clone(),
             replacement: mangle(&call.package, &call.func),
             splice_offset: None,
+            generated: false,
         });
     }
 
@@ -792,6 +871,7 @@ fn generate_impl(
             range: edit.range.clone(),
             replacement: edit.replacement.clone(),
             splice_offset: None,
+            generated: false,
         });
     }
 
@@ -801,6 +881,7 @@ fn generate_impl(
             range: edit.range.clone(),
             replacement: edit.replacement.clone(),
             splice_offset: None,
+            generated: false,
         });
     }
 
@@ -830,12 +911,15 @@ fn generate_impl(
     if !ordered.is_empty() || plan.emits_anything() {
         match find_functions_block(source) {
             Some(fb) => {
-                if !top.is_empty() {
+                // Rough edge 24: a library of templates only contributes
+                // no functions, so nothing is spliced in.
+                if !top.trim().is_empty() {
                     let prefix = "\n";
                     edits.push(Edit {
                         range: fb.open_brace + 1..fb.open_brace + 1,
                         replacement: format!("{prefix}{top}\n"),
                         splice_offset: Some(prefix.len() + package_offset_in_top),
+                        generated: false,
                     });
                 }
                 if !definitions.is_empty() {
@@ -843,9 +927,11 @@ fn generate_impl(
                         range: fb.close_brace..fb.close_brace,
                         replacement: format!("\n{definitions}"),
                         splice_offset: None,
+                        generated: true,
                     });
                 }
             }
+            None if top.trim().is_empty() && definitions.trim().is_empty() => {}
             None => {
                 let prefix = "functions {\n";
                 let body = join_blocks(&top, &definitions);
@@ -853,6 +939,7 @@ fn generate_impl(
                     range: 0..0,
                     replacement: format!("{prefix}{body}\n}}\n"),
                     splice_offset: Some(prefix.len() + package_offset_in_top),
+                    generated: false,
                 });
             }
         }
@@ -877,6 +964,24 @@ fn generate_impl(
         })
         .unwrap_or_default();
 
+    // Each output line maps through its first non-blank byte; generated
+    // and package lines map to nothing.
+    let mut source_lines = Vec::new();
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let indent = line.len() - line.trim_start().len();
+        let mapped = if line.trim().is_empty() {
+            None
+        } else {
+            source_map
+                .map(start + indent)
+                .filter(|&o| o < source.len())
+                .map(|o| line_at(source, o))
+        };
+        source_lines.push(mapped);
+        start += line.len();
+    }
+
     Ok((
         GeneratedStan {
             source: text,
@@ -887,6 +992,8 @@ fn generate_impl(
                 .into_iter()
                 .chain(macro_expansion.warnings)
                 .collect(),
+            source_lines,
+            source_name: options.display_name().to_string(),
         },
         source_map,
     ))
@@ -936,16 +1043,58 @@ fn check_exported(
                 .iter()
                 .any(|suffix| defines(&format!("{}{suffix}", call.func))));
     if private {
+        // A plain `.stan` package file has no `pub`: its manifest's
+        // `exports` decides (rough edge 8).
+        let in_stan_file = target
+            .signatures
+            .iter()
+            .find(|s| {
+                s.name == call.func
+                    || DENSITY_SUFFIXES
+                        .iter()
+                        .any(|suffix| s.name == format!("{}{suffix}", call.func))
+            })
+            .and_then(|s| target.origin.locate(&target.source, s.header_offset))
+            .is_some_and(|at| at.file.ends_with(".stan"));
         return Err(CodegenError::ItemIsPrivate {
             package: call.package.clone(),
             func: call.func.clone(),
+            how: if in_stan_file {
+                format!(
+                    "`{}` is defined in a plain `.stan` file, whose public functions are the \
+                     ones listed in `exports` in the package's laplace.toml.",
+                    call.func
+                )
+            } else {
+                "only items marked `pub` can be used outside their package.".to_string()
+            },
             location: location(),
             version: target.version.clone(),
+        });
+    }
+    // Rough edge 22: a template or macro written as a call.
+    if target.templates.iter().any(|t| t.def.name == call.func) {
+        return Err(CodegenError::CalledLikeAFunction {
+            package: call.package.clone(),
+            func: call.func.clone(),
+            kind: "template",
+            how: "`@use",
+            location: location(),
+        });
+    }
+    if target.macros.iter().any(|m| m.def.name == call.func) {
+        return Err(CodegenError::CalledLikeAFunction {
+            package: call.package.clone(),
+            func: call.func.clone(),
+            kind: "macro",
+            how: "`@expand",
+            location: location(),
         });
     }
     Err(CodegenError::FunctionNotExported {
         package: call.package.clone(),
         func: call.func.clone(),
+        location: location(),
     })
 }
 
@@ -955,7 +1104,12 @@ fn package_location(pkg: &InstalledPackage, offset: usize) -> String {
         Some(at) => {
             let line_start = pkg.source[..offset].rfind('\n').map_or(0, |i| i + 1);
             let column = pkg.source[line_start..offset].chars().count() + 1;
-            format!("{}/{}:{}:{}", pkg.name, at.file, at.line, column)
+            format!(
+                "{}:{}:{}",
+                pkg.origin.display_file(&pkg.name, at.file),
+                at.line,
+                column
+            )
         }
         None => format!("{} {}", pkg.name, pkg.version),
     }
@@ -1288,6 +1442,10 @@ struct Edit {
     /// If this edit splices in the assembled imported-function text, the
     /// byte offset within `replacement` where that text starts.
     splice_offset: Option<usize>,
+    /// Text laplace wrote that stands for no line of the source (the
+    /// specialized functions appended to a `functions { }` block), so the
+    /// source map leaves it unmapped.
+    generated: bool,
 }
 
 /// Apply a set of non-overlapping edits (in original-source byte offsets) in
@@ -1327,7 +1485,7 @@ fn apply_edits(source: &str, mut edits: Vec<Edit>) -> (String, Option<usize>, So
             // `pkg::func` call being the only other kind of replacement --
             // maps approximately to where the original text it replaced
             // started.
-            let kind = if edit.splice_offset.is_some() {
+            let kind = if edit.splice_offset.is_some() || edit.generated {
                 SegmentKind::Unmapped
             } else {
                 SegmentKind::Approx(edit.range.start)
@@ -1436,6 +1594,32 @@ matrix rbf_cov(vector x, real alpha, real rho) {
     }
 
     // ---- existing single-level behaviour (must not regress) -------------
+
+    #[test]
+    fn a_forward_declaration_directly_above_its_definition_is_mangled_with_it() {
+        // Rough edge 1: with no blank line between them, neither was
+        // renamed, and a model defining its own `grow` then collided.
+        let lib = "real grow(real t);\nreal grow(real t) { return t; }\nreal twice(real t) { return 2 * grow(t); }\n";
+        let model = "library {\n  import curves\n}\nfunctions {\n  real grow(real t) { return 3 * t; }\n}\nparameters { real a; }\nmodel { target += curves::twice(a) + grow(a); }\n";
+        let block = parse_library_block(model).unwrap();
+        let out = generate(
+            model,
+            block.as_ref(),
+            &[lib_package("curves", lib, &["twice"], &[])],
+        )
+        .unwrap();
+        assert!(out.contains("real curves__grow(real t);\n"), "{out}");
+        assert!(
+            out.contains("real curves__grow(real t) { return t; }"),
+            "{out}"
+        );
+        assert!(out.contains("2 * curves__grow(t)"), "{out}");
+        assert!(out.contains("real grow(real t) { return 3 * t; }"), "{out}");
+        assert!(
+            out.contains("// curves v1.0.0 (private) -- curves/curves.laplacelib:2"),
+            "{out}"
+        );
+    }
 
     #[test]
     fn end_to_end_gps_rbf_cov_example_synthesizes_functions_block() {
@@ -1716,6 +1900,26 @@ model {
             err.to_string().contains("`gp::marginal_normal` is private"),
             "{err}"
         );
+        // Rough edge 8: a `.stan` file has no `pub`; `exports` decides.
+        assert!(
+            err.to_string()
+                .contains("defined in a plain `.stan` file, whose public functions are the ones listed in `exports`"),
+            "{err}"
+        );
+
+        let mut lib = InstalledPackage::leaf(
+            "gp",
+            "1.0.0",
+            "real helper(real x) {\n  return x;\n}\n",
+            vec![],
+        );
+        lib.origin = PackageOrigin::single_file("gp.laplacelib", lib.source.len());
+        let source = "library {\n  import gp\n}\nmodel {\n  real a = gp::helper(1);\n}\n";
+        let block = parse_library_block(source).unwrap();
+        let err = generate(source, block.as_ref(), &[lib])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only items marked `pub`"), "{err}");
     }
 
     #[test]
@@ -1728,6 +1932,7 @@ model {
             CodegenError::FunctionNotExported {
                 package: "gps".to_string(),
                 func: "nope".to_string(),
+                location: "<source>:5:12".to_string(),
             }
         );
     }
@@ -1972,6 +2177,7 @@ model {
             CodegenError::FunctionNotExported {
                 package: "gps".to_string(),
                 func: "secret_helper".to_string(),
+                location: "<source>:5:12".to_string(),
             }
         );
     }
@@ -1985,6 +2191,7 @@ model {
             CodegenError::UnknownPackageReference {
                 package: "gps".to_string(),
                 func: "rbf_cov".to_string(),
+                location: "<source>:2:12".to_string(),
             }
         );
     }
@@ -2170,6 +2377,20 @@ model {
         let block = parse_library_block(source).unwrap();
         let output = generate(source, block.as_ref(), &[gps_package()]).unwrap();
         assert!(output.contains("return gps__rbf_cov(x, alpha, rho)[1, 1];"));
+    }
+
+    /// Rough edge 36: each output line knows the model line it came from.
+    #[test]
+    fn output_lines_know_their_model_lines() {
+        let source = "data {\n  int n;\n}\nmodel {\n}\n";
+        let (generated, _) =
+            generate_with_source_map(source, None, &[], &CodegenOptions::inline()).unwrap();
+        assert_eq!(
+            generated.source_lines,
+            vec![Some(1), Some(2), Some(3), Some(4), Some(5)]
+        );
+        assert_eq!(generated.origin_of_line(2).as_deref(), Some("<source>:2"));
+        assert_eq!(generated.origin_of_line(0), None);
     }
 
     #[test]
@@ -2444,6 +2665,7 @@ model {
             CodegenError::UnknownPackageReference {
                 package: "stats".to_string(),
                 func: "mean_".to_string(),
+                location: "<source>:5:12".to_string(),
             }
         );
     }

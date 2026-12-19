@@ -32,12 +32,63 @@ pub struct ProjectManifest {
 /// A single dependency entry in the project manifest: either the plain
 /// string form (a semver range, resolved via the local registry) or the
 /// table form (a git source).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum Dependency {
     Range(String),
     Git(GitDependency),
     Path(PathDependency),
+}
+
+/// Not `#[serde(untagged)]` on the way in: an untagged enum reports any
+/// mistake in a table as "data did not match any variant of untagged enum
+/// Dependency" (rough edge 63). Pick the form by its keys instead, so the
+/// error is the one that form gives (`unknown field `tag`, expected `path`
+/// or `subdir``), still pointing at the entry.
+impl<'de> Deserialize<'de> for Dependency {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = toml::Value::deserialize(deserializer)?;
+        match value {
+            toml::Value::String(range) => Ok(Dependency::Range(range)),
+            toml::Value::Table(table) if table.contains_key("path") => {
+                PathDependency::deserialize(toml::Value::Table(table))
+                    .map(Dependency::Path)
+                    .map_err(|e| D::Error::custom(format!("path dependency: {}", e.message())))
+            }
+            toml::Value::Table(table) if table.contains_key("git") => {
+                GitDependency::deserialize(toml::Value::Table(table))
+                    .map(Dependency::Git)
+                    .map_err(|e| D::Error::custom(format!("git dependency: {}", e.message())))
+            }
+            toml::Value::Table(table) if table.contains_key("version") => {
+                let range = table
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("^1.0");
+                Err(D::Error::custom(format!(
+                    "a dependency from the registry is a plain range: write `\"{range}\"` \
+                     instead of the table"
+                )))
+            }
+            toml::Value::Table(_) => Err(D::Error::custom(
+                "a dependency table needs `git` (with `tag` or `rev`) or `path`; a dependency \
+                 from the registry is a plain range, as in `name = \"^1.0\"`",
+            )),
+            other => {
+                let kind = other.type_str();
+                let article = if kind.starts_with(['a', 'i']) {
+                    "an"
+                } else {
+                    "a"
+                };
+                Err(D::Error::custom(format!(
+                    "a dependency is a version range (`\"^1.0\"`) or a table with `git` or \
+                     `path`, not {article} {kind}"
+                )))
+            }
+        }
+    }
 }
 
 impl Dependency {
@@ -418,6 +469,28 @@ pub enum ManifestError {
         found: String,
     },
 
+    #[error(
+        "{path} requires laplace {required}, which ends before this compiler (laplace {running})\n  \
+         help: {help}"
+    )]
+    CompilerTooNew {
+        path: PathBuf,
+        required: String,
+        running: String,
+        help: String,
+    },
+
+    #[error(
+        "{path}: `version = \"{version}\"` is not a valid version: {source}\n  help: a version has \
+         three numbers, as in `1.0.0`"
+    )]
+    InvalidPackageVersion {
+        path: PathBuf,
+        version: String,
+        #[source]
+        source: semver::Error,
+    },
+
     #[error("{path}: `laplace = \"{value}\"` is not a valid version requirement: {source}")]
     InvalidCompilerRequirement {
         path: PathBuf,
@@ -425,6 +498,65 @@ pub enum ManifestError {
         #[source]
         source: semver::Error,
     },
+}
+
+impl ManifestError {
+    /// The same error, naming `path` as the file it is about: for a path
+    /// dependency read from its cached copy, the user's own file (rough
+    /// edge 67).
+    pub fn shown_at(self, path: &Path) -> Self {
+        use ManifestError::*;
+        let p = path.to_path_buf();
+        match self {
+            Io { source, .. } => Io { path: p, source },
+            Parse { source, .. } => Parse { path: p, source },
+            Serialize { source, .. } => Serialize { path: p, source },
+            CompilerTooOld {
+                required, running, ..
+            } => CompilerTooOld {
+                path: p,
+                required,
+                running,
+            },
+            CompilerTooNew {
+                required,
+                running,
+                help,
+                ..
+            } => CompilerTooNew {
+                path: p,
+                required,
+                running,
+                help,
+            },
+            KernelPackageNeedsCompilerRequirement {
+                kind,
+                since,
+                requirement,
+                found,
+                ..
+            } => KernelPackageNeedsCompilerRequirement {
+                path: p,
+                kind,
+                since,
+                requirement,
+                found,
+            },
+            InvalidCompilerRequirement { value, source, .. } => InvalidCompilerRequirement {
+                path: p,
+                value,
+                source,
+            },
+            InvalidPackageVersion {
+                version, source, ..
+            } => InvalidPackageVersion {
+                path: p,
+                version,
+                source,
+            },
+            other => other,
+        }
+    }
 }
 
 /// Check a manifest's `laplace = "<range>"` against the running compiler.
@@ -454,10 +586,81 @@ fn check_compiler_requirement_against(
     if req.matches(running) {
         return Ok(());
     }
+    if let Some(help) = too_new_help(required, &req, running) {
+        return Err(ManifestError::CompilerTooNew {
+            path: path.to_path_buf(),
+            required: required.to_string(),
+            running: running.to_string(),
+            help,
+        });
+    }
     Err(ManifestError::CompilerTooOld {
         path: path.to_path_buf(),
         required: required.to_string(),
         running: running.to_string(),
+    })
+}
+
+/// The lowest version a comparator admits, if it has a lower bound.
+fn comparator_lower_bound(c: &semver::Comparator) -> Option<semver::Version> {
+    use semver::Op;
+    let (major, minor, patch) = (c.major, c.minor, c.patch);
+    let (major, minor, patch) = match c.op {
+        Op::Exact | Op::GreaterEq | Op::Tilde | Op::Caret | Op::Wildcard => {
+            (major, minor.unwrap_or(0), patch.unwrap_or(0))
+        }
+        Op::Greater => match (minor, patch) {
+            (None, _) => (major + 1, 0, 0),
+            (Some(m), None) => (major, m + 1, 0),
+            (Some(m), Some(p)) => (major, m, p + 1),
+        },
+        _ => return None,
+    };
+    Some(semver::Version::new(major, minor, patch))
+}
+
+/// When `req` refuses `running` only because the compiler is *newer* than
+/// it allows (rough edge 63: `laplace = "0.4"` means `^0.4`, which a 0.5
+/// compiler fails), the help to give instead of "update the compiler".
+/// `None` when some comparator wants a newer compiler: then updating is
+/// the right advice.
+fn too_new_help(
+    required: &str,
+    req: &semver::VersionReq,
+    running: &semver::Version,
+) -> Option<String> {
+    let plain = semver::Version::new(running.major, running.minor, running.patch);
+    let mut lowest: Option<semver::Version> = None;
+    for c in &req.comparators {
+        let lower = comparator_lower_bound(c);
+        if let Some(l) = &lower {
+            if lowest.as_ref().is_none_or(|cur| l > cur) {
+                lowest = Some(l.clone());
+            }
+        }
+        if c.matches(running) {
+            continue;
+        }
+        if lower.is_some_and(|l| plain < l) {
+            return None;
+        }
+    }
+    let suggestion = match &lowest {
+        Some(l) if l.patch == 0 => format!("laplace = \">={}.{}\"", l.major, l.minor),
+        Some(l) => format!("laplace = \">={l}\""),
+        None => "laplace = \">=...\"".to_string(),
+    };
+    let bare = required
+        .trim_start()
+        .starts_with(|ch: char| ch.is_ascii_digit());
+    Some(if bare && req.comparators.len() == 1 {
+        format!(
+            "a range without an operator means `^{}`, which does not include laplace \
+             {running}; if newer compilers are fine, write `{suggestion}`",
+            required.trim()
+        )
+    } else {
+        format!("if newer compilers are fine, widen the range, for example to `{suggestion}`")
     })
 }
 
@@ -509,6 +712,73 @@ pub fn check_project_compiler_requirement(path: &Path) -> Result<(), ManifestErr
     check_compiler_requirement(path, table.get("laplace").and_then(|v| v.as_str()))
 }
 
+/// Every top-level key a `laplace.toml` can have: a project's, and a
+/// package's (a package folder is also a project when its tests need
+/// dependencies).
+pub const KNOWN_MANIFEST_KEYS: &[&str] = &[
+    "laplace",
+    "dependencies",
+    "name",
+    "version",
+    "description",
+    "authors",
+    "license",
+    "repository",
+    "credits",
+    "kind",
+    "exports",
+];
+
+/// Warnings for top-level keys of `laplace.toml` that this compiler does
+/// not know (rough edge 63). They are ignored, not refused, so that a newer
+/// compiler can add keys older ones skip; the warning keeps a misspelling
+/// from going unnoticed. Best effort: an unreadable file gives none.
+pub fn unknown_key_warnings(path: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(table) = toml::from_str::<toml::Table>(&text) else {
+        return Vec::new();
+    };
+    table
+        .keys()
+        .filter(|key| !KNOWN_MANIFEST_KEYS.contains(&key.as_str()))
+        .map(|key| {
+            let hint = KNOWN_MANIFEST_KEYS
+                .iter()
+                .filter(|known| edit_distance(key, known) <= 2)
+                .min_by_key(|known| edit_distance(key, known))
+                .map(|known| format!(" (did you mean `{known}`?)"))
+                .unwrap_or_default();
+            format!(
+                "{}: `{key}` is not a key laplace {} knows, so it is ignored{hint}",
+                path.display(),
+                crate::version::current()
+            )
+        })
+        .collect()
+}
+
+/// Levenshtein distance, for "did you mean".
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cur = row[j + 1];
+            row[j + 1] = if ca == *cb {
+                prev
+            } else {
+                1 + prev.min(row[j]).min(cur)
+            };
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
 /// Read a project's `laplace.toml`. A missing file is treated as an empty
 /// manifest (no dependencies yet) rather than an error, so a fresh project
 /// can run `laplace add` before `laplace.toml` exists.
@@ -529,10 +799,6 @@ pub fn write_project_manifest(
     path: &Path,
     manifest: &ProjectManifest,
 ) -> Result<(), ManifestError> {
-    let fresh = toml::to_string_pretty(manifest).map_err(|source| ManifestError::Serialize {
-        path: path.to_path_buf(),
-        source,
-    })?;
     // Edit the file that is there rather than replacing it: everything
     // this struct does not model (comments, a package's `name` and
     // `version` when `laplace add` runs inside a library) must survive.
@@ -544,7 +810,14 @@ pub fn write_project_manifest(
             merge_project_keys(&mut doc, manifest);
             doc.to_string()
         }
-        None => fresh,
+        // A new file goes through the same merge, so its dependencies are
+        // inline tables like every later one, not `[dependencies.name]`
+        // sub-tables (rough edge 63).
+        None => {
+            let mut doc = toml_edit::DocumentMut::new();
+            merge_project_keys(&mut doc, manifest);
+            doc.to_string()
+        }
     };
     fs::write(path, text).map_err(|source| ManifestError::Io {
         path: path.to_path_buf(),
@@ -633,6 +906,15 @@ pub fn read_package_manifest(path: &Path) -> Result<PackageManifest, ManifestErr
     })?;
     let manifest = parse_checked(path, &text, |m: &PackageManifest| m.laplace.as_deref())?;
     check_kernel_package_gate(path, &manifest)?;
+    // Rough edge 63: `version = "0.2"` used to be accepted here and fail
+    // later with a message that named neither the file nor the package.
+    semver::Version::parse(&manifest.version).map_err(|source| {
+        ManifestError::InvalidPackageVersion {
+            path: path.to_path_buf(),
+            version: manifest.version.clone(),
+            source,
+        }
+    })?;
     Ok(manifest)
 }
 
@@ -679,6 +961,130 @@ pub fn write_package_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- rough edge 63 ----------------------------------------------------
+
+    fn requirement_error(required: &str, running: &str) -> String {
+        check_compiler_requirement_against(
+            Path::new("laplace.toml"),
+            Some(required),
+            &semver::Version::parse(running).unwrap(),
+        )
+        .unwrap_err()
+        .to_string()
+    }
+
+    #[test]
+    fn a_bare_range_that_a_newer_compiler_fails_says_so_instead_of_update() {
+        let err = requirement_error("0.4", "0.5.0");
+        assert!(
+            err.contains("ends before this compiler (laplace 0.5.0)"),
+            "{err}"
+        );
+        assert!(err.contains("means `^0.4`"), "{err}");
+        assert!(err.contains("`laplace = \">=0.4\"`"), "{err}");
+        assert!(!err.contains("self-update"), "{err}");
+    }
+
+    #[test]
+    fn an_upper_bound_below_the_compiler_suggests_widening() {
+        let err = requirement_error(">=0.3, <0.5", "0.5.0");
+        assert!(err.contains("widen the range"), "{err}");
+        assert!(err.contains("`laplace = \">=0.3\"`"), "{err}");
+    }
+
+    #[test]
+    fn a_requirement_above_the_compiler_still_says_update() {
+        for required in ["^0.7", ">=0.6", "0.7", ">=0.3, >=0.6"] {
+            let err = requirement_error(required, "0.5.0");
+            assert!(err.contains("self-update"), "{required}: {err}");
+        }
+    }
+
+    fn parse_deps(text: &str) -> Result<ProjectManifest, String> {
+        toml::from_str::<ProjectManifest>(text).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_wrong_key_in_a_path_dependency_is_named() {
+        let err = parse_deps("[dependencies]\nc = { path = \"../c\", tag = \"x\" }\n").unwrap_err();
+        assert!(
+            err.contains("path dependency: unknown field `tag`"),
+            "{err}"
+        );
+        assert!(!err.contains("untagged"), "{err}");
+    }
+
+    #[test]
+    fn a_cargo_style_version_table_says_to_write_the_range() {
+        let err = parse_deps("[dependencies]\nc = { version = \"1.2\" }\n").unwrap_err();
+        assert!(
+            err.contains("write `\"1.2\"` instead of the table"),
+            "{err}"
+        );
+        let err = parse_deps("[dependencies]\nc = { foo = 1 }\n").unwrap_err();
+        assert!(err.contains("needs `git`"), "{err}");
+        let err = parse_deps("[dependencies]\nc = 3\n").unwrap_err();
+        assert!(err.contains("not an integer"), "{err}");
+    }
+
+    #[test]
+    fn every_dependency_form_still_reads() {
+        let m = parse_deps(
+            "[dependencies]\na = \"^1.0\"\nb = { git = \"u\", tag = \"t\" }\n\
+             c = { path = \"../c\", subdir = \"s\" }\n",
+        )
+        .unwrap();
+        assert_eq!(m.dependencies["a"], Dependency::Range("^1.0".into()));
+        assert!(matches!(m.dependencies["b"], Dependency::Git(_)));
+        assert!(matches!(m.dependencies["c"], Dependency::Path(_)));
+    }
+
+    #[test]
+    fn a_package_version_with_two_numbers_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("laplace.toml");
+        fs::write(&path, "name = \"c\"\nversion = \"0.2\"\n").unwrap();
+        let err = read_package_manifest(&path).unwrap_err().to_string();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(
+            err.contains("`version = \"0.2\"` is not a valid version"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn unknown_top_level_keys_are_warned_about_with_a_suggestion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("laplace.toml");
+        fs::write(
+            &path,
+            "naem = \"x\"\nzzz = 1\nlaplace = \">=0.1\"\n[dependencies]\n",
+        )
+        .unwrap();
+        let warnings = unknown_key_warnings(&path);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("`naem`") && warnings[0].contains("did you mean `name`?"));
+        assert!(warnings[1].contains("`zzz`") && !warnings[1].contains("did you mean"));
+    }
+
+    #[test]
+    fn a_new_manifest_writes_inline_dependency_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("laplace.toml");
+        let mut manifest = ProjectManifest::default();
+        manifest.dependencies.insert(
+            "curves".into(),
+            Dependency::Path(PathDependency {
+                path: "../curves".into(),
+                subdir: None,
+            }),
+        );
+        write_project_manifest(&path, &manifest).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "[dependencies]\ncurves = { path = \"../curves\" }\n");
+        assert_eq!(read_project_manifest(&path).unwrap(), manifest);
+    }
 
     #[test]
     fn missing_project_manifest_reads_as_empty() {

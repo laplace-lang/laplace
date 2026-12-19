@@ -194,6 +194,15 @@ fn sgld_and_sghmc_recover_a_linear_regression() {
             ],
         );
         assert!(ok, "{kernel}: {err}");
+        // The header names both halves and the batch size, so the run can
+        // be repeated from its files.
+        let first = std::fs::read_to_string(d.join(stdout.lines().next().unwrap())).unwrap();
+        assert!(
+            first.contains(
+                "\n# laplace_target = prior + lik, batches of 50 (./model.lapkernel, sha256: "
+            ),
+            "{first}"
+        );
         let beta = draws(&d, &stdout);
         for j in 0..D {
             let n = beta[j].len() as f64;
@@ -223,5 +232,112 @@ fn sgld_and_sghmc_recover_a_linear_regression() {
                 sd[j]
             );
         }
+    }
+}
+
+/// Rough edge 60: on a neural network the curvature changes sign along
+/// the chain's path, and the warmup's preconditioner used to average it
+/// to almost 0 -- weights of 1e154, with no error and a normal-looking
+/// CSV. The preconditioner now averages the curvature's square, which
+/// cannot cancel. One hidden layer of 8 tanh units, 24 weights, 1000
+/// observations with a gap in the middle, batches of 100.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn sgld_and_sghmc_stay_bounded_on_a_neural_network() {
+    const NET: &str = "functions {
+  real prior(matrix W, vector v) {
+    return normal_lpdf(to_vector(W) | 0, 2) + normal_lpdf(v | 0, 1);
+  }
+  real likelihood(matrix X, vector y, matrix W, vector v) {
+    vector[rows(X)] f = tanh(X * W) * v;
+    return normal_lpdf(y | f, 0.3);
+  }
+}
+";
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("jax_sgmcmc_network");
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("network.lapkernel"), NET).unwrap();
+    let n = 1000;
+    let xs: Vec<f64> = (0..n)
+        .map(|i| {
+            // Evenly over [-2, -0.6] and [0.6, 2]: nothing in the gap.
+            let u = i as f64 / (n - 1) as f64;
+            if u < 0.5 {
+                -2.0 + 2.8 * u
+            } else {
+                0.6 + 2.8 * (u - 0.5)
+            }
+        })
+        .collect();
+    let ys: Vec<f64> = xs
+        .iter()
+        .enumerate()
+        .map(|(i, x)| x.sin() * 1.5 + 0.3 * (((i * 7919) as f64 * 0.618_033_988_7).fract() - 0.5))
+        .collect();
+    let rows: Vec<Vec<f64>> = xs.iter().map(|x| vec![1.0, *x]).collect();
+    std::fs::write(
+        d.join("net.json"),
+        json!({"N": n, "H": 8, "X": rows, "y": ys}).to_string(),
+    )
+    .unwrap();
+    for kernel in ["sgld", "sghmc"] {
+        std::fs::write(
+            d.join(format!("{kernel}.lapsampler")),
+            format!(
+                "sampler network {{\n  target {{\n    data {{\n      int<lower=1> N;\n      \
+                 int<lower=1> H;\n      batch(100) {{ matrix[N, 2] X; vector[N] y; }}\n    }}\n    \
+                 parameters {{ matrix[2, H] W; vector[H] v; }}\n    \
+                 log_prior = ./network.lapkernel::prior(W, v);\n    \
+                 log_likelihood = ./network.lapkernel::likelihood(X, y, W, v);\n  }}\n  \
+                 kernel {{ rest : {kernel}(); }}\n}}\n"
+            ),
+        )
+        .unwrap();
+        let out = d.join(kernel);
+        let (ok, stdout, err) = cli(
+            &d,
+            &[
+                "sample",
+                "--backend",
+                "jax",
+                "--sampler",
+                &format!("{kernel}.lapsampler"),
+                "--data",
+                "net.json",
+                "--chains",
+                "8",
+                "--seed",
+                "3",
+                "--warmup",
+                "2000",
+                "--draws",
+                "20000",
+                "--thin",
+                "20",
+                "--output-dir",
+                out.to_str().unwrap(),
+            ],
+        );
+        assert!(ok, "{kernel}: {err}");
+        let mut largest = 0f64;
+        for p in stdout.lines() {
+            let text = std::fs::read_to_string(d.join(p)).unwrap();
+            let mut lines = text.lines().filter(|l| !l.starts_with('#'));
+            let head: Vec<&str> = lines.next().unwrap().split(',').collect();
+            let at: Vec<usize> = (0..head.len())
+                .filter(|&k| head[k].starts_with("W.") || head[k].starts_with("v."))
+                .collect();
+            assert_eq!(at.len(), 24, "{head:?}");
+            for l in lines {
+                let row: Vec<f64> = l.split(',').map(|v| v.parse().unwrap()).collect();
+                for &k in &at {
+                    assert!(row[k].is_finite(), "{kernel}: {}", row[k]);
+                    largest = largest.max(row[k].abs());
+                }
+            }
+        }
+        eprintln!("{kernel}: largest |weight| {largest:.3}");
+        assert!(largest < 50.0, "{kernel}: a weight reached {largest}");
     }
 }

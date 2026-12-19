@@ -56,7 +56,7 @@ use crate::parser::body::{self, BodyError, BodyOwner};
 use crate::parser::brace_match::{is_ident_char, CodeMask};
 use crate::parser::declarations::declarations;
 use crate::parser::placeholder::{parse_declarations, PlaceholderDecl, PlaceholderError};
-use crate::parser::types::{matching_paren, split_top_level_args};
+use crate::parser::types::{blank_comments, matching_paren, one_line, split_top_level_args};
 use crate::parser::visibility::Visibility;
 
 /// The keyword that introduces a template definition.
@@ -105,9 +105,21 @@ pub struct TemplateDef {
     pub keyword_offset: usize,
     /// Placeholders declared but never used, for a warning.
     pub unused: Vec<String>,
+    /// The `@laplace` comment directly above, for `laplace doc`.
+    pub doc: Option<crate::parser::signatures::Doc>,
 }
 
 impl TemplateDef {
+    /// The header as a reader would write it: `ncp($name: ident, $N: expr)`.
+    pub fn signature(&self) -> String {
+        let params: Vec<String> = self
+            .params
+            .iter()
+            .map(|p| format!("${}: {}", p.name, p.kind))
+            .collect();
+        format!("{}({})", self.name, params.join(", "))
+    }
+
     /// The names this template declares, as written -- placeholder
     /// tokens, not yet substituted.
     pub fn declared_tokens(&self) -> Vec<String> {
@@ -179,6 +191,12 @@ pub enum TemplateError {
     #[error("`@use` needs a package-qualified template name, as `pkg::{template}`")]
     UnqualifiedUse { template: String, offset: usize },
 
+    #[error("`@use` inside a block")]
+    UseInsideBlock { offset: usize },
+
+    #[error("`@use pkg::template(...)` must end with `;`")]
+    UseWithoutSemicolon { offset: usize },
+
     #[error("template `{name}`: `{block}` is not a Stan program block a template may fill")]
     BadBlock {
         name: String,
@@ -223,6 +241,8 @@ impl TemplateError {
             TemplateError::MalformedDefinition { offset }
             | TemplateError::MalformedUse { offset }
             | TemplateError::UnqualifiedUse { offset, .. }
+            | TemplateError::UseInsideBlock { offset }
+            | TemplateError::UseWithoutSemicolon { offset }
             | TemplateError::BadBlock { offset, .. }
             | TemplateError::DuplicateBlock { offset, .. }
             | TemplateError::StrayText { offset, .. }
@@ -242,6 +262,15 @@ impl TemplateError {
             TemplateError::UnqualifiedUse { template, .. } => format!(
                 "templates live in packages, so name the package: `@use pkg::{template}(...);`"
             ),
+            TemplateError::UseInsideBlock { .. } => {
+                "`@use` adds pieces to several blocks, so it is written at the top level, \
+                 outside every block; to expand statements at this spot, a library offers a \
+                 macro and you write `@expand pkg::macro(...);`"
+                    .to_string()
+            }
+            TemplateError::UseWithoutSemicolon { .. } => {
+                "add the `;` after the closing parenthesis".to_string()
+            }
             TemplateError::BadBlock { .. } => format!(
                 "a template may fill {}; `functions` is not one of them",
                 TEMPLATE_BLOCK_NAMES.join(", ")
@@ -362,6 +391,7 @@ pub fn find_templates(
             range: start..end,
             keyword_offset: keyword,
             unused: Vec::new(),
+            doc: doc_above(source, start, keyword),
         };
         templates.push(validate(template)?);
         search_from = close_brace + 1;
@@ -385,7 +415,9 @@ fn split_pieces(
     for block in &blocks {
         // Nothing but whitespace may sit between pieces: a template body
         // is a list of blocks, not a Stan program.
-        let between = text[covered..block.byte_range.start].trim();
+        // Comments are fine there (rough edge 15).
+        let between = blank_comments(&text[covered..block.byte_range.start]);
+        let between = between.trim();
         if !between.is_empty() {
             return Err(TemplateError::StrayText {
                 name: name.to_string(),
@@ -416,7 +448,8 @@ fn split_pieces(
         });
     }
 
-    let trailing = text[covered..].trim();
+    let trailing = blank_comments(&text[covered..]);
+    let trailing = trailing.trim();
     if !trailing.is_empty() {
         return Err(TemplateError::StrayText {
             name: name.to_string(),
@@ -476,6 +509,17 @@ pub fn find_use_statements(source: &str) -> Result<Vec<UseStatement>, TemplateEr
         }
 
         let malformed = || TemplateError::MalformedUse { offset: keyword };
+        // Rough edge 18: it used to expand as if it were outside.
+        let depth = (0..keyword)
+            .filter(|&i| mask.is_real(i))
+            .fold(0i64, |d, i| match bytes[i] {
+                b'{' => d + 1,
+                b'}' => d - 1,
+                _ => d,
+            });
+        if depth > 0 {
+            return Err(TemplateError::UseInsideBlock { offset: keyword });
+        }
 
         let ref_start = skip_space(source, after_keyword);
         let mut at = ref_start;
@@ -501,17 +545,21 @@ pub fn find_use_statements(source: &str) -> Result<Vec<UseStatement>, TemplateEr
             return Err(malformed());
         }
         let close_paren = matching_paren(source, open_paren).ok_or_else(malformed)?;
-        let args: Vec<String> = split_top_level_args(&source[open_paren + 1..close_paren])
-            .into_iter()
-            .map(|arg| arg.trim().to_string())
-            .filter(|arg| !arg.is_empty())
-            .collect();
+        let args: Vec<String> =
+            split_top_level_args(&blank_comments(&source[open_paren + 1..close_paren]))
+                .into_iter()
+                .map(|arg| one_line(arg.trim()))
+                .filter(|arg| !arg.is_empty())
+                .collect();
 
         // The statement ends at its `;`, and takes the rest of its line
         // with it so removing it leaves no stray blank line.
         let mut end = skip_space(source, close_paren + 1);
         if bytes.get(end) == Some(&b';') {
             end += 1;
+        } else {
+            // Rough edge 21: the documented form has one.
+            return Err(TemplateError::UseWithoutSemicolon { offset: keyword });
         }
         while end < bytes.len() && matches!(bytes[end], b' ' | b'\t' | b'\r') {
             end += 1;
@@ -534,12 +582,23 @@ pub fn find_use_statements(source: &str) -> Result<Vec<UseStatement>, TemplateEr
     Ok(statements)
 }
 
+/// The `@laplace` doc in the comment lines between `start` (from
+/// [`attached_comment_start`]) and the line of `keyword`.
+pub(crate) fn doc_above(
+    source: &str,
+    start: usize,
+    keyword: usize,
+) -> Option<crate::parser::signatures::Doc> {
+    let line_start = source[..keyword].rfind('\n').map_or(0, |i| i + 1);
+    crate::parser::signatures::doc_in_comment(&source[start.min(line_start)..line_start])
+}
+
 /// Where the item starting at `at` really begins: the first line of
 /// the `//` comment block directly above it, if there is one.
 ///
 /// A comment only counts when nothing but whitespace separates it from
 /// the item, matching how a function's doc comment attaches.
-fn attached_comment_start(source: &str, at: usize) -> usize {
+pub(crate) fn attached_comment_start(source: &str, at: usize) -> usize {
     let mut start = source[..at].rfind('\n').map_or(0, |i| i + 1);
     loop {
         let Some(previous_end) = source[..start].strip_suffix('\n') else {
@@ -732,6 +791,14 @@ mod tests {
     }
 
     #[test]
+    fn comments_between_pieces_are_allowed() {
+        let template = parse_one(
+            "pub @template t($n: ident) { // a note\n  // the parameter\n  parameters {\n    real $n;\n  }\n  /* its prior */\n  model {\n    $n ~ std_normal();\n  }\n  // done\n}\n",
+        );
+        assert_eq!(template.pieces.len(), 2);
+    }
+
+    #[test]
     fn a_statement_outside_any_block_piece_is_rejected() {
         let err = error("@template t($n: ident) {\n  $n ~ std_normal();\n}\n");
         assert!(matches!(err, TemplateError::StrayText { .. }), "{err:?}");
@@ -818,6 +885,23 @@ mod tests {
     }
 
     // ---- `@use` ------------------------------------------------------
+
+    #[test]
+    fn a_use_inside_a_block_or_without_its_semicolon_is_refused() {
+        // Rough edges 18 and 21.
+        let src = "model {\n  @use groups::varying(a, P);\n}\n";
+        assert!(matches!(
+            find_use_statements(src).unwrap_err(),
+            TemplateError::UseInsideBlock { .. }
+        ));
+        let src = "@use groups::varying(a, P)\nmodel { }\n";
+        assert!(matches!(
+            find_use_statements(src).unwrap_err(),
+            TemplateError::UseWithoutSemicolon { .. }
+        ));
+        let src = "// model { @use x::y(a) }\n@use groups::varying(a, P) ;\nmodel { }\n";
+        assert_eq!(find_use_statements(src).unwrap().len(), 1);
+    }
 
     #[test]
     fn a_use_statement_parses_into_a_package_name_and_arguments() {

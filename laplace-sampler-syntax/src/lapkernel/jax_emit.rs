@@ -1780,6 +1780,9 @@ impl<'a> Emitter<'a> {
                 }
                 self.line(format!("_t = _rt.{name}({})", parts.join(", ")));
             }
+            // Rough edge 56: print lowers to nothing on JAX (no host
+            // callbacks); the checker warns.
+            "print" => {}
             "stat" => {
                 let ExprKind::Str(s) = &args[0].kind else {
                     return;
@@ -2357,6 +2360,23 @@ impl<'a> Emitter<'a> {
             );
             let got = (format!("_rt.array_get({b}, {i})"), *elem, ATOM);
             return self.index_expr(got, &idx[1..], span, name);
+        }
+        // `v[idx]` with an array of indices: only in a target, where the
+        // array is the data, full, so the gather has a fixed shape.
+        if let (Ty::Vector(_), [ix]) = (&bt, idx) {
+            let (i, it, _) = self.expr(ix);
+            if matches!(it, Ty::Array(..)) {
+                self.check(
+                    &format!("_rt.multi_out_of_range({b}, {i})"),
+                    span,
+                    format!("`{name}`: an index out of range 1..size({name})"),
+                );
+                return (
+                    format!("_rt.multi_get({b}, {i})"),
+                    Ty::Vector(super::types::Size::Unknown),
+                    ATOM,
+                );
+            }
         }
         let i = self.indices(idx);
         (format!("{}[{i}]", wrap(&b, bp, ATOM)), Ty::Real, ATOM)
@@ -3171,7 +3191,9 @@ mod tests {
             .iter()
             .filter(|e| matches!(e.kind, Kind::Function { .. }))
             .map(|e| e.name)
-            .filter(|n| !LOWERED.contains(n) && !["append", "propose", "move", "stat"].contains(n))
+            .filter(|n| {
+                !LOWERED.contains(n) && !["append", "propose", "move", "stat", "print"].contains(n)
+            })
             .collect();
         assert!(missing.is_empty(), "not lowered: {missing:?}");
         let mut sorted = LOWERED.to_vec();

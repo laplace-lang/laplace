@@ -183,13 +183,29 @@ pub struct Location<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PackageOrigin {
     pub files: Vec<FileOrigin>,
+    /// Where an error message should say the package's files are, when
+    /// that is not `<package>/`: the user's own folder for a path
+    /// dependency, which is read from a cached copy (rough edge 67).
+    /// Never used for provenance comments, which must stay the same on
+    /// every machine.
+    pub display_dir: Option<String>,
 }
 
 impl PackageOrigin {
+    /// `<dir>/<file>` for an error message: `display_dir` if set, else the
+    /// package name.
+    pub fn display_file(&self, package: &str, file: &str) -> String {
+        match &self.display_dir {
+            Some(dir) => format!("{}/{file}", dir.trim_end_matches('/')),
+            None => format!("{package}/{file}"),
+        }
+    }
+
     /// A package whose whole body is one verbatim file -- a plain `.stan`
     /// package file, and the shape test fixtures use.
     pub fn single_file(file: impl Into<String>, len: usize) -> Self {
         PackageOrigin {
+            display_dir: None,
             files: vec![FileOrigin {
                 file: file.into(),
                 body_range: 0..len,
@@ -241,6 +257,7 @@ mod tests {
 
     fn line_of(result: &CutResult, offset: usize) -> usize {
         let origin = PackageOrigin {
+            display_dir: None,
             files: vec![FileOrigin {
                 file: "f.laplacelib".to_string(),
                 body_range: 0..result.text.len(),
@@ -347,6 +364,7 @@ mod tests {
         let body = format!("{first}\n{second}\n");
 
         let origin = PackageOrigin {
+            display_dir: None,
             files: vec![
                 FileOrigin {
                     file: "a.stan".to_string(),
@@ -383,6 +401,7 @@ mod tests {
     #[test]
     fn locate_returns_none_for_a_separator_between_files() {
         let origin = PackageOrigin {
+            display_dir: None,
             files: vec![FileOrigin {
                 file: "a.stan".to_string(),
                 body_range: 0..3,

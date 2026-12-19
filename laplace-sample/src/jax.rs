@@ -58,7 +58,7 @@ pub enum JaxTarget<'a> {
 pub const STAN_WARNING: &str = "warning: a Stan model on the JAX backend runs through BridgeStan, \
 on the CPU: every evaluation leaves JAX, so there is no speedup and the CPU backend (drop \
 --backend jax) is faster. This path is for conformance testing. help: for the GPU, write \
-the log density in JAX (--target file.py:function)";
+the model as a `target { }` in a .lapsampler, or as a JAX function (--target file.py:function)";
 
 /// How a draw reaches the CSV: as it is (a Python target), constrained by
 /// the Stan model, or by a `target { }`'s transforms.
@@ -331,12 +331,8 @@ pub fn sample(
     // The kernel: checked, marked, compiled. A .lapsampler gives it (one
     // line, `rest : <kernel>`), its run lengths and maybe the target.
     let (kernel_spec, label, file) = if args.sampler.ends_with(".lapsampler") {
-        anyhow::ensure!(
-            sets.is_empty(),
-            "--set does not apply to a .lapsampler (other than batch_size): kernel settings \
-             go in the file, e.g. mala(step_size = 0.1)"
-        );
-        let f = crate::lapsampler::SamplerFile::load(Path::new(&args.sampler))
+        // Rough edge 59: the other --set values change the first kernel.
+        let f = crate::lapsampler::SamplerFile::load_with_sets(Path::new(&args.sampler), &sets)
             .map_err(crate::lapsampler::errors)?;
         for w in &f.warnings {
             eprintln!("warning: {w}");
@@ -535,9 +531,20 @@ pub fn sample(
                     for (_, src) in &t.sources {
                         all.push_str(src);
                     }
+                    // A batched target: both halves, and the batch size
+                    // actually used (`--set batch_size` included), so the
+                    // run can be repeated from its files.
+                    let density = match &t.batch {
+                        None => t.entry.clone(),
+                        Some(b) => format!(
+                            "{} + {}, batches of {}",
+                            t.entry,
+                            b.likelihood,
+                            batch_size.unwrap_or(b.size)
+                        ),
+                    };
                     format!(
-                        "{} ({}, sha256: {})",
-                        t.entry,
+                        "{density} ({}, sha256: {})",
                         t.label,
                         crate::sha256_hex(all.as_bytes())
                     )
@@ -896,11 +903,14 @@ pub fn collect(cfg: &serde_json::Value) -> anyhow::Result<Collected> {
     })
 }
 
+/// laplace-jax is not on PyPI yet, so the hint installs it from the
+/// compiler's release tag, the same version by construction.
 pub(crate) fn install_help() -> String {
     format!(
         "the JAX backend runs `$LAPLACE_PYTHON -m laplace_jax.cli` (else python3); that \
-         Python needs jax and laplace-jax {v}: `pip install laplace-jax=={v}` (add \
-         \"jax[cuda12]\" for an NVIDIA GPU)",
+         Python needs jax and laplace-jax {v}: `pip install \
+         \"laplace-jax @ git+https://github.com/laplace-lang/laplace@v{v}#subdirectory=laplace-jax\"` \
+         (add \"jax[cuda12]\" for an NVIDIA GPU)",
         v = crate::VERSION
     )
 }

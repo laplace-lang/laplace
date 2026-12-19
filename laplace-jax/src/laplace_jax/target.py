@@ -69,7 +69,10 @@ def _value(kind, v):
             buf = jnp.stack(items)
         else:  # an empty array: its elements' shape is unknown, and unused
             buf = jnp.zeros((0,), dtype=float)
-        return _rt.GrowArray(buf, _rt.integer(len(items)))
+        # A data array is full and its length is fixed for the run: a
+        # Python int, so `size(a)` is static and `for (n in 1:size(a))`
+        # can be differentiated (JAX cannot through a traced bound).
+        return _rt.GrowArray(buf, len(items))
     raise ValueError(f"unknown data kind {kind!r}")
 
 

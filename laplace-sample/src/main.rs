@@ -16,7 +16,7 @@ use laplace_sample::sample::{check_sampler, display, sample, SampleArgs};
 #[command(
     name = "laplace-sample",
     version,
-    about = "Custom samplers for laplace models (BridgeStan backend)"
+    about = "Custom samplers for laplace models, on the CPU (through BridgeStan) or on JAX"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -35,8 +35,9 @@ enum Command {
         /// Data as a JSON file (cmdstanr::write_stan_json format)
         #[arg(long)]
         data: Option<PathBuf>,
-        /// A built-in sampler (nuts, rwm, mala, hmc), a .lapkernel file, or
-        /// a .lapsampler file composing kernels over parameter blocks
+        /// A built-in sampler (nuts, rwm, mala, hmc; on the JAX backend also
+        /// sgld, sghmc), a .lapkernel file, or a .lapsampler file composing
+        /// kernels over parameter blocks
         #[arg(long, default_value = "nuts")]
         sampler: String,
         /// Number of chains (default 4, or the .lapsampler's `optimize(starts = N)`;
@@ -69,8 +70,8 @@ enum Command {
         /// target_accept, max_depth. rwm, mala: step_size, target_accept,
         /// adapt. hmc: the same plus steps, jitter. A .lapkernel file: its
         /// int and real tuning values, adapt, and target_accept if it has
-        /// an @adapt(step_size) value (default: the tag's). Not for a
-        /// .lapsampler, whose settings are in the file.
+        /// an @adapt(step_size) value (default: the tag's). A .lapsampler:
+        /// the first kernel in the file.
         #[arg(long = "set", value_name = "KEY=VALUE")]
         set: Vec<String>,
         /// Directory for the CSV files (`<model>-<chain>.csv`)
@@ -84,11 +85,11 @@ enum Command {
         /// either, finite-diff. Experimental
         #[arg(long, value_parser = ["finite-diff", "autodiff"])]
         hessian: Option<String>,
-        /// Where the chains run: `cpu` (this program, the default) or `jax`
+        /// Where the chains run: `cpu` (the default) or `jax`
         /// (experimental: every chain at once in JAX, on a GPU if JAX has
         /// one; needs the Python package laplace-jax, run with
-        /// $LAPLACE_PYTHON, else python3). The kernel must be rwm, mala, a
-        /// .lapkernel marked `: jax`, or a .lapsampler with one kernel line
+        /// $LAPLACE_PYTHON, else python3). The kernel must be rwm, mala, sgld,
+        /// sghmc, a .lapkernel marked `: jax`, or a .lapsampler with one kernel line
         /// (`rest : <kernel>`). A .lapsampler's `target { }` runs only here
         #[arg(long, default_value = "cpu", value_parser = ["cpu", "jax"])]
         backend: String,
@@ -125,6 +126,7 @@ enum NewWhat {
     /// laplace.toml, kernels/<name>.lapkernel, tests/<name>.test.toml and
     /// README.md. Inside one: only the kernel and its test file.
     Kernel {
+        /// The kernel's name
         name: String,
         /// `proposal` (ends in propose(), Metropolis-Hastings) or `direct`
         /// (ends in move())
@@ -141,6 +143,7 @@ enum NewWhat {
     /// tests/<name>.test.toml and README.md. Inside one: only the model
     /// and its tests.
     Model {
+        /// The model function's name
         name: String,
         /// The new package's name, when creating one (default: the
         /// model's name). Inside a model package it must be that package.
@@ -154,9 +157,11 @@ enum SamplerAction {
     /// Check a .lapsampler: syntax, every kernel resolves (built-ins,
     /// local .lapkernel files and library kernels, which are checked too),
     /// settings, the adapt() contracts. With --model, also that every model
-    /// parameter is in exactly one block (coverage, D2). Given a .lapkernel,
+    /// parameter is in exactly one block. A .lapsampler with a `target { }`
+    /// needs no model: the target is checked instead. Given a .lapkernel,
     /// check that one kernel.
     Check {
+        /// A .lapsampler or .lapkernel file
         file: PathBuf,
         /// The model whose parameters the blocks must cover (.laplace or
         /// .stan); compiled with BridgeStan, cached
@@ -167,15 +172,22 @@ enum SamplerAction {
         data: Option<PathBuf>,
     },
     /// A kernel's documentation: doc comments, tuning values with their
-    /// @adapt tags, and whether its step ends in propose() or move().
-    /// `<package>::<kernel>` (an installed kernel package; `laplace doc`
-    /// forwards here) or a .lapkernel file.
-    Doc { spec: String },
-    /// Experimental (JAX step 2): compile a kernel marked `: jax` to a
-    /// Python module for the laplace-jax runtime. Prints it, or writes it
-    /// to --out.
+    /// @adapt tags, and whether its step ends in propose() or move(). Also
+    /// a model package's functions (`laplace doc` forwards here for kernel
+    /// and model packages).
+    Doc {
+        /// `<package>::<kernel>`, `<package>::<function>`, `<package>`, a
+        /// built-in kernel, or a .lapkernel file
+        spec: String,
+    },
+    /// Experimental: compile a kernel marked `: jax` to the Python module
+    /// the laplace-jax runtime runs. Prints it, or writes it to --out. For
+    /// reading what JAX will run; `laplace sample --backend jax` does this
+    /// itself.
     EmitJax {
+        /// The .lapkernel file
         kernel: PathBuf,
+        /// Write the module to this file instead of printing it
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
@@ -493,12 +505,7 @@ test it with `laplace test` in the package directory",
                     t,
                     precision.as_deref().unwrap_or("float64"),
                 ) {
-                    Ok(paths) => {
-                        for p in paths {
-                            println!("{}", display(&p));
-                        }
-                        ExitCode::SUCCESS
-                    }
+                    Ok(paths) => finish_sample(&args, &paths),
                     Err(e) => {
                         eprintln!("error: {e:#}");
                         ExitCode::FAILURE
@@ -512,17 +519,36 @@ test it with `laplace test` in the package directory",
                 return ExitCode::FAILURE;
             }
             match sample(&args) {
-                Ok(paths) => {
-                    for p in paths {
-                        println!("{}", display(&p));
-                    }
-                    ExitCode::SUCCESS
-                }
+                Ok(paths) => finish_sample(&args, &paths),
                 Err(e) => {
                     eprintln!("error: {e:#}");
                     ExitCode::FAILURE
                 }
             }
+        }
+    }
+}
+
+/// Print the CSV paths, then read them back for what a normal-looking
+/// file can hide (rough edges 57 and 60): absurd values fail the command,
+/// chains that never moved are a warning.
+fn finish_sample(args: &SampleArgs, paths: &[PathBuf]) -> ExitCode {
+    for p in paths {
+        println!("{}", display(p));
+    }
+    let population = Sampler::from_arg(&args.sampler, &args.set)
+        .map(|s| s.population().is_some())
+        .unwrap_or(false);
+    match laplace_sample::health::check(paths, population) {
+        Ok(warnings) => {
+            for w in warnings {
+                eprintln!("warning: {w}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -615,10 +641,8 @@ fn sampler_test(
             if suite::passed(&rows) {
                 ExitCode::SUCCESS
             } else {
-                println!(
-                    "\nresult: a must-pass target did not pass (or the sampler runs on none of them: test its \
-                     kernels instead)"
-                );
+                // Rough edge 63: say which of the two happened.
+                println!("\nresult: {}", suite::failure_summary(&rows));
                 ExitCode::FAILURE
             }
         }

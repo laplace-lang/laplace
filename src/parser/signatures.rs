@@ -120,6 +120,28 @@ pub struct Doc {
     /// passed through to docs.json / render / --html output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub math: Option<String>,
+    /// Tags this parser does not know, as written (`@author`), for a
+    /// warning in `laplace release` (rough edge 31). Never in docs.json.
+    #[serde(skip)]
+    pub unknown_tags: Vec<String>,
+}
+
+impl Doc {
+    /// Whether the block says anything beyond the `@laplace` marker.
+    pub fn is_empty(&self) -> bool {
+        self.brief.is_none()
+            && self.params.is_empty()
+            && self.return_doc.is_none()
+            && self.example.is_none()
+            && self.math.is_none()
+    }
+}
+
+/// `line` without its leading `@<name>` tag, when it starts with exactly
+/// that tag: `@returns` is not `@return` followed by "s" (rough edge 30).
+fn strip_tag<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix('@')?.strip_prefix(name)?;
+    (!rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')).then_some(rest)
 }
 
 /// Extract every top-level function signature from `source`.
@@ -139,8 +161,17 @@ pub fn extract_signatures(source: &str) -> Vec<FunctionSig> {
             break;
         };
 
+        // A forward declaration (`real f(real x);`) directly above the
+        // definition shares its segment; the header starts after the last
+        // real `;` (rough edges 1 and 2: the whole text used to be read as
+        // one header, which matched nothing, so the definition was neither
+        // renamed nor allowed a `pub`).
+        let header_start = (segment_start..open_brace)
+            .rev()
+            .find(|&i| source.as_bytes()[i] == b';' && mask.is_real(i))
+            .map_or(segment_start, |semi| semi + 1);
         if let Some(mut sig) =
-            parse_function_header(&source[segment_start..open_brace], segment_start)
+            parse_function_header(&source[header_start..open_brace], header_start)
         {
             sig.body_span = Some(open_brace..close_brace + 1);
             sigs.push(sig);
@@ -392,6 +423,13 @@ fn line_starts(text: &str) -> Vec<usize> {
     starts
 }
 
+/// The `@laplace` doc in a run of `//` comment lines (the text directly
+/// above a template or macro), if it has one.
+pub fn doc_in_comment(text: &str) -> Option<Doc> {
+    let lines: Vec<String> = text.lines().map(str::to_string).collect();
+    parse_doc_block(&lines)
+}
+
 /// If `comment_lines` contains a `// @laplace` marker, parse everything after
 /// the last such marker into a `Doc`. Ordinary comment lines glued on above
 /// the marker (a section banner, a maintainer's note) are not documentation
@@ -411,7 +449,11 @@ fn parse_doc_block(comment_lines: &[String]) -> Option<Doc> {
 /// never starts with `*` or `/`, so requiring that keeps a trailing
 /// `/* note */` on a real header line from being mistaken for one.
 fn ends_block_comment(trimmed: &str) -> bool {
-    trimmed.ends_with("*/") && (trimmed.starts_with('*') || trimmed.starts_with("/*"))
+    // ` @brief A. */` closes a comment too: its inner lines need not start
+    // with `*` (rough edge 34). A line that opens a comment after some
+    // code (`real f() /* note */`) is code, not a comment line.
+    trimmed.ends_with("*/")
+        && (trimmed.starts_with('*') || trimmed.starts_with("/*") || !trimmed.contains("/*"))
 }
 
 /// One doc-comment line without its comment syntax: `// x`, and the lines
@@ -449,10 +491,10 @@ fn parse_doc_tags(lines: &[String]) -> Doc {
 
     for raw in lines {
         let line = raw.trim();
-        if let Some(rest) = line.strip_prefix("@brief") {
+        if let Some(rest) = strip_tag(line, "brief") {
             doc.brief = Some(rest.trim().to_string());
             active = ActiveField::Brief;
-        } else if let Some(rest) = line.strip_prefix("@param") {
+        } else if let Some(rest) = strip_tag(line, "param") {
             let rest = rest.trim();
             let (name, desc) = match rest.split_once(char::is_whitespace) {
                 Some((n, d)) => (n.to_string(), d.trim().to_string()),
@@ -460,15 +502,37 @@ fn parse_doc_tags(lines: &[String]) -> Doc {
             };
             doc.params.push((name, desc));
             active = ActiveField::Param;
-        } else if let Some(rest) = line.strip_prefix("@return") {
+        } else if let Some(rest) = strip_tag(line, "return").or_else(|| strip_tag(line, "returns"))
+        {
             doc.return_doc = Some(rest.trim().to_string());
             active = ActiveField::Return;
-        } else if let Some(rest) = line.strip_prefix("@example") {
-            doc.example = Some(rest.trim().to_string());
+        } else if let Some(rest) = strip_tag(line, "example") {
+            // Several `@example` blocks are all kept, a blank line apart
+            // (rough edge 33: only the last one survived).
+            let rest = rest.trim();
+            match &mut doc.example {
+                Some(previous) => {
+                    previous.push_str("\n\n");
+                    previous.push_str(rest);
+                    if rest.is_empty() {
+                        previous.pop();
+                    }
+                }
+                None => doc.example = Some(rest.to_string()),
+            }
             active = ActiveField::Example;
-        } else if let Some(rest) = line.strip_prefix("@math") {
+        } else if let Some(rest) = strip_tag(line, "math") {
             doc.math = Some(rest.trim().to_string());
             active = ActiveField::Math;
+        } else if line.starts_with('@')
+            && line[1..].starts_with(|c: char| c.is_ascii_alphabetic())
+            && !matches!(active, ActiveField::Example | ActiveField::Math)
+        {
+            // Rough edge 31: an unknown tag used to be glued onto the
+            // previous one. It starts nothing; `laplace release` warns.
+            let tag = line.split_whitespace().next().unwrap_or(line);
+            doc.unknown_tags.push(tag.to_string());
+            active = ActiveField::None;
         } else if !line.is_empty() {
             match active {
                 ActiveField::Brief => append_opt(&mut doc.brief, line),
@@ -537,6 +601,41 @@ mod tests {
         assert_eq!(b[0].doc, a[0].doc);
         assert_eq!(&block[b[0].header_offset..b[0].header_offset + 4], "real");
         assert_eq!(b[0].item_offset, 0, "the doc block belongs to the item");
+    }
+
+    #[test]
+    fn doc_tags_match_whole_words_and_unknown_ones_start_nothing() {
+        // Rough edges 30, 31 and 33.
+        let src = "// @laplace\n// @brief B.\n// @returns The height.\n// @author Me\n\
+                   // more about me\n// @example f(1)\n// @example\n//   f(2)\n\
+                   real f(real x) {\n  return x;\n}\n";
+        let doc = extract_signatures(src)[0].doc.clone().unwrap();
+        assert_eq!(doc.return_doc.as_deref(), Some("The height."));
+        assert_eq!(doc.unknown_tags, vec!["@author"]);
+        assert_eq!(doc.example.as_deref(), Some("f(1)\n\nf(2)"));
+        // `@returnvalue` is not `@return`.
+        let src = "// @laplace\n// @returnvalue x\nreal f(real x) {\n  return x;\n}\n";
+        let doc = extract_signatures(src)[0].doc.clone().unwrap();
+        assert_eq!(doc.return_doc, None);
+        assert_eq!(doc.unknown_tags, vec!["@returnvalue"]);
+        // An `@` inside an example is code, not a tag.
+        let src =
+            "// @laplace\n// @example\n//   @use g::t(a);\nreal f(real x) {\n  return x;\n}\n";
+        let doc = extract_signatures(src)[0].doc.clone().unwrap();
+        assert_eq!(doc.example.as_deref().map(str::trim), Some("@use g::t(a);"));
+        assert!(doc.unknown_tags.is_empty());
+    }
+
+    #[test]
+    fn a_block_comment_whose_inner_lines_have_no_star() {
+        // Rough edge 34: the closing line ` @brief A. */` was read as part
+        // of the header, so the function was not found and `pub` refused.
+        let src = "/* @laplace\n @brief A. */\nreal f(real x) {\n  return x;\n}\n";
+        let sigs = extract_signatures(src);
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].return_type, "real");
+        assert_eq!(sigs[0].item_offset, 0);
+        assert_eq!(sigs[0].doc.as_ref().unwrap().brief.as_deref(), Some("A."));
     }
 
     #[test]

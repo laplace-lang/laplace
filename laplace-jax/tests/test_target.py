@@ -192,3 +192,16 @@ def test_the_estimate_is_unbiased(tmp_path):
     est = jax.vmap(lambda k: t._estimate(q, t.indices(k)))(keys)
     se = float(jnp.std(est)) / np.sqrt(len(keys))
     assert abs(float(jnp.mean(est)) - float(t(q))) < 4 * se
+
+
+def test_a_data_arrays_length_is_static():
+    # `for (n in 1:size(group))` over a data array must have a static bound,
+    # or JAX cannot differentiate the loop.
+    from laplace_jax.target import _value
+    a = _value(["array", "int"], [4, 5, 6])
+    assert a.n == 3 and isinstance(a.n, int)
+
+    def f(v):
+        return jax.lax.fori_loop(0, a.n, lambda i, s: s + v[a.buf[i] - 4], 0.0)
+
+    np.testing.assert_array_equal(jax.grad(f)(jnp.array([1.0, 2.0, 3.0])), [1.0, 1.0, 1.0])

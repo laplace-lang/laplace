@@ -578,6 +578,43 @@ fn a_path_dependency_is_locked_relative_to_the_project_and_builds() {
 }
 
 #[test]
+fn mistakes_in_a_path_package_are_reported_in_its_own_folder() {
+    // Rough edge 67: they used to point at the cached copy under
+    // ~/.laplace/path-packages/, where an edit is lost on the next sync.
+    let env = setup();
+    let lib = env.dir("lib2");
+    write(
+        &lib.join("laplace.toml"),
+        "name = \"lib2\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &lib.join("lib2.laplacelib"),
+        "pub real f(real x) {\n  return x;\n}\n",
+    );
+    let project = env.dir("project");
+    write(
+        &project.join("model.laplace"),
+        "library {\n  import lib2\n}\nparameters {\n  real x;\n}\nmodel {\n  x ~ normal(lib2::f(0), 1);\n}\n",
+    );
+    let out = env.run_in(&project, &["add", "lib2", "--path", "../lib2"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let broken = "pub @template t($n: ident) {\n  parameters { real scale; }\n}\npub real f(real x) {\n  return x;\n}\n";
+    write(&lib.join("lib2.laplacelib"), broken);
+    let out = env.run_in(&project, &["build", "model.laplace"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("--> ../lib2/lib2.laplacelib:2:21"), "{err}");
+    assert!(!err.contains("path-packages"), "{err}");
+
+    // `add` reads the sources too, and says the same.
+    let out = env.run_in(&project, &["update", "lib2"]);
+    let err = stderr(&out);
+    assert!(err.contains("--> ../lib2/lib2.laplacelib:2:21"), "{err}");
+    assert!(!err.contains("path-packages"), "{err}");
+}
+
+#[test]
 fn edits_to_a_path_package_show_up_in_the_next_build_and_doc() {
     let env = setup();
     let pkg = local_gps(&env, "gps-lib");
@@ -2903,7 +2940,7 @@ fn a_package_with_a_passing_and_a_failing_population_kernel_is_not_released() {
         err.contains("broken.lapkernel") && !err.contains("good.lapkernel"),
         "{err}"
     );
-    assert!(err.contains("tests/<kernel>.lapsampler"), "{err}");
+    assert!(err.contains("tests/NAME.lapsampler"), "{err}");
     assert_eq!(
         git(&work, &["rev-parse", "HEAD"]),
         head,
@@ -3151,4 +3188,73 @@ fn laplace_test_in_a_kernel_package_runs_the_must_pass_tier() {
         err.contains("did not pass the must-pass sampler tests"),
         "{err}"
     );
+}
+
+/// Rough edge 41: `laplace init` writes 0.1.0, so the first release of a
+/// package is 0.1.0. That tags the current commit and changes nothing
+/// else; once the tag exists, releasing 0.1.0 again is refused.
+#[test]
+fn release_can_tag_the_current_version_once() {
+    let env = setup();
+    let (work, bare) = release_repo(&env);
+    let head = git(&work, &["rev-parse", "HEAD"]);
+
+    let out = env.run_in(&work, &["release", "0.1.0", "--dry-run"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("its first release"),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(remote_tags(&bare), "");
+
+    let out = env.run_in(&work, &["release", "0.1.0"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(git(&work, &["rev-parse", "HEAD"]), head, "no new commit");
+    assert_eq!(remote_tags(&bare), "0.1.0");
+    assert_eq!(git(&bare, &["rev-parse", "0.1.0^{commit}"]), head);
+
+    let out = env.run_in(&work, &["release", "0.1.0"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("0.1.0 is already released (tag `0.1.0`)"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// Rough edge 9: an error inside a path library names the file its author
+/// edits, not the cached copy under ~/.laplace/path-packages/.
+#[test]
+fn an_error_in_a_path_library_names_the_authors_file() {
+    let env = setup();
+    let pkg = env.dir("curves-lib");
+    write(
+        &pkg.join("laplace.toml"),
+        "name = \"curves\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &pkg.join("curves.laplacelib"),
+        "pub real twice(real t) { return 2 * t; }\n",
+    );
+    let project = env.dir("project");
+    write(
+        &project.join("model.laplace"),
+        "library {\n  import curves\n}\nmodel {\n}\n",
+    );
+    let out = env.run_in(&project, &["add", "curves", "--path", "../curves-lib"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    write(
+        &pkg.join("curves.laplacelib"),
+        "pub real twice(real t) { return 2 * t; }\npub nonsense\n",
+    );
+    let out = env.run_in(&project, &["build", "model.laplace"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("--> ../curves-lib/curves.laplacelib:2:1"),
+        "{err}"
+    );
+    assert!(!err.contains("path-packages"), "{err}");
 }

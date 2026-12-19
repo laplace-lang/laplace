@@ -9,6 +9,7 @@ pub mod laplacelib;
 pub mod laplacetest;
 pub mod library_block;
 pub mod macros;
+pub mod misplaced;
 pub mod origin;
 pub mod placeholder;
 pub mod signatures;

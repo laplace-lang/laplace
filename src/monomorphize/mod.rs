@@ -61,7 +61,7 @@ use crate::parser::origin::{line_col, PackageOrigin};
 use crate::parser::signatures::{extract_signatures, FunctionSig};
 use crate::parser::types::{parse_type, StanType, TypeCategory};
 
-use calls::{find_calls, uses_outside_call_position, CallSite, Reference};
+use calls::{density_suffix, find_calls, uses_outside_call_position, CallSite, Reference};
 use wait::{ReturnShape, WaitError};
 
 /// Stan built-ins common enough that binding one deserves a dedicated
@@ -364,6 +364,17 @@ pub enum MonomorphizeError {
     RecursiveHigherOrder { function: String, location: String },
 
     #[error(
+        "the higher-order function `{function}` is defined more than once\n  --> {first}\n  \
+         --> {second}\n  help: a higher-order function cannot be overloaded in this version -- \
+         give each definition its own name"
+    )]
+    DuplicateHigherOrder {
+        function: String,
+        first: String,
+        second: String,
+    },
+
+    #[error(
         "`{function}` calls the higher-order function `{callee}`\n  --> {location}\n  help: \
          calling one higher-order function from inside another is not supported in this \
          version -- move the call into an ordinary function"
@@ -424,6 +435,27 @@ pub enum MonomorphizeError {
         hof: String,
         param: String,
         name: String,
+        location: String,
+    },
+
+    #[error(
+        "`{name}` is a density function, and density functions cannot be bound in this \
+         version\n  --> {location}\n  help: wrap it in an ordinary function and bind that, e.g. \
+         `real {plain}(real y, real mu) {{ return {name}(y | mu); }}`"
+    )]
+    BoundDensity {
+        name: String,
+        plain: String,
+        location: String,
+    },
+
+    #[error(
+        "`{name}` is a higher-order function, so `~ {short}(...)` cannot be specialized\n  --> \
+         {location}\n  help: write it as `target += {name}(y | ...);`"
+    )]
+    TildeOnHigherOrder {
+        name: String,
+        short: String,
         location: String,
     },
 
@@ -537,10 +569,32 @@ pub fn run(units: &[Unit]) -> Result<Plan, MonomorphizeError> {
     let mut instances: BTreeMap<InstanceKey, Instance> = BTreeMap::new();
     for (index, unit) in units.iter().enumerate() {
         let mask = CodeMask::new(&unit.text);
+        // Every rewritten call in this unit. A call may sit inside
+        // another one's argument (`twice(twice(1, f), g)`, rough edge 10):
+        // only the outermost calls become edits, and each renders the
+        // calls nested in its arguments itself, so edits never overlap.
+        let mut rewrites: Vec<Rewrite> = Vec::new();
         for (hof_index, hof) in table.hofs.iter().enumerate() {
             let Some(reference) = table.reference_from(units, index, hof) else {
                 continue;
             };
+            // `y ~ ev(1, g)` is Stan's shorthand for `ev_lpdf(y | 1, g)`,
+            // which a plain call scan does not see (rough edge 11).
+            if let Some(suffix) = density_suffix(&reference) {
+                let short = &reference[..reference.len() - suffix.len()];
+                for call in find_calls(&unit.text, &mask, short) {
+                    let before = unit.text[..call.name_range.start].trim_end();
+                    if before.ends_with('~')
+                        && !table.inside_removed_hof(index, call.name_range.start)
+                    {
+                        return Err(MonomorphizeError::TildeOnHigherOrder {
+                            name: reference.clone(),
+                            short: short.to_string(),
+                            location: location(unit, call.name_range.start),
+                        });
+                    }
+                }
+            }
             for call in find_calls(&unit.text, &mask, &reference) {
                 // Calls inside a higher-order function's own body were
                 // already rejected while checking definitions.
@@ -574,9 +628,27 @@ pub fn run(units: &[Unit]) -> Result<Plan, MonomorphizeError> {
                 });
                 entry.needs_declaration |= inside_body;
 
+                rewrites.push(Rewrite {
+                    call,
+                    name,
+                    hof: hof_index,
+                });
+            }
+        }
+        rewrites.sort_by_key(|r| {
+            (
+                r.call.full_range.start,
+                std::cmp::Reverse(r.call.full_range.end),
+            )
+        });
+        for (i, rewrite) in rewrites.iter().enumerate() {
+            let nested = rewrites[..i]
+                .iter()
+                .any(|outer| contains(&outer.call.full_range, &rewrite.call.full_range));
+            if !nested {
                 plan.edits[index].push(TextEdit {
-                    range: call.full_range.clone(),
-                    replacement: rewritten_call(&unit.text, &call, &name, hof),
+                    range: rewrite.call.full_range.clone(),
+                    replacement: rewritten_call(&unit.text, rewrite, &rewrites, &table.hofs),
                 });
             }
         }
@@ -599,17 +671,62 @@ pub fn run(units: &[Unit]) -> Result<Plan, MonomorphizeError> {
     Ok(plan)
 }
 
+/// One call to a higher-order function, and the copy it calls.
+struct Rewrite {
+    call: CallSite,
+    name: String,
+    hof: usize,
+}
+
+fn contains(outer: &Range<usize>, inner: &Range<usize>) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end && outer != inner
+}
+
 /// A call to a higher-order function, with its functional arguments
-/// dropped and its name replaced by the specialized one.
-fn rewritten_call(text: &str, call: &CallSite, name: &str, hof: &Hof) -> String {
-    let kept: Vec<&str> = call
+/// dropped and its name replaced by the specialized one. Calls nested in
+/// the arguments it keeps are rewritten too.
+fn rewritten_call(text: &str, rewrite: &Rewrite, all: &[Rewrite], hofs: &[Hof]) -> String {
+    let hof = &hofs[rewrite.hof];
+    let kept: Vec<String> = rewrite
+        .call
         .arg_ranges
         .iter()
         .enumerate()
         .filter(|(index, _)| !hof.functional_indices.contains(index))
-        .map(|(_, range)| text[range.clone()].trim())
+        .map(|(_, range)| {
+            rewritten_range(text, range.clone(), all, hofs)
+                .trim()
+                .to_string()
+        })
         .collect();
-    format!("{name}({})", kept.join(", "))
+    // `f_lpdf(y | a, g)` stays a density call: `f__g_lpdf(y | a)`.
+    if rewrite.call.bar && !hof.functional_indices.contains(&0) && kept.len() > 1 {
+        return format!("{}({} | {})", rewrite.name, kept[0], kept[1..].join(", "));
+    }
+    format!("{}({})", rewrite.name, kept.join(", "))
+}
+
+/// `text[range]` with the outermost calls inside it rewritten.
+fn rewritten_range(text: &str, range: Range<usize>, all: &[Rewrite], hofs: &[Hof]) -> String {
+    let inside: Vec<&Rewrite> = all
+        .iter()
+        .filter(|r| range.start <= r.call.full_range.start && r.call.full_range.end <= range.end)
+        .collect();
+    let mut out = String::new();
+    let mut at = range.start;
+    for r in &inside {
+        let nested = inside
+            .iter()
+            .any(|outer| contains(&outer.call.full_range, &r.call.full_range));
+        if nested || r.call.full_range.start < at {
+            continue;
+        }
+        out.push_str(&text[at..r.call.full_range.start]);
+        out.push_str(&rewritten_call(text, r, all, hofs));
+        at = r.call.full_range.end;
+    }
+    out.push_str(&text[at..range.end]);
+    out
 }
 
 /// The specialized copy's signature: the higher-order function's return
@@ -633,11 +750,15 @@ impl InstanceKey {
     /// `<hof>__<bound>`, with one suffix per functional parameter in
     /// parameter order.
     fn specialized_name(&self) -> String {
-        let mut name = self.hof.clone();
+        // A density keeps its suffix last, or Stan would not accept the
+        // `|` call form: `ev_lpdf` bound to `g` is `ev__g_lpdf`.
+        let suffix = density_suffix(&self.hof).unwrap_or("");
+        let mut name = self.hof[..self.hof.len() - suffix.len()].to_string();
         for bound in &self.bound {
             name.push_str("__");
             name.push_str(bound);
         }
+        name.push_str(suffix);
         name
     }
 }
@@ -786,6 +907,29 @@ impl SymbolTable {
                 return_sizes: Vec::new(),
                 is_higher_order: true,
             });
+        }
+
+        // Rough edges 13 and 20: with two definitions of one
+        // higher-order name, one used to be dropped without a word. An
+        // ordinary function may be overloaded; a higher-order one may not
+        // (and neither may share its name with an ordinary one).
+        for hof in &hofs {
+            let unit = &units[hof.unit];
+            let other = signatures[hof.unit]
+                .iter()
+                .find(|sig| sig.name == hof.source_name && sig.header_offset != hof.header_offset);
+            if let Some(other) = other {
+                let (a, b) = if other.header_offset < hof.header_offset {
+                    (other.header_offset, hof.header_offset)
+                } else {
+                    (hof.header_offset, other.header_offset)
+                };
+                return Err(MonomorphizeError::DuplicateHigherOrder {
+                    function: hof.source_name.clone(),
+                    first: location(unit, a),
+                    second: location(unit, b),
+                });
+            }
         }
 
         let table = SymbolTable {
@@ -1118,6 +1262,16 @@ impl SymbolTable {
         };
 
         let written = reference.as_written();
+        // Rough edge 12: a copy calls its bound function with commas,
+        // where a density needs `|`.
+        if let Some(suffix) = density_suffix(&written) {
+            let short = written.rsplit("::").next().unwrap_or(&written).to_string();
+            return Err(MonomorphizeError::BoundDensity {
+                plain: format!("{}_density", &short[..short.len() - suffix.len()]),
+                name: written.clone(),
+                location: at.to_string(),
+            });
+        }
         if candidates.is_empty() {
             if COMMON_BUILTINS.contains(&written.as_str()) {
                 return Err(MonomorphizeError::BoundFunctionIsBuiltin {
@@ -1240,7 +1394,12 @@ fn location(unit: &Unit, offset: usize) -> String {
         + 1;
     match &unit.origin {
         UnitOrigin::Package { name, files, .. } => match files.locate(&unit.text, offset) {
-            Some(at) => format!("{name}/{}:{}:{}", at.file, at.line, column),
+            Some(at) => format!(
+                "{}:{}:{}",
+                files.display_file(name, at.file),
+                at.line,
+                column
+            ),
             None => name.clone(),
         },
         UnitOrigin::Project { file } => {
@@ -1320,6 +1479,142 @@ mod tests {
     );
 
     // ---- the core case -----------------------------------------------
+
+    #[test]
+    fn a_higher_order_function_defined_twice_is_an_error_naming_both() {
+        // Rough edges 13 and 20: the second definition used to vanish.
+        let source = concat!(
+            "functions {\n",
+            "  real one(real x) { return x; }\n",
+            "  real ap(real x, func(real) -> real f) { return f(x); }\n",
+            "  real ap(real x, func(real) -> real f) { return f(x) + 100; }\n",
+            "}\n",
+            "model {\n",
+            "  target += ap(1, one);\n",
+            "}\n",
+        );
+        let err = run(&[project(source, &[])]).unwrap_err();
+        assert!(
+            matches!(err, MonomorphizeError::DuplicateHigherOrder { .. }),
+            "{err:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("model.laplace:3:3") && text.contains("model.laplace:4:3"),
+            "{text}"
+        );
+        // An ordinary function of the same name is no way out.
+        let source = source.replace(
+            "real ap(real x, func(real) -> real f) { return f(x) + 100; }",
+            "real ap(real x) { return x; }",
+        );
+        assert!(matches!(
+            run(&[project(&source, &[])]).unwrap_err(),
+            MonomorphizeError::DuplicateHigherOrder { .. }
+        ));
+    }
+
+    #[test]
+    fn a_higher_order_call_nested_in_anothers_argument_is_rewritten() {
+        // Rough edge 10: the inner call used to be left as it was, naming
+        // a function the output does not have.
+        let source = concat!(
+            "functions {\n",
+            "  real add_one(real x) { return x + 1; }\n",
+            "  real double_it(real x) { return 2 * x; }\n",
+            "  real twice(real x, func(real) -> real f) { return f(f(x)); }\n",
+            "}\n",
+            "model {\n",
+            "  real r = twice(twice(1, add_one), double_it);\n",
+            "  real s = twice(twice(twice(2, double_it), add_one) + twice(3, add_one), double_it);\n",
+            "}\n",
+        );
+        let out = compile(&[project(source, &[])]);
+        assert!(
+            out.contains("real r = twice__double_it(twice__add_one(1));"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "real s = twice__double_it(twice__add_one(twice__double_it(2)) + twice__add_one(3));"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("twice("), "{out}");
+    }
+
+    const DENSITY_HOF: &str = concat!(
+        "functions {\n",
+        "  real double_it(real x) { return 2 * x; }\n",
+        "  real ev_lpdf(real y, real mu, func(real) -> real g) {\n",
+        "    return normal_lpdf(y | g(mu), 1);\n",
+        "  }\n",
+        "}\n",
+    );
+
+    #[test]
+    fn a_higher_order_density_keeps_its_bar_and_its_suffix() {
+        // Rough edge 11: the `|` was not a separator, so the call had the
+        // wrong number of arguments.
+        let source = format!(
+            "{DENSITY_HOF}parameters {{ real y; }}\nmodel {{\n  target += ev_lpdf(y | 1, double_it);\n  target += ev_lpdf(y | (a || b) ? 1 : 2, double_it);\n}}\n"
+        );
+        let out = compile(&[project(&source, &[])]);
+        assert!(
+            out.contains("target += ev__double_it_lpdf(y | 1);"),
+            "{out}"
+        );
+        assert!(
+            out.contains("target += ev__double_it_lpdf(y | (a || b) ? 1 : 2);"),
+            "{out}"
+        );
+        assert!(
+            out.contains("real ev__double_it_lpdf(real y, real mu)"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn tilde_on_a_higher_order_density_is_an_error() {
+        let source = format!(
+            "{DENSITY_HOF}parameters {{ real y; }}\nmodel {{\n  y ~ ev(1, double_it);\n}}\n"
+        );
+        let err = run(&[project(&source, &[])]).unwrap_err();
+        assert!(
+            matches!(err, MonomorphizeError::TildeOnHigherOrder { .. }),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string().contains("target += ev_lpdf(y | ...)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn binding_a_density_function_is_an_error() {
+        // Rough edge 12: the copy called it with a comma.
+        let source = concat!(
+            "functions {\n",
+            "  real my_lpdf(real y, real mu) { return normal_lpdf(y | mu, 1); }\n",
+            "  real ap(real x, func(real, real) -> real f) { return f(x, 1); }\n",
+            "}\n",
+            "model {\n",
+            "  target += ap(1, my_lpdf);\n",
+            "}\n",
+        );
+        let err = run(&[project(source, &[])]).unwrap_err();
+        assert!(
+            matches!(err, MonomorphizeError::BoundDensity { .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("my_density"), "{err}");
+    }
+
+    #[test]
+    fn ordinary_overloads_stay_allowed() {
+        let source = "functions {\n  real f(real x) { return x; }\n  real f(vector x) { return sum(x); }\n}\n";
+        assert!(run(&[project(source, &[])]).is_ok());
+    }
 
     #[test]
     fn a_user_hof_is_specialized_and_its_call_site_rewritten() {

@@ -105,6 +105,86 @@ fn syntax_errors_point_at_line_and_column() {
     assert!(e.starts_with("4:3: syntax error: expected a kernel"), "{e}");
 }
 
+/// Rough edge 51: plain words for the common mistakes.
+#[test]
+fn common_mistakes_are_explained_in_plain_words() {
+    let k = |line: &str| format!("sampler s {{\n  kernel {{\n    {line}\n  }}\n}}\n");
+    let e = one_error("sampler s {\n  frob { }\n  kernel {\n    rest : nuts();\n  }\n}\n");
+    assert!(
+        e.starts_with("2:3: unknown section `frob`; the sections are library"),
+        "{e}"
+    );
+    let e = one_error(&k("block(a[1], b) : nuts();"));
+    assert!(
+        e.contains("a block takes whole parameters, not elements: write `block(a, b)`"),
+        "{e}"
+    );
+    let e = one_error(&k("rest : nuts;"));
+    assert!(
+        e.starts_with("3:12: a kernel is called with brackets: write `nuts()`"),
+        "{e}"
+    );
+    let e = one_error(&k("rest as others : nuts();"));
+    assert!(e.contains("`rest` cannot be renamed with `as`"), "{e}");
+    let e = one_error(&k("rest : seq();"));
+    assert!(e.contains("seq() needs at least one kernel"), "{e}");
+}
+
+/// Rough edge 54: caught by `sampler check`, not only by the run.
+#[test]
+fn a_hessian_metric_needs_a_kernel_with_a_dense_metric() {
+    for kernel in ["nuts()", "adapt(rwm())"] {
+        let e = one_error(&format!(
+            "sampler s {{\n  kernel {{\n    rest : {kernel};\n  }}\n  init {{\n    optimize();\n    \
+             metric = hessian;\n  }}\n}}\n"
+        ));
+        assert!(
+            e.starts_with("5:3: `metric = hessian;` sets a dense metric, but no kernel"),
+            "{e}"
+        );
+    }
+}
+
+/// Rough edge 59: --set changes the first kernel in the file; its
+/// `adapt()` takes target_accept.
+#[test]
+fn set_changes_the_first_kernel() {
+    use laplace_sampler_syntax::lapsampler::{render, SamplerFile};
+    let src = "sampler s {\n  kernel {\n    block(beta) : adapt(rwm(step_size = 1));\n    \
+               rest : mala();\n  }\n}\n";
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sets = ["step_size=0.3".to_string(), "target_accept=0.3".to_string()];
+    let f = SamplerFile::from_source_with_sets(
+        "s.lapsampler",
+        src.to_string(),
+        dir,
+        &Project::current(),
+        &sets,
+    )
+    .unwrap();
+    assert_eq!(
+        render(&f.ast.lines[0].kernel),
+        "adapt(rwm(step_size = 0.3), target_accept = 0.3)"
+    );
+    assert_eq!(render(&f.ast.lines[1].kernel), "mala()");
+    assert!(f
+        .warnings
+        .iter()
+        .any(|w| w.to_string().contains("--set applies to the first kernel")));
+    let e = SamplerFile::from_source_with_sets(
+        "s.lapsampler",
+        src.to_string(),
+        dir,
+        &Project::current(),
+        &["eps=1".to_string()],
+    )
+    .unwrap_err();
+    assert!(
+        e[0].to_string().contains("rwm() has no setting `eps`"),
+        "{e:?}"
+    );
+}
+
 // ---- structure -----------------------------------------------------------------
 
 #[test]
@@ -438,7 +518,7 @@ fn coverage_is_required() {
     let e = block_error("sampler s {\n  kernel {\n    block(beta) : nuts()\n  }\n}\n");
     assert_eq!(
         e,
-        "2:3: parameter(s) `sigma`, `tau`, `theta` are in no block (D2); add them to a block or end with `rest : <kernel>`"
+        "2:3: parameter(s) `sigma`, `tau`, `theta` are in no block; add them to a block or end with `rest : <kernel>`"
     );
 }
 
@@ -579,15 +659,21 @@ fn optimize_settings_default_and_parse() {
         "optimize(method = lbfgs, starts = 8, iterations = 500, on_failure = error)"
     );
     assert_eq!(load(PLAN).unwrap().optimize(), None);
-    // B1: metric = hessian.
-    let f = load(&with_init("optimize(starts = 2); metric = hessian;")).unwrap();
+    // B1: metric = hessian, which needs a kernel with a dense metric.
+    let with_dense = |init: &str| {
+        format!(
+            "sampler s {{\n  kernel {{ rest : adapt(./tests/fixtures/hmc_dense.lapkernel) }}\n  \
+             init {{ {init} }}\n}}\n"
+        )
+    };
+    let f = load(&with_dense("optimize(starts = 2); metric = hessian;")).unwrap();
     let o = f.optimize().unwrap();
     assert!(o.metric == Some(crate::optimize::InitMetric::Hessian) && f.uses_hessian());
     assert_eq!(
         o.text(),
         "optimize(method = lbfgs, starts = 2, iterations = 2000, on_failure = restart); metric = hessian"
     );
-    let o = load(&with_init("optimize(); metric = hessian_adapt;"))
+    let o = load(&with_dense("optimize(); metric = hessian_adapt;"))
         .unwrap()
         .optimize()
         .unwrap();
@@ -756,4 +842,80 @@ fn a_model_package_has_no_kernels() {
         e.contains("`gp` is a model package: it has no kernels"),
         "{e}"
     );
+}
+
+/// Rough edge 56: one CSV column per stat() name, `accept` excluded (it is
+/// accept_stat__), each name once across a composite's kernels.
+#[test]
+fn stat_names_are_columns_without_accept() {
+    let dir = std::env::temp_dir().join(format!("lap-stat-names-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let k = dir.join("walk.lapkernel");
+    std::fs::write(
+        &k,
+        "kernel walk {\n  step {\n    vector[dim] z = std_normal_rng(dim);\n    \
+         stat(\"jump\", norm2(z));\n    stat(\"accept\", 1);\n    move(q + 0.1 * z);\n  }\n}\n",
+    )
+    .unwrap();
+    let file = crate::runner::Sampler::from_arg(k.to_str().unwrap(), &[]).unwrap();
+    assert_eq!(file.stat_names(), ["jump"]);
+    let s = dir.join("two.lapsampler");
+    std::fs::write(
+        &s,
+        "sampler two {\n  kernel {\n    block(a) : ./walk.lapkernel;\n    rest : ./walk.lapkernel;\n  }\n}\n",
+    )
+    .unwrap();
+    let comp = crate::runner::Sampler::from_arg(s.to_str().unwrap(), &[]).unwrap();
+    assert_eq!(comp.stat_names(), ["jump"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `sampler check` on a target file summarizes the target instead of
+/// asking for a model to check blocks against.
+#[test]
+fn check_summarizes_a_target() {
+    let dir = std::env::temp_dir().join(format!("lap-check-target-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("m.lapkernel"),
+        "functions {\n  real m(vector y, real mu) {\n    return normal_lpdf(y | mu, 1);\n  }\n}\n",
+    )
+    .unwrap();
+    let s = dir.join("t.lapsampler");
+    std::fs::write(
+        &s,
+        "sampler t {\n  target {\n    data { int<lower=1> N; vector[N] y; }\n    \
+         parameters { real mu; }\n    log_density = ./m.lapkernel::m(y, mu);\n  }\n  \
+         kernel { rest : mala(); }\n}\n",
+    )
+    .unwrap();
+    let out = crate::sample::check_sampler(&s, None, None).unwrap();
+    assert!(
+        out.contains("target: log_density = m(...), 2 data and 1 parameter"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("blocks not checked") && !out.contains("does not adapt"),
+        "{out}"
+    );
+    // A batched target names both halves.
+    std::fs::write(
+        &s,
+        "sampler t {\n  target {\n    data { int<lower=1> N; batch(10) { vector[N] y; } }\n    \
+         parameters { real mu; }\n    log_prior = ./m.lapkernel::p(mu);\n    \
+         log_likelihood = ./m.lapkernel::m(y, mu);\n  }\n  kernel { rest : sgld(); }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("m.lapkernel"),
+        "functions {\n  real p(real mu) { return normal_lpdf(mu | 0, 1); }\n  \
+         real m(vector y, real mu) {\n    return normal_lpdf(y | mu, 1);\n  }\n}\n",
+    )
+    .unwrap();
+    let out = crate::sample::check_sampler(&s, None, None).unwrap();
+    assert!(
+        out.contains("target: log_prior = p(...), log_likelihood = m(...) on batches of 10"),
+        "{out}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }

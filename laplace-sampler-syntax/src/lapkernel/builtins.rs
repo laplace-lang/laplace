@@ -347,6 +347,24 @@ impl Registry {
             },
         });
 
+        // ---- debugging (rough edge 56) -----------------------------------
+        entries.push(Entry {
+            name: "print",
+            signatures: &["void print(string|int|real|vector|matrix x)"],
+            doc: PRINT_DOC,
+            rng: "none",
+            needs_chain: false,
+            kind: Kind::Function {
+                sig: |a, _, _| {
+                    if a.is_empty() || a.contains(&Ty::Void) {
+                        return Err("print(...) takes one or more values or strings".into());
+                    }
+                    Ok(Ty::Void)
+                },
+                terminal: false,
+            },
+        });
+
         // ---- random numbers ----------------------------------------------
         entries.push(Entry {
             name: "std_normal_rng",
@@ -1178,6 +1196,13 @@ at no cost.
 steers toward `target_accept`.
 - Every path through `step { }` ends in exactly one `propose()` or `move()`, \
 never inside a loop.";
+
+const PRINT_DOC: &str = "\
+Writes its arguments to the terminal (stderr), on one line, for debugging a \
+kernel: strings as they are, numbers, vectors and matrices as values. \
+`print(\"eps = \", eps, \", q = \", q);`. It runs every time it is reached, \
+so inside `step { }` that is once per iteration and chain. On the JAX \
+backend it is dropped (no host callbacks), with a warning from the checker.";
 
 const STAT_DOC: &str = "\
 *Experimental (sampler extensions A3).* Reports a statistic of this step, \

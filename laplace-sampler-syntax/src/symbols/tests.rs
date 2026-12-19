@@ -125,7 +125,10 @@ fn each_example_parses_as_its_combinator_and_checks_where_allowed() {
             other => panic!("{other:?}"),
         };
         assert_eq!(root, c.name);
-        let ds = check_lapsampler("s.lapsampler", &src, tmp.path(), &project);
+        let ds: Vec<_> = check_lapsampler("s.lapsampler", &src, tmp.path(), &project)
+            .into_iter()
+            .filter(|d| d.severity == crate::editor::Severity::Error)
+            .collect();
         assert_eq!(ds.is_empty(), c.in_kernel_lines, "{}: {ds:?}", c.example);
     }
 }
@@ -212,6 +215,8 @@ fn the_index_lists_built_ins_package_kernels_and_local_files() {
             "hmc",
             "sgld",
             "sghmc",
+            "demc",
+            "demcz",
             "langevin::broken",
             "langevin::mala",
             "./kernels/mine.lapkernel"
@@ -346,6 +351,8 @@ fn without_a_lockfile_there_are_built_ins_and_local_files_only() {
             "hmc",
             "sgld",
             "sghmc",
+            "demc",
+            "demcz",
             "./k.lapkernel"
         ]
     );
@@ -369,7 +376,9 @@ fn without_a_lockfile_only_nearby_files_are_listed() {
     }
     let local = |p: &Project, from: &Path| -> Vec<String> {
         let (kernels, _) = kernel_index(p, from);
-        kernels[BuiltIn::ALL.len() + crate::builtin_kernels::JAX_KERNELS.len()..]
+        kernels[BuiltIn::ALL.len()
+            + crate::builtin_kernels::JAX_KERNELS.len()
+            + crate::builtin_kernels::POPULATION_KERNELS.len()..]
             .iter()
             .map(|k| k.name.clone())
             .collect()
@@ -486,12 +495,18 @@ fn adapt_tags_are_the_checkers() {
 /// tuning values, read from their sources.
 #[test]
 fn the_jax_kernels_are_indexed_from_their_sources() {
-    let entries = jax_kernel_entries();
+    let all = jax_kernel_entries();
     assert_eq!(
-        entries.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(),
-        ["sgld", "sghmc"]
+        all.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(),
+        ["sgld", "sghmc", "demc", "demcz"]
     );
-    for k in &entries {
+    // Rough edge 55: the population kernels, from their sources too.
+    for k in &all[2..] {
+        assert!(k.error.is_none(), "{k:?}");
+        assert!(k.brief.as_deref().unwrap().contains("ter Braak"), "{k:?}");
+    }
+    let entries = &all[..2];
+    for k in entries {
         assert_eq!(k.origin, KernelOrigin::BuiltIn);
         assert!(k.error.is_none() && k.file.is_none(), "{k:?}");
         assert!(
@@ -503,4 +518,54 @@ fn the_jax_kernels_are_indexed_from_their_sources() {
         assert_eq!(k.settings[0].default.as_deref(), Some("0.1"));
     }
     assert!(entries[1].settings.iter().any(|s| s.name == "friction"));
+}
+
+/// `laplace doc <pkg>` in a model package's own folder (no lock there)
+/// describes the package itself, as it does for a function library.
+#[test]
+fn doc_works_in_a_model_packages_own_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::write(
+        dir.join("laplace.toml"),
+        "name = \"growth\"\nversion = \"0.1.0\"\nkind = \"models\"\nlaplace = \">=0.5\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    std::fs::write(
+        dir.join("models/curve.lapkernel"),
+        "functions {\n  /// A normal model.\n  real curve(vector y, real mu) {\n    return normal_lpdf(y | mu, 1);\n  }\n}\n",
+    )
+    .unwrap();
+    let project = empty_project(dir);
+    let overview = doc("growth", &project).unwrap();
+    assert!(
+        overview.contains("growth::curve  A normal model."),
+        "{overview}"
+    );
+    let one = doc("growth::curve", &project).unwrap();
+    assert!(one.contains("real curve(vector y, real mu)"), "{one}");
+    // Another name is still an import, with the usual message.
+    assert!(doc("other::f", &project)
+        .unwrap_err()
+        .to_string()
+        .contains("no laplace.lock"));
+}
+
+/// Rough edge 68: the kernels built in by name but written as `.lapkernel`
+/// are documented like the others, from their sources.
+#[test]
+fn doc_knows_the_shipped_kernels() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = empty_project(tmp.path());
+    for (name, says) in [
+        ("demc", "Differential-evolution"),
+        ("demcz", "DE-MC-Z"),
+        ("sgld", "Langevin"),
+        ("sghmc", "Hamiltonian"),
+    ] {
+        let text = doc(name, &project).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(text.contains(says), "{name}: {text}");
+        assert!(text.contains("Tuning values"), "{name}: {text}");
+    }
 }

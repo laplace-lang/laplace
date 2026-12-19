@@ -67,6 +67,21 @@ pub struct CallSite {
     pub full_range: Range<usize>,
     /// Each argument's byte range, in order. Empty for `f()`.
     pub arg_ranges: Vec<Range<usize>>,
+    /// Stan's density-call form, `f_lpdf(y | a, b)`: the first two
+    /// arguments are separated by `|`, not a comma. Only read for names
+    /// ending in a [`DENSITY_SUFFIXES`] suffix.
+    pub bar: bool,
+}
+
+/// The suffixes after which Stan writes `f(y | ...)`.
+pub const DENSITY_SUFFIXES: [&str; 4] = ["_lpdf", "_lpmf", "_lcdf", "_lccdf"];
+
+/// The density suffix `name` ends with, if any.
+pub fn density_suffix(name: &str) -> Option<&'static str> {
+    DENSITY_SUFFIXES
+        .iter()
+        .copied()
+        .find(|s| name.ends_with(s) && name.len() > s.len())
 }
 
 impl CallSite {
@@ -119,15 +134,51 @@ pub fn find_calls(text: &str, mask: &CodeMask, name: &str) -> Vec<CallSite> {
             continue;
         };
 
+        let (arg_ranges, bar) = if density_suffix(name).is_some() {
+            density_argument_ranges(text, open + 1..close)
+        } else {
+            (argument_ranges(text, open + 1..close), false)
+        };
         calls.push(CallSite {
             name_range: start..end,
             full_range: start..close + 1,
-            arg_ranges: argument_ranges(text, open + 1..close),
+            arg_ranges,
+            bar,
         });
-        search_from = close + 1;
+        // Keep looking inside the arguments: a call can be nested in
+        // another call of the same name (`twice(twice(1, f), g)`).
+        search_from = open + 1;
     }
 
     calls
+}
+
+/// [`argument_ranges`] for a density call: a top-level `|` (not part of
+/// `||`) separates the first argument from the rest (rough edge 11).
+fn density_argument_ranges(text: &str, inside: Range<usize>) -> (Vec<Range<usize>>, bool) {
+    let bytes = text.as_bytes();
+    let mask = CodeMask::new(&text[inside.clone()]);
+    let mut depth = 0i32;
+    for i in inside.clone() {
+        if !mask.is_real(i - inside.start) {
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'|' if depth == 0
+                && bytes.get(i + 1) != Some(&b'|')
+                && (i == 0 || bytes[i - 1] != b'|') =>
+            {
+                let ranges = std::iter::once(inside.start..i)
+                    .chain(argument_ranges(text, i + 1..inside.end))
+                    .collect();
+                return (ranges, true);
+            }
+            _ => {}
+        }
+    }
+    (argument_ranges(text, inside), false)
 }
 
 /// Byte ranges of the top-level arguments inside an argument list.

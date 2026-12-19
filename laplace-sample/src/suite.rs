@@ -379,6 +379,23 @@ pub fn conventional_config(kernel_file: &Path) -> PathBuf {
         .join(format!("{stem}.test.toml"))
 }
 
+/// The test file a run of `name` (the kernel or sampler as given on the
+/// command line) reads, for messages: its real path when `name` is a
+/// file, else the general form (rough edge 56: it used to say
+/// `tests/<kernel>.test.toml` literally).
+pub fn config_hint(name: &str) -> String {
+    let path = Path::new(name);
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("lapkernel") | Some("lapsampler") => {
+            let config = conventional_config(path);
+            // `kernels/../tests/x.test.toml` reads better without the `..`.
+            let shown = config.to_string_lossy().replace("kernels/../", "");
+            shown.strip_prefix("./").unwrap_or(&shown).to_string()
+        }
+        _ => "the kernel's tests/<name>.test.toml".to_string(),
+    }
+}
+
 /// Where a population kernel's test sampler is by convention (C4, Q39):
 /// `<package>/tests/<name>.lapsampler` for
 /// `<package>/kernels/<name>.lapkernel`, beside its test file. A
@@ -650,7 +667,7 @@ fn run_population(
     if let Some(size) = n.population {
         anyhow::ensure!(
             size >= 2 * crate::lapsampler::MIN_HALF,
-            "test config: population = {size}: each half needs at least {} members (E11)",
+            "test config: population = {size}: each half needs at least {} members",
             crate::lapsampler::MIN_HALF
         );
         pop.size = size;
@@ -999,6 +1016,45 @@ pub fn passed(rows: &[Row]) -> bool {
         })
 }
 
+/// Why [`passed`] said no, in one line: no must-pass target ran at all,
+/// or which did not pass and how.
+pub fn failure_summary(rows: &[Row]) -> String {
+    let must: Vec<&Row> = rows.iter().filter(|r| r.tier == Tier::MustPass).collect();
+    if !must.iter().any(|r| r.outcome.is_ok()) {
+        return "the sampler runs on none of the must-pass targets: test its kernels instead"
+            .to_string();
+    }
+    let failed: Vec<&Row> = must
+        .iter()
+        .copied()
+        .filter(|r| r.outcome.as_ref().is_ok_and(|o| o.verdict != Verdict::Pass))
+        .collect();
+    let unconverged = failed
+        .iter()
+        .filter(|r| {
+            r.outcome
+                .as_ref()
+                .is_ok_and(|o| o.verdict == Verdict::DidNotConverge)
+        })
+        .count();
+    let names = failed
+        .iter()
+        .map(|r| r.target)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if unconverged == failed.len() {
+        format!(
+            "{} must-pass target{} did not converge ({names}): give {} more draws in the \
+             kernel's test file, as shown above",
+            failed.len(),
+            if failed.len() == 1 { "" } else { "s" },
+            if failed.len() == 1 { "it" } else { "them" },
+        )
+    } else {
+        format!("a must-pass target did not pass ({names})")
+    }
+}
+
 fn ratio(a: Option<f64>, b: Option<f64>) -> String {
     match (a, b) {
         (Some(a), Some(b)) if b > 0.0 && a.is_finite() => format!("{:.2}", a / b),
@@ -1008,6 +1064,7 @@ fn ratio(a: Option<f64>, b: Option<f64>) -> String {
 
 /// The pass/fail table and what to do about anything that did not pass.
 pub fn render(name: &str, rows: &[Row]) -> String {
+    let config = config_hint(name);
     let mut out = format!("laplace sampler test: {name}\n\n");
     out += &format!(
         "{:<17} {:<12} {:<17} {:>6} {:>7} {:>7} {:>10} {:>10} {:>9} {:>9} {:>8} {:>8}\n",
@@ -1108,7 +1165,7 @@ pub fn render(name: &str, rows: &[Row]) -> String {
             Verdict::DidNotConverge => {
                 out += &format!(
                     "\n{} did not converge ({} chains x {} draws, thin {}): the run says nothing either way. \
-                     Give it more draws in tests/<kernel>.test.toml:\n  [targets.{}]\n  draws = {}\n  thin = {}\n",
+                     Give it more draws in {config}:\n  [targets.{}]\n  draws = {}\n  thin = {}\n",
                     r.target,
                     c.chains,
                     c.draws,
@@ -1201,7 +1258,15 @@ mod tests {
         .unwrap();
         let text = std::fs::read_to_string(tmp.path().join("k/tests/k.test.toml")).unwrap();
         let c = TestConfig::parse("k.test.toml", &text).unwrap();
-        assert_eq!(c.counts("std_normal_10"), Counts::default());
+        // Rough edge 63: enough draws for the random walk it scaffolds.
+        assert_eq!(
+            c.counts("std_normal_10"),
+            Counts {
+                draws: 100_000,
+                thin: 100,
+                ..Counts::default()
+            }
+        );
         assert_eq!(
             conventional_config(&tmp.path().join("k/kernels/k.lapkernel")),
             tmp.path().join("k/kernels/../tests/k.test.toml")
@@ -1272,5 +1337,19 @@ mod tests {
             row(Tier::MustPass, Err("n/a".into())),
             row(Tier::MustPass, ok(Verdict::Pass))
         ]));
+
+        // Rough edge 63: the summary says which of the two happened.
+        let summary = failure_summary(&[row(Tier::MustPass, ok(Verdict::DidNotConverge))]);
+        assert!(
+            summary.contains("1 must-pass target did not converge (t)"),
+            "{summary}"
+        );
+        let summary = failure_summary(&[row(Tier::MustPass, Err("n/a".into()))]);
+        assert!(
+            summary.contains("runs on none of the must-pass targets"),
+            "{summary}"
+        );
+        let summary = failure_summary(&[row(Tier::MustPass, ok(Verdict::Fail))]);
+        assert_eq!(summary, "a must-pass target did not pass (t)");
     }
 }

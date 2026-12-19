@@ -56,15 +56,17 @@ pub struct LaplaceLibFile {
     /// construct, not Stan, so they are cut out of `body` entirely and
     /// carried here instead.
     pub templates: Vec<TemplateDef>,
-    /// Which line of the original file each template was written on.
-    /// Its own map because the definition's offsets point into a file
-    /// whose text no longer survives in `body`.
-    pub template_lines: std::collections::BTreeMap<String, usize>,
+    /// Which line of the original file each template was written on, in
+    /// the order of `templates`. Kept apart because the definition's
+    /// offsets point into a file whose text no longer survives in `body`.
+    /// (A list, not a map by name: two templates may share a name, which
+    /// the package loader reports with both lines.)
+    pub template_lines: Vec<usize>,
     /// Every `@macro` the file defines, cut out of `body` for the same
     /// reason templates are.
     pub macros: Vec<MacroDef>,
-    /// Which line each macro was written on.
-    pub macro_lines: std::collections::BTreeMap<String, usize>,
+    /// Which line each macro was written on, in the order of `macros`.
+    pub macro_lines: Vec<usize>,
     /// Which lines of the original file `body`'s bytes came from, so a
     /// provenance comment or an error can name a line a reader can open.
     pub segments: Vec<LineSegment>,
@@ -86,10 +88,11 @@ impl LaplaceLibFile {
     pub fn located_templates(&self, file: &str) -> Vec<LocatedTemplate> {
         self.templates
             .iter()
-            .map(|def| LocatedTemplate {
+            .zip(&self.template_lines)
+            .map(|(def, line)| LocatedTemplate {
                 def: def.clone(),
                 file: file.to_string(),
-                line: self.template_lines.get(&def.name).copied().unwrap_or(1),
+                line: *line,
             })
             .collect()
     }
@@ -98,10 +101,11 @@ impl LaplaceLibFile {
     pub fn located_macros(&self, file: &str) -> Vec<LocatedMacro> {
         self.macros
             .iter()
-            .map(|def| LocatedMacro {
+            .zip(&self.macro_lines)
+            .map(|(def, line)| LocatedMacro {
                 def: def.clone(),
                 file: file.to_string(),
-                line: self.macro_lines.get(&def.name).copied().unwrap_or(1),
+                line: *line,
             })
             .collect()
     }
@@ -184,6 +188,16 @@ pub enum LaplaceLibError {
     },
 
     #[error("{error}\n  --> {path}:{line}:{column}\n  help: {help}")]
+    Misplaced {
+        path: PathBuf,
+        line: usize,
+        column: usize,
+        help: String,
+        #[source]
+        error: crate::parser::misplaced::Misplaced,
+    },
+
+    #[error("{error}\n  --> {path}:{line}:{column}\n  help: {help}")]
     UnknownDirective {
         path: PathBuf,
         line: usize,
@@ -220,6 +234,19 @@ pub fn parse(path: &Path, source: &str) -> Result<LaplaceLibFile, LaplaceLibErro
             line,
             column,
             help: error.help(),
+            error,
+        });
+    }
+
+    if let Err(error) =
+        crate::parser::misplaced::check(source, crate::parser::misplaced::Dialect::Library)
+    {
+        let (line, column) = line_col(source, error.offset);
+        return Err(LaplaceLibError::Misplaced {
+            path: path.to_path_buf(),
+            line,
+            column,
+            help: error.help.clone(),
             error,
         });
     }
@@ -371,24 +398,25 @@ pub fn parse(path: &Path, source: &str) -> Result<LaplaceLibFile, LaplaceLibErro
         body.push('\n');
     }
 
-    let items = resolve_items(&extract_signatures(&body), &cut.markers).map_err(|error| {
-        let (line, column) = line_col(&body, error.offset());
-        LaplaceLibError::Visibility {
-            path: path.to_path_buf(),
-            line,
-            column,
-            help: error.help(),
-            error,
-        }
-    })?;
+    let items =
+        resolve_items(&body, &extract_signatures(&body), &cut.markers).map_err(|error| {
+            let (line, column) = line_col(&body, error.offset());
+            LaplaceLibError::Visibility {
+                path: path.to_path_buf(),
+                line,
+                column,
+                help: error.help(),
+                error,
+            }
+        })?;
 
     let template_lines = templates
         .iter()
-        .map(|t| (t.name.clone(), line_col(source, t.keyword_offset).0))
+        .map(|t| line_col(source, t.keyword_offset).0)
         .collect();
     let macro_lines = macros
         .iter()
-        .map(|m| (m.name.clone(), line_col(source, m.keyword_offset).0))
+        .map(|m| line_col(source, m.keyword_offset).0)
         .collect();
 
     Ok(LaplaceLibFile {
@@ -762,6 +790,7 @@ pub real helper(real x) {{
         );
         let parsed = parse_str(source).unwrap();
         let origin = PackageOrigin {
+            display_dir: None,
             files: vec![FileOrigin {
                 file: "stats.laplacelib".to_string(),
                 body_range: 0..parsed.body.len(),
@@ -781,6 +810,7 @@ pub real helper(real x) {{
         let source = "real a() {\n  return 1;\n}\n\npub real b() {\n  return 2;\n}\n";
         let parsed = parse_str(source).unwrap();
         let origin = PackageOrigin {
+            display_dir: None,
             files: vec![FileOrigin {
                 file: "stats.laplacelib".to_string(),
                 body_range: 0..parsed.body.len(),

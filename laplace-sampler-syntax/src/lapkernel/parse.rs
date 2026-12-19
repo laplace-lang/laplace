@@ -91,6 +91,40 @@ fn dedupe(msg: &str) -> String {
     }
 }
 
+/// Rough edge 56: a forgotten `;` makes pest fail at the first token of
+/// the *next* line, with a list of what could have continued the
+/// statement. When the failure is at the start of a line and the code line
+/// before it ends in something a statement cannot end without (`;`, `{`,
+/// `}`), point at the end of that line instead. Returns its line and the
+/// column just past its last character.
+fn missing_semicolon(src: &str, line: usize, col: usize) -> Option<(usize, usize)> {
+    let lines: Vec<&str> = src.lines().collect();
+    let here = lines.get(line.checked_sub(1)?)?;
+    if !here
+        .chars()
+        .take(col.saturating_sub(1))
+        .all(char::is_whitespace)
+    {
+        return None;
+    }
+    let (prev_line, prev) = lines[..line - 1]
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, l)| {
+            let code = l.split("//").next().unwrap_or("").trim_end();
+            (i + 1, code)
+        })
+        .find(|(_, code)| !code.trim().is_empty())?;
+    let last = prev.chars().last()?;
+    // A line that ends an expression: a name, a number or a closing bracket.
+    let ends_an_expression = last.is_ascii_alphanumeric() || matches!(last, '_' | ')' | ']');
+    let starts_a_statement = here
+        .trim_start()
+        .starts_with(|c: char| c.is_ascii_alphabetic() || c == '}');
+    (ends_an_expression && starts_a_statement).then(|| (prev_line, prev.chars().count() + 1))
+}
+
 /// Parse a whole file. `file` is only used in messages.
 pub fn parse(file: &str, src: &str) -> Result<KernelFile, LapError> {
     let mut pairs = KernelParser::parse(Rule::file, src).map_err(|e| {
@@ -103,6 +137,13 @@ pub fn parse(file: &str, src: &str) -> Result<KernelFile, LapError> {
             pest::error::ErrorVariant::ParsingError { .. } => dedupe(&e.variant.message()),
             pest::error::ErrorVariant::CustomError { message } => dedupe(message),
         };
+        if let Some((line, col)) = missing_semicolon(src, line, col) {
+            return LapError::new(
+                file,
+                Span { line, col },
+                "syntax error: missing `;` at the end of this line".to_string(),
+            );
+        }
         LapError::new(file, Span { line, col }, format!("syntax error: {msg}"))
     })?;
     let file_pair = pairs.next().expect("file rule");
@@ -145,6 +186,20 @@ pub fn parse(file: &str, src: &str) -> Result<KernelFile, LapError> {
 /// JAX step 5: the declarations in `src[start..end]` (a `.lapsampler`'s
 /// `target { data { ... } }`), with spans in `src`'s own lines and columns:
 /// everything outside the range is blanked before parsing.
+/// Stan's constrained container types, which a target does not have.
+const STAN_ONLY_TYPES: &[&str] = &[
+    "simplex",
+    "unit_vector",
+    "sum_to_zero_vector",
+    "ordered",
+    "positive_ordered",
+    "cholesky_factor_corr",
+    "cholesky_factor_cov",
+    "corr_matrix",
+    "cov_matrix",
+    "row_vector",
+];
+
 pub fn parse_decls(file: &str, src: &str, start: usize, end: usize) -> Result<Vec<Decl>, LapError> {
     let blanked: String = src
         .char_indices()
@@ -161,6 +216,39 @@ pub fn parse_decls(file: &str, src: &str, start: usize, end: usize) -> Result<Ve
             pest::error::LineColLocation::Pos(p) => p,
             pest::error::LineColLocation::Span(p, _) => p,
         };
+        let at = match e.location {
+            pest::error::InputLocation::Pos(p) => p,
+            pest::error::InputLocation::Span((p, _)) => p,
+        };
+        // Rough edge 61: `array[N] int y` said only "expected capacity".
+        if blanked[..at.min(blanked.len())].trim_end().ends_with("array[") {
+            return LapError::new(
+                file,
+                Span { line, col },
+                "an array in a target's data takes its length from the data: write `array[] int y`, \
+                 without a length"
+                    .to_string(),
+            );
+        }
+        // Stan's constrained types are not target types (yet): name the
+        // type instead of "expected a type".
+        let word: String = blanked[at.min(blanked.len())..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if STAN_ONLY_TYPES.contains(&word.as_str()) {
+            return LapError::new(
+                file,
+                Span { line, col },
+                format!(
+                    "`{word}` is a Stan type that a target does not have in this release: a \
+                     target's types are int, real, vector, matrix and array[] of those, with \
+                     <lower=...> and <upper=...>. help: declare the unconstrained values and \
+                     transform them in the function (with the log Jacobian), or keep this \
+                     model in Stan"
+                ),
+            );
+        }
         let e = e.renamed_rules(rule_name);
         let msg = match &e.variant {
             pest::error::ErrorVariant::ParsingError { .. } => dedupe(&e.variant.message()),

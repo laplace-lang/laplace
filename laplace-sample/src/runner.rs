@@ -277,12 +277,21 @@ impl Sampler {
     /// `--sampler` value: a path ending in `.lapkernel`, or a built-in name.
     pub fn from_arg(arg: &str, sets: &[String]) -> anyhow::Result<Self> {
         if arg.ends_with(".lapsampler") {
-            anyhow::ensure!(
-                sets.is_empty(),
-                "--set does not apply to a .lapsampler: kernel settings go in the file, e.g. mala(step_size = 0.1)"
-            );
-            let f = crate::lapsampler::SamplerFile::load(std::path::Path::new(arg))
+            // Rough edge 59: --set changes the first kernel in the file.
+            let f = crate::lapsampler::SamplerFile::load_with_sets(std::path::Path::new(arg), sets)
                 .map_err(crate::lapsampler::errors)?;
+            // A file's other warnings belong to `sampler check`; this one is
+            // about the command line, so say it here.
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                for w in f
+                    .warnings
+                    .iter()
+                    .filter(|w| w.to_string().contains("--set applies"))
+                {
+                    eprintln!("note: {w}");
+                }
+            });
             return Ok(Sampler::Composite(Arc::new(f)));
         }
         if !arg.ends_with(".lapkernel") {
@@ -371,6 +380,26 @@ impl Sampler {
             Sampler::File(f) => dense(&f.file),
             Sampler::Composite(c) => c.kernels.iter().any(|(_, k)| dense(k)),
         }
+    }
+
+    /// The names the kernels report with `stat("name", v)`, in the order
+    /// first written, without repeats and without `accept` (which is
+    /// `accept_stat__`): one CSV column each (rough edge 56).
+    pub fn stat_names(&self) -> Vec<String> {
+        let of = |f: &LapKernelFile| f.check(None).map(|c| c.stats).unwrap_or_default();
+        let all: Vec<String> = match self {
+            Sampler::BuiltIn(_) => vec![],
+            Sampler::File(f) => of(&f.file),
+            Sampler::Composite(c) => c.kernels.iter().flat_map(|(_, k)| of(k)).collect(),
+        };
+        let mut out: Vec<String> = vec![];
+        for n in all {
+            // "accept" already fills accept_stat__.
+            if n != "accept" && !out.contains(&n) {
+                out.push(n);
+            }
+        }
+        out
     }
 
     /// Whether warmup adapts anything (the CSV then records the adapted
@@ -491,11 +520,25 @@ impl Sampler {
     pub fn settings_text(&self) -> String {
         match self {
             Sampler::Composite(f) => {
-                format!("file_sha256:{}", crate::sha256_hex(f.source.as_bytes()))
+                let mut text = format!("file_sha256:{}", crate::sha256_hex(f.source.as_bytes()));
+                for s in &f.sets {
+                    text.push_str(&format!(" set:{s}"));
+                }
+                text
             }
             Sampler::BuiltIn(s) => s.settings_text(),
             Sampler::File(f) => {
-                let mut items: Vec<String> = vec![format!("adapt:{}", f.adapt)];
+                // Rough edge 56: a kernel with no @adapt tag adapts
+                // nothing, whatever `adapt` says.
+                let adapts = f.adapt
+                    && [
+                        AdaptKind::StepSize,
+                        AdaptKind::Metric,
+                        AdaptKind::TrajectoryLength,
+                    ]
+                    .into_iter()
+                    .any(|k| f.file.has_adapt(k));
+                let mut items: Vec<String> = vec![format!("adapt:{adapts}")];
                 if let Some(t) = f.target_accept {
                     items.push(format!("target_accept:{t}"));
                 }
@@ -636,6 +679,35 @@ mod tests {
         assert_eq!(
             s.settings_text(),
             "adapt:true jitter:true step_size:1 steps:20 target_accept:0.8"
+        );
+    }
+
+    #[test]
+    fn a_kernel_with_nothing_to_adapt_says_adapt_false() {
+        // Rough edge 56: `# laplace_settings` said `adapt:true` anyway.
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.lapkernel");
+        std::fs::write(
+            &plain,
+            "kernel plain {\n  tuning {\n    real<lower=0> eps = 0.5;\n  }\n  step {\n    \
+             propose(q + eps * std_normal_rng(dim), 0);\n  }\n}\n",
+        )
+        .unwrap();
+        let s = Sampler::from_arg(plain.to_str().unwrap(), &[]).unwrap();
+        assert_eq!(s.settings_text(), "adapt:false");
+        let tagged = dir.path().join("tagged.lapkernel");
+        std::fs::write(
+            &tagged,
+            "kernel tagged {\n  tuning {\n    real<lower=0> eps = 0.5 @adapt(step_size, \
+             target_accept = 0.234);\n  }\n  step {\n    propose(q + eps * \
+             std_normal_rng(dim), 0);\n  }\n}\n",
+        )
+        .unwrap();
+        let s = Sampler::from_arg(tagged.to_str().unwrap(), &[]).unwrap();
+        assert!(
+            s.settings_text().starts_with("adapt:true"),
+            "{}",
+            s.settings_text()
         );
     }
 

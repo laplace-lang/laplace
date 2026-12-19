@@ -143,6 +143,17 @@ pub enum MacroExpandError {
         location: String,
     },
 
+    #[error(
+        "the list for `${param}` names `{element}` twice\n  --> {location}\n  help: each \
+         element gets the macro's statements once, so a repeated one gets them twice (two \
+         priors on one parameter, for example) -- list it once"
+    )]
+    RepeatedElement {
+        param: String,
+        element: String,
+        location: String,
+    },
+
     #[error("{error}\n  --> {location}\n  help: {help}")]
     Argument {
         location: String,
@@ -249,6 +260,22 @@ pub fn expand(
                         name: statement.name.clone(),
                         location: location.clone(),
                     });
+                }
+                // Rough edge 27: `[a, a]` gave `a` its prior twice. A
+                // macro that declares variables already caught this as a
+                // collision; one that does not, silently doubled.
+                let key = |e: &str| e.split_whitespace().collect::<String>();
+                for (i, element) in elements.iter().enumerate() {
+                    if elements[..i]
+                        .iter()
+                        .any(|earlier| key(earlier) == key(element))
+                    {
+                        return Err(MacroExpandError::RepeatedElement {
+                            param: param.name.clone(),
+                            element: element.clone(),
+                            location: location.clone(),
+                        });
+                    }
                 }
                 elements
             }
@@ -639,10 +666,33 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_element_collides_with_itself() {
+    fn a_repeated_element_is_an_error() {
+        // Declaring or not: rough edge 27 was the macro that declares
+        // nothing, where `[a, a]` gave `a` two priors.
         let source = "transformed parameters {\n  @expand stats::z_scores([a, a], 2.0);\n}\n";
         let err = error(source, &[macro_source(Z_SCORES, &[])]);
-        assert!(matches!(err, MacroExpandError::Collision { .. }), "{err:?}");
+        assert!(
+            matches!(err, MacroExpandError::RepeatedElement { .. }),
+            "{err:?}"
+        );
+        let err = error(
+            "model {\n  @expand stats::priors([a, b, a ], normal(0, 1));\n}\n",
+            &[macro_source(PRIORS, &[])],
+        );
+        assert!(
+            matches!(err, MacroExpandError::RepeatedElement { .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("names `a` twice"), "{err}");
+        // Spacing does not hide a repetition.
+        let err = error(
+            "model {\n  @expand stats::priors([x[1], x[ 1 ]], normal(0, 1));\n}\n",
+            &[macro_source(PRIORS, &[])],
+        );
+        assert!(
+            matches!(err, MacroExpandError::RepeatedElement { .. }),
+            "{err:?}"
+        );
     }
 
     #[test]

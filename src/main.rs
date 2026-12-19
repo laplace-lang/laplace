@@ -49,6 +49,7 @@ enum Command {
     },
     /// Compile a .laplace file to .stan
     Build {
+        /// The .laplace file to compile
         file: PathBuf,
         /// Output file (default: build/<name>.stan). An existing directory,
         /// or a path ending in `/`, means `<dir>/<name>.stan`.
@@ -79,19 +80,24 @@ enum Command {
     /// Add a dependency (optionally pinned to `<pkg>@<version>`), resolving
     /// it and updating laplace.toml + laplace.lock. Pass `--git <url>` with
     /// `--tag <tag>` or `--rev <rev>` to add a git dependency instead of
-    /// resolving from the local registry, and `--subdir <path>` if that
+    /// resolving from the package index, and `--subdir <path>` if that
     /// repository keeps the package below its top level. Pass `--path <dir>`
     /// to depend on a local directory instead, re-read on every
     /// install/build/doc so edits show up without a version bump.
     Add {
+        /// The package's name, optionally with a version range: `stats`,
+        /// `stats@1.2`
         package: String,
+        /// A git repository to take the package from (with --tag or --rev)
         #[arg(long, conflicts_with = "path")]
         git: Option<String>,
         /// A local package directory (relative to the project)
         #[arg(long)]
         path: Option<String>,
+        /// With --git: the tag to pin
         #[arg(long)]
         tag: Option<String>,
+        /// With --git: the commit to pin
         #[arg(long)]
         rev: Option<String>,
         /// Directory inside the git repository (or --path directory)
@@ -103,9 +109,21 @@ enum Command {
         #[arg(long)]
         offline: bool,
     },
-    /// Re-resolve a dependency to the latest version matching its existing
-    /// range in laplace.toml
+    /// Re-resolve a dependency to the latest version every requirement on
+    /// it allows -- a direct dependency, or one another library brings in.
+    /// Without a package, every locked package
     Update {
+        /// The package to update (default: every locked package)
+        package: Option<String>,
+        /// Use the local copy of the package index as it is, without
+        /// updating it
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Remove a dependency from laplace.toml, and from laplace.lock along
+    /// with every package only it needed
+    Remove {
+        /// The dependency to remove
         package: String,
         /// Use the local copy of the package index as it is, without
         /// updating it
@@ -170,6 +188,7 @@ enum Command {
     Yank {
         /// `<package>@<version>`
         spec: String,
+        /// Restore a yanked version instead
         #[arg(long)]
         undo: bool,
     },
@@ -236,6 +255,7 @@ enum Command {
     /// Show what the package index records about a registered package:
     /// repository, owners, license, authors, every version
     Info {
+        /// The registered package's name
         package: String,
         /// Use the local copy of the package index as it is, without
         /// updating it
@@ -245,6 +265,7 @@ enum Command {
     /// Print the compiler version (`--verbose` adds the commit, build date,
     /// target and the directories laplace reads and writes)
     Version {
+        /// Also print the commit, build date, target and directories
         #[arg(short, long)]
         verbose: bool,
     },
@@ -279,10 +300,13 @@ enum RegistryCommand {
     /// Write a new entry with no versions, in canonical form (the approve
     /// workflow turns a registration issue into one)
     NewEntry {
+        /// The package's name
         #[arg(long)]
         name: String,
+        /// The package's git repository
         #[arg(long)]
         repo: String,
+        /// The directory inside the repository holding laplace.toml
         #[arg(long)]
         subdir: Option<String>,
         /// A GitHub login allowed to publish (repeatable)
@@ -294,14 +318,16 @@ enum RegistryCommand {
         /// The registration date, YYYY-MM-DD
         #[arg(long)]
         date: String,
+        /// The SPDX license expression
         #[arg(long)]
         license: Option<String>,
-        /// Repeatable
+        /// An author (repeatable)
         #[arg(long = "author")]
         authors: Vec<String>,
+        /// A one-line description
         #[arg(long)]
         description: Option<String>,
-        /// Repeatable
+        /// A credit line (repeatable)
         #[arg(long = "credit")]
         credits: Vec<String>,
         /// The index checkout (default: the current directory)
@@ -314,10 +340,38 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", with_author_paths(err.to_string()));
             ExitCode::FAILURE
         }
     }
+}
+
+/// Rough edge 9: an error inside a `--path` library names its cached copy
+/// (`~/.laplace/path-packages/<name>/<hash>/...`), which is not the file
+/// its author edits. Point at the library's own folder instead, spelled as
+/// laplace.lock spells it. Best effort: without a readable lock in the
+/// current folder the text is left as it is.
+fn with_author_paths(text: String) -> String {
+    let Ok(lock) = resolve::lockfile::read_lockfile(Path::new("laplace.lock")) else {
+        return text;
+    };
+    let Ok(project) = env::current_dir() else {
+        return text;
+    };
+    let cache_root = default_cache_root();
+    let mut text = text;
+    for pkg in &lock.packages {
+        let Some(relative) = resolve::path::parse_path_source(&pkg.source) else {
+            continue;
+        };
+        let Ok(root) = project.join(relative).canonicalize() else {
+            continue;
+        };
+        let cached = resolve::path::cache_dir(&cache_root, &pkg.name, &root);
+        let shown = if relative.is_empty() { "." } else { relative };
+        text = text.replace(&cached.display().to_string(), shown);
+    }
+    text
 }
 
 /// `self-update --check`'s exit status when a newer release exists.
@@ -394,7 +448,8 @@ fn run_command(command: Command) -> Result<(), CliError> {
             subdir.as_deref(),
             offline,
         ),
-        Command::Update { package, offline } => cmd_update(&package, offline),
+        Command::Update { package, offline } => cmd_update(package.as_deref(), offline),
+        Command::Remove { package, offline } => cmd_remove(&package, offline),
         Command::Doc { spec, html, output } => cmd_doc(&spec, html, output),
         Command::Release {
             version,
@@ -542,10 +597,15 @@ fn sampler_version_mismatch(binary: &Path) -> Option<String> {
 /// it.
 fn is_kernel_package_spec(spec: &str) -> bool {
     let package = spec.split_once("::").map_or(spec, |(p, _)| p);
-    resolve::lockfile::read_lockfile(Path::new("laplace.lock"))
+    let locked = resolve::lockfile::read_lockfile(Path::new("laplace.lock"))
         .ok()
-        .and_then(|lock| lock.get(package).map(|p| !p.kind.is_functions()))
-        .unwrap_or(false)
+        .and_then(|lock| lock.get(package).map(|p| !p.kind.is_functions()));
+    // In the package's own folder (as for function libraries, rough edge
+    // 47): its laplace.toml says what it is.
+    locked.unwrap_or_else(|| {
+        manifest::read_package_manifest(Path::new("laplace.toml"))
+            .is_ok_and(|m| m.name == package && !m.kind.is_functions())
+    })
 }
 
 fn find_on_path(program: &str) -> Option<PathBuf> {
@@ -557,11 +617,15 @@ fn find_on_path(program: &str) -> Option<PathBuf> {
 
 #[derive(Debug, thiserror::Error)]
 enum CliError {
+    // Rough edge 49: most users have no checkout, so the command that
+    // needs none comes first.
     #[error(
         "`laplace {0}` needs the `laplace-sample` binary, which is not on PATH.\n\
-         Sampling is optional and installed separately. From a laplace checkout:\n    \
-         cargo install --path laplace-sample --root ~/.local --force\n\
-         `laplace build` and the package commands do not need it."
+         Sampling is optional and installed separately, with Rust's cargo:\n    \
+         cargo install --locked --git https://github.com/laplace-lang/laplace --tag v{ver} laplace-sample\n\
+         (from a laplace checkout: `cargo install --locked --path laplace-sample --root ~/.local --force`)\n\
+         `laplace build` and the package commands do not need it.",
+        ver = env!("CARGO_PKG_VERSION")
     )]
     SamplerMissing(String),
     #[error(transparent)]
@@ -714,6 +778,9 @@ fn cmd_init(update: bool, prune: bool) -> Result<(), CliError> {
              `laplace test`"
         );
     }
+    if summary.ignored_build {
+        println!("added /build/ to .gitignore -- `laplace test` writes its output there");
+    }
     Ok(())
 }
 
@@ -849,6 +916,7 @@ fn cmd_build(
     validate: bool,
     split_functions: bool,
 ) -> Result<(), CliError> {
+    warn_unknown_manifest_keys();
     manifest::check_project_compiler_requirement(Path::new("laplace.toml"))?;
     let source = fs::read_to_string(file)?;
     let library_block = parse_library_block(&source)?;
@@ -859,6 +927,7 @@ fn cmd_build(
 
     let lockfile_path = PathBuf::from("laplace.lock");
     let cache_root = default_cache_root();
+    warn_about_a_stale_lock(&lockfile_path, false)?;
     let lock = resolve::lockfile::read_lockfile(&lockfile_path)?;
     let roots = lock.root_names();
 
@@ -925,7 +994,14 @@ fn cmd_build(
                 locked.name, locked.version
             )));
         }
-        installed.push(package::load(&package_dir, &locked.name)?);
+        // A path dependency is read from its cached copy, but its errors
+        // name the folder the user edits (rough edge 67).
+        let display = resolve::path::parse_path_source(&locked.source).map(PathBuf::from);
+        installed.push(package::load_as(
+            &package_dir,
+            display.as_deref(),
+            &locked.name,
+        )?);
     }
 
     let options = CodegenOptions {
@@ -1001,18 +1077,56 @@ fn cmd_build(
         );
     }
 
+    // `#include` lines are copied as they are, and Stan resolves them
+    // against its include paths, not against the file that has them: name
+    // the folder they were written relative to (rough edge 37).
+    let source_dir = file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    // Only the model's own: `--split-functions` writes `#include` lines
+    // for files it puts next to the output, which already resolve.
+    let includes = generated.source.lines().any(|l| {
+        l.trim_start().strip_prefix("#include").is_some_and(|rest| {
+            let name = rest
+                .trim()
+                .trim_matches(|c| c == '"' || c == '<' || c == '>');
+            !generated.function_files.iter().any(|f| f.file_name == name)
+        })
+    });
+    if includes {
+        println!(
+            "note: {} keeps the model's `#include` lines; Stan looks for those files in its \
+             include paths, so compile with `{}` among them -- `stanc --include-paths={}`, or \
+             `cmdstan_model(..., include_paths = \"{}\")` in cmdstanr",
+            output_path.display(),
+            source_dir.display(),
+            source_dir.display(),
+            source_dir.display(),
+        );
+    }
+
     if validate {
-        validate::validate(&stanc_command(), &output_path, &generated)?;
+        let extra = if includes { vec![source_dir] } else { vec![] };
+        validate::validate_with_includes(&stanc_command(), &output_path, &generated, &extra)?;
         println!("stanc: OK");
     }
 
     Ok(())
 }
 
-/// Which `stanc` binary/command to invoke for `--validate`. Overridable via
-/// `LAPLACE_STANC` so tests never depend on a real stanc install.
+/// Which `stanc` binary/command to invoke for `--validate`: `LAPLACE_STANC`
+/// (so tests never depend on a real stanc install), else CmdStan's own
+/// `bin/stanc` when CmdStan is found, else `stanc` on PATH -- the same
+/// order `laplace test --no-run` uses.
 fn stanc_command() -> String {
-    env::var("LAPLACE_STANC").unwrap_or_else(|_| "stanc".to_string())
+    env::var("LAPLACE_STANC").unwrap_or_else(|_| {
+        testing::cmdstan::find_cmdstan(None, home_dir().as_deref())
+            .map(|root| root.join("bin").join("stanc"))
+            .filter(|stanc| stanc.is_file())
+            .map_or_else(|| "stanc".to_string(), |stanc| stanc.display().to_string())
+    })
 }
 
 fn default_output_path(file: &Path) -> PathBuf {
@@ -1054,11 +1168,13 @@ fn pluralize(count: usize, singular: &'static str, plural: &'static str) -> &'st
 }
 
 fn cmd_install(locked: bool) -> Result<(), CliError> {
+    warn_unknown_manifest_keys();
     manifest::check_project_compiler_requirement(Path::new("laplace.toml"))?;
     let lockfile_path = PathBuf::from("laplace.lock");
     let registry = Registry::new(registry_root());
     let cache_root = default_cache_root();
 
+    warn_about_a_stale_lock(&lockfile_path, true)?;
     let installed = resolve::install(&lockfile_path, &registry, &cache_root, locked)?;
     print_notes(&installed.notes);
     println!(
@@ -1069,8 +1185,49 @@ fn cmd_install(locked: bool) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Rough edges 43 and 44: say when laplace.lock no longer matches
+/// laplace.toml. Without a lock while laplace.toml lists dependencies,
+/// `install` (`missing_is_error`) fails rather than install nothing.
+/// Best effort otherwise: a laplace.toml this cannot read is the business
+/// of the commands that resolve.
+fn warn_about_a_stale_lock(lockfile_path: &Path, missing_is_error: bool) -> Result<(), CliError> {
+    let Ok(project) = manifest::read_project_manifest(Path::new("laplace.toml")) else {
+        return Ok(());
+    };
+    if !lockfile_path.exists() {
+        if missing_is_error && !project.dependencies.is_empty() {
+            return Err(CliError::Message(format!(
+                "laplace.toml lists {} but there is no laplace.lock, so there is nothing to \
+                 install\n  help: run `laplace update` to resolve and lock them (`install` \
+                 only restores what a lock pins)",
+                project
+                    .dependencies
+                    .keys()
+                    .map(|n| format!("`{n}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        return Ok(());
+    }
+    if let Ok(lock) = resolve::lockfile::read_lockfile(lockfile_path) {
+        for warning in resolve::stale_lock_warnings(&project, &lock) {
+            eprintln!("warning: {warning}");
+        }
+    }
+    Ok(())
+}
+
 /// Print what the resolver noticed: information to stdout, warnings to
 /// stderr.
+/// Rough edge 63: a misspelled top-level key in laplace.toml is ignored,
+/// so say so.
+fn warn_unknown_manifest_keys() {
+    for warning in manifest::unknown_key_warnings(Path::new("laplace.toml")) {
+        eprintln!("warning: {warning}");
+    }
+}
+
 fn print_notes(notes: &[resolve::Note]) {
     for note in notes {
         if note.is_warning() {
@@ -1090,6 +1247,7 @@ fn cmd_add(
     subdir: Option<&str>,
     offline: bool,
 ) -> Result<(), CliError> {
+    warn_unknown_manifest_keys();
     let project_manifest_path = PathBuf::from("laplace.toml");
     let lockfile_path = PathBuf::from("laplace.lock");
     let cache_root = default_cache_root();
@@ -1169,11 +1327,24 @@ fn cmd_add(
     Ok(())
 }
 
-fn cmd_update(package: &str, offline: bool) -> Result<(), CliError> {
+fn cmd_update(package: Option<&str>, offline: bool) -> Result<(), CliError> {
+    warn_unknown_manifest_keys();
     let project_manifest_path = PathBuf::from("laplace.toml");
     let lockfile_path = PathBuf::from("laplace.lock");
     let registry = resolving_registry(offline);
     let cache_root = default_cache_root();
+
+    let Some(package) = package else {
+        let relocked = resolve::update_all(
+            &project_manifest_path,
+            &lockfile_path,
+            &registry,
+            &cache_root,
+        )?;
+        print_notes(&relocked.notes);
+        print_lock_changes(&relocked.changes, "everything is up to date");
+        return Ok(());
+    };
 
     let resolved = resolve::update(
         &project_manifest_path,
@@ -1188,6 +1359,36 @@ fn cmd_update(package: &str, offline: bool) -> Result<(), CliError> {
     Ok(())
 }
 
+fn cmd_remove(package: &str, offline: bool) -> Result<(), CliError> {
+    warn_unknown_manifest_keys();
+    let relocked = resolve::remove(
+        Path::new("laplace.toml"),
+        Path::new("laplace.lock"),
+        &resolving_registry(offline),
+        &default_cache_root(),
+        package,
+    )?;
+    print_notes(&relocked.notes);
+    println!("removed {package} from laplace.toml");
+    print_lock_changes(&relocked.changes, "laplace.lock is unchanged");
+    Ok(())
+}
+
+/// One line per package whose locked version changed.
+fn print_lock_changes(changes: &[resolve::LockChange], none: &str) {
+    if changes.is_empty() {
+        println!("{none}");
+    }
+    for (name, old, new) in changes {
+        match (old, new) {
+            (Some(old), Some(new)) => println!("updated {name} {old} -> {new}"),
+            (None, Some(new)) => println!("added {name}@{new}"),
+            (Some(old), None) => println!("removed {name}@{old} from laplace.lock"),
+            (None, None) => {}
+        }
+    }
+}
+
 fn cmd_doc(spec: &str, html: bool, output: Option<PathBuf>) -> Result<(), CliError> {
     manifest::check_project_compiler_requirement(Path::new("laplace.toml"))?;
     let lockfile_path = PathBuf::from("laplace.lock");
@@ -1195,11 +1396,16 @@ fn cmd_doc(spec: &str, html: bool, output: Option<PathBuf>) -> Result<(), CliErr
 
     let (text, page) = match spec.split_once("::") {
         Some((package, func)) => {
-            let overloads = docs::lookup(&lockfile_path, &cache_root, package, func)?;
-            (
-                docs::render_overloads(package, &overloads),
-                docs::render_html_overloads(package, &overloads),
-            )
+            match docs::lookup_any(&lockfile_path, &cache_root, package, func)? {
+                docs::Found::Functions(overloads) => (
+                    docs::render_overloads(package, &overloads),
+                    docs::render_html_overloads(package, &overloads),
+                ),
+                docs::Found::Item(item) => (
+                    docs::render_item(package, &item),
+                    docs::render_html_item(package, &item),
+                ),
+            }
         }
         None if manifest::is_valid_package_name(spec) => {
             let overview = docs::package_overview(&lockfile_path, &cache_root, spec)?;
@@ -1250,19 +1456,31 @@ fn cmd_release(
     for warning in &plan.warnings {
         eprintln!("warning: {warning}");
     }
-    println!(
-        "releasing {} {} -> {} (tag `{}`: {})",
-        plan.package, plan.current, plan.new, plan.tag, plan.tag_reason
-    );
-    let verb = if dry_run { "would" } else { "will" };
-    for (i, step) in plan.steps.iter().enumerate() {
-        println!("  {}. {verb} {step}", i + 1);
+    if plan.new == plan.current {
+        println!(
+            "releasing {} {} (tag `{}`: {})",
+            plan.package, plan.new, plan.tag, plan.tag_reason
+        );
+    } else {
+        println!(
+            "releasing {} {} -> {} (tag `{}`: {})",
+            plan.package, plan.current, plan.new, plan.tag, plan.tag_reason
+        );
     }
+    // Rough edge 47: "will commit" used to be printed while it committed.
+    // A dry run says what it would do; a real release says what it did,
+    // once it has.
     if dry_run {
+        for (i, step) in plan.steps.iter().enumerate() {
+            println!("  {}. would {step}", i + 1);
+        }
         println!("dry run: nothing was changed");
         return Ok(());
     }
     release::execute(&plan)?;
+    for (i, step) in plan.steps.iter().enumerate() {
+        println!("  {}. done: {step}", i + 1);
+    }
     println!(
         "released {} {} -- depend on it with `laplace add {} --git <url> --tag {}`",
         plan.package, plan.new, plan.package, plan.tag
@@ -1298,9 +1516,10 @@ fn sampler_release_gate(plan: &release::ReleasePlan, skip: bool) -> Result<(), C
     }
     Err(CliError::Message(format!(
         "not released: {} did not pass the must-pass sampler tests (the tables above say which target and \
-         why)\n  help: fix the kernel, or give it more draws in its tests/<kernel>.test.toml if it did not \
-         converge (a population kernel runs through its tests/<kernel>.lapsampler and is judged by \
-         nested R-hat); --skip-sampler-tests releases without the gate",
+         why)\n  help: fix the kernel, or give it more draws if it did not converge, in the test \
+         file named after it (kernels/NAME.lapkernel reads tests/NAME.test.toml; a population \
+         kernel runs through tests/NAME.lapsampler and is judged by nested R-hat); \
+         --skip-sampler-tests releases without the gate",
         failed.join(", ")
     )))
 }
@@ -1341,13 +1560,18 @@ fn sampler_binary_for(package: &str, what: &str, doing: &str) -> Result<PathBuf,
     let binary = find_on_path(SAMPLER_BINARY).ok_or_else(|| {
         CliError::Message(format!(
             "`{package}` is a {what} package: `{doing}` runs its tests with the `laplace-sample` \
-             binary, which is not on PATH\n  help: install it (`cargo install --path \
-             laplace-sample`){}",
+             binary, which is not on PATH\n  help: install it (`cargo install --locked --git \
+             https://github.com/laplace-lang/laplace --tag v{ver} laplace-sample`){}",
             if what == "model" {
-                ", and the laplace-jax runtime (`pip install laplace-jax`)"
+                format!(
+                    ", and the laplace-jax runtime (`pip install \"laplace-jax @ \
+                     git+https://github.com/laplace-lang/laplace@v{ver}#subdirectory=laplace-jax\"`)",
+                    ver = env!("CARGO_PKG_VERSION")
+                )
             } else {
-                ""
-            }
+                String::new()
+            },
+            ver = env!("CARGO_PKG_VERSION")
         ))
     })?;
     warn_on_sampler_version_mismatch(&binary);
@@ -1417,7 +1641,13 @@ fn cmd_test(path: Option<PathBuf>, options: &TestOptions<'_>) -> Result<(), CliE
     let package_dir = release::find_package_dir(&start)?;
     let manifest = manifest::read_package_manifest(&package_dir.join("laplace.toml"))?;
     match manifest.kind {
-        manifest::PackageKind::Functions => {}
+        manifest::PackageKind::Functions => {
+            if let Ok(sources) = package::read_package_sources(&package_dir) {
+                if let Some(w) = package::unread_warning(&sources.unread) {
+                    eprintln!("warning: {w}");
+                }
+            }
+        }
         manifest::PackageKind::Models => {
             if options.no_run || options.cmdstan.is_some() {
                 return Err(CliError::Message(
@@ -1498,7 +1728,13 @@ fn cmd_test(path: Option<PathBuf>, options: &TestOptions<'_>) -> Result<(), CliE
         return finish_tests(true, coverage_ok, &program.package);
     }
     let file = testing::write_program(&package_dir, program)?;
-    println!("wrote {}", file.display());
+    // Relative to where the command was run, as `laplace build` prints it
+    // (rough edge 47).
+    let shown = env::current_dir()
+        .ok()
+        .and_then(|cwd| file.strip_prefix(&cwd).ok().map(Path::to_path_buf))
+        .unwrap_or_else(|| file.clone());
+    println!("wrote {}", shown.display());
     if program.tests.is_empty() {
         println!(
             "no test of `{}` has a name containing {:?}",
@@ -1579,6 +1815,13 @@ fn with_test_location(text: String, program: &testing::TestProgram) -> String {
 /// Print which public functions no test calls. `false` when that is an
 /// error (`--require-coverage`).
 fn report_coverage(package: &str, coverage: &testing::Coverage, required: bool) -> bool {
+    if !coverage.untestable.is_empty() {
+        eprintln!(
+            "note: not counted for coverage: {} -- `_lp` functions cannot run in a test, which \
+             runs in `transformed data`",
+            coverage.untestable.join(", ")
+        );
+    }
     if coverage.uncovered.is_empty() {
         return true;
     }

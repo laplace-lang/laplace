@@ -253,7 +253,7 @@ benefit. With HMC, jitter the number of leapfrog steps.
             name: "trajectory_length",
             signature: "real<lower=0> L = sqrt(dim) @adapt(trajectory_length, from = \"ess\");",
             doc: "\
-*Experimental (sampler extensions E6).* Sets a `real` trajectory length \
+*Experimental.* Sets a `real` trajectory length \
 (MCLMC's momentum-decoherence length L) from the warmup draws' \
 autocorrelation, by BlackJAX's rule (`mclmc_find_L_and_step_size`, stage 3). \
 **MCLMC is approximate (unadjusted):** with no accept/reject step its \
@@ -371,7 +371,7 @@ const INIT_ITEMS: &[InitItem] = &[InitItem {
     name: "optimize",
     signature: "optimize(method = lbfgs, starts = N, iterations = 2000, on_failure = restart)",
     doc: "\
-*Experimental (sampler extensions E5).* Each chain starts at a **mode**: \
+*Experimental.* Each chain starts at a **mode**: \
 L-BFGS from the chain's random start (the usual `--init` radius), then \
 warmup and sampling from there.
 
@@ -639,7 +639,7 @@ pub fn population_settings() -> &'static [PopulationSetting] {
             words: &[],
             default: "required",
             doc: "Members per population, at least 6 (two halves of at least 3). \
-                  A warning when it is less than twice a population block's dimension (E11).",
+                  A warning when it is less than twice a population block's dimension.",
         },
         PopulationSetting {
             name: "adapt",
@@ -849,18 +849,18 @@ fn builtin_entry(b: BuiltIn) -> KernelEntry {
 pub fn jax_kernel_entries() -> Vec<KernelEntry> {
     crate::builtin_kernels::JAX_KERNELS
         .iter()
-        .map(|(name, src)| {
+        .map(|(name, src)| (name, src, "built-in, JAX backend"))
+        .chain(
+            crate::builtin_kernels::POPULATION_KERNELS
+                .iter()
+                .map(|(name, src)| (name, src, "built-in, population")),
+        )
+        .map(|(name, src, label)| {
             let file = PathBuf::from(format!("{name}.lapkernel"));
             match LapKernelFile::from_source(&format!("{name}.lapkernel"), src.to_string()) {
                 Ok(f) => KernelEntry {
                     file: None,
-                    ..file_entry(
-                        &f,
-                        name.to_string(),
-                        KernelOrigin::BuiltIn,
-                        file,
-                        "built-in, JAX backend",
-                    )
+                    ..file_entry(&f, name.to_string(), KernelOrigin::BuiltIn, file, label)
                 },
                 Err(e) => failed(name.to_string(), KernelOrigin::BuiltIn, file, e),
             }
@@ -1081,12 +1081,32 @@ fn package_doc(project: &Project, p: &KernelPackage) -> anyhow::Result<String> {
     Ok(laplace::docs::render_overview(&o))
 }
 
+/// The package `laplace sampler doc` describes: an import of `project`,
+/// or, in a kernel or model package's own folder (no lock there), that
+/// package itself, as `laplace doc` does for function libraries.
+fn doc_package(project: &Project, name: &str) -> Result<KernelPackage, String> {
+    resolve_import(project, name).or_else(|e| {
+        let m = laplace::manifest::read_package_manifest(&project.dir.join("laplace.toml"))
+            .map_err(|_| e.clone())?;
+        if m.name != name || m.kind == laplace::manifest::PackageKind::Functions {
+            return Err(e);
+        }
+        Ok(KernelPackage {
+            name: m.name,
+            version: m.version,
+            kind: m.kind,
+            dir: project.dir.clone(),
+            source_dir: Some(project.dir.clone()),
+        })
+    })
+}
+
 /// `laplace sampler doc <spec>`: `pkg::kernel` (a kernel package of
 /// `project`), `pkg::function` (a model package), `pkg` (either), a
 /// `.lapkernel` path, or a built-in.
 pub fn doc(spec: &str, project: &Project) -> anyhow::Result<String> {
     if let Some((package, name)) = spec.split_once("::") {
-        let p = resolve_import(project, package).map_err(anyhow::Error::msg)?;
+        let p = doc_package(project, package).map_err(anyhow::Error::msg)?;
         if p.kind == laplace::manifest::PackageKind::Models {
             return model_function_doc(&p, name);
         }
@@ -1100,8 +1120,17 @@ pub fn doc(spec: &str, project: &Project) -> anyhow::Result<String> {
     if let Ok(b) = BuiltIn::parse(spec) {
         return Ok(b.doc());
     }
+    // Rough edge 68: the kernels built in by name but written as
+    // `.lapkernel` (demc, demcz, sgld, sghmc) are documented from their
+    // sources, like a kernel file.
+    if let Some(entry) = jax_kernel_entries().into_iter().find(|e| e.name == spec) {
+        return match entry.error {
+            Some(e) => anyhow::bail!("built-in kernel `{spec}` does not load: {e}"),
+            None => Ok(entry.doc),
+        };
+    }
     if laplace::manifest::is_valid_package_name(spec) {
-        if let Ok(p) = resolve_import(project, spec) {
+        if let Ok(p) = doc_package(project, spec) {
             return package_doc(project, &p);
         }
     }

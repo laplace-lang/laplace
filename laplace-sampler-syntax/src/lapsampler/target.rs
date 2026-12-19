@@ -814,6 +814,101 @@ mod tests {
         }
     }
 
+    /// A batched target with a mistake reports that mistake only, not also
+    /// "sgld uses batches: ... this sampler has no target".
+    #[test]
+    fn a_broken_batched_target_is_one_error_not_two() {
+        let d = dir(
+            "batch_cascade",
+            "functions {\n  real p(real mu) { return normal_lpdf(mu | 0, 1); }\n  \
+             real l(vector y, real mu) { return normal_lpdf(y | mu, 1); }\n}\n",
+        );
+        let src = "sampler s {\n  target {\n    data { int<lower=1> N; batch(10) { vector[N] y; } }\n    \
+                   parameters { real mu; }\n    log_prior = ./model.lapkernel::p(mu);\n    \
+                   log_likelihood = ./model.lapkernel::p(mu);\n  }\n  kernel { rest : sgld(); }\n}\n";
+        let errs: Vec<String> = SamplerFile::from_source("s.lapsampler", src.to_string(), &d)
+            .unwrap_err()
+            .iter()
+            .map(|e| e.to_string())
+            .collect();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("takes none of the batched data")),
+            "{errs:?}"
+        );
+        assert!(!errs.iter().any(|e| e.contains("uses batches")), "{errs:?}");
+    }
+
+    /// Stan's constrained types name themselves, not "expected a type".
+    #[test]
+    fn a_stan_only_type_is_named() {
+        let d = dir("simplex", MODEL);
+        let errs = load(
+            &d,
+            "    data { int<lower=0> N; vector[N] y; }
+    parameters { simplex[3] mu; real<lower=0> sigma; }
+    log_density = ./model.lapkernel::m(y, mu, sigma);",
+        )
+        .unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.contains(
+                "s.lapsampler:4:18: `simplex` is a Stan type that a target does not have"
+            )),
+            "{errs:?}"
+        );
+    }
+
+    /// `a[group]` (Stan's multiple indexing) in a target: a vector read
+    /// at an array of data indices, lowered to one gather. Not assignable,
+    /// and the indices must be a variable.
+    #[test]
+    fn a_vector_can_be_indexed_by_an_array_of_ints() {
+        let d = dir(
+            "multi",
+            "functions {
+  real m(array[] int g, vector y, vector a, real sigma) {
+    return normal_lpdf(y | a[g], sigma);
+  }
+}
+",
+        );
+        let body = "    data { int<lower=1> N; int<lower=1> J; array[] int<lower=1, upper=J> g; vector[N] y; }
+    parameters { vector[J] a; real<lower=0> sigma; }
+    log_density = ./model.lapkernel::m(g, y, a, sigma);";
+        let f = load(&d, body).unwrap();
+        let module = &f.target.as_ref().unwrap().checked;
+        let py = crate::lapkernel::jax_emit::emit_target_entries(
+            module,
+            &crate::lapkernel::builtins::Registry::standard(),
+            "t",
+            &[("TARGET", "m")],
+        )
+        .unwrap();
+        assert!(py.contains("_rt.multi_get(a, g)"), "{py}");
+        // A target has no run-time checks: the data's bounds
+        // (`<lower=1, upper=J>`) are what keeps the indices in range.
+        assert!(!py.contains("multi_out_of_range"), "{py}");
+
+        let assign = dir(
+            "multi_assign",
+            "functions {
+  real m(array[] int g, vector y, vector a, real sigma) {
+    vector[rows(a)] b = a;
+    b[g] = y;
+    return normal_lpdf(y | b[g], sigma);
+  }
+}
+",
+        );
+        let errs = load(&assign, body).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e
+                    .contains("model.lapkernel:4:7: an index must be an int, this is array[] int")),
+            "{errs:?}"
+        );
+    }
+
     #[test]
     fn a_loop_is_a_warning_and_a_fixed_one_is_not() {
         let d = dir(
@@ -829,7 +924,12 @@ mod tests {
 ",
         );
         let f = load(&d, BODY).unwrap();
-        let w: Vec<String> = f.warnings.iter().map(|e| e.to_string()).collect();
+        let w: Vec<String> = f
+            .warnings
+            .iter()
+            .map(|e| e.to_string())
+            // A target runs only on JAX, where mala() adapts: no CPU note.
+            .collect();
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(
             w[0].contains("model.lapkernel:4:5: a loop in a target"),
@@ -937,6 +1037,11 @@ mod tests {
             (
                 "    data { int N; batch(10) { int k; vector[N] y; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapkernel::prior(beta);\n    log_likelihood = ./model.lapkernel::lik(y, y, beta);".to_string(),
                 "`k` in batch(n) { } is a single number",
+            ),
+            (
+                // Rough edge 61.
+                "    data { int N; batch(10) { array[N] int k; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapkernel::prior(beta);\n    log_likelihood = ./model.lapkernel::prior(beta);".to_string(),
+                "write `array[] int y`, without a length",
             ),
             (
                 "    data { int N; batch(0) { vector[N] y; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapkernel::prior(beta);\n    log_likelihood = ./model.lapkernel::prior(beta);".to_string(),

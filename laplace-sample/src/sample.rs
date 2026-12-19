@@ -10,7 +10,7 @@ use bridgestan::{Model, StanLibrary};
 
 use crate::csv::{
     adaptation_lines, block_columns, block_values, composite_values, sampler_values,
-    single_block_values, Header, Writer,
+    single_block_values, stat_columns, stat_values, Header, Writer,
 };
 use crate::lapsampler::SamplerRuntime;
 use crate::model;
@@ -368,6 +368,7 @@ fn run_one_chain(
         hess,
         spec.adapts(),
         run,
+        spec.stat_names(),
         &param_names,
     )?);
     // Wall-clock timing goes to stderr only: the CSV must stay
@@ -456,6 +457,22 @@ pub fn check_sampler(
             p.adapt.word()
         );
     }
+    if let Some(t) = &f.target {
+        // The target is the model: its parameters are declared right there.
+        let density = match &t.batch {
+            None => format!("log_density = {}(...)", t.entry),
+            Some(b) => format!(
+                "log_prior = {}(...), log_likelihood = {}(...) on batches of {}",
+                t.entry, b.likelihood, b.size
+            ),
+        };
+        out += &format!(
+            "\ntarget: {density}, {} data and {} parameter declaration(s); runs with --backend jax",
+            t.data.len(),
+            t.parameters.len()
+        );
+        return Ok(out);
+    }
     match model_path {
         None => {
             out +=
@@ -485,7 +502,7 @@ pub fn check_sampler(
                     if p.size < 2 * d {
                         out += &format!(
                             "\nwarning: population size {} is less than 2 x the dimension of block \
-                             `{}` ({d}) (E11)",
+                             `{}` ({d})",
                             p.size, b.label
                         );
                     }
@@ -527,12 +544,17 @@ pub(crate) struct ChainOutput {
     hess: bool,
     adapted: bool,
     run: Run,
+    /// `stat()` names, one `stat_<name>__` column each.
+    stats: Vec<String>,
     /// Saved iterations so far, and the cost since the last kept one.
     i: u64,
     since: (u64, u64, u64),
 }
 
 impl ChainOutput {
+    // One argument per part of the file's layout; a struct would only
+    // rename them.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create(
         path: &Path,
         header: &Header,
@@ -540,6 +562,7 @@ impl ChainOutput {
         hess: bool,
         adapted: bool,
         run: Run,
+        stats: Vec<String>,
         param_names: &[String],
     ) -> anyhow::Result<Self> {
         let file = std::io::BufWriter::new(std::fs::File::create(path)?);
@@ -554,6 +577,9 @@ impl ChainOutput {
         if let Layout::Blocks(labels) = &layout {
             block_cols.extend(block_columns(labels));
         }
+        // Rough edge 56: what the kernels report with stat(), after the
+        // diagnostics and before the model's quantities.
+        block_cols.extend(stat_columns(&stats));
         Ok(Self {
             w: Writer::with_block_columns(file, header, &block_cols, param_names)?,
             layout,
@@ -561,6 +587,7 @@ impl ChainOutput {
             hess,
             adapted,
             run,
+            stats,
             i: 0,
             since: (0, 0, 0),
         })
@@ -620,6 +647,7 @@ impl ChainOutput {
             if let Layout::Blocks(labels) = &self.layout {
                 cols.extend(block_values(info, labels));
             }
+            cols.extend(stat_values(info, &self.stats));
             self.w.row(&cols, &self.out)?;
         }
         Ok(())

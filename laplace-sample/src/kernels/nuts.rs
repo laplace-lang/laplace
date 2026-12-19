@@ -47,6 +47,46 @@ impl LogpError for NutsLogpError {
     }
 }
 
+/// nuts-rs refuses to start where any gradient entry is exactly 0 ("bad
+/// initial gradient: Invalid initial point"): its metric starts from
+/// 1 / |gradient|. A start found by `init { optimize }` is such a point
+/// (rough edge 52). Move each such coordinate by a tiny fixed amount,
+/// 1e-6 of its scale, growing tenfold until its gradient is not 0 -- no
+/// random numbers, so a seed still gives the same run. Every other start
+/// is returned unchanged.
+pub fn off_flat_spot(target: &dyn Target, q: &[f64]) -> Vec<f64> {
+    let mut q = q.to_vec();
+    let mut grad = vec![0.0; q.len()];
+    let ok = |q: &[f64], grad: &mut [f64]| {
+        target
+            .log_density_gradient(q, grad)
+            .is_ok_and(|lp| lp.is_finite())
+    };
+    if !ok(&q, &mut grad) {
+        return q;
+    }
+    for j in 0..q.len() {
+        let mut delta = 1e-6 * q[j].abs().max(1.0);
+        for _ in 0..8 {
+            if grad[j] != 0.0 {
+                break;
+            }
+            let before = q[j];
+            q[j] = before + delta;
+            if !ok(&q, &mut grad) {
+                q[j] = before;
+                ok(&q, &mut grad);
+                break;
+            }
+            delta *= 10.0;
+            if grad[j] == 0.0 {
+                q[j] = before;
+            }
+        }
+    }
+    q
+}
+
 pub struct TargetLogp {
     target: Arc<dyn Target>,
 }
@@ -99,6 +139,8 @@ pub struct Nuts {
     block: Option<BlockHandle>,
     /// Draws taken so far (to check the warmup length at end_warmup).
     draws_taken: u64,
+    /// `(start, where it was moved to)` when [`off_flat_spot`] moved it.
+    moved_start: Option<(Vec<f64>, Vec<f64>)>,
 }
 
 struct BlockHandle {
@@ -129,6 +171,7 @@ impl Nuts {
             inv_metric: None,
             block: None,
             draws_taken: 0,
+            moved_start: None,
         }
     }
 
@@ -221,7 +264,11 @@ impl Kernel for Nuts {
         // nuts-rs seeds its own ChaCha from this stream (one draw sequence,
         // deterministic for a given chain seed).
         let mut chain = self.settings.new_chain(0, CpuMath::new(logp), rng)?;
-        chain.set_position(&state.q)?;
+        let start = off_flat_spot(self.target.as_ref(), &state.q);
+        chain.set_position(&start)?;
+        // In block mode the first step refreshes the position from the
+        // chain's state; it must find the moved start, not the flat spot.
+        self.moved_start = (start != state.q).then(|| (state.q.clone(), start));
         self.chain = Some(chain);
         Ok(())
     }
@@ -244,7 +291,10 @@ impl Kernel for Nuts {
         if in_block {
             // The other blocks may have moved: recompute logp and gradient
             // at the current block position, keeping step size and metric.
-            chain.refresh_position(&state.q)?;
+            match self.moved_start.take() {
+                Some((flat, moved)) if flat == state.q => chain.refresh_position(&moved)?,
+                _ => chain.refresh_position(&state.q)?,
+            }
         }
         self.draws_taken += 1;
         let (position, _expanded, stats, progress) = chain.expanded_draw()?;

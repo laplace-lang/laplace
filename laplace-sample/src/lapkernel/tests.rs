@@ -1534,3 +1534,32 @@ fn hessian_functions_type_check() {
         e[0]
     );
 }
+
+/// `q[idx]` with an array of indices: the elements at those positions,
+/// in order, repeats allowed; out of range is a run-time error.
+#[test]
+fn a_vector_indexed_by_an_array_is_a_gather() {
+    let src = "kernel k {
+  state {
+    array[] int idx;
+    vector[3] picked = rep_vector(0, 3);
+  }
+  step {
+    append(idx, 3);
+    append(idx, 1);
+    append(idx, 3);
+    picked = q[idx];
+    propose(q, 0);
+  }
+}
+";
+    let (vars, _) = run(src, 1, 1);
+    let v = vars[1].as_vector().unwrap();
+    assert_eq!(v.as_slice(), &[-0.4, 0.2, -0.4]);
+    let bad = src.replace("append(idx, 1);", "append(idx, 4);");
+    assert!(
+        run_err(&bad).contains("index 4 out of range 1..3"),
+        "{}",
+        run_err(&bad)
+    );
+}

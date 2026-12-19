@@ -48,13 +48,32 @@ pub fn validate(
     path: &Path,
     generated: &GeneratedStan,
 ) -> Result<(), ValidateError> {
+    validate_with_includes(command, path, generated, &[])
+}
+
+/// [`validate`] with more include paths after the output's own directory:
+/// `laplace build` adds the source file's directory, so an `#include` the
+/// model wrote relative to itself still resolves (rough edge 37).
+pub fn validate_with_includes(
+    command: &str,
+    path: &Path,
+    generated: &GeneratedStan,
+    extra: &[PathBuf],
+) -> Result<(), ValidateError> {
     let include_dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    let mut includes = vec![include_dir.display().to_string()];
+    for dir in extra {
+        let dir = dir.display().to_string();
+        if !includes.contains(&dir) {
+            includes.push(dir);
+        }
+    }
     let scratch = tempfile::tempdir().map_err(ValidateError::Scratch)?;
     let output = Command::new(command)
-        .arg(format!("--include-paths={}", include_dir.display()))
+        .arg(format!("--include-paths={}", includes.join(",")))
         .arg(format!(
             "--o={}",
             scratch.path().join("model.hpp").display()
@@ -77,8 +96,32 @@ pub fn validate(
 
     Err(ValidateError::TypeCheckFailed {
         path: path.to_path_buf(),
-        annotated: annotate_with_packages(&raw, &generated.package_line_ranges),
+        annotated: annotate_with_sources(
+            &annotate_with_packages(&raw, &generated.package_line_ranges),
+            generated,
+        ),
     })
+}
+
+/// Rough edge 36: stanc names lines of the compiled file; say which line
+/// of the model's own file each one is, where laplace knows it.
+fn annotate_with_sources(text: &str, generated: &GeneratedStan) -> String {
+    let mut lines = extract_line_numbers(text);
+    lines.sort_unstable();
+    lines.dedup();
+    let notes: Vec<String> = lines
+        .into_iter()
+        .filter_map(|n| {
+            generated
+                .origin_of_line(n)
+                .map(|at| format!("note: line {n} of the compiled output is {at}"))
+        })
+        .collect();
+    if notes.is_empty() {
+        text.to_string()
+    } else {
+        format!("{}\n{}", text.trim_end(), notes.join("\n"))
+    }
 }
 
 fn annotate_with_packages(
@@ -313,6 +356,29 @@ mod tests {
         assert_eq!(annotate_with_packages(raw, &ranges), raw);
     }
 
+    /// Rough edge 36.
+    #[test]
+    fn a_stanc_error_line_is_mapped_to_the_models_own_line() {
+        let generated = GeneratedStan {
+            source: String::new(),
+            package_line_ranges: vec![],
+            function_files: vec![],
+            warnings: vec![],
+            source_lines: vec![None, None, Some(7)],
+            source_name: "model.laplace".to_string(),
+        };
+        let raw = "Semantic error in 'build/model.stan', line 3, column 2 to column 9:\nbad\n";
+        assert_eq!(
+            annotate_with_sources(raw, &generated),
+            format!(
+                "{}\nnote: line 3 of the compiled output is model.laplace:7",
+                raw.trim_end()
+            )
+        );
+        let raw = "Semantic error in 'build/model.stan', line 2, column 2:\nbad";
+        assert_eq!(annotate_with_sources(raw, &generated), raw);
+    }
+
     #[test]
     fn annotate_with_no_package_ranges_is_a_no_op() {
         let raw = "error: line 5";
@@ -326,6 +392,8 @@ mod tests {
             package_line_ranges: vec![],
             function_files: vec![],
             warnings: Vec::new(),
+            source_lines: vec![],
+            source_name: String::new(),
         };
         let tmp = tempfile::NamedTempFile::new().unwrap();
         let err = validate(

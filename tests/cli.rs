@@ -1112,14 +1112,13 @@ fn a_laplacelib_importing_something_its_manifest_omits_fails_clearly() {
         "library {\n  import sneaky\n}\nmodel {\n}\n",
     );
 
-    assert!(p.run(&["add", "sneaky"]).status.success());
-    assert!(p.run(&["install"]).status.success());
-
-    let out = p.run(&["build", "model.laplace"]);
+    // Rough edge 70: refused when it is added, not at the next build.
+    let out = p.run(&["add", "sneaky"]);
     assert!(!out.status.success());
     let err = stderr(&out);
     assert!(err.contains("stats"), "{err}");
     assert!(err.contains("[dependencies]"), "{err}");
+    assert!(!p.dir.join("laplace.lock").exists());
 }
 
 #[test]
@@ -1587,13 +1586,11 @@ fn listing_a_laplacelib_item_in_exports_says_to_use_pub_instead() {
         "model.laplace",
         "library {\n  import stats\n}\nmodel {\n}\n",
     );
-    assert!(p.run(&["add", "stats"]).status.success());
-    assert!(p.run(&["install"]).status.success());
-
     // The manifest and the source disagree about what is public, which
-    // is caught when the package is loaded for a build.
-    let out = p.run(&["build", "model.laplace"]);
+    // is caught when the package is added (rough edge 70).
+    let out = p.run(&["add", "stats"]);
     assert!(!out.status.success());
+    assert!(!p.dir.join("laplace.lock").exists());
     let err = stderr(&out);
     assert!(err.contains("lists `mean_` under `exports`"), "{err}");
     assert!(err.contains("`.laplacelib`"), "{err}");
@@ -1616,11 +1613,10 @@ fn marking_only_one_overload_pub_is_an_error() {
         "pub real h(real x) {\n  return x;\n}\n\nreal h(vector x) {\n  return x[1];\n}\n",
     );
     p.write_project_file("model.laplace", "library {\n  import over\n}\nmodel {\n}\n");
-    assert!(p.run(&["add", "over"]).status.success());
-    assert!(p.run(&["install"]).status.success());
-
-    let out = p.run(&["build", "model.laplace"]);
+    // Caught when it is added (rough edge 70).
+    let out = p.run(&["add", "over"]);
     assert!(!out.status.success());
+    assert!(!p.dir.join("laplace.lock").exists());
     let err = stderr(&out);
     assert!(err.contains("`h`"), "{err}");
     assert!(err.contains("mark every definition"), "{err}");
@@ -2729,6 +2725,50 @@ fn a_macro_expands_in_place_once_per_list_element() {
 }
 
 #[test]
+fn use_and_expand_both_need_a_semicolon_and_their_errors_say_where() {
+    // Rough edge 65: `@expand` used to accept a missing `;` that `@use`
+    // refused, and neither statement's parse errors printed a location.
+    let p = macros_project();
+    for (model, message, location) in [
+        (
+            concat!(
+                "library {\n  import stats\n}\n",
+                "parameters {\n  real alpha;\n}\n",
+                "model {\n  @expand stats::priors([alpha], normal(0, 1))\n}\n",
+            ),
+            "`@expand pkg::macro(...)` must end with `;`",
+            "--> model.laplace:8:3",
+        ),
+        (
+            concat!(
+                "library {\n  import stats\n}\n",
+                "parameters {\n  real alpha;\n}\n",
+                "model {\n  @use stats::ncp(theta, 3);\n}\n",
+            ),
+            "`@use` inside a block",
+            "--> model.laplace:8:3",
+        ),
+        (
+            concat!(
+                "library {\n  import stats\n}\n",
+                "@use stats::ncp(theta, 3)\n",
+                "parameters {\n  real alpha;\n}\n",
+            ),
+            "`@use pkg::template(...)` must end with `;`",
+            "--> model.laplace:4:1",
+        ),
+    ] {
+        with_model(&p, model);
+        let out = p.run(&["build", "model.laplace"]);
+        assert!(!out.status.success());
+        let err = stderr(&out);
+        assert!(err.contains(message), "{err}");
+        assert!(err.contains(location), "{err}");
+        assert!(err.contains("help:"), "{err}");
+    }
+}
+
+#[test]
 fn a_declaring_macro_builds_one_name_per_element_and_calls_its_own_helper() {
     let p = macros_project();
     with_model(
@@ -2915,7 +2955,8 @@ fn a_macro_expansion_that_would_redeclare_a_name_is_refused() {
         stderr(&out)
     );
 
-    // And against itself, when an element is repeated.
+    // And a repeated element, which is refused before it can collide
+    // with itself (rough edge 27).
     p.write_project_file(
         "model.laplace",
         concat!(
@@ -2927,7 +2968,7 @@ fn a_macro_expansion_that_would_redeclare_a_name_is_refused() {
     let out = p.run(&["build", "model.laplace"]);
     assert!(!out.status.success());
     assert!(
-        stderr(&out).contains("`alpha_z` is declared twice"),
+        stderr(&out).contains("names `alpha` twice"),
         "{}",
         stderr(&out)
     );
@@ -2998,4 +3039,314 @@ fn a_project_with_no_expand_statements_is_unaffected_by_macros() {
         .status
         .success());
     stanc_accepts(&p, "build/model.stan");
+}
+
+/// Rough edge 37: a model's own `#include` is copied as it is into
+/// `build/`, where Stan does not look for it. `--validate` passes the
+/// source's folder as an include path too, and the build says so.
+#[test]
+fn build_validate_resolves_the_models_own_includes() {
+    let mut project = setup();
+    fs::create_dir_all(project.dir.join("parts")).unwrap();
+    project.write_project_file(
+        "parts/x.stanfunctions",
+        "real twice(real x) { return 2 * x; }\n",
+    );
+    project.write_project_file(
+        "model.laplace",
+        "functions {\n#include parts/x.stanfunctions\n}\nparameters { real a; }\nmodel { a ~ normal(twice(1), 1); }\n",
+    );
+    let args_file = project.dir.join("stanc_args.txt");
+    let script = project.dir.join("recording_stanc.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+            args_file.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    fs::set_permissions(&script, perms).unwrap();
+    project.extra_env.push((
+        "LAPLACE_STANC".to_string(),
+        script.to_string_lossy().to_string(),
+    ));
+
+    let out = project.run(&["build", "model.laplace", "--validate"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("keeps the model's `#include` lines"),
+        "{}",
+        stdout(&out)
+    );
+    let args = fs::read_to_string(&args_file).unwrap();
+    assert!(
+        args.lines().any(|a| a == "--include-paths=build,."),
+        "{args}"
+    );
+}
+
+/// Rough edge 42: a fix to a package another library brings in can be
+/// taken with `laplace update <it>`, or `laplace update` for everything.
+#[test]
+fn update_moves_a_transitive_package_and_update_alone_moves_everything() {
+    let p = setup();
+    write_chain(&p, "1.0.0", "^1.0");
+    assert!(p.run(&["add", "regression"]).status.success());
+    p.write_package("stats", "1.0.1", &["mean_"], STATS_STAN);
+
+    let out = p.run(&["update", "stats"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("updated stats to 1.0.1"),
+        "{}",
+        stdout(&out)
+    );
+    let toml = p.read_project_file("laplace.toml");
+    assert!(
+        !toml.contains("stats"),
+        "still not a direct dependency: {toml}"
+    );
+
+    p.write_package("stats", "1.0.2", &["mean_"], STATS_STAN);
+    let out = p.run(&["update"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("updated stats 1.0.1 -> 1.0.2"),
+        "{}",
+        stdout(&out)
+    );
+    let out = p.run(&["update"]);
+    assert!(
+        stdout(&out).contains("everything is up to date"),
+        "{}",
+        stdout(&out)
+    );
+
+    let out = p.run(&["update", "nothing"]);
+    assert!(!out.status.success());
+}
+
+/// Rough edge 43: `laplace remove` takes a library out of laplace.toml and
+/// laplace.lock, with everything only it needed; also after a hand edit.
+#[test]
+fn remove_drops_a_library_and_what_only_it_needed() {
+    let p = setup();
+    write_chain(&p, "1.0.0", "^1.0");
+    p.write_package("gps", "1.0.0", &["rbf_cov"], GPS_STAN);
+    assert!(p.run(&["add", "regression"]).status.success());
+    assert!(p.run(&["add", "gps"]).status.success());
+
+    let out = p.run(&["remove", "regression"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("removed regression@1.0.0 from laplace.lock"),
+        "{text}"
+    );
+    assert!(
+        text.contains("removed stats@1.0.0 from laplace.lock"),
+        "{text}"
+    );
+    let lock = p.read_project_file("laplace.lock");
+    assert!(
+        !lock.contains("regression") && !lock.contains("stats"),
+        "{lock}"
+    );
+    assert!(lock.contains("name = \"gps\""), "{lock}");
+    assert!(!p.read_project_file("laplace.toml").contains("regression"));
+
+    // Deleted by hand: build warns, and `remove` still cleans the lock.
+    p.write_project_file("laplace.toml", "[dependencies]\n");
+    p.write_project_file("model.laplace", "model {\n}\n");
+    let out = p.run(&["build", "model.laplace"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("laplace.lock still has `gps`, which laplace.toml no longer lists"),
+        "{}",
+        stderr(&out)
+    );
+    let out = p.run(&["remove", "gps"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!p.read_project_file("laplace.lock").contains("gps"));
+
+    let out = p.run(&["remove", "gps"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("nothing to remove"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// Rough edge 44: `install` without a lock is an error, and a range edited
+/// by hand is pointed out.
+#[test]
+fn install_without_a_lock_fails_and_a_hand_edited_range_is_pointed_out() {
+    let p = setup();
+    p.write_package("gps", "1.0.0", &["rbf_cov"], GPS_STAN);
+    p.write_package("gps", "2.0.0", &["rbf_cov"], GPS_STAN);
+    p.write_project_file("laplace.toml", "[dependencies]\ngps = \"^1.0\"\n");
+    let out = p.run(&["install"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("there is no laplace.lock"), "{err}");
+    assert!(err.contains("laplace update"), "{err}");
+
+    assert!(p.run(&["update"]).status.success());
+    p.write_project_file("laplace.toml", "[dependencies]\ngps = \"^2.0\"\n");
+    let out = p.run(&["install"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("laplace.toml asks for `gps` ^2.0, but laplace.lock has 1.0.0"),
+        "{}",
+        stderr(&out)
+    );
+    let out = p.run(&["update", "gps"]);
+    assert!(
+        stdout(&out).contains("updated gps to 2.0.0"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(!stderr(&p.run(&["install"])).contains("warning"));
+}
+
+/// Rough edge 22: a template written as a call says it is a template.
+#[test]
+fn a_template_called_like_a_function_says_to_use_it() {
+    let p = templates_project();
+    with_model(
+        &p,
+        concat!(
+            "library {\n  import stats\n}\n",
+            "parameters {\n  real a;\n}\n",
+            "model {\n  a ~ normal(stats::ncp(theta, 3), 1);\n}\n",
+        ),
+    );
+    let out = p.run(&["build", "model.laplace"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("`stats::ncp` is a template, not a function"),
+        "{err}"
+    );
+    assert!(err.contains("write `@use stats::ncp(...);`"), "{err}");
+}
+
+/// Rough edge 24: a library of templates only leaves no empty
+/// `functions { }` block behind.
+#[test]
+fn a_templates_only_library_adds_no_empty_functions_block() {
+    let p = setup();
+    p.write_package_file(
+        "groups",
+        "1.0.0",
+        "laplace.toml",
+        "name = \"groups\"\nversion = \"1.0.0\"\n",
+    );
+    p.write_package_file(
+        "groups",
+        "1.0.0",
+        "groups.laplacelib",
+        "pub @template v($a: ident) {\n  parameters { real $a; }\n  model { $a ~ normal(0, 1); }\n}\n",
+    );
+    with_model_named(
+        &p,
+        "groups",
+        "library {\n  import groups\n}\n@use groups::v(a);\n",
+    );
+    let out = p.run(&["build", "model.laplace"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let stan = p.read_project_file("build/model.stan");
+    assert!(!stan.contains("functions"), "{stan}");
+}
+
+fn with_model_named(p: &Project, package: &str, model: &str) {
+    p.write_project_file("model.laplace", model);
+    assert!(p.run(&["add", package]).status.success());
+}
+
+/// Rough edges 23 and 29: `laplace doc` shows templates and macros.
+#[test]
+fn doc_shows_templates_and_macros() {
+    let p = setup();
+    p.write_package_file(
+        "groups",
+        "1.0.0",
+        "laplace.toml",
+        "name = \"groups\"\nversion = \"1.0.0\"\n",
+    );
+    p.write_package_file(
+        "groups",
+        "1.0.0",
+        "groups.laplacelib",
+        concat!(
+            "// @laplace\n// @brief One standard normal parameter.\n",
+            "pub @template v($a: ident) {\n  parameters { real $a; }\n}\n\n",
+            "// @laplace\n// @brief The same prior on each.\n",
+            "pub @macro shared(each $xs: ident, $d: expr) : stmt in model {\n  $xs ~ $d;\n}\n\n",
+            "@template hidden($a: ident) {\n  parameters { real $a; }\n}\n",
+        ),
+    );
+    with_model_named(&p, "groups", "library {\n  import groups\n}\n");
+    assert!(p.run(&["install"]).status.success());
+
+    let out = p.run(&["doc", "groups"]);
+    let text = stdout(&out);
+    assert!(
+        text.contains("templates\n  groups::v  One standard normal parameter."),
+        "{text}"
+    );
+    assert!(
+        text.contains("macros\n  groups::shared  The same prior on each."),
+        "{text}"
+    );
+    assert!(!text.contains("hidden"), "{text}");
+
+    let out = p.run(&["doc", "groups::v"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).starts_with("@use groups::v($a: ident);\n"),
+        "{}",
+        stdout(&out)
+    );
+    let out = p.run(&["doc", "groups::shared"]);
+    assert!(
+        stdout(&out)
+            .starts_with("@expand groups::shared(each $xs: ident, $d: expr) : stmt in model\n"),
+        "{}",
+        stdout(&out)
+    );
+    let out = p.run(&["doc", "groups::hidden"]);
+    assert!(!out.status.success());
+}
+
+/// Rough edge 47: `laplace doc <pkg>` works in the package's own folder,
+/// and writes nothing there.
+#[test]
+fn doc_works_in_the_packages_own_folder() {
+    let p = setup();
+    p.write_project_file("laplace.toml", "name = \"curves\"\nversion = \"0.1.0\"\n");
+    p.write_project_file(
+        "curves.laplacelib",
+        "// @laplace\n// @brief Doubles.\npub real twice(real x) {\n  return 2 * x;\n}\n",
+    );
+    let out = p.run(&["doc", "curves"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("curves::twice  Doubles."),
+        "{}",
+        stdout(&out)
+    );
+    let out = p.run(&["doc", "curves::twice"]);
+    assert!(
+        stdout(&out).starts_with("curves::twice(x: real) -> real"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(!p.project_file_exists("docs.json"));
+    // Another name is still not found.
+    assert!(!p.run(&["doc", "other"]).status.success());
 }

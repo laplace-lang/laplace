@@ -308,3 +308,35 @@ fn output_names_headers_and_refusals() {
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("is a population kernel"));
 }
+
+/// Rough edge 55: `demc` and `demcz` ship by name, and recover a
+/// standard normal from a `population { }` sampler with no kernel file.
+#[test]
+#[ignore]
+fn the_shipped_population_kernels_run_by_name() {
+    for (sampler, out) in [
+        ("shipped_demc.lapsampler", tmp("shipped-demc")),
+        ("shipped_demcz.lapsampler", tmp("shipped-demcz")),
+    ] {
+        sample(
+            "std_normal_10.stan",
+            sampler,
+            &out,
+            &[
+                "--seed", "3", "--chains", "2", "--warmup", "2000", "--draws", "10000",
+            ],
+            &[],
+        );
+        let mut xs = vec![];
+        for p in csvs(&out) {
+            xs.extend(column(&p, "x.1"));
+        }
+        let n = xs.len() as f64;
+        let m = xs.iter().sum::<f64>() / n;
+        let v = xs.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n - 1.0);
+        assert!(
+            m.abs() < 0.1 && (v - 1.0).abs() < 0.15,
+            "{sampler}: mean {m}, variance {v}"
+        );
+    }
+}

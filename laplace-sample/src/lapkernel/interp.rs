@@ -380,6 +380,18 @@ impl Interp {
                         items.push(x);
                         return Ok(Flow::Normal);
                     }
+                    if name == "print" {
+                        // Rough edge 56: a debugging line on stderr.
+                        let mut line = String::new();
+                        for a in args {
+                            match &a.kind {
+                                ExprKind::Str(s) => line.push_str(s),
+                                _ => line.push_str(&show_value(&self.eval(a, scopes, ctx)?)),
+                            }
+                        }
+                        eprintln!("{line}");
+                        return Ok(Flow::Normal);
+                    }
                     if name == "stat" {
                         // Checked: stat("literal name", real).
                         let ExprKind::Str(stat) = &args[0].kind else {
@@ -989,6 +1001,57 @@ impl Interp {
         }
     }
 
+    /// `v[idx]` with an `array[] int idx` (Stan's multiple indexing, a
+    /// read; the checker allows it only on a vector): the elements at
+    /// those positions, as a vector. `None` when this is not that case,
+    /// without evaluating anything: the index is an array only when it is
+    /// typed as one, so a variable or call of array type is looked up.
+    fn multi_index(
+        &self,
+        b: &Expr,
+        idx: &[Expr],
+        base: Option<&Value>,
+        scopes: &mut Vec<Scope>,
+        ctx: &mut Ctx<'_, '_>,
+        span: Span,
+    ) -> Result<Option<Value>, LapError> {
+        let [i] = idx else { return Ok(None) };
+        // Only a variable can hold an array of indices here: a call
+        // returning one is not a case laplace has (and would be evaluated
+        // twice otherwise).
+        let ExprKind::Var(name) = &i.kind else {
+            return Ok(None);
+        };
+        let is_array = scopes
+            .iter()
+            .rev()
+            .find_map(|s| s.get(name))
+            .is_some_and(|v| matches!(v, Value::Array { .. }));
+        if !is_array {
+            return Ok(None);
+        }
+        let iv = self.eval(i, scopes, ctx)?;
+        let owned;
+        let base = match base {
+            Some(v) => v,
+            None => {
+                owned = self.eval(b, scopes, ctx)?;
+                &owned
+            }
+        };
+        let (Value::Vector(v), Value::Array { items, .. }) = (base, &iv) else {
+            return Err(self.err(span, "v[idx] with an array of indices needs a vector"));
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            let k = it
+                .as_int()
+                .ok_or_else(|| self.err(i.span, "an index must be an int"))?;
+            out.push(v[self.pos(k, v.len(), span)?]);
+        }
+        Ok(Some(Value::Vector(nalgebra::DVector::from_vec(out))))
+    }
+
     fn index(&self, base: &Value, idx: &[i64], span: Span) -> Result<Value, LapError> {
         match (base, idx) {
             (Value::Array { items, .. }, [i, rest @ ..]) => {
@@ -1041,6 +1104,9 @@ impl Interp {
             ExprKind::Index(b, idx) => {
                 // A variable is indexed where it is, not copied first.
                 if let ExprKind::Var(n) = &b.kind {
+                    if let Some(found) = self.multi_index(b, idx, None, scopes, ctx, e.span)? {
+                        return Ok(found);
+                    }
                     let idx = self.indices(idx, scopes, ctx)?;
                     if let Some(v) = scopes.iter().rev().find_map(|s| s.get(n)) {
                         return self.index(v, &idx, e.span);
@@ -1052,7 +1118,11 @@ impl Interp {
                     let base = self.eval(b, scopes, ctx)?;
                     return self.index(&base, &idx, e.span);
                 }
+                // The base first, then the indices: the documented draw order.
                 let base = self.eval(b, scopes, ctx)?;
+                if let Some(found) = self.multi_index(b, idx, Some(&base), scopes, ctx, e.span)? {
+                    return Ok(found);
+                }
                 let idx = self.indices(idx, scopes, ctx)?;
                 self.index(&base, &idx, e.span)
             }
@@ -1298,5 +1368,51 @@ fn arith(op: BinOp, x: f64, y: f64) -> f64 {
         BinOp::Mod => x % y,
         BinOp::Pow => x.powf(y),
         _ => f64::NAN,
+    }
+}
+
+/// A value as `print()` writes it: Stan's style, `[1, 2]` for a vector,
+/// `[[1, 2], [3, 4]]` for a matrix (by rows).
+fn show_value(v: &Value) -> String {
+    let list = |xs: Vec<String>| format!("[{}]", xs.join(", "));
+    match v {
+        Value::Void => String::new(),
+        Value::Int(i) => i.to_string(),
+        Value::Real(x) => x.to_string(),
+        Value::Vector(v) => list(v.iter().map(|x| x.to_string()).collect()),
+        Value::Matrix(m) => list(
+            (0..m.nrows())
+                .map(|r| list((0..m.ncols()).map(|c| m[(r, c)].to_string()).collect()))
+                .collect(),
+        ),
+        Value::Tuple(vs) => format!(
+            "({})",
+            vs.iter().map(show_value).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Array { items, .. } => list(items.iter().map(show_value).collect()),
+    }
+}
+
+#[cfg(test)]
+mod print_tests {
+    use super::*;
+
+    /// Rough edge 56: how print() writes values.
+    #[test]
+    fn print_shows_values_as_stan_does() {
+        assert_eq!(show_value(&Value::Int(3)), "3");
+        assert_eq!(show_value(&Value::Real(0.5)), "0.5");
+        assert_eq!(
+            show_value(&Value::Vector(nalgebra::DVector::from_vec(vec![1.0, 2.5]))),
+            "[1, 2.5]"
+        );
+        assert_eq!(
+            show_value(&Value::Matrix(nalgebra::DMatrix::from_row_slice(
+                2,
+                2,
+                &[1.0, 2.0, 3.0, 4.0]
+            ))),
+            "[[1, 2], [3, 4]]"
+        );
     }
 }

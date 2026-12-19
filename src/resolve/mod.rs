@@ -11,7 +11,7 @@
 mod git;
 pub mod graph;
 pub mod lockfile;
-mod path;
+pub mod path;
 
 /// `path+<dir>` lock sources: the directory, relative to the project.
 pub use path::parse_path_source;
@@ -97,7 +97,10 @@ pub enum ResolveError {
     #[error("no version of `{package}` in the registry satisfies `{range}`")]
     NoMatchingVersion { package: String, range: String },
 
-    #[error("registry package at {path} declares name `{found}`, expected `{expected}`")]
+    #[error(
+        "the package at {path} is named `{found}`, but it was added as `{expected}`\n  help: \
+         use its own name (`{found}`), or change `name` in that laplace.toml"
+    )]
     PackageNameMismatch {
         path: PathBuf,
         expected: String,
@@ -128,6 +131,12 @@ pub enum ResolveError {
         "`{package}` is not a dependency of this project yet -- run `laplace add {package}` first"
     )]
     NotADependency { package: String },
+
+    #[error(
+        "`{package}` is not in laplace.toml's [dependencies], so there is nothing to remove{}",
+        " -- a package another library brings in goes away when nothing needs it any more"
+    )]
+    NotADirectDependency { package: String },
 
     #[error(
         "`{package}` is a git or path dependency in laplace.toml -- use `laplace update \
@@ -198,6 +207,11 @@ pub enum ResolveError {
 
     #[error(transparent)]
     Docs(Box<crate::docs::DocsError>),
+
+    /// A function library that does not load: what a build of a model
+    /// importing it would report, found when it is added (rough edge 70).
+    #[error(transparent)]
+    Package(Box<crate::package::PackageError>),
 
     #[error(transparent)]
     Graph(Box<GraphError>),
@@ -970,12 +984,31 @@ impl PackageProvider for RegistryProvider<'_> {
 /// locked package is preferred at its locked version, so one `add` does not
 /// silently bump the rest of the graph. `pinned` overrides that for an
 /// explicit `add pkg@version`.
+/// Which locked packages a re-resolve may move off their locked version.
+/// Every other one keeps its version whenever the requirements allow.
+#[derive(Debug, Clone, Copy)]
+enum Free<'a> {
+    None,
+    One(&'a str),
+    All,
+}
+
+impl Free<'_> {
+    fn frees(&self, name: &str) -> bool {
+        match self {
+            Free::None => false,
+            Free::One(one) => *one == name,
+            Free::All => true,
+        }
+    }
+}
+
 fn resolve_install_and_lock(
     project_manifest: &manifest::ProjectManifest,
     lockfile_path: &Path,
     registry: &Registry,
     cache_root: &Path,
-    free: Option<&str>,
+    free: Free<'_>,
     pinned: &BTreeMap<String, Version>,
 ) -> Result<(Lockfile, Vec<Note>), ResolveError> {
     let project_dir = project_dir(lockfile_path)?;
@@ -984,7 +1017,7 @@ fn resolve_install_and_lock(
     let previous = lockfile::read_lockfile(lockfile_path)?;
     let mut preferred: BTreeMap<String, Version> = BTreeMap::new();
     for pkg in &previous.packages {
-        if Some(pkg.name.as_str()) == free {
+        if free.frees(&pkg.name) {
             continue;
         }
         if let Ok(version) = Version::parse(&pkg.version) {
@@ -1040,7 +1073,11 @@ fn resolve_install_and_lock(
         let locked = LockedPackage {
             name: resolved.name.clone(),
             version: resolved.version.to_string(),
-            checksum: checksum_dir(&package_dir)?,
+            checksum: if path::parse_path_source(&source).is_some() {
+                path_checksum(&package_dir)?
+            } else {
+                checksum_dir(&package_dir)?
+            },
             source,
             fetch: None,
             dependencies: resolved.dependencies.clone(),
@@ -1393,7 +1430,7 @@ pub fn add(
         lockfile_path,
         registry,
         cache_root,
-        Some(package),
+        Free::One(package),
         &pinned,
     )?;
     notes.extend(registry_compiler_gate(&mut project_manifest, &lock));
@@ -1422,7 +1459,12 @@ pub fn update(
     package: &str,
 ) -> Result<Resolved, ResolveError> {
     let mut project_manifest = manifest::read_project_manifest(project_manifest_path)?;
-    if !project_manifest.dependencies.contains_key(package) {
+    // A package another library brings in may be updated too (rough edge
+    // 42): it moves within what every library that needs it allows.
+    let locked_now = lockfile::read_lockfile(lockfile_path)?
+        .get(package)
+        .is_some();
+    if !project_manifest.dependencies.contains_key(package) && !locked_now {
         return Err(ResolveError::NotADependency {
             package: package.to_string(),
         });
@@ -1433,7 +1475,7 @@ pub fn update(
         lockfile_path,
         registry,
         cache_root,
-        Some(package),
+        Free::One(package),
         &BTreeMap::new(),
     )?;
     if let Some(note) = registry_compiler_gate(&mut project_manifest, &lock) {
@@ -1442,6 +1484,146 @@ pub fn update(
     }
     Ok(Resolved {
         locked: locked_for(&lock, package)?.clone(),
+        notes,
+    })
+}
+
+/// Where `laplace.lock` no longer says what `laplace.toml` asks for, as
+/// one-line warnings with the command that fixes each (rough edges 43, 44).
+/// `install` and `build` print them and otherwise go on using the lock as
+/// it is: they never resolve, so a hand edit of laplace.toml changes
+/// nothing until `add`, `update` or `remove` runs.
+pub fn stale_lock_warnings(project: &manifest::ProjectManifest, lock: &Lockfile) -> Vec<String> {
+    let mut out = Vec::new();
+    let roots = lock.root_names();
+    for (name, dep) in &project.dependencies {
+        if !roots.contains(name) && lock.get(name).is_none() {
+            out.push(format!(
+                "laplace.toml lists `{name}`, but laplace.lock does not -- run `laplace update \
+                 {name}` to lock it"
+            ));
+            continue;
+        }
+        let (Some(range), Some(locked)) = (dep.as_range(), lock.get(name)) else {
+            continue;
+        };
+        let (Ok(req), Ok(version)) = (
+            semver::VersionReq::parse(range),
+            Version::parse(&locked.version),
+        ) else {
+            continue;
+        };
+        if !req.matches(&version) {
+            out.push(format!(
+                "laplace.toml asks for `{name}` {range}, but laplace.lock has {} -- run \
+                 `laplace update {name}`",
+                locked.version
+            ));
+        }
+    }
+    // A lock written before `root` existed cannot tell direct from
+    // transitive, so only a lock that records its roots is checked here.
+    for name in &lock.root {
+        if !project.dependencies.contains_key(name) {
+            out.push(format!(
+                "laplace.lock still has `{name}`, which laplace.toml no longer lists -- run \
+                 `laplace remove {name}`"
+            ));
+        }
+    }
+    out
+}
+
+/// What [`update_all`] and [`remove`] changed in the lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relocked {
+    /// `(name, old version, new version)`, sorted by name: `None` for a
+    /// package that was not locked before / is not locked any more.
+    pub changes: Vec<LockChange>,
+    pub notes: Vec<Note>,
+}
+
+/// One entry of [`Relocked::changes`].
+pub type LockChange = (String, Option<String>, Option<String>);
+
+fn lock_changes(before: &Lockfile, after: &Lockfile) -> Vec<LockChange> {
+    let mut names: Vec<&str> = before
+        .packages
+        .iter()
+        .chain(&after.packages)
+        .map(|p| p.name.as_str())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let old = before.get(name).map(|p| p.version.clone());
+            let new = after.get(name).map(|p| p.version.clone());
+            (old != new).then(|| (name.to_string(), old, new))
+        })
+        .collect()
+}
+
+/// `laplace update` with no package: every locked package may move to the
+/// newest version its requirements allow (rough edge 42).
+pub fn update_all(
+    project_manifest_path: &Path,
+    lockfile_path: &Path,
+    registry: &Registry,
+    cache_root: &Path,
+) -> Result<Relocked, ResolveError> {
+    let mut project_manifest = manifest::read_project_manifest(project_manifest_path)?;
+    let before = lockfile::read_lockfile(lockfile_path)?;
+    let (lock, mut notes) = resolve_install_and_lock(
+        &project_manifest,
+        lockfile_path,
+        registry,
+        cache_root,
+        Free::All,
+        &BTreeMap::new(),
+    )?;
+    if let Some(note) = registry_compiler_gate(&mut project_manifest, &lock) {
+        manifest::write_project_manifest(project_manifest_path, &project_manifest)?;
+        notes.push(note);
+    }
+    Ok(Relocked {
+        changes: lock_changes(&before, &lock),
+        notes,
+    })
+}
+
+/// `laplace remove <pkg>`: drop a direct dependency from `laplace.toml`
+/// and re-lock, which also drops every package only it needed (rough edge
+/// 43). Nothing else moves.
+pub fn remove(
+    project_manifest_path: &Path,
+    lockfile_path: &Path,
+    registry: &Registry,
+    cache_root: &Path,
+    package: &str,
+) -> Result<Relocked, ResolveError> {
+    let mut project_manifest = manifest::read_project_manifest(project_manifest_path)?;
+    let before = lockfile::read_lockfile(lockfile_path)?;
+    // Also after a hand edit already took it out of laplace.toml: what is
+    // left to remove is the lock's copy.
+    let in_manifest = project_manifest.dependencies.remove(package).is_some();
+    if !in_manifest && !before.root.iter().any(|r| r == package) {
+        return Err(ResolveError::NotADirectDependency {
+            package: package.to_string(),
+        });
+    }
+    let (lock, notes) = resolve_install_and_lock(
+        &project_manifest,
+        lockfile_path,
+        registry,
+        cache_root,
+        Free::None,
+        &BTreeMap::new(),
+    )?;
+    manifest::write_project_manifest(project_manifest_path, &project_manifest)?;
+    Ok(Relocked {
+        changes: lock_changes(&before, &lock),
         notes,
     })
 }
@@ -1484,7 +1666,7 @@ pub fn add_git(
         lockfile_path,
         registry,
         cache_root,
-        Some(package),
+        Free::One(package),
         &BTreeMap::new(),
     )?;
     notes.extend(registry_compiler_gate(&mut project_manifest, &lock));
@@ -1526,7 +1708,7 @@ pub fn add_path(
         lockfile_path,
         registry,
         cache_root,
-        Some(package),
+        Free::One(package),
         &BTreeMap::new(),
     )?;
     notes.extend(registry_compiler_gate(&mut project_manifest, &lock));
@@ -1586,7 +1768,7 @@ fn sync_path_package(
     // locked; the whole point of a path dependency is that it moves on.
     // Sync against what is there now.
     let current = LockedPackage {
-        checksum: checksum_dir(&root)?,
+        checksum: path_checksum(&root)?,
         ..locked.clone()
     };
     let dest = path::cache_dir(cache_root, &locked.name, &root);
@@ -1857,6 +2039,16 @@ fn install_into(
         })?;
     }
 
+    // Rough edge 70: check a function library the way a build will, before
+    // it is cached, so `laplace add` refuses it instead of the next
+    // `laplace build`. A path package's errors name the user's folder,
+    // relative to the project, where every command runs (rough edge 67).
+    let display = path::parse_path_source(&pkg.source).map(PathBuf::from);
+    if pkg_manifest.kind.is_functions() {
+        crate::package::load_as(package_dir, display.as_deref(), &pkg.name)
+            .map_err(|e| ResolveError::Package(Box::new(e)))?;
+    }
+
     let dest = dest.to_path_buf();
     let outcome = if dest.is_dir() {
         if cached_checksum(&dest)?.as_deref() == Some(pkg.checksum.as_str())
@@ -1886,7 +2078,7 @@ fn install_into(
         source,
     })?;
 
-    crate::docs::write_sidecar(&dest, &pkg.name, &pkg.version)
+    crate::docs::write_sidecar_as(&dest, display.as_deref(), &pkg.name, &pkg.version)
         .map_err(|source| ResolveError::Docs(Box::new(source)))?;
     Ok(outcome)
 }
@@ -1930,14 +2122,32 @@ pub fn checksum_dir(dir: &Path) -> Result<String, ResolveError> {
     checksum_dir_skipping(dir, &[])
 }
 
+/// The top-level folder `laplace build` and `laplace test` write into. It
+/// is output, not source.
+const BUILD_DIR: &str = "build";
+
+/// [`checksum_dir`] for a *path* package: its top-level `build/` is left
+/// out, so running `laplace test` in the library does not make every
+/// project using it by path re-sync it (rough edge 46). Only path
+/// packages: a registry or git version's checksum is recorded in locks
+/// and in the index and must not change, and a published tree has no
+/// `build/` worth keeping anyway.
+fn path_checksum(dir: &Path) -> Result<String, ResolveError> {
+    checksum_files(dir, |rel| !rel.starts_with(BUILD_DIR))
+}
+
 /// [`checksum_dir`], ignoring the top-level files named in `skip`.
 fn checksum_dir_skipping(dir: &Path, skip: &[&str]) -> Result<String, ResolveError> {
+    checksum_files(dir, |rel| !skip.iter().any(|name| rel == Path::new(name)))
+}
+
+fn checksum_files(dir: &Path, keep: impl Fn(&Path) -> bool) -> Result<String, ResolveError> {
     let mut files = Vec::new();
     collect_files_relative(dir, dir, &mut files).map_err(|source| ResolveError::Io {
         path: dir.to_path_buf(),
         source,
     })?;
-    files.retain(|rel| !skip.iter().any(|name| rel == Path::new(name)));
+    files.retain(|rel| keep(rel));
     files.sort();
 
     let mut hasher = Sha256::new();
@@ -2310,6 +2520,27 @@ mod tests {
         let b = checksum_dir(&pkg_dir).unwrap();
         assert_eq!(a, b);
         assert!(a.starts_with("sha256:"));
+    }
+
+    #[test]
+    fn a_path_packages_build_folder_is_not_part_of_its_checksum() {
+        // Rough edge 46: `laplace test` in a library writes build/, which
+        // made every project using it by path re-sync it.
+        let f = fixture();
+        let pkg_dir = write_package(&f.registry_root, "gps", "1.0.0", &["rbf_cov"]);
+        let path_before = path_checksum(&pkg_dir).unwrap();
+        let full_before = checksum_dir(&pkg_dir).unwrap();
+        // Without build/, both agree: nothing recorded so far changes.
+        assert_eq!(path_before, full_before);
+        fs::create_dir_all(pkg_dir.join("build/tests")).unwrap();
+        fs::write(pkg_dir.join("build/tests/gps.stan"), "model {}\n").unwrap();
+        assert_eq!(path_checksum(&pkg_dir).unwrap(), path_before);
+        // A published version's checksum is unchanged in meaning.
+        assert_ne!(checksum_dir(&pkg_dir).unwrap(), full_before);
+        // A nested folder called build is source and still counts.
+        fs::create_dir_all(pkg_dir.join("src/build")).unwrap();
+        fs::write(pkg_dir.join("src/build/x.stan"), "\n").unwrap();
+        assert_ne!(path_checksum(&pkg_dir).unwrap(), path_before);
     }
 
     #[test]

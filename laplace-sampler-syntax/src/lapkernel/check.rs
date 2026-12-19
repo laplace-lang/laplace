@@ -374,7 +374,11 @@ pub fn check_target(
                         if !p.accepts(t) {
                             c.err(
                                 call_span,
-                                format!("`{n}` is a {t}, but `{entry}` takes a {p} as `{pname}`"),
+                                format!(
+                                    "`{n}` is {}, but `{entry}` takes {} as `{pname}`",
+                                    with_article(&t.to_string()),
+                                    with_article(&p.to_string())
+                                ),
                             );
                         }
                     }
@@ -647,6 +651,36 @@ impl<'r> Checker<'r> {
                 Some(e) => {
                     if let Some(t) = self.expr(e) {
                         self.assignable(&ty, &t, e.span, &format!("tuning value `{}`", d.name));
+                    }
+                    // Rough edge 56: `real<lower=0> eps = -1;` was accepted.
+                    // Only when both are plain numbers: anything else is
+                    // checked when the run starts.
+                    let value = literal_number(e);
+                    let below = d.bounds.lower.as_ref().and_then(literal_number);
+                    let above = d.bounds.upper.as_ref().and_then(literal_number);
+                    if let Some(v) = value {
+                        if let Some(lo) = below.filter(|&lo| v < lo) {
+                            self.err(
+                                e.span,
+                                format!(
+                                    "the default {} of `{}` is below its own lower bound {}",
+                                    show_number(v),
+                                    d.name,
+                                    show_number(lo)
+                                ),
+                            );
+                        }
+                        if let Some(hi) = above.filter(|&hi| v > hi) {
+                            self.err(
+                                e.span,
+                                format!(
+                                    "the default {} of `{}` is above its own upper bound {}",
+                                    show_number(v),
+                                    d.name,
+                                    show_number(hi)
+                                ),
+                            );
+                        }
                     }
                 }
                 None if adapt == Some(AdaptKind::Metric) => {} // all ones, or the identity
@@ -1789,10 +1823,34 @@ impl<'r> Checker<'r> {
         if lv.index.is_empty() {
             return Some(v.ty);
         }
-        self.index_ty(&v.ty, &lv.index, lv.span)
+        self.index_ty(&v.ty, &lv.index, lv.span, false)
     }
 
-    fn index_ty(&mut self, base: &Ty, idx: &[Expr], span: Span) -> Option<Ty> {
+    /// `rvalue`: a read, where `v[idx]` with an `array[] int idx` picks
+    /// several elements (Stan's multiple indexing). Never on the left of
+    /// an assignment.
+    fn index_ty(&mut self, base: &Ty, idx: &[Expr], span: Span, rvalue: bool) -> Option<Ty> {
+        if let (true, Ty::Vector(_), [i]) = (rvalue, base, idx) {
+            if let Some(t) = self.expr(i) {
+                if matches!(&t, Ty::Array(elem, _) if **elem == Ty::Int) {
+                    if !matches!(i.kind, ExprKind::Var(_)) {
+                        self.err(
+                            i.span,
+                            "an array of indices must be a variable: write it into one first",
+                        );
+                    }
+                    self.multi_index(span);
+                    return Some(Ty::Vector(Size::Unknown));
+                }
+                if t != Ty::Int {
+                    self.err(
+                        i.span,
+                        format!("an index must be an int or an array[] int, this is {t}"),
+                    );
+                }
+            }
+            return Some(Ty::Real);
+        }
         for e in idx {
             if let Some(t) = self.expr(e) {
                 if t != Ty::Int {
@@ -1804,7 +1862,7 @@ impl<'r> Checker<'r> {
             (Ty::Vector(_), 1) | (Ty::Matrix(_, _), 2) => Some(Ty::Real),
             // E4: a[i] is an element; a[i, ...] indexes into it.
             (Ty::Array(t, _), 1) => Some(t.as_ref().clone()),
-            (Ty::Array(t, _), _) => self.index_ty(t, &idx[1..], span),
+            (Ty::Array(t, _), _) => self.index_ty(t, &idx[1..], span, rvalue),
             (t, n) => {
                 self.err(
                     span,
@@ -1916,7 +1974,7 @@ impl<'r> Checker<'r> {
             },
             ExprKind::Index(b, idx) => {
                 let bt = self.expr(b)?;
-                self.index_ty(&bt, idx, e.span)
+                self.index_ty(&bt, idx, e.span, true)
             }
             ExprKind::Unary(op, x) => {
                 let t = self.expr(x)?;
@@ -1936,7 +1994,12 @@ impl<'r> Checker<'r> {
             }
             ExprKind::Binary(op, a, b) => {
                 let (ta, tb) = (self.expr(a), self.expr(b));
-                self.binop_ty(*op, &ta?, &tb?, e.span)
+                let (ta, tb) = (ta?, tb?);
+                if matches!(op, BinOp::Add | BinOp::Sub) {
+                    self.shared_random_number(&ta, b, &tb, e.span);
+                    self.shared_random_number(&tb, a, &ta, e.span);
+                }
+                self.binop_ty(*op, &ta, &tb, e.span)
             }
             ExprKind::Call {
                 name,
@@ -1944,6 +2007,28 @@ impl<'r> Checker<'r> {
                 conditional,
             } => self.call(name, args, *conditional, e.span),
         }
+    }
+
+    /// Rough edge 56a: `q + eps * std_normal_rng()` adds *one* random
+    /// number to every coordinate, so the chain can only move along the
+    /// diagonal. It is nearly always a forgotten `dim`, but it can be meant
+    /// (a common shift), so a warning, not an error.
+    fn shared_random_number(&mut self, vector: &Ty, scalar: &Expr, scalar_ty: &Ty, span: Span) {
+        if !matches!(vector, Ty::Vector(_)) || !scalar_ty.is_scalar() {
+            return;
+        }
+        let Some(rng) = scalar_rng_call(scalar) else {
+            return;
+        };
+        self.warnings.push(LapError::new(
+            &self.file,
+            span,
+            format!(
+                "this adds the same random number (one `{rng}()` draw) to every element of \
+                 the vector, so all of them move together. help: did you mean \
+                 `{rng}(dim)`, one draw per element?"
+            ),
+        ));
     }
 
     /// JAX step 9: a batch context value (`data_size`, `batch_size`), only
@@ -2146,6 +2231,14 @@ impl<'r> Checker<'r> {
         if name == "stat" {
             self.stat_call(args, span);
         }
+        if name == "print" && self.jax_rules {
+            self.warnings.push(LapError::new(
+                &self.file,
+                span,
+                "print() is dropped on the JAX backend (it would need a host callback); it \
+                 prints only on the CPU backend",
+            ));
+        }
         if name == "append" {
             self.append_call(args, span);
         }
@@ -2166,6 +2259,21 @@ impl<'r> Checker<'r> {
                 self.err(span, format!("{name}: {m}"));
                 None
             }
+        }
+    }
+
+    /// `v[idx]` with an `array[] int idx`: in a target its arrays are the
+    /// data, whose lengths are fixed, so JAX gathers with a static shape. A
+    /// `: jax` kernel's arrays have a capacity and a changing length, so
+    /// the result would have no fixed size there.
+    fn multi_index(&mut self, span: Span) {
+        if self.jax_rules && !self.target_rules {
+            self.err(
+                span,
+                "v[idx] with an array of indices is not available in a `: jax` kernel: its \
+                 arrays change length, and JAX needs a fixed size. It works in a target, and \
+                 on the CPU backend. help: loop over the indices",
+            );
         }
     }
 
@@ -2365,6 +2473,41 @@ fn literal(e: &Expr) -> Option<f64> {
     }
 }
 
+/// The `_rng` call a scalar expression is built directly from: the call
+/// itself, or the call scaled, shifted by a constant, negated or
+/// parenthesized (`eps * std_normal_rng()`, `-normal_rng(0, s)`). Only
+/// calls without arguments or with scalar arguments reach here as scalars.
+fn scalar_rng_call(e: &Expr) -> Option<&str> {
+    match &e.kind {
+        ExprKind::Call { name, .. } if name.ends_with("_rng") => Some(name),
+        ExprKind::Unary(_, x) => scalar_rng_call(x),
+        ExprKind::Binary(BinOp::Mul | BinOp::Div, a, b) => {
+            scalar_rng_call(a).or_else(|| scalar_rng_call(b))
+        }
+        _ => None,
+    }
+}
+
+/// The value of a numeric literal, with any number of unary minus signs.
+fn literal_number(e: &Expr) -> Option<f64> {
+    match &e.kind {
+        ExprKind::Int(i) => Some(*i as f64),
+        ExprKind::Real(r) => Some(*r),
+        ExprKind::Unary(UnOp::Neg, inner) => literal_number(inner).map(|v| -v),
+        _ => None,
+    }
+}
+
+fn show_number(v: f64) -> String {
+    format!("{v}")
+}
+
+/// "a vector", "an array[] real", "an int".
+fn with_article(t: &str) -> String {
+    let an = t.starts_with(|c: char| "aeiou".contains(c));
+    format!("{} {t}", if an { "an" } else { "a" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::parse::parse;
@@ -2426,6 +2569,73 @@ mod tests {
 
     fn batch_kernel(step: &str) -> String {
         format!("kernel k : jax uses batches {{\n  step {{\n{step}\n  }}\n}}\n")
+    }
+
+    /// `v[idx]` with an array of indices: fine in a CPU kernel, refused in
+    /// a `: jax` kernel, whose arrays change length.
+    #[test]
+    fn multiple_indexing_is_for_the_cpu_and_targets() {
+        let src = "kernel k {\n  state {\n    array[<= 4] int idx;\n  }\n  step {\n    \
+                   append(idx, 1);\n    vector[size(idx)] x = q[idx];\n    propose(q, 0);\n  }\n}\n";
+        let reg = Registry::standard();
+        assert!(check("k", &parse("k.lapkernel", src).unwrap(), Some(2), &reg).is_ok());
+        let jax = src.replace("kernel k {", "kernel k : jax {");
+        let errs = check("k", &parse("k.lapkernel", &jax).unwrap(), Some(2), &reg).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.to_string().contains("not available in a `: jax` kernel")),
+            "{errs:?}"
+        );
+    }
+
+    /// Rough edge 56: print() checks anywhere, and is a warning in a
+    /// `: jax` kernel, where it is dropped.
+    #[test]
+    fn print_checks_and_warns_on_jax() {
+        let src =
+            "kernel k {\n  step {\n    print(\"q = \", q, 1, dim);\n    propose(q, 0);\n  }\n}\n";
+        let c = check(
+            "k",
+            &parse("k.lapkernel", src).unwrap(),
+            Some(2),
+            &Registry::standard(),
+        )
+        .unwrap();
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        let jax = src.replace("kernel k {", "kernel k : jax {");
+        let c = check(
+            "k",
+            &parse("k.lapkernel", &jax).unwrap(),
+            Some(2),
+            &Registry::standard(),
+        )
+        .unwrap();
+        assert!(
+            c.warnings.iter().any(|w| w
+                .to_string()
+                .contains("print() is dropped on the JAX backend")),
+            "{:?}",
+            c.warnings
+        );
+        let bad = src.replace("print(\"q = \", q, 1, dim)", "print()");
+        assert!(check(
+            "k",
+            &parse("k.lapkernel", &bad).unwrap(),
+            Some(2),
+            &Registry::standard()
+        )
+        .is_err());
+    }
+
+    /// Rough edge 55: the shipped population kernels check.
+    #[test]
+    fn the_shipped_population_kernels_check() {
+        for (name, src) in crate::builtin_kernels::POPULATION_KERNELS {
+            let k = parse(&format!("{name}.lapkernel"), src).unwrap();
+            let c = check(name, &k, Some(4), &Registry::standard())
+                .unwrap_or_else(|e| panic!("{name}: {e:#?}"));
+            assert!(c.uses_population, "{name}");
+        }
     }
 
     #[test]
@@ -3165,6 +3375,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_tuning_default_outside_its_own_bounds_is_an_error() {
+        let src =
+            "kernel k {\n  tuning {\n    real<lower=0> eps = -1;\n  }\n  step { move(q); }\n}\n";
+        assert_eq!(
+            one_error(src, None),
+            "3:25: the default -1 of `eps` is below its own lower bound 0"
+        );
+        let src = "kernel k {\n  tuning {\n    real<lower=0, upper=1> a = 1.5;\n  }\n  step { move(q); }\n}\n";
+        assert!(one_error(src, None).contains("is above its own upper bound 1"));
+        let src = "kernel k {\n  tuning {\n    real<lower=0, upper=1> a = 1;\n  }\n  step { move(q); }\n}\n";
+        assert!(run(src, None).is_ok());
+    }
+
     // ---- structure -------------------------------------------------------------
 
     #[test]
@@ -3425,5 +3649,39 @@ mod tests {
             "{errs:#?}"
         );
         assert!(jax_errors(&src(rec, "0")).is_empty());
+    }
+
+    /// Rough edge 56a: one scalar random number added to a whole vector.
+    #[test]
+    fn one_random_number_added_to_every_parameter_is_a_warning() {
+        let warnings = |step: &str| -> Vec<String> {
+            run(&kernel(step), None)
+                .unwrap()
+                .warnings
+                .iter()
+                .map(|w| w.to_string())
+                .collect()
+        };
+        for bad in [
+            "    propose(q + eps * std_normal_rng(), 0);",
+            "    propose(q - std_normal_rng() * eps, 0);",
+            "    propose(eps * normal_rng(0, 1) + q, 0);",
+        ] {
+            let w = warnings(bad);
+            assert_eq!(w.len(), 1, "{bad}: {w:?}");
+            assert!(
+                w[0].contains("std_normal_rng(dim)") || w[0].contains("normal_rng(dim)"),
+                "{}",
+                w[0]
+            );
+            assert!(w[0].contains("same random number"), "{}", w[0]);
+        }
+        for good in [
+            "    propose(q + eps * std_normal_rng(dim), 0);",
+            "    real s = eps * std_normal_rng();\n    propose(q, s);",
+            "    propose(q + eps, 0);",
+        ] {
+            assert_eq!(warnings(good), Vec::<String>::new(), "{good}");
+        }
     }
 }

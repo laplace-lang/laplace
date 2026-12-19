@@ -419,6 +419,18 @@ def array_get(a: GrowArray, i):
     return _tree_map(lambda b: b[j], a.buf)
 
 
+def multi_out_of_range(v, idx: GrowArray):
+    """`v[idx]` with an array of indices: is any of them outside
+    `1..size(v)`? `idx` is a target's data array, so it is full."""
+    return jnp.any((idx.buf < 1) | (idx.buf > v.shape[0]))
+
+
+def multi_get(v, idx: GrowArray):
+    """`v[idx]`, 1-based: the elements at those positions, as a vector
+    (one gather, with the data array's fixed length)."""
+    return v[jnp.clip(idx.buf - 1, 0, v.shape[0] - 1)]
+
+
 def array_set(a: GrowArray, i, x):
     """`a[i] = x`: `(a', overflowed)` (an element array too long for its
     capacity). An index out of range changes nothing: check

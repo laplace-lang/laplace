@@ -241,6 +241,70 @@ fn matching_delimiter(text: &str, open: usize, opener: u8, closer: u8) -> Option
     None
 }
 
+/// `text` with every `//` and `/* */` comment replaced by one space,
+/// strings left alone. For argument lists of laplace's own directives
+/// (`@use`, `@expand`), which may span lines and carry notes: a comment
+/// there must not become part of an argument (rough edges 16 and 26).
+pub fn blank_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut start = 0;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+        } else if b == b'"' {
+            in_string = true;
+            i += 1;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            out.push_str(&text[start..i]);
+            out.push(' ');
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            start = i;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            out.push_str(&text[start..i]);
+            out.push(' ');
+            i = text[i + 2..]
+                .find("*/")
+                .map_or(bytes.len(), |k| i + 2 + k + 2);
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&text[start.min(text.len())..]);
+    out
+}
+
+/// One line: every run of whitespace that holds a line break becomes a
+/// single space. For labels printed into a `// begin ...` comment.
+pub fn one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending: Option<String> = None;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            pending.get_or_insert_with(String::new).push(c);
+        } else {
+            if let Some(ws) = pending.take() {
+                out.push_str(if ws.contains('\n') { " " } else { &ws });
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Split an argument list on its top-level commas, ignoring commas nested
 /// in brackets, parentheses or braces.
 ///
@@ -426,5 +490,25 @@ mod tests {
     #[test]
     fn parsing_is_deterministic() {
         assert_eq!(parse_type("matrix[K, N]"), parse_type("matrix[K, N]"));
+    }
+}
+
+#[cfg(test)]
+mod comment_tests {
+    use super::*;
+
+    #[test]
+    fn comments_in_an_argument_list_become_spaces() {
+        let text = "\n  theta, // the effect\n  /* sizes */ K // count\n";
+        assert_eq!(
+            split_top_level_args(&blank_comments(text))
+                .iter()
+                .map(|a| a.trim())
+                .collect::<Vec<_>>(),
+            vec!["theta", "K"]
+        );
+        assert_eq!(blank_comments("a, \"//x\", b"), "a, \"//x\", b");
+        assert_eq!(one_line("normal(0,\n    1)"), "normal(0, 1)");
+        assert_eq!(one_line("a  +  b"), "a  +  b");
     }
 }

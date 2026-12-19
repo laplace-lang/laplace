@@ -26,6 +26,40 @@ pub fn list(project: &Project) -> String {
         out += &b.line();
         out += "\n";
     }
+    // Rough edge 68: the kernels built in by name but written as
+    // `.lapkernel` were missing here.
+    for entry in laplace_sampler_syntax::symbols::jax_kernel_entries() {
+        let where_ = if laplace_sampler_syntax::builtin_kernels::jax_kernel(&entry.name).is_some() {
+            "JAX backend, needs a target with batch(n)"
+        } else if laplace_sampler_syntax::builtin_kernels::population_kernel(&entry.name)
+            .is_some_and(|src| src.contains("shared_archive"))
+        {
+            "CPU backend, needs population { shared_archive { } }"
+        } else {
+            "CPU backend, needs population { }"
+        };
+        let tuning: Vec<String> = entry
+            .settings
+            .iter()
+            .map(|t| match &t.adapt {
+                Some(a) => format!("{} {a}", t.name),
+                None => t.name.clone(),
+            })
+            .collect();
+        out += &format!(
+            "  {:<6} tuning: {}; {where_}{}\n",
+            entry.name,
+            if tuning.is_empty() {
+                "none".to_string()
+            } else {
+                tuning.join(", ")
+            },
+            entry
+                .brief
+                .map(|b| format!("\n         {b}"))
+                .unwrap_or_default()
+        );
+    }
     let libs = crate::libraries::installed(project);
     if libs.is_empty() {
         out += &format!(
@@ -216,15 +250,18 @@ kernel = \"{name}\"
 # Wrap it in adapt() when testing (it has @adapt tags).
 adapt = true
 
+# A random walk needs many steps per independent draw: 1000 draws leave
+# every must-pass target \"did not converge\". Lower these once your
+# kernel mixes faster (fewer draws = a faster `laplace test`).
 [defaults]
 warmup = 1000
-draws = 1000
-thin = 1
+draws = 100000
+thin = 100
 
 # Per-target overrides, e.g. a slow-mixing kernel on the correlated target:
 # [targets.corr_gauss_10]
-# draws = 10000
-# thin = 10
+# draws = 200000
+# thin = 200
 "
     )
 }
@@ -236,9 +273,11 @@ fn readme(package: &str, kernel: &str) -> String {
 Sampler kernels for laplace models, used from a `.lapsampler` file.
 
 ```text
-library {{ import {package} }}
-kernel {{
-  rest : adapt({package}::{kernel})
+sampler fit {{
+  library {{ import {package}; }}
+  kernel {{
+    rest : adapt({package}::{kernel})
+  }}
 }}
 ```
 
@@ -558,6 +597,19 @@ mod tests {
             "{none}"
         );
         assert!(none.contains("No kernel packages in"), "{none}");
+        // Rough edge 68: the kernels built in by name are listed too.
+        for line in [
+            "  demc   tuning: scale @adapt",
+            "  demcz  tuning: scale @adapt",
+            "  sgld   tuning: noise; JAX backend",
+            "  sghmc  tuning: noise, friction; JAX backend",
+        ] {
+            assert!(none.contains(line), "{line}\n{none}");
+        }
+        assert!(
+            none.contains("needs population { shared_archive { } }"),
+            "{none}"
+        );
         write_lockfile(
             &dir.join("laplace.lock"),
             &Lockfile {

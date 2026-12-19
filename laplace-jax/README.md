@@ -4,9 +4,12 @@ The runtime for laplace's experimental JAX backend. A `.lapkernel` kernel
 marked `: jax` is compiled to a Python module; this package runs it, many
 chains at once, on a log density written in JAX, on CPU or GPU.
 
+Not on PyPI yet: install it from the compiler's release tag, at the same
+version as your `laplace`:
+
 ```sh
-pip install laplace-jax            # CPU
-pip install laplace-jax "jax[cuda12]"   # NVIDIA GPU
+pip install "laplace-jax @ git+https://github.com/laplace-lang/laplace@v0.5.0#subdirectory=laplace-jax"
+pip install "jax[cuda12]"   # in addition, for an NVIDIA GPU
 ```
 
 The package version follows the laplace compiler's: a compiled module asks

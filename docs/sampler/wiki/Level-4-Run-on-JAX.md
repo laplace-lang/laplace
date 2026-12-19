@@ -280,10 +280,10 @@ laplace sample --sampler lr.lapsampler --backend jax --data lr.json \
 When does it pay? Each step reads n observations instead of N, but needs
 about N / n times more steps for the same effective draws, so the cost
 per effective draw is roughly that of a full-data method. What changes is
-memory and the time to a first usable answer: a model whose data does
-not fit the device, or so many observations that one full gradient takes
-seconds. For data that fits, `mala` or an HMC kernel on the full data is
-exact and usually as fast. laplace's own test runs both kernels on a
+the time to a first usable answer, when one full gradient takes seconds.
+Memory does not change in this release: the whole data is loaded onto the
+device, and each step gathers its batch from it. Otherwise `mala` or an
+HMC kernel on the full data is exact and usually as fast. laplace's own test runs both kernels on a
 linear regression with a known posterior (2,000 observations, batches of
 50, correlations down to -0.7): 200,000 steps per chain, 8 chains, about
 6 s on a laptop CPU for both; means within 0.02 posterior sd and sds
