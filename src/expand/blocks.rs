@@ -571,6 +571,47 @@ mod tests {
         out
     }
 
+    const SUMMARY: &str = r#"@template summary($name: ident, $x: ident) {
+  posterior quantities {
+    real ${name}_mean = mean($x);
+    real ${name}_best = max(@lp);
+  }
+}
+"#;
+
+    #[test]
+    fn a_posterior_piece_creates_the_block_last() {
+        let source = "parameters {\n  real mu;\n}\nmodel {\n}\n@use stats::summary(m, mu);\n";
+        let out = run(source, &[template(SUMMARY, &[])]).unwrap();
+        let at = out
+            .find("posterior quantities {")
+            .expect("the block is created");
+        assert!(out[..at].contains("model {"), "{out}");
+        assert!(
+            out[at..].contains("  real m_mean = mean(mu);\n  real m_best = max(@lp);"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_posterior_piece_goes_before_the_users_own_lines() {
+        let source = "parameters {\n  real mu;\n}\n@use stats::summary(m, mu);\n\
+                      posterior quantities {\n  real mine = m_mean;\n}\n";
+        let out = run(source, &[template(SUMMARY, &[])]).unwrap();
+        let piece = out.find("real m_mean").unwrap();
+        let mine = out.find("real mine").unwrap();
+        assert!(piece < mine, "{out}");
+        assert_eq!(out.matches("posterior quantities {").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn a_posterior_piece_name_collides_with_the_models() {
+        let source = "parameters {\n  real mu;\n}\ngenerated quantities {\n  real m_mean = 1;\n}\n\
+                      @use stats::summary(m, mu);\n";
+        let err = run(source, &[template(SUMMARY, &[])]).unwrap_err();
+        assert!(err.to_string().contains("m_mean"), "{err}");
+    }
+
     // ---- the worked example ------------------------------------------
 
     #[test]

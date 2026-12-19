@@ -291,8 +291,11 @@ pub fn prepare_with(
             return Err(e);
         }
     };
+    // Compared canonically: a cache path reached through `..` (a HOME
+    // written that way) is the same file BridgeStan names without it.
+    let expected = staging.join(format!("{stem}_model.so"));
     anyhow::ensure!(
-        built == staging.join(format!("{stem}_model.so")),
+        built.canonicalize().ok() == expected.canonicalize().ok() && expected.is_file(),
         "compiler wrote {} instead of the expected library",
         built.display()
     );

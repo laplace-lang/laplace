@@ -360,6 +360,36 @@ impl PackageKind {
 /// "requires laplace >=0.3 ... laplace self-update".
 pub const KERNEL_PACKAGES_SINCE: semver::Version = semver::Version::new(0, 3, 0);
 
+/// The first compiler that understands `posterior quantities`. A package
+/// whose templates or macros contribute to that block must keep older
+/// compilers out: they do not know the block as a template target and
+/// reject the library. `laplace release` adds the requirement.
+pub const POSTERIOR_SINCE: semver::Version = semver::Version::new(0, 6, 0);
+
+/// The requirement `laplace release` adds for [`POSTERIOR_SINCE`].
+pub const POSTERIOR_REQUIREMENT: &str = ">=0.6";
+
+/// `current` raised to keep compilers before `since` out, or `None` when it
+/// already does. An existing range is kept and `requirement` appended, so
+/// an upper bound survives; a range that does not parse is replaced.
+pub fn raised_requirement(
+    current: Option<&str>,
+    since: &semver::Version,
+    requirement: &str,
+) -> Option<String> {
+    let parsed = current.and_then(|r| semver::VersionReq::parse(r).ok());
+    if parsed
+        .as_ref()
+        .is_some_and(|r| excludes_compilers_before(r, since))
+    {
+        return None;
+    }
+    Some(match (current, parsed) {
+        (Some(range), Some(_)) => format!("{range}, {requirement}"),
+        _ => requirement.to_string(),
+    })
+}
+
 /// The requirement `laplace new kernel` writes.
 pub const KERNEL_PACKAGES_REQUIREMENT: &str = ">=0.3";
 
@@ -972,6 +1002,21 @@ mod tests {
         )
         .unwrap_err()
         .to_string()
+    }
+
+    #[test]
+    fn a_requirement_is_raised_only_when_it_lets_older_compilers_in() {
+        let since = POSTERIOR_SINCE;
+        let raise = |r: Option<&str>| raised_requirement(r, &since, POSTERIOR_REQUIREMENT);
+        assert_eq!(raise(None).as_deref(), Some(">=0.6"));
+        assert_eq!(raise(Some(">=0.4")).as_deref(), Some(">=0.4, >=0.6"));
+        assert_eq!(
+            raise(Some(">=0.4, <1")).as_deref(),
+            Some(">=0.4, <1, >=0.6")
+        );
+        assert_eq!(raise(Some("not a range")).as_deref(), Some(">=0.6"));
+        assert_eq!(raise(Some(">=0.6")), None);
+        assert_eq!(raise(Some("^0.7")), None);
     }
 
     #[test]

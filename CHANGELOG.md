@@ -27,6 +27,14 @@ they are marked **(output)**.
   JSON (`--thin`, `--seed`, `--emit-data-only` to run stage 2 elsewhere).
   `laplace sample` runs it by itself, through BridgeStan, and writes
   `<output dir>/<model>-posterior.json`.
+  A library can ship whole-posterior post-processing: a template may have a
+  `posterior quantities { }` piece, and a macro may target
+  `in posterior quantities` (`@lp` is allowed there, and only there). A
+  whole-posterior method itself is an ordinary function over
+  `array[] real` and friends, tested with `.laplacetest` like any other.
+  `laplace release` adds `laplace = ">=0.6"` to a package that uses either,
+  so older compilers stop at the version gate. The compiler, laplace-sample
+  and laplace-jax are 0.6.0.
 - `laplace remove <pkg>` drops a direct dependency and re-locks with
   nothing else moving. `laplace update` without a package updates
   everything, and `laplace update <pkg>` accepts any locked package, also
@@ -111,6 +119,8 @@ they are marked **(output)**.
 - `laplace sample` on a `.stan` file whose name has a `.` before the
   extension (`my.model.stan`) failed to build; BridgeStan cut the name at
   the first dot.
+- `laplace sample` failed to build any model when `HOME` was written with
+  `..` in it ("compiler wrote ... instead of the expected library").
 
 - `laplace publish` names the tag when the released `laplace.toml` has
   no `license` or `authors` ("laplace.toml at tag 1.0.1 has no

@@ -868,6 +868,69 @@ fn release_bumps_commits_tags_and_pushes() {
     assert!(!stderr(&out).contains("warning"), "{}", stderr(&out));
 }
 
+const POSTERIOR_LAPLACELIB: &str = "// @laplace\n// @brief Mean over the draws.\n\
+pub real draws_mean(array[] real x) {\n  return mean(x);\n}\n\n\
+pub @template summary($name: ident, $x: ident) {\n  posterior quantities {\n    \
+real ${name}_mean = draws_mean($x);\n  }\n}\n";
+
+#[test]
+fn release_raises_the_compiler_requirement_for_posterior_quantities() {
+    let env = setup();
+    let (work, _bare) = git_repo(
+        &env,
+        "summ",
+        &[
+            (
+                "laplace.toml",
+                "name = \"summ\"\nversion = \"0.1.0\"\nlaplace = \">=0.4\"\n",
+            ),
+            ("summ.laplacelib", POSTERIOR_LAPLACELIB),
+        ],
+    );
+    let out = env.run_in(&work, &["release", "patch", "--dry-run"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("and laplace = \">=0.4, >=0.6\""),
+        "{}",
+        stdout(&out)
+    );
+
+    let out = env.run_in(&work, &["release", "patch"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let manifest = read(&work.join("laplace.toml"));
+    assert!(manifest.contains("version = \"0.1.1\""), "{manifest}");
+    assert!(
+        manifest.contains("laplace = \">=0.4, >=0.6\""),
+        "{manifest}"
+    );
+    assert_eq!(git(&work, &["status", "--porcelain"]), "");
+
+    // Already enough: nothing more is written.
+    let out = env.run_in(&work, &["release", "patch", "--dry-run"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stdout(&out).contains("and laplace ="), "{}", stdout(&out));
+}
+
+#[test]
+fn a_first_release_of_the_current_version_cannot_raise_the_requirement() {
+    let env = setup();
+    let (work, _bare) = git_repo(
+        &env,
+        "summ",
+        &[
+            ("laplace.toml", "name = \"summ\"\nversion = \"0.1.0\"\n"),
+            ("summ.laplacelib", POSTERIOR_LAPLACELIB),
+        ],
+    );
+    let out = env.run_in(&work, &["release", "0.1.0"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("set `laplace = \">=0.6\"` and commit it"),
+        "{}",
+        stderr(&out)
+    );
+}
+
 #[test]
 fn release_refuses_a_dirty_tree() {
     let env = setup();

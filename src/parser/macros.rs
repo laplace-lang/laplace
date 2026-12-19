@@ -306,7 +306,7 @@ impl MacroError {
             }
             MacroError::UnknownTarget { .. } => {
                 "name Stan's own blocks: data, transformed data, parameters, transformed \
-                 parameters, model, generated quantities"
+                 parameters, model, generated quantities, or laplace's posterior quantities"
                     .to_string()
             }
             MacroError::NoTargets { .. } => "say where it may be used, as `in model`".to_string(),
@@ -768,6 +768,25 @@ mod tests {
         );
         assert!(matches!(err, MacroError::SeveralEach { .. }), "{err:?}");
         assert!(err.help().contains("at most one"), "{}", err.help());
+    }
+
+    #[test]
+    fn posterior_quantities_is_a_target_with_generated_quantities_rules() {
+        let def = find_macros(
+            "@macro m($x: ident, $out: ident) : stmt in posterior quantities {\n  real $out = mean($x);\n}\n",
+            &|_| true,
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(def.targets, vec![BlockKind::PosteriorQuantities]);
+
+        let err =
+            error("@macro m($p: ident) : stmt in posterior quantities {\n  target += $p;\n}\n");
+        assert!(
+            err.to_string()
+                .contains("statement is not legal in `posterior quantities`"),
+            "{err}"
+        );
     }
 
     #[test]

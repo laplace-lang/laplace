@@ -377,3 +377,76 @@ test "never runs" { expect_true(1); }
     assert!(stdout.contains("test \"never runs\" ... not run\n"));
     assert!(stdout.contains("test result: FAILED. 1 passed; 1 failed; 1 errored; 1 not run"));
 }
+
+/// A whole-posterior method is a plain function over draws, tested like
+/// any other. `LAPLACE_TEST_CMDSTAN=... cargo test --test laplace_test
+/// whole_posterior`. Skipped (passes) when unset.
+#[test]
+fn a_whole_posterior_function_is_tested_like_any_function() {
+    let Some(root) = std::env::var_os("LAPLACE_TEST_CMDSTAN") else {
+        eprintln!("skipped: set LAPLACE_TEST_CMDSTAN to a CmdStan installation to run");
+        return;
+    };
+    let mut lib = lib(Some(
+        r#"test "share of positive draws" {
+  expect_near(stats::prob_positive({1.0, -1.0, 2.0, 3.0}), 0.75, 1e-12);
+  expect_near(stats::prob_positive({-1.0}), 0, 0);
+}
+
+test "newsvendor quantity" {
+  // Demand 10 or 20, equally likely; selling at 5 what costs 1 to order.
+  vector[3] q = [5, 10, 20]';
+  expect_near(stats::argmin_expected_loss(q, {10.0, 20.0}, 5, 1), 20, 0);
+}
+"#,
+    ));
+    fs::write(
+        lib.dir.join("stats.laplacelib"),
+        r#"// @laplace
+// @brief Share of draws above zero.
+pub real prob_positive(array[] real draws) {
+  real n = 0;
+  for (s in 1:size(draws)) {
+    n += draws[s] > 0;
+  }
+  return n / size(draws);
+}
+
+// @laplace
+// @brief Order quantity on `q_grid` with the least expected newsvendor loss.
+pub real argmin_expected_loss(vector q_grid, array[] real demand, real price, real cost) {
+  real best = q_grid[1];
+  real best_loss = positive_infinity();
+  for (i in 1:rows(q_grid)) {
+    real loss = 0;
+    for (s in 1:size(demand)) {
+      loss += cost * q_grid[i] - price * fmin(q_grid[i], demand[s]);
+    }
+    if (loss < best_loss) {
+      best_loss = loss;
+      best = q_grid[i];
+    }
+  }
+  return best;
+}
+
+pub @template summary($name: ident, $x: ident) {
+  posterior quantities {
+    real ${name}_p = prob_positive($x);
+  }
+}
+"#,
+    )
+    .unwrap();
+    lib.env.push((
+        "CMDSTAN".into(),
+        PathBuf::from(root).to_string_lossy().into_owned(),
+    ));
+    let out = lib.run(&["--require-coverage"]);
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("test result: ok. 2 passed"),
+        "{stdout}\n{stderr}"
+    );
+}

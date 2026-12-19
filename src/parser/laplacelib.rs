@@ -273,6 +273,47 @@ pub fn parse(path: &Path, source: &str) -> Result<LaplaceLibFile, LaplaceLibErro
             error: Box::new(error),
         }
     })?;
+    // `@lp` is the log density over draws: it means something only where
+    // it ends up in a model's `posterior quantities` block -- a template's
+    // piece for that block, or a macro that can only be expanded there.
+    for (word, offset) in crate::parser::directives::directive_uses(source) {
+        if word != "lp" {
+            continue;
+        }
+        let in_piece = templates.iter().any(|t| {
+            t.pieces.iter().any(|p| {
+                p.block == BlockKind::PosteriorQuantities
+                    && p.offset <= offset
+                    && offset < p.offset + p.body.len()
+            })
+        });
+        let in_macro = macros.iter().any(|m| {
+            m.targets == [BlockKind::PosteriorQuantities]
+                && m.body_offset <= offset
+                && offset < m.body_offset + m.body.len()
+        });
+        if !in_piece && !in_macro {
+            let (line, column) = line_col(source, offset);
+            let error = crate::parser::misplaced::Misplaced {
+                message: "`@lp` can only be used where it ends up in `posterior quantities`"
+                    .to_string(),
+                help: "`@lp` is the log density of every draw: use it in a template's \
+                       `posterior quantities` piece, or in a macro whose only target is \
+                       `posterior quantities`; a function takes it as an `array[] real` \
+                       argument instead"
+                    .to_string(),
+                offset,
+            };
+            return Err(LaplaceLibError::Misplaced {
+                path: path.to_path_buf(),
+                line,
+                column,
+                help: error.help.clone(),
+                error,
+            });
+        }
+    }
+
     // Every byte that belongs to a laplace-only definition.
     let definition_ranges: Vec<Range<usize>> = templates
         .iter()
@@ -488,6 +529,41 @@ mod tests {
 
     fn parse_str(source: &str) -> Result<LaplaceLibFile, LaplaceLibError> {
         parse(Path::new("stats.laplacelib"), source)
+    }
+
+    #[test]
+    fn at_lp_is_allowed_only_where_it_reaches_posterior_quantities() {
+        // A template's posterior piece, and a macro only for that block.
+        parse_str(
+            "pub @template t($n: ident) {\n  posterior quantities {\n    real ${n}_b = max(@lp);\n  }\n}\n\
+             pub @macro m($n: ident) : stmt in posterior quantities {\n  real $n = max(@lp);\n}\n",
+        )
+        .unwrap();
+        for source in [
+            // Another piece of a template.
+            "pub @template t($n: ident) {\n  generated quantities {\n    real $n = @lp;\n  }\n}\n",
+            // A macro that may also go elsewhere.
+            "pub @macro m($n: ident) : stmt in generated quantities, posterior quantities {\n  \
+             real $n = max(@lp);\n}\n",
+            // A function.
+            "pub real f() {\n  return @lp;\n}\n",
+        ] {
+            let err = parse_str(source).unwrap_err();
+            assert!(
+                matches!(&err, LaplaceLibError::Misplaced { error, .. }
+                    if error.message.contains("`@lp`")),
+                "{source}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_macro_for_posterior_quantities_is_not_a_block_of_the_library() {
+        let lib = parse_str(
+            "pub @macro m($n: ident) : stmt in posterior quantities {\n  real $n = 1;\n}\n",
+        )
+        .unwrap();
+        assert_eq!(lib.macros.len(), 1);
     }
 
     #[test]
