@@ -84,8 +84,8 @@ pub enum DensitySource {
     Library(String),
 }
 
-/// `import langevin` (a version, `import langevin@0.1`, parses so that it
-/// can be refused with a reason: versions come from laplace.toml/lock).
+/// `import langevin`, or `import langevin@0.1.0`: a pin, checked against
+/// laplace.lock as in a `.laplace` (the lock still chooses the version).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Import {
     pub name: String,
@@ -384,7 +384,7 @@ fn build_target(file: &str, src: &str, p: Pair<Rule>) -> Result<TargetBlock, Lap
                     match x.as_rule() {
                         Rule::data_text => {
                             let (a, b) = (x.as_span().start(), x.as_span().end());
-                            decls.extend(crate::lapis::parse::parse_decls(file, src, a, b)?);
+                            decls.extend(crate::lapis::parse::parse_decls(file, src, a, b, true)?);
                         }
                         Rule::batch_group => {
                             let bsp = span(&x);
@@ -394,7 +394,7 @@ fn build_target(file: &str, src: &str, p: Pair<Rule>) -> Result<TargetBlock, Lap
                             let size = n.as_str().parse().unwrap_or(u64::MAX);
                             let text = it.next().unwrap();
                             let (a, b) = (text.as_span().start(), text.as_span().end());
-                            let group = crate::lapis::parse::parse_decls(file, src, a, b)?;
+                            let group = crate::lapis::parse::parse_decls(file, src, a, b, true)?;
                             if first && t.batch.is_none() {
                                 t.batch = Some(BatchGroup {
                                     size,
@@ -418,7 +418,7 @@ fn build_target(file: &str, src: &str, p: Pair<Rule>) -> Result<TargetBlock, Lap
                     .find(|x| x.as_rule() == Rule::decl_text)
                     .unwrap();
                 let (a, b) = (text.as_span().start(), text.as_span().end());
-                let decls = crate::lapis::parse::parse_decls(file, src, a, b)?;
+                let decls = crate::lapis::parse::parse_decls(file, src, a, b, false)?;
                 if t.parameters.is_empty() {
                     t.parameters = decls;
                 }

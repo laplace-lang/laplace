@@ -196,30 +196,54 @@ pub fn plan(package_dir: &Path, bump: &str) -> Result<ReleasePlan, ReleaseError>
     let mut warnings = Vec::new();
     validate_package(package_dir, &pkg_manifest, &mut warnings)?;
 
-    // A template piece or macro for `posterior quantities` is not
-    // understood by a compiler before 0.6: the release says so in
-    // `laplace`, so those compilers stop at the gate with "self-update".
-    let compiler_requirement =
-        package::load_with_manifest(package_dir, &pkg_manifest.name, &pkg_manifest)
-            .ok()
-            .filter(uses_posterior_quantities)
-            .and_then(|_| {
-                manifest::raised_requirement(
-                    pkg_manifest.laplace.as_deref(),
-                    &manifest::POSTERIOR_SINCE,
-                    manifest::POSTERIOR_REQUIREMENT,
-                )
+    // What a compiler must understand to read this package, newest first.
+    // Lapis (0.7): a kernel or model package's `.lapis` files and `pub`
+    // functions. `posterior quantities` (0.6): a template piece or macro
+    // for the block. The release says so in `laplace`, so older compilers
+    // stop at the gate with "self-update".
+    let uses_lapis = !pkg_manifest.kind.is_functions()
+        && [package::KERNELS_DIR, package::MODELS_DIR]
+            .iter()
+            .any(|sub| {
+                std::fs::read_dir(package_dir.join(sub)).is_ok_and(|rd| {
+                    rd.filter_map(|e| e.ok()).any(|e| {
+                        e.path().extension().and_then(|x| x.to_str())
+                            == Some(package::LAPIS_EXTENSION)
+                    })
+                })
             });
-    if let (Some(to), true) = (&compiler_requirement, first_of_current) {
+    let needs = if uses_lapis {
+        Some((
+            &manifest::LAPIS_SINCE,
+            manifest::LAPIS_REQUIREMENT,
+            "its .lapis files (Lapis, with `pub` functions)",
+        ))
+    } else if package::load_with_manifest(package_dir, &pkg_manifest.name, &pkg_manifest)
+        .ok()
+        .is_some_and(|p| uses_posterior_quantities(&p))
+    {
+        Some((
+            &manifest::POSTERIOR_SINCE,
+            manifest::POSTERIOR_REQUIREMENT,
+            "a template or macro that contributes to `posterior quantities`",
+        ))
+    } else {
+        None
+    };
+    let compiler_requirement = needs.and_then(|(since, requirement, _)| {
+        manifest::raised_requirement(pkg_manifest.laplace.as_deref(), since, requirement)
+    });
+    if let (Some(to), true, Some((_, requirement, why))) =
+        (&compiler_requirement, first_of_current, needs)
+    {
         return Err(ReleaseError::Invalid(vec![format!(
-            "a template or macro contributes to `posterior quantities`, which needs laplace \
-             {POSTERIOR}, but laplace.toml says {} -- set `laplace = \"{to}\"` and commit it \
-             (a first release of the current version changes no file)",
+            "this package needs laplace {requirement} for {why}, but laplace.toml says {} -- \
+             set `laplace = \"{to}\"` and commit it (a first release of the current version \
+             changes no file)",
             pkg_manifest
                 .laplace
                 .as_deref()
                 .map_or("nothing".to_string(), |r| format!("`laplace = \"{r}\"`")),
-            POSTERIOR = manifest::POSTERIOR_REQUIREMENT,
         )]));
     }
 
@@ -331,12 +355,14 @@ pub fn plan(package_dir: &Path, bump: &str) -> Result<ReleasePlan, ReleaseError>
                     "set version = \"{new}\" in {} (was {current})",
                     relative_manifest.display()
                 ),
-                Some(to) => format!(
-                    "set version = \"{new}\" (was {current}) and laplace = \"{to}\" in {} \
-                     (a template or macro uses `posterior quantities`, which needs laplace {})",
-                    relative_manifest.display(),
-                    manifest::POSTERIOR_REQUIREMENT
-                ),
+                Some(to) => {
+                    let (_, requirement, why) = needs.expect("a raised requirement has a reason");
+                    format!(
+                        "set version = \"{new}\" (was {current}) and laplace = \"{to}\" in {} \
+                         (it needs laplace {requirement} for {why})",
+                        relative_manifest.display(),
+                    )
+                }
             },
             format!("commit it: \"release {new}\""),
             format!("tag the commit `{tag}`"),
@@ -522,7 +548,18 @@ fn validate_package(
         if let Err(problem) = package::check_package_kind(dir, pkg_manifest) {
             problems.push(format!("`{}` {problem}", pkg_manifest.name));
         }
-        // 0.7: `.lapis` became `.lapis`; 1.0 stops reading the old name.
+        // S3: a model package exports its `pub` functions; none would make
+        // it unusable (`.laplacelib` has the same refusal below).
+        if pkg_manifest.kind == manifest::PackageKind::Models
+            && package::lapis_public_function_count(dir) == 0
+        {
+            problems.push(
+                "no function in models/ is marked `pub`, so the package would export nothing \
+                 -- write `pub` in front of the functions a target names"
+                    .to_string(),
+            );
+        }
+        // 0.7: `.lapkernel` became `.lapis`; 1.0 stops reading the old name.
         for f in package::legacy_lapis_files(dir) {
             warnings.extend(package::legacy_extension_warning(&f));
         }

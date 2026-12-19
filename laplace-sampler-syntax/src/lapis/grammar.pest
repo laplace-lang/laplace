@@ -24,7 +24,7 @@ shared_functions = { kw_functions ~ "{" ~ fundef* ~ "}" }
 // JAX step 5: the declarations of a `.lapsampler`'s `target { data { } parameters { } }`,
 // parsed with this grammar so the two languages share their types and bounds.
 decls = { SOI ~ decl* ~ EOI }
-kernel = { kw_kernel ~ ident ~ backend_marker? ~ (uses_population | uses_batches)? ~ "{" ~ section* ~ "}" }
+kernel = { kw_pub? ~ kw_kernel ~ ident ~ backend_marker? ~ (uses_population | uses_batches)? ~ "{" ~ section* ~ "}" }
 // JAX step 1: `kernel mala : jax { ... }` asks the checker to hold the
 // kernel (and every function it reaches) to the rules that let it lower to
 // JAX. The word is checked, not parsed: `jax` is not reserved.
@@ -76,7 +76,10 @@ warmup_tag = { "@warmup" ~ !ident_char }
 adapt_tag = { "@adapt" ~ "(" ~ ident ~ ("," ~ adapt_arg)* ~ ")" }
 adapt_arg = { ident ~ "=" ~ expr }
 
-fundef = { fun_type ~ ident ~ "(" ~ (param ~ ("," ~ param)*)? ~ ")" ~ block }
+// S3 (0.7): `pub` exports a package function (private by default, as in a
+// `.laplacelib`). Not reserved: it is a keyword only before a function's
+// return type (and, to be refused with a reason, before `kernel`).
+fundef = { kw_pub? ~ fun_type ~ ident ~ "(" ~ (param ~ ("," ~ param)*)? ~ ")" ~ block }
 param  = { fun_type ~ ident }
 
 // ---- statements ----------------------------------------------------------
@@ -159,6 +162,7 @@ keyword = @{
 ident = @{ !keyword ~ (ASCII_ALPHA | "_") ~ ident_char* }
 
 kw_kernel    = @{ "kernel" ~ !ident_char }
+kw_pub       = @{ "pub" ~ !ident_char }
 kw_tuning    = @{ "tuning" ~ !ident_char }
 kw_state     = @{ "state" ~ !ident_char }
 kw_init      = @{ "init" ~ !ident_char }

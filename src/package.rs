@@ -454,6 +454,35 @@ fn lapis_stems(dir: &Path) -> std::io::Result<Vec<String>> {
     Ok(names)
 }
 
+/// How many functions in a model package's `models/` files are marked
+/// `pub` (S3). Lexical, as the compiler never parses Lapis: a line that
+/// starts `pub <return type>`. Enough to refuse a package that would export
+/// nothing; laplace-sample checks the files themselves.
+pub fn lapis_public_function_count(package_dir: &Path) -> usize {
+    const TYPES: [&str; 7] = ["void", "int", "real", "vector", "matrix", "tuple", "array"];
+    let Ok(rd) = fs::read_dir(package_dir.join(MODELS_DIR)) else {
+        return 0;
+    };
+    rd.filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_lapis_path(p))
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .map(|src| {
+            src.lines()
+                .filter_map(|l| l.trim_start().strip_prefix("pub"))
+                .filter(|rest| {
+                    rest.starts_with(char::is_whitespace)
+                        && TYPES.iter().any(|t| {
+                            rest.trim_start().strip_prefix(t).is_some_and(|r| {
+                                r.starts_with(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            })
+                        })
+                })
+                .count()
+        })
+        .sum()
+}
+
 /// A kernel or model package's files still named `.lapkernel`, as paths
 /// relative to the package (`kernels/mala.lapkernel`), sorted.
 pub fn legacy_lapis_files(package_dir: &Path) -> Vec<String> {

@@ -280,21 +280,68 @@ pub fn function_text(source: &str, span: Span) -> (String, Vec<String>) {
     let rest = &source[start.min(source.len())..];
     let signature = rest.split('{').next().unwrap_or(rest);
     let signature = signature.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut doc = vec![];
+    // `pub` is visibility, not part of the signature (as in `.laplacelib`).
+    let signature = signature
+        .strip_prefix("pub ")
+        .map(str::to_string)
+        .unwrap_or(signature);
+    let mut raw = vec![];
     for line in lines[..span.line.saturating_sub(1).min(lines.len())]
         .iter()
         .rev()
     {
         let t = line.trim();
-        let Some(text) = t.strip_prefix("//") else {
+        if !t.starts_with("//") {
             break;
-        };
-        let text = text.trim_start_matches('/');
-        let text = text.strip_prefix("@brief").unwrap_or(text);
-        doc.push(text.trim().to_string());
+        }
+        raw.push(t.to_string());
     }
-    doc.reverse();
-    (signature, doc)
+    raw.reverse();
+    (signature, doc_lines(&raw))
+}
+
+/// S4: a function's comment, read like a `.laplacelib` doc. With
+/// `// @laplace`, the tags after it; with tags but no marker, the tags;
+/// with neither, the comment itself is the description (as before 0.7).
+/// Returned as display lines, the brief first.
+fn doc_lines(raw: &[String]) -> Vec<String> {
+    let stripped = |l: &String| l.trim_start_matches('/').trim().to_string();
+    let marker = raw.iter().rposition(|l| stripped(l) == "@laplace");
+    let tagged = raw.iter().any(|l| {
+        let t = stripped(l);
+        t.starts_with('@') && t[1..].starts_with(|c: char| c.is_ascii_alphabetic())
+    });
+    if marker.is_none() && !tagged {
+        return raw.iter().map(stripped).collect();
+    }
+    let from = marker.map_or(0, |m| m + 1);
+    let doc = laplace::parser::signatures::doc_from_lines(&raw[from..]);
+    let mut out = vec![];
+    if let Some(b) = &doc.brief {
+        out.push(b.clone());
+    }
+    if !doc.params.is_empty() {
+        out.push(String::new());
+        out.push("Parameters:".to_string());
+        for (name, desc) in &doc.params {
+            out.push(format!("  {name}  {desc}"));
+        }
+    }
+    if let Some(r) = &doc.return_doc {
+        out.push(String::new());
+        out.push(format!("Returns: {r}"));
+    }
+    if let Some(e) = &doc.example {
+        out.push(String::new());
+        out.push("Example:".to_string());
+        out.extend(e.lines().map(|l| format!("  {l}")));
+    }
+    if let Some(m) = &doc.math {
+        out.push(String::new());
+        out.push("Math:".to_string());
+        out.extend(m.lines().map(|l| format!("  {l}")));
+    }
+    out
 }
 
 /// The first doc line, for a package overview.
@@ -328,10 +375,40 @@ mod function_tests {
 
     #[test]
     fn a_function_keeps_its_signature_and_the_comments_above_it() {
-        let src = "functions {\n  // unrelated\n\n  /// The density.\n  //@brief Second line.\n  real f(vector y,\n         real mu) {\n    return 0;\n  }\n}\n";
+        let src = "functions {\n  // unrelated\n\n  /// The density.\n  // Second line.\n  real f(vector y,\n         real mu) {\n    return 0;\n  }\n}\n";
         let (sig, doc) = function_text(src, Span { line: 6, col: 3 });
         assert_eq!(sig, "real f(vector y, real mu)");
         assert_eq!(doc, ["The density.", "Second line."]);
         assert_eq!(brief(&doc).as_deref(), Some("The density."));
+    }
+
+    /// S4: the same tags as a `.laplacelib` doc, with or without a space
+    /// after `//`.
+    #[test]
+    fn a_function_doc_reads_laplacelib_tags() {
+        let src = "functions {\n  // banner, not documentation\n  // @laplace\n  //@brief Logistic regression.\n  // @param X Design matrix.\n  //@param y Outcomes,\n  //   0 or 1.\n  // @return The log density.\n  // @example logistic(X, y)\n  real logistic(matrix X, array[] int y) {\n    return 0;\n  }\n}\n";
+        let (_, doc) = function_text(src, Span { line: 10, col: 3 });
+        assert_eq!(
+            doc,
+            [
+                "Logistic regression.",
+                "",
+                "Parameters:",
+                "  X  Design matrix.",
+                "  y  Outcomes, 0 or 1.",
+                "",
+                "Returns: The log density.",
+                "",
+                "Example:",
+                "  logistic(X, y)",
+            ]
+        );
+        assert_eq!(brief(&doc).as_deref(), Some("Logistic regression."));
+        // Tags without the marker are read too.
+        let (_, doc) = function_text(
+            "// @brief Short.\nreal f(real x) { return x; }\n",
+            Span { line: 2, col: 1 },
+        );
+        assert_eq!(doc, ["Short."]);
     }
 }

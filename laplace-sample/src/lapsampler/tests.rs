@@ -371,13 +371,22 @@ fn library_kernel_errors() {
         e.starts_with("3:19: `langevin::mala`: `langevin` is not imported; add `import langevin`"),
         "{e}"
     );
+    // S5: `@version` is an assertion on the lock, as in a `.laplace`.
     let e = one_error_in(&src("import langevin@0.2", "langevin::mala"), &p);
     assert!(
+        e.starts_with("2:13: invalid version in `import langevin@0.2`: a pinned import names one exact version"),
+        "{e}"
+    );
+    let e = one_error_in(&src("import langevin@0.2.0", "langevin::mala"), &p);
+    assert!(
         e.starts_with(
-            "2:13: `import langevin@0.2`: versions come only from laplace.toml and laplace.lock"
+            "2:13: the `library { }` block imports `langevin@0.2.0`, but laplace.lock pins \
+             `langevin` at 0.1.0"
         ),
         "{e}"
     );
+    load_in(&src("import langevin@0.1.0", "langevin::mala"), &p)
+        .unwrap_or_else(|e| panic!("a pin that agrees with the lock: {e:#?}"));
     let e = one_error_in(&src("import langevin", "langevin::pmala"), &p);
     assert_eq!(
         e,
@@ -794,7 +803,7 @@ fn model_project() -> (tempfile::TempDir, Project) {
     std::fs::write(
         pkg.join("models/normal.lapis"),
         "functions {\n  real centre(real mu) { return normal_lpdf(mu | 0, 10); }\n  \
-         real normal_model(vector y, real mu, real sigma) {\n    \
+         pub real normal_model(vector y, real mu, real sigma) {\n    \
          return normal_lpdf(y | mu, sigma) + centre(mu);\n  }\n}\n",
     )
     .unwrap();
@@ -812,6 +821,30 @@ fn model_project() -> (tempfile::TempDir, Project) {
 const MODEL_TARGET: &str = "  target {\n    data { int N; vector[N] y; }\n    \
     parameters { real mu; real<lower=0> sigma; }\n    \
     log_density = gp::normal_model(y, mu, sigma);\n  }\n";
+
+/// S3: a package exports its `pub` functions only; its private helpers
+/// still run inside it.
+#[test]
+fn a_target_cannot_name_a_private_function_of_a_package() {
+    let (_tmp, p) = model_project();
+    let src = |f: &str| {
+        format!(
+            "sampler s {{\n  library {{ import gp; }}\n  target {{\n    data {{ int N; vector[N] y; }}\n    \
+             parameters {{ real mu; }}\n    log_density = gp::{f}(mu);\n  }}\n  kernel {{ rest : mala(); }}\n}}\n"
+        )
+    };
+    let e = one_error_in(&src("centre"), &p);
+    assert_eq!(
+        e,
+        "6:5: `gp::centre` is private to package `gp` (it is not marked `pub`); its public \
+         functions are: normal_model"
+    );
+    let e = one_error_in(&src("nope"), &p);
+    assert_eq!(
+        e,
+        "6:5: `gp` has no function `nope`; its public functions are: normal_model"
+    );
+}
 
 #[test]
 fn a_target_names_a_function_of_a_model_package() {
@@ -962,4 +995,27 @@ fn a_lapkernel_file_still_loads_with_a_rename_warning() {
     );
     assert_eq!(target.len(), 1, "{target:#?}");
     assert!(target[0].contains("m.lapkernel:1:1: the .lapkernel extension is renamed .lapis"));
+}
+
+/// S3: `laplace doc` shows what a model package exports: its `pub`
+/// functions, with signatures written without `pub`.
+#[test]
+fn laplace_doc_shows_only_the_public_functions_of_a_model_package() {
+    let (_tmp, p) = model_project();
+    let overview = laplace_sampler_syntax::symbols::doc("gp", &p).unwrap();
+    assert!(overview.contains("normal_model"), "{overview}");
+    assert!(!overview.contains("centre"), "{overview}");
+    let one = laplace_sampler_syntax::symbols::doc("gp::normal_model", &p).unwrap();
+    assert!(
+        one.contains("  real normal_model(vector y, real mu, real sigma)\n"),
+        "{one}"
+    );
+    let e = laplace_sampler_syntax::symbols::doc("gp::centre", &p)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        e,
+        "`gp` 0.2.0 keeps `centre` private (it is not marked `pub`); its public functions \
+         are: normal_model"
+    );
 }

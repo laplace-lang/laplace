@@ -127,6 +127,9 @@ pub struct FunDef {
     /// A5: the file a package-level shared function is defined in (its
     /// `span` is in that file); `None` for a kernel's own function.
     pub origin: Option<String>,
+    /// S3: written `pub`. Only a package-level shared function may be; a
+    /// package exports exactly its `pub` functions.
+    pub public: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

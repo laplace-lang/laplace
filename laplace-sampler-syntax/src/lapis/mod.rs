@@ -82,6 +82,83 @@ kernel mala {
         parse("t.lapis", src).unwrap_err().to_string()
     }
 
+    /// S3: `pub` exports a package-level function; kernels are always
+    /// public and a kernel's own functions always private.
+    #[test]
+    fn pub_marks_a_shared_function_and_nothing_else() {
+        let k = ok("functions {\n  pub real f(real x) { return x; }\n  real g(real x) { return f(x); }\n}\n");
+        let public: Vec<(&str, bool)> = k
+            .shared
+            .iter()
+            .map(|f| (f.name.as_str(), f.public))
+            .collect();
+        assert_eq!(public, [("f", true), ("g", false)]);
+        // `pub` is not reserved: still a name elsewhere.
+        ok("kernel k { step { real pub = 1; move(q); } }");
+        assert_eq!(
+            err("pub kernel k { step { move(q); } }"),
+            "t.lapis:1:1: `pub kernel`: a kernel is always public (a package exports every kernel \
+             in kernels/). help: delete `pub`"
+        );
+        let e = err("kernel k {\n  functions { pub real f(real x) { return x; } }\n  step { move(q); }\n}\n");
+        assert!(
+            e.starts_with("t.lapis:2:15: `pub f`: a kernel's own functions are private to it"),
+            "{e}"
+        );
+    }
+
+    /// S4: kernel docs use the `.laplacelib` tag reader: a space after
+    /// `//` or none, and the block ends at a bare `//`, before the prose.
+    #[test]
+    fn kernel_docs_read_both_spellings_and_stop_at_the_prose() {
+        let k = ok("// @laplace\n//@brief Short.\n// @param eps Step\n//   size.\n//\n// About the method, not a tag.\nkernel k { tuning { real eps = 1; } step { move(q); } }");
+        assert!(k.docs.laplace);
+        assert_eq!(k.docs.brief.as_deref(), Some("Short."));
+        assert_eq!(k.docs.params, vec![("eps".into(), "Step size.".into())]);
+    }
+
+    /// S1: Lapis names follow `.laplace`'s rule: a letter first, no `__`,
+    /// wherever a name is declared.
+    #[test]
+    fn names_start_with_a_letter_and_have_no_double_underscore() {
+        for (src, want) in [
+            (
+                "kernel k__2 { step { move(q); } }",
+                "1:8: `k__2`: `__` is reserved",
+            ),
+            (
+                "kernel k { tuning { real _eps = 1; } step { move(q); } }",
+                "1:26: `_eps`: a name starts with a letter",
+            ),
+            (
+                "kernel k { state { real a__b = 0; } step { move(q); } }",
+                "1:25: `a__b`",
+            ),
+            (
+                "kernel k { step { for (_i in 1:2) { } move(q); } }",
+                "1:24: `_i`",
+            ),
+            (
+                "functions { real f__g(real x) { return x; } }",
+                "1:18: `f__g`",
+            ),
+            (
+                "functions { real f(real x__y) { return x__y; } }",
+                "1:25: `x__y`",
+            ),
+            (
+                "kernel k { step { (real a, real b__) = (1.0, 2.0); move(q); } }",
+                "1:33: `b__`",
+            ),
+        ] {
+            let e = err(src);
+            assert!(e.contains(want), "{src}: {e}");
+        }
+        assert!(err("kernel k { step { real my__x = 1; move(q); } }")
+            .ends_with("help: rename it, e.g. `my_x`"));
+        ok("kernel k { tuning { real eps_ = 1; } step { real a_b = eps_; move(q); } }");
+    }
+
     #[test]
     fn parses_the_plan_example() {
         let k = ok(PLAN_MALA);

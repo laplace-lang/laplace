@@ -430,6 +430,15 @@ pub fn doc_in_comment(text: &str) -> Option<Doc> {
     parse_doc_block(&lines)
 }
 
+/// The tags in `lines` (comment lines with their `//` or `/* */` syntax
+/// still on), with no `@laplace` marker required: the one tag reader every
+/// dialect uses (S4), so `//@brief` and `// @brief` are the same
+/// everywhere. Lapis kernel headers and function comments call it.
+pub fn doc_from_lines(lines: &[String]) -> Doc {
+    let stripped: Vec<String> = lines.iter().map(|l| strip_comment_prefix(l)).collect();
+    parse_doc_tags(&stripped)
+}
+
 /// If `comment_lines` contains a `// @laplace` marker, parse everything after
 /// the last such marker into a `Doc`. Ordinary comment lines glued on above
 /// the marker (a section banner, a maintainer's note) are not documentation

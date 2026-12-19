@@ -789,7 +789,8 @@ impl SamplerFile {
             .as_ref()
             .map(|p| (p, check_population(&mut c, p)));
 
-        // Imports: kernel packages from laplace.lock, never a version here.
+        // Imports: kernel packages from laplace.lock. `import pkg@X` asserts
+        // the lock pins X, exactly as in a `.laplace` (S5).
         let mut libraries: Vec<KernelPackage> = vec![];
         let mut imported: Vec<String> = vec![];
         for imp in &ast.imports {
@@ -798,19 +799,41 @@ impl SamplerFile {
                 continue;
             }
             imported.push(imp.name.clone());
-            if let Some(v) = &imp.version {
+            if let Some(v) = imp
+                .version
+                .as_deref()
+                .filter(|v| semver::Version::parse(v).is_err())
+            {
                 c.err(
                     imp.span,
                     format!(
-                        "`import {name}@{v}`: versions come only from laplace.toml and laplace.lock; write \
-                         `import {name}` and choose the version with `laplace add {name}@{v}` (or --tag)",
+                        "invalid version in `import {name}@{v}`: a pinned import names one exact \
+                         version, e.g. `import {name}@1.2.0`",
                         name = imp.name
                     ),
                 );
                 continue;
             }
             match resolve_import(project, &imp.name) {
-                Ok(lib) => libraries.push(lib),
+                Ok(lib) => {
+                    if let Some(v) = &imp.version {
+                        if !laplace::parser::library_block::pin_matches(v, &lib.version) {
+                            c.err(
+                                imp.span,
+                                format!(
+                                    "the `library {{ }}` block imports `{name}@{v}`, but \
+                                     laplace.lock pins `{name}` at {locked} -- change the \
+                                     dependency in laplace.toml and re-lock (`laplace add` / \
+                                     `laplace update`), or drop the `@{v}` to use the locked \
+                                     version",
+                                    name = imp.name,
+                                    locked = lib.version
+                                ),
+                            );
+                        }
+                    }
+                    libraries.push(lib)
+                }
                 Err(e) => c.err(imp.span, e),
             }
         }

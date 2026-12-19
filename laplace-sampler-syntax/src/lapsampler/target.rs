@@ -529,6 +529,43 @@ pub fn check(
     else {
         return Err(c.errors);
     };
+    // S3: a package exports exactly its `pub` functions. Everything in it
+    // still reaches everything else in it; only the name a target gives
+    // must be public.
+    for (_, den) in &roles {
+        let DensitySource::Library(pkg) = &den.source else {
+            continue;
+        };
+        let mut public: Vec<&str> = functions
+            .iter()
+            .filter(|f| f.public)
+            .map(|f| f.name.as_str())
+            .collect();
+        public.sort();
+        public.dedup();
+        let listed = if public.is_empty() {
+            format!("`{pkg}` exports no functions (none is marked `pub`)")
+        } else {
+            format!("its public functions are: {}", public.join(", "))
+        };
+        match functions.iter().find(|f| f.name == den.name) {
+            Some(f) if f.public => {}
+            Some(_) => c.err(
+                den.span,
+                format!(
+                    "`{pkg}::{}` is private to package `{pkg}` (it is not marked `pub`); {listed}",
+                    den.name
+                ),
+            ),
+            None => c.err(
+                den.span,
+                format!("`{pkg}` has no function `{}`; {listed}", den.name),
+            ),
+        }
+    }
+    if !c.errors.is_empty() {
+        return Err(c.errors);
+    }
     let mut checked = None;
     for ((_, den), args) in roles.iter().zip(&all_args) {
         match check_target(
@@ -950,6 +987,10 @@ mod tests {
             ("    parameters { int k; }\n    log_density = ./model.lapis::helper(k);", "parameter `k` is an int"),
             ("    data { real x = 1; }\n    parameters { real mu; }\n    log_density = ./model.lapis::helper(mu);", "has a value here"),
             ("    data { array[<= 3] int g; }\n    parameters { real mu; }\n    log_density = ./model.lapis::helper(mu);", "takes its length from the data"),
+            // S1: target declarations follow the Lapis name rule.
+            ("    data { int n__obs; }\n    parameters { real mu; }\n    log_density = ./model.lapis::helper(mu);", "`n__obs`: `__` is reserved for names laplace generates"),
+            // S16: an array parameter is not "in a target's data".
+            ("    parameters { real mu; array[2] real z; }\n    log_density = ./model.lapis::helper(mu);", "`array[2] real z`: a target's parameters cannot be arrays in this release"),
             ("    parameters { real mu; real mu; }\n    log_density = ./model.lapis::helper(mu);", "`mu` is already declared"),
             ("    parameters { real mu; }\n    parameters { real nu; }\n    log_density = ./model.lapis::helper(mu);", "`parameters` is given twice"),
         ] {
@@ -1049,7 +1090,8 @@ mod tests {
             (
                 // Rough edge 61.
                 "    data { int N; batch(10) { array[N] int k; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapis::prior(beta);\n    log_likelihood = ./model.lapis::prior(beta);".to_string(),
-                "write `array[] int y`, without a length",
+                "`array[N] int k`: an array in a target's data takes its length from the data. \
+                 help: write `array[] int k`, without a length",
             ),
             (
                 "    data { int N; batch(0) { vector[N] y; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapis::prior(beta);\n    log_likelihood = ./model.lapis::prior(beta);".to_string(),

@@ -1010,9 +1010,13 @@ fn model_functions(p: &KernelPackage) -> Vec<(crate::lapis::ast::FunDef, String,
     let dir = p.dir.join(p.functions_dir());
     let mut out = vec![];
     for stem in laplace::package::model_files(&p.dir).unwrap_or_default() {
-        let file = format!("{stem}.{LAPIS_EXTENSION}");
+        let path = laplace::package::lapis_file(&dir, &stem);
+        let file = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let shown = format!("{}/{file}", p.functions_dir());
-        let Ok(src) = std::fs::read_to_string(dir.join(&file)) else {
+        let Ok(src) = std::fs::read_to_string(&path) else {
             continue;
         };
         if let Ok(k) = crate::lapis::parse::parse(&shown, &src) {
@@ -1027,14 +1031,25 @@ fn model_functions(p: &KernelPackage) -> Vec<(crate::lapis::ast::FunDef, String,
 /// `laplace doc pkg::f` for a model package.
 fn model_function_doc(p: &KernelPackage, name: &str) -> anyhow::Result<String> {
     let funs = model_functions(p);
-    let Some((f, file, src)) = funs.iter().find(|(f, _, _)| f.name == name) else {
-        let mut names: Vec<&str> = funs.iter().map(|(f, _, _)| f.name.as_str()).collect();
-        names.sort();
+    // S3: what a package exports is its `pub` functions.
+    let mut public: Vec<&str> = funs
+        .iter()
+        .filter(|(f, _, _)| f.public)
+        .map(|(f, _, _)| f.name.as_str())
+        .collect();
+    public.sort();
+    let Some((f, file, src)) = funs.iter().find(|(f, _, _)| f.name == name && f.public) else {
+        let private = funs.iter().any(|(f, _, _)| f.name == name);
         anyhow::bail!(
-            "`{}` {} has no function `{name}`; its functions are: {}",
+            "`{}` {} {}; its public functions are: {}",
             p.name,
             p.version,
-            names.join(", ")
+            if private {
+                format!("keeps `{name}` private (it is not marked `pub`)")
+            } else {
+                format!("has no function `{name}`")
+            },
+            public.join(", ")
         );
     };
     let (signature, doc) = function_text(src, f.span);
@@ -1057,6 +1072,7 @@ fn package_doc(project: &Project, p: &KernelPackage) -> anyhow::Result<String> {
         o.section = "model functions";
         o.functions = model_functions(p)
             .iter()
+            .filter(|(f, _, _)| f.public)
             .map(|(f, _, src)| (f.name.clone(), brief(&function_text(src, f.span).1)))
             .collect();
     } else {

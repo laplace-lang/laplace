@@ -390,6 +390,15 @@ pub fn raised_requirement(
     })
 }
 
+/// The first compiler that reads Lapis (`.lapis`) files and `pub`
+/// functions. Before it, kernel and model package files were `.lapkernel`
+/// and every model function was public: an older compiler finds no kernels
+/// in a `.lapis` package and cannot parse `pub`.
+pub const LAPIS_SINCE: semver::Version = semver::Version::new(0, 7, 0);
+
+/// The requirement `laplace release` adds for [`LAPIS_SINCE`].
+pub const LAPIS_REQUIREMENT: &str = ">=0.7";
+
 /// The requirement `laplace new kernel` writes.
 pub const KERNEL_PACKAGES_REQUIREMENT: &str = ">=0.3";
 

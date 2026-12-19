@@ -28,6 +28,32 @@ itself changes only documentation.
   functions it reads, and inside a kernel or model package (also from
   `laplace release`). A package with both `mala.lapis` and a leftover
   `mala.lapkernel` uses the `.lapis` file. laplace 1.0 reads `.lapis` only.
+- **A model package exports its `pub` functions only** (breaking). As in
+  a `.laplacelib`, functions in `models/*.lapis` are private unless written
+  `pub real f(...)`; `log_density = pkg::f(...)` naming a private one is an
+  error that lists the public ones, and `laplace doc pkg` lists only those.
+  Private helpers still run inside the package. `laplace release` refuses a
+  model package with no `pub` function, and raises a kernel or model
+  package's `laplace` requirement to `>=0.7` (older compilers neither find
+  `.lapis` files nor parse `pub`). `laplace new model` writes `pub`.
+  `pub kernel` and `pub` on a kernel's own function are errors saying why;
+  in project-local files `pub` is accepted and changes nothing.
+- **Lapis names start with a letter and do not contain `__`**, as in
+  `.laplace` and `.laplacelib`: `__` is reserved for names laplace
+  generates. Every declared name is checked, with a suggested rename.
+- **One doc-comment syntax.** Lapis functions and kernels read the
+  `.laplacelib` tags (`// @laplace`, `@brief`, `@param`, `@return`,
+  `@example`, `@math`), and `laplace doc` shows them as it does for a
+  library. Plain `//` and `///` comments above a function still work as
+  its description; a kernel's header doc is the tag run after `@laplace`.
+- **`import pkg@X.Y.Z` in a `.lapsampler` is an assertion**, as in a
+  `.laplace` `library { }` block: the lock must pin exactly that version,
+  or loading fails with the same message. An `@` version that is not exact
+  semver is an error.
+- **Clearer messages for arrays in a `target { }`**: an array in `data`
+  takes its length from the data (`array[] int y`, help shows the fix), and
+  a parameter cannot be an array in this release (help: a vector or
+  matrix).
 
 ## [0.6.0] - 2026-12-19
 

@@ -3033,11 +3033,13 @@ mod tests {
     fn python_names_are_escaped() {
         let py = emit_src(&kernel(
             "",
-            "    real lambda = 1;\n    real _x = lambda;\n    propose(q, _x);",
+            "    real lambda = 1;\n    real def = lambda;\n    propose(q, def);",
         ))
         .unwrap();
+        // (A Lapis name cannot start with `_` since 0.7, so no hand-written
+        // name can meet the emitter's own `_rt`, `_cx`, ...)
         assert!(
-            py.contains("    lambda_ = _rt.real(1)\n    u_x = _rt.real(lambda_)\n"),
+            py.contains("    lambda_ = _rt.real(1)\n    def_ = _rt.real(lambda_)\n"),
             "{py}"
         );
     }

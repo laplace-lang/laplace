@@ -582,14 +582,7 @@ fn generate_impl(
         // version always comes from the lock, so a disagreement is an error
         // rather than a silently ignored annotation.
         if let Some(pinned) = &import.version {
-            let same = match (
-                semver::Version::parse(pinned),
-                semver::Version::parse(&pkg.version),
-            ) {
-                (Ok(a), Ok(b)) => a == b,
-                _ => pinned == &pkg.version,
-            };
-            if !same {
+            if !crate::parser::library_block::pin_matches(pinned, &pkg.version) {
                 return Err(CodegenError::ImportVersionMismatch {
                     package: import.name.clone(),
                     pinned: pinned.clone(),

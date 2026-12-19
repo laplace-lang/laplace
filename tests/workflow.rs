@@ -3041,7 +3041,7 @@ fn a_function_library_release_runs_no_sampler_tests() {
 
 const MODEL_MANIFEST: &str =
     "name = \"gp\"\nversion = \"0.1.0\"\nkind = \"models\"\nlaplace = \">=0.5\"\n";
-const MODEL_FILE: &str = "functions {\n  real normal_model(vector y, real mu) {\n    \
+const MODEL_FILE: &str = "functions {\n  pub real normal_model(vector y, real mu) {\n    \
      return normal_lpdf(y | mu, 1);\n  }\n}\n";
 
 fn model_package(env: &Env, dir: &str, manifest: &str) -> PathBuf {
@@ -3049,6 +3049,45 @@ fn model_package(env: &Env, dir: &str, manifest: &str) -> PathBuf {
     write(&pkg.join("laplace.toml"), manifest);
     write(&pkg.join("models").join("normal.lapis"), MODEL_FILE);
     pkg
+}
+
+/// 0.7: a model package is Lapis (`.lapis`, `pub`), which a 0.6 compiler
+/// cannot read, so its release excludes those; and it must export
+/// something.
+#[test]
+fn release_of_a_lapis_package_requires_0_7_and_a_pub_function() {
+    // A laplace-sample that passes the package's tests: only the release
+    // logic is under test here.
+    let (env, work, _log) = sampler_package_env("gp", &model_files(), 0);
+    let out = env.run_in(&work, &["release", "patch", "--dry-run"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains(
+            "and laplace = \">=0.5, >=0.7\" in laplace.toml (it needs laplace >=0.7 for its \
+             .lapis files"
+        ),
+        "{}",
+        stdout(&out)
+    );
+
+    let (work, _bare) = git_repo(
+        &env,
+        "gp2",
+        &[
+            ("laplace.toml", &MODEL_MANIFEST.replace("\"gp\"", "\"gp2\"")),
+            (
+                "models/normal.lapis",
+                &MODEL_FILE.replace("pub real", "real"),
+            ),
+        ],
+    );
+    let out = env.run_in(&work, &["release", "patch", "--dry-run"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("no function in models/ is marked `pub`"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]

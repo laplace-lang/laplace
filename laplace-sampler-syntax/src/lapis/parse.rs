@@ -22,7 +22,8 @@ fn span(p: &Pair<Rule>) -> Span {
 fn rule_name(r: &Rule) -> String {
     match r {
         Rule::EOI => "end of file".into(),
-        Rule::kw_kernel => "`kernel`".into(),
+        Rule::kw_kernel | Rule::kernel => "`kernel`".into(),
+        Rule::kw_pub => "`pub`".into(),
         Rule::kw_functions => "`functions {`".into(),
         Rule::ident => "a name".into(),
         Rule::expr | Rule::operand | Rule::arith_expr => "an expression".into(),
@@ -125,6 +126,45 @@ fn missing_semicolon(src: &str, line: usize, col: usize) -> Option<(usize, usize
     (ends_an_expression && starts_a_statement).then(|| (prev_line, prev.chars().count() + 1))
 }
 
+/// S1: a Lapis name starts with a letter and has no `__` (reserved for the
+/// names laplace generates, as in `.laplace`: `pkg::f` becomes `pkg__f`).
+/// Every identifier is checked, so declarations of every kind are covered
+/// without listing them; the first appearance of a name is reported, which
+/// is its declaration unless it is used before it is declared.
+fn check_names(file: &str, root: &Pair<Rule>) -> Result<(), LapError> {
+    for p in root.clone().into_inner().flatten() {
+        if p.as_rule() != Rule::ident {
+            continue;
+        }
+        if let Some(message) = name_problem(p.as_str()) {
+            return Err(LapError::new(file, span(&p), message));
+        }
+    }
+    Ok(())
+}
+
+/// What is wrong with `name` as a hand-written Lapis name, if anything.
+pub fn name_problem(name: &str) -> Option<String> {
+    if name.contains("__") {
+        let fixed = name
+            .split('_')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("_");
+        return Some(format!(
+            "`{name}`: `__` is reserved for names laplace generates. help: rename it, e.g. \
+             `{fixed}`"
+        ));
+    }
+    if name.starts_with('_') {
+        return Some(format!(
+            "`{name}`: a name starts with a letter. help: rename it, e.g. `{}`",
+            name.trim_start_matches('_')
+        ));
+    }
+    None
+}
+
 /// Parse a whole file. `file` is only used in messages.
 pub fn parse(file: &str, src: &str) -> Result<KernelFile, LapError> {
     let mut pairs = KernelParser::parse(Rule::file, src).map_err(|e| {
@@ -147,11 +187,34 @@ pub fn parse(file: &str, src: &str) -> Result<KernelFile, LapError> {
         LapError::new(file, Span { line, col }, format!("syntax error: {msg}"))
     })?;
     let file_pair = pairs.next().expect("file rule");
+    check_names(file, &file_pair)?;
     let mut kernel = None;
     let mut shared = vec![];
     for p in file_pair.into_inner() {
         match p.as_rule() {
-            Rule::kernel => kernel = Some(build_kernel(p)),
+            Rule::kernel => {
+                if let Some(kw) = p.clone().into_inner().find(|c| c.as_rule() == Rule::kw_pub) {
+                    return Err(LapError::new(
+                        file,
+                        span(&kw),
+                        "`pub kernel`: a kernel is always public (a package exports every \
+                         kernel in kernels/). help: delete `pub`",
+                    ));
+                }
+                let k = build_kernel(p);
+                if let Some(f) = k.functions.iter().find(|f| f.public) {
+                    return Err(LapError::new(
+                        file,
+                        f.span,
+                        format!(
+                            "`pub {}`: a kernel's own functions are private to it. help: to \
+                             share `{}`, move it to a `functions {{ }}` block outside the kernel",
+                            f.name, f.name
+                        ),
+                    ));
+                }
+                kernel = Some(k);
+            }
             Rule::shared_functions => shared.extend(p.into_inner().skip(1).map(|f| FunDef {
                 origin: Some(file.to_string()),
                 ..build_fundef(f)
@@ -181,8 +244,6 @@ pub fn parse(file: &str, src: &str) -> Result<KernelFile, LapError> {
     Ok(k)
 }
 
-/// `//@laplace`, `//@brief text`, `//@param name text` lines before the
-/// `kernel` keyword.
 /// JAX step 5: the declarations in `src[start..end]` (a `.lapsampler`'s
 /// `target { data { ... } }`), with spans in `src`'s own lines and columns:
 /// everything outside the range is blanked before parsing.
@@ -200,7 +261,15 @@ const STAN_ONLY_TYPES: &[&str] = &[
     "row_vector",
 ];
 
-pub fn parse_decls(file: &str, src: &str, start: usize, end: usize) -> Result<Vec<Decl>, LapError> {
+/// `data`: the text is a target's `data { }` (else its `parameters { }`),
+/// which only changes the wording of errors.
+pub fn parse_decls(
+    file: &str,
+    src: &str,
+    start: usize,
+    end: usize,
+    data: bool,
+) -> Result<Vec<Decl>, LapError> {
     let blanked: String = src
         .char_indices()
         .map(|(i, c)| {
@@ -221,14 +290,40 @@ pub fn parse_decls(file: &str, src: &str, start: usize, end: usize) -> Result<Ve
             pest::error::InputLocation::Span((p, _)) => p,
         };
         // Rough edge 61: `array[N] int y` said only "expected capacity".
-        if blanked[..at.min(blanked.len())].trim_end().ends_with("array[") {
-            return LapError::new(
-                file,
-                Span { line, col },
-                "an array in a target's data takes its length from the data: write `array[] int y`, \
-                 without a length"
-                    .to_string(),
-            );
+        // S16: name the user's own declaration, and the block it is in.
+        let before = blanked[..at.min(blanked.len())].trim_end();
+        if before.ends_with("array[") {
+            let open = before.len() - 1;
+            let decl_start = before[..open].rfind("array").unwrap_or(open);
+            let rest = &blanked[open + 1..];
+            let close = rest.find(']').map(|i| open + 1 + i);
+            let decl_end = blanked[decl_start..]
+                .find(';')
+                .map(|i| decl_start + i)
+                .unwrap_or(blanked.len());
+            let written = blanked[decl_start..decl_end]
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            let written = written.join(" ");
+            let message = match close.filter(|c| *c < decl_end) {
+                Some(close) if data => {
+                    let fixed = format!("array[]{}", &blanked[close + 1..decl_end]);
+                    let fixed = fixed.split_whitespace().collect::<Vec<_>>().join(" ");
+                    format!(
+                        "`{written}`: an array in a target's data takes its length from the \
+                         data. help: write `{fixed}`, without a length"
+                    )
+                }
+                _ if data => format!(
+                    "`{written}`: an array in a target's data takes its length from the data. \
+                     help: write `array[] ...`, without a length"
+                ),
+                _ => format!(
+                    "`{written}`: a target's parameters cannot be arrays in this release. help: \
+                     declare a vector (`vector[N] name`) or a matrix"
+                ),
+            };
+            return LapError::new(file, Span { line, col }, message);
         }
         // Stan's constrained types are not target types (yet): name the
         // type instead of "expected a type".
@@ -256,44 +351,58 @@ pub fn parse_decls(file: &str, src: &str, start: usize, end: usize) -> Result<Ve
         };
         LapError::new(file, Span { line, col }, format!("syntax error: {msg}"))
     })?;
-    Ok(pairs
-        .next()
-        .expect("decls rule")
+    let decls = pairs.next().expect("decls rule");
+    check_names(file, &decls)?;
+    Ok(decls
         .into_inner()
         .filter(|p| p.as_rule() == Rule::decl)
         .map(build_decl)
         .collect())
 }
 
+/// A kernel's documentation: `// @laplace`, then `// @brief text` and
+/// `// @param name text` (one space after `//` or none), before the
+/// `kernel` keyword.
 pub fn doc_comments(src: &str) -> Docs {
-    let mut d = Docs::default();
-    for line in src.lines() {
-        let t = line.trim();
-        if t.starts_with("kernel") {
-            break;
-        }
-        let Some(rest) = t.strip_prefix("//@") else {
-            continue;
-        };
-        let (tag, text) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        let text = text.trim();
-        match tag {
-            "laplace" => d.laplace = true,
-            "brief" => d.brief = Some(text.to_string()),
-            "param" => {
-                let (name, desc) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-                d.params.push((name.to_string(), desc.trim().to_string()));
-            }
-            _ => {}
-        }
+    // The header: comment lines before the `kernel` keyword.
+    let header: Vec<&str> = src
+        .lines()
+        .map(str::trim)
+        .take_while(|t| !t.starts_with("kernel"))
+        .collect();
+    let is_marker = |t: &str| t.strip_prefix("//").map(str::trim) == Some("@laplace");
+    // S4: the doc block is the run of comment lines from `@laplace` to the
+    // first bare `//` (prose about the method follows it in every shipped
+    // kernel) or the first line that is not a comment, read by the same
+    // tag reader as `.laplacelib` docs. Without a marker, only tag lines
+    // count, as before 0.7.
+    let lines: Vec<String> = match header.iter().position(|t| is_marker(t)) {
+        Some(at) => header[at + 1..]
+            .iter()
+            .take_while(|t| t.starts_with("//") && !t.trim_start_matches('/').trim().is_empty())
+            .map(|t| t.to_string())
+            .collect(),
+        None => header
+            .iter()
+            .filter(|t| {
+                t.strip_prefix("//")
+                    .is_some_and(|r| r.trim_start().starts_with('@'))
+            })
+            .map(|t| t.to_string())
+            .collect(),
+    };
+    let doc = laplace::parser::signatures::doc_from_lines(&lines);
+    Docs {
+        laplace: header.iter().any(|t| is_marker(t)),
+        brief: doc.brief,
+        params: doc.params,
     }
-    d
 }
 
 fn build_kernel(p: Pair<Rule>) -> KernelFile {
     let sp = span(&p);
     let mut it = p.into_inner();
-    it.next(); // `kernel`
+    it.next(); // `kernel` (a `pub` before it is refused in `parse`)
     let name = it.next().expect("name").as_str().to_string();
     let mut k = KernelFile {
         docs: Docs::default(),
@@ -482,7 +591,8 @@ fn build_decl(p: Pair<Rule>) -> Decl {
 
 fn build_fundef(p: Pair<Rule>) -> FunDef {
     let sp = span(&p);
-    let mut it = p.into_inner();
+    let mut it = p.into_inner().peekable();
+    let public = it.next_if(|c| c.as_rule() == Rule::kw_pub).is_some();
     let ret = build_fun_type(it.next().expect("ret"));
     let name = it.next().expect("name").as_str().to_string();
     let mut params = vec![];
@@ -505,6 +615,7 @@ fn build_fundef(p: Pair<Rule>) -> FunDef {
         body: body.expect("body"),
         span: sp,
         origin: None,
+        public,
     }
 }
 

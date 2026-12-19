@@ -524,7 +524,7 @@ fn doc_works_in_a_model_packages_own_folder() {
     std::fs::create_dir_all(dir.join("models")).unwrap();
     std::fs::write(
         dir.join("models/curve.lapis"),
-        "functions {\n  /// A normal model.\n  real curve(vector y, real mu) {\n    return normal_lpdf(y | mu, 1);\n  }\n}\n",
+        "functions {\n  /// A normal model.\n  pub real curve(vector y, real mu) {\n    return normal_lpdf(y | mu, 1);\n  }\n}\n",
     )
     .unwrap();
     let project = empty_project(dir);

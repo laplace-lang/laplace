@@ -739,6 +739,7 @@ dependencies = [
  "nalgebra",
  "pest",
  "pest_derive",
+ "semver",
  "tempfile",
 ]
 

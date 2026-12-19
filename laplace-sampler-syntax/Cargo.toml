@@ -13,6 +13,7 @@ publish = false
 # crate; laplace-sample builds on it. Keep it that way: CI builds it with no
 # libclang (sampler.yml).
 [dependencies]
+semver = "1"
 anyhow = "1"
 # The compiler's library: laplace.lock, manifests and installed-package
 # lookup, so `import` resolves exactly as the package manager installed it.

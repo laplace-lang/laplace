@@ -363,10 +363,18 @@ fn package_manifest(pkg_name: &str, detected: &Detected, kind: PackageKind) -> S
 fn model_skeleton(name: &str) -> String {
     format!(
         "functions {{
-  /// The log density of `{name}`: a normal model for y with an unknown mean
-  /// and scale. Replace it with your own; `laplace test` checks it against
-  /// tests/{name}.test.toml.
-  real {name}(vector y, real mu, real sigma) {{
+  // Replace this model with your own; `laplace test` checks it against
+  // tests/{name}.test.toml. `pub` exports it: a target names it as
+  // `log_density = <package>::{name}(...)`. Functions without `pub` are
+  // private helpers of the package.
+
+  // @laplace
+  // @brief The log density of a normal model for y with an unknown mean and scale.
+  // @param y The observations.
+  // @param mu The mean.
+  // @param sigma The scale, positive.
+  // @return The log density, constants included.
+  pub real {name}(vector y, real mu, real sigma) {{
     return normal_lpdf(y | mu, sigma) + normal_lpdf(mu | 0, 10) + exponential_lpdf(sigma | 1);
   }}
 }}
@@ -759,5 +767,29 @@ mod tests {
         );
         assert!(!text.contains("license ="), "{text}");
         assert!(!text.contains("repository"), "{text}");
+    }
+
+    /// S3/S4: a new model exports its function (`pub`) and documents it
+    /// with the same tags as a `.laplacelib`.
+    #[test]
+    fn a_new_model_is_public_and_documented() {
+        let tmp = tempfile::tempdir().unwrap();
+        new_model("normal", tmp.path(), Some("stats")).unwrap();
+        let pkg = tmp.path().join("stats");
+        let src = std::fs::read_to_string(pkg.join("models/normal.lapis")).unwrap();
+        let k = crate::lapis::parse::parse("normal.lapis", &src).unwrap();
+        assert_eq!(k.shared.len(), 1);
+        assert!(k.shared[0].public);
+        assert_eq!(laplace::package::lapis_public_function_count(&pkg), 1);
+        let (sig, doc) = crate::lapis::doc::function_text(&src, k.shared[0].span);
+        assert_eq!(sig, "real normal(vector y, real mu, real sigma)");
+        assert_eq!(
+            doc[0],
+            "The log density of a normal model for y with an unknown mean and scale."
+        );
+        assert!(
+            doc.contains(&"  sigma  The scale, positive.".to_string()),
+            "{doc:?}"
+        );
     }
 }
