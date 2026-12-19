@@ -5,7 +5,7 @@
 // (laplace sampler test; draw counts in mixed_eight_schools.test.toml).
 sampler mixed_eight_schools {
   kernel {
-    block(mu, tau) as hyper : adapt(./demc.lapkernel)
+    block(mu, tau) as hyper : adapt(./demc.lapis)
     block(theta_tilde)      : nuts()
   }
   population { size = 8; }

@@ -1,4 +1,4 @@
-// The .lapkernel grammar (Phase 2.1). One kernel per file:
+// The .lapis grammar (Phase 2.1). One kernel per file:
 //
 //   //@laplace
 //   //@brief ...

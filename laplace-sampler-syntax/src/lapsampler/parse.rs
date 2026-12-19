@@ -4,8 +4,8 @@ use pest::iterators::Pair;
 use pest::Parser;
 use pest_derive::Parser;
 
-use crate::lapkernel::ast::{Decl, Span};
-use crate::lapkernel::LapError;
+use crate::lapis::ast::{Decl, Span};
+use crate::lapis::LapError;
 
 #[derive(Parser)]
 #[grammar = "lapsampler/grammar.pest"]
@@ -33,11 +33,11 @@ pub struct SamplerAst {
 }
 
 /// `target { data { } parameters { } log_density = f(...); }` (JAX step 5):
-/// the model, as lapkernel functions.
+/// the model, as Lapis functions.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TargetBlock {
     pub span: Span,
-    /// `data { }`'s declarations (lapkernel syntax).
+    /// `data { }`'s declarations (Lapis syntax).
     pub data: Vec<Decl>,
     /// `parameters { }`'s declarations.
     pub parameters: Vec<Decl>,
@@ -78,7 +78,7 @@ pub struct Density {
 pub enum DensitySource {
     /// `f(...)`: no source given (an error with a `help:`).
     None,
-    /// `./model.lapkernel::f(...)`, as written.
+    /// `./model.lapis::f(...)`, as written.
     Path(String),
     /// `package::f(...)`.
     Library(String),
@@ -204,7 +204,7 @@ pub enum KExpr {
         args: Vec<Arg>,
         span: Span,
     },
-    /// A local `.lapkernel`: `./kernels/mala.lapkernel(eps = 0.05)`.
+    /// A local `.lapis`: `./kernels/mala.lapis(eps = 0.05)`.
     Path {
         path: String,
         args: Vec<Arg>,
@@ -275,7 +275,7 @@ fn rule_name(r: &Rule) -> String {
         Rule::target_params => "`parameters {`".into(),
         Rule::target_density => "`log_density = ...;`".into(),
         Rule::batch_group => "`batch(n) {`".into(),
-        Rule::density_fn => "a function (`package::name` or `./file.lapkernel::name`)".into(),
+        Rule::density_fn => "a function (`package::name` or `./file.lapis::name`)".into(),
         // Rough edge 51: no internal rule names in messages.
         other => {
             let name = format!("{other:?}");
@@ -358,7 +358,7 @@ fn dedupe(msg: &str) -> String {
     }
 }
 
-/// `target { }`: the declarations' text goes through the `.lapkernel`
+/// `target { }`: the declarations' text goes through the `.lapis`
 /// grammar, with spans in this file.
 fn build_target(file: &str, src: &str, p: Pair<Rule>) -> Result<TargetBlock, LapError> {
     let mut t = TargetBlock {
@@ -384,7 +384,7 @@ fn build_target(file: &str, src: &str, p: Pair<Rule>) -> Result<TargetBlock, Lap
                     match x.as_rule() {
                         Rule::data_text => {
                             let (a, b) = (x.as_span().start(), x.as_span().end());
-                            decls.extend(crate::lapkernel::parse::parse_decls(file, src, a, b)?);
+                            decls.extend(crate::lapis::parse::parse_decls(file, src, a, b)?);
                         }
                         Rule::batch_group => {
                             let bsp = span(&x);
@@ -394,7 +394,7 @@ fn build_target(file: &str, src: &str, p: Pair<Rule>) -> Result<TargetBlock, Lap
                             let size = n.as_str().parse().unwrap_or(u64::MAX);
                             let text = it.next().unwrap();
                             let (a, b) = (text.as_span().start(), text.as_span().end());
-                            let group = crate::lapkernel::parse::parse_decls(file, src, a, b)?;
+                            let group = crate::lapis::parse::parse_decls(file, src, a, b)?;
                             if first && t.batch.is_none() {
                                 t.batch = Some(BatchGroup {
                                     size,
@@ -418,7 +418,7 @@ fn build_target(file: &str, src: &str, p: Pair<Rule>) -> Result<TargetBlock, Lap
                     .find(|x| x.as_rule() == Rule::decl_text)
                     .unwrap();
                 let (a, b) = (text.as_span().start(), text.as_span().end());
-                let decls = crate::lapkernel::parse::parse_decls(file, src, a, b)?;
+                let decls = crate::lapis::parse::parse_decls(file, src, a, b)?;
                 if t.parameters.is_empty() {
                     t.parameters = decls;
                 }

@@ -2,7 +2,7 @@
 // population, adapted per member, must reproduce ordinary rwm exactly.
 sampler rwm_pop {
   kernel {
-    rest : adapt(./rwm_pop.lapkernel)
+    rest : adapt(./rwm_pop.lapis)
   }
   population { size = 6; adapt = per_member; }
 }

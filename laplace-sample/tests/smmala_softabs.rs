@@ -1,5 +1,5 @@
 //! Extensions Phase A2.2: the reference Hessian kernel, simplified manifold
-//! MALA with the SoftAbs metric (`tests/fixtures/smmala_softabs.lapkernel`),
+//! MALA with the SoftAbs metric (`tests/fixtures/smmala_softabs.lapis`),
 //! passes the must-pass suite and SBC. Both need BridgeStan, so both are
 //! ignored:
 //!
@@ -18,7 +18,7 @@ fn fixture(name: &str) -> String {
 #[test]
 #[ignore]
 fn smmala_softabs_passes_the_must_pass_suite() {
-    let path = fixture("smmala_softabs.lapkernel");
+    let path = fixture("smmala_softabs.lapis");
     let config_path = fixture("smmala_softabs.test.toml");
     let config = suite::TestConfig::parse(
         &config_path,
@@ -47,7 +47,7 @@ fn smmala_softabs_passes_the_must_pass_suite() {
 #[ignore]
 fn sbc_passes_smmala_softabs() {
     use laplace_sample::sbc::{render, run_sbc, SbcSettings};
-    let path = fixture("smmala_softabs.lapkernel");
+    let path = fixture("smmala_softabs.lapis");
     let sampler = Sampler::from_arg(&path, &[]).unwrap();
     let s = SbcSettings {
         warmup: 1000,
@@ -88,7 +88,7 @@ fn profile_smmala_on_eight_schools() {
     let target: Arc<dyn Target> = Arc::new(BridgeStanTarget {
         model: bridgestan::Model::new(m.lib.clone(), data, 1).unwrap(),
     });
-    let sampler = Sampler::from_arg(&fixture("smmala_softabs.lapkernel"), &[]).unwrap();
+    let sampler = Sampler::from_arg(&fixture("smmala_softabs.lapis"), &[]).unwrap();
     let (warmup, draws) = (1000, 10000);
     let mut k = sampler.build(target.clone(), warmup, draws).unwrap();
     #[cfg(feature = "profile")]

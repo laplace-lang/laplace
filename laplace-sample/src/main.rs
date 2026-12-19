@@ -36,7 +36,7 @@ enum Command {
         #[arg(long)]
         data: Option<PathBuf>,
         /// A built-in sampler (nuts, rwm, mala, hmc; on the JAX backend also
-        /// sgld, sghmc), a .lapkernel file, or a .lapsampler file composing
+        /// sgld, sghmc), a .lapis file, or a .lapsampler file composing
         /// kernels over parameter blocks
         #[arg(long, default_value = "nuts")]
         sampler: String,
@@ -68,7 +68,7 @@ enum Command {
         init: Vec<String>,
         /// Sampler setting as key=value, repeatable. nuts: step_size,
         /// target_accept, max_depth. rwm, mala: step_size, target_accept,
-        /// adapt. hmc: the same plus steps, jitter. A .lapkernel file: its
+        /// adapt. hmc: the same plus steps, jitter. A .lapis file: its
         /// int and real tuning values, adapt, and target_accept if it has
         /// an @adapt(step_size) value (default: the tag's). A .lapsampler:
         /// the first kernel in the file.
@@ -89,7 +89,7 @@ enum Command {
         /// (experimental: every chain at once in JAX, on a GPU if JAX has
         /// one; needs the Python package laplace-jax, run with
         /// $LAPLACE_PYTHON, else python3). The kernel must be rwm, mala, sgld,
-        /// sghmc, a .lapkernel marked `: jax`, or a .lapsampler with one kernel line
+        /// sghmc, a .lapis marked `: jax`, or a .lapsampler with one kernel line
         /// (`rest : <kernel>`). A .lapsampler's `target { }` runs only here
         #[arg(long, default_value = "cpu", value_parser = ["cpu", "jax"])]
         backend: String,
@@ -123,7 +123,7 @@ enum Command {
 #[derive(Subcommand)]
 enum NewWhat {
     /// A kernel. Outside a kernel package: a new package `<name>/` with
-    /// laplace.toml, kernels/<name>.lapkernel, tests/<name>.test.toml and
+    /// laplace.toml, kernels/<name>.lapis, tests/<name>.test.toml and
     /// README.md. Inside one: only the kernel and its test file.
     Kernel {
         /// The kernel's name
@@ -139,7 +139,7 @@ enum NewWhat {
     },
     /// A model: a log density for a .lapsampler's target { }, run on the
     /// JAX backend. Outside a model package: a new package `<name>/` with
-    /// laplace.toml (`kind = "models"`), models/<name>.lapkernel,
+    /// laplace.toml (`kind = "models"`), models/<name>.lapis,
     /// tests/<name>.test.toml and README.md. Inside one: only the model
     /// and its tests.
     Model {
@@ -155,13 +155,13 @@ enum NewWhat {
 #[derive(Subcommand)]
 enum SamplerAction {
     /// Check a .lapsampler: syntax, every kernel resolves (built-ins,
-    /// local .lapkernel files and library kernels, which are checked too),
+    /// local .lapis files and library kernels, which are checked too),
     /// settings, the adapt() contracts. With --model, also that every model
     /// parameter is in exactly one block. A .lapsampler with a `target { }`
-    /// needs no model: the target is checked instead. Given a .lapkernel,
+    /// needs no model: the target is checked instead. Given a .lapis,
     /// check that one kernel.
     Check {
-        /// A .lapsampler or .lapkernel file
+        /// A .lapsampler or .lapis file
         file: PathBuf,
         /// The model whose parameters the blocks must cover (.laplace or
         /// .stan); compiled with BridgeStan, cached
@@ -177,7 +177,7 @@ enum SamplerAction {
     /// and model packages).
     Doc {
         /// `<package>::<kernel>`, `<package>::<function>`, `<package>`, a
-        /// built-in kernel, or a .lapkernel file
+        /// built-in kernel, or a .lapis file
         spec: String,
     },
     /// Experimental: compile a kernel marked `: jax` to the Python module
@@ -185,7 +185,7 @@ enum SamplerAction {
     /// reading what JAX will run; `laplace sample --backend jax` does this
     /// itself.
     EmitJax {
-        /// The .lapkernel file
+        /// The .lapis file
         kernel: PathBuf,
         /// Write the module to this file instead of printing it
         #[arg(short, long)]
@@ -217,7 +217,7 @@ enum SamplerAction {
     /// exits non-zero when a must-pass target does not pass.
     Test {
         /// A built-in (nuts, rwm, mala, hmc), `<package>::<kernel>`, a
-        /// .lapkernel or a .lapsampler
+        /// .lapis or a .lapsampler
         sampler: String,
         /// Draw counts and settings (default: the kernel's
         /// tests/<name>.test.toml, or <name>.test.toml beside a
@@ -250,7 +250,7 @@ enum SamplerAction {
         /// a .lapsampler's `hessian = ...;`
         #[arg(long, value_parser = ["finite-diff", "autodiff"])]
         hessian: Option<String>,
-        /// `jax`: run the kernel's JAX twin (rwm, mala, or a .lapkernel
+        /// `jax`: run the kernel's JAX twin (rwm, mala, or a .lapis
         /// marked `: jax`) through laplace-jax, every chain at once, the
         /// models through BridgeStan. For conformance testing: it should
         /// pass exactly where the CPU backend does
@@ -281,7 +281,7 @@ fn main() -> ExitCode {
         Command::Sampler {
             action: SamplerAction::Check { file, model, data },
         } => {
-            if file.extension().and_then(|e| e.to_str()) == Some("lapkernel") {
+            if laplace::package::is_lapis_path(&file) {
                 report(authoring::check_kernel(&file))
             } else {
                 report(check_sampler(&file, model.as_deref(), data.as_deref()))
@@ -400,7 +400,7 @@ fn main() -> ExitCode {
                         shown.join("\n"),
                         files
                             .iter()
-                            .find(|f| f.extension().and_then(|e| e.to_str()) == Some("lapkernel"))
+                            .find(|f| laplace::package::is_lapis_path(f))
                             .map(|f| f.strip_prefix(&cwd).unwrap_or(f).display().to_string())
                             .unwrap_or_default()
                     )
@@ -512,7 +512,7 @@ test it with `laplace test` in the package directory",
                     }
                 };
             }
-            // Fail on a bad --sampler (or a .lapkernel / .lapsampler that
+            // Fail on a bad --sampler (or a .lapis / .lapsampler that
             // does not parse or check) before compiling anything.
             if let Err(e) = Sampler::from_arg(&args.sampler, &args.set) {
                 eprintln!("error: {e}");
@@ -600,11 +600,9 @@ fn sampler_test(
     use laplace_sample::suite;
     // A5: a file of shared functions has nothing to test on its own; its
     // kernels are tested (and test it). The release gate runs this on
-    // every kernels/*.lapkernel, so it is a success, not an error.
-    if spec.ends_with(".lapkernel") {
-        if let Ok(f) =
-            laplace_sample::lapkernel::kernel::LapKernelFile::load(std::path::Path::new(spec))
-        {
+    // every kernels/*.lapis, so it is a success, not an error.
+    if laplace::package::is_lapis_spec(spec) {
+        if let Ok(f) = laplace_sample::lapis::kernel::LapisFile::load(std::path::Path::new(spec)) {
             if f.uses_batches() {
                 eprintln!(
                     "error: {spec}: kernel `{}` uses batches, and the reference suite's models are \

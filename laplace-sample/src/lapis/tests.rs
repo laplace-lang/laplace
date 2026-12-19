@@ -318,8 +318,8 @@ fn math_functions() {
 // ---- interpreter -------------------------------------------------------------------
 
 fn compile(src: &str, dim: usize) -> Checked {
-    let k = parse("t.lapkernel", src).unwrap_or_else(|e| panic!("{e}"));
-    check("t.lapkernel", &k, Some(dim), &Registry::standard()).unwrap_or_else(|e| panic!("{e:#?}"))
+    let k = parse("t.lapis", src).unwrap_or_else(|e| panic!("{e}"));
+    check("t.lapis", &k, Some(dim), &Registry::standard()).unwrap_or_else(|e| panic!("{e:#?}"))
 }
 
 /// Run `steps` steps on the analytic target at q = (0.2, 0.3, -0.4);
@@ -635,16 +635,16 @@ fn tuning_defaults_and_bounds() {
 #[test]
 fn runtime_errors_point_at_the_expression() {
     let e = run_err("kernel k { step {\n  real x = q[4];\n  move(q);\n} }");
-    assert_eq!(e, "t.lapkernel:2:12: index 4 out of range 1..3");
+    assert_eq!(e, "t.lapis:2:12: index 4 out of range 1..3");
     let e = run_err("kernel k { step {\n  int n = 4;\n  vector[n] v = q;\n  move(q);\n} }");
     assert_eq!(
         e,
-        "t.lapkernel:3:17: `v` is a vector[4] but the value has 3 elements"
+        "t.lapis:3:17: `v` is a vector[4] but the value has 3 elements"
     );
     let e = run_err("kernel k { step {\n  real s = normal_lpdf(q | q, -1);\n  move(q);\n} }");
     assert_eq!(
         e,
-        "t.lapkernel:2:12: normal_lpdf: sigma must be positive, got -1"
+        "t.lapis:2:12: normal_lpdf: sigma must be positive, got -1"
     );
 }
 
@@ -679,13 +679,13 @@ fn matrix_columns_without_an_inner_loop() {
 fn matrix_function_mistakes() {
     // a size known when checking is checked then
     let k = parse(
-        "t.lapkernel",
+        "t.lapis",
         "kernel k { step {\n  matrix[dim, 2] y;\n  y = set_col(y, 1, rep_vector(0, 2));\n  move(q);\n} }",
     )
     .unwrap();
     let e = format!(
         "{:?}",
-        check("t.lapkernel", &k, Some(3), &Registry::standard()).unwrap_err()
+        check("t.lapis", &k, Some(3), &Registry::standard()).unwrap_err()
     );
     assert!(
         e.contains("a column of this matrix has 3 elements, the vector has 2"),
@@ -695,7 +695,7 @@ fn matrix_function_mistakes() {
     let e = run_err(
         "kernel k { step {\n  matrix[dim, 2] y;\n  int j = 3;\n  vector[dim] c = col(y, j);\n  move(q);\n} }",
     );
-    assert_eq!(e, "t.lapkernel:4:19: col: column 3 is out of range 1..2");
+    assert_eq!(e, "t.lapis:4:19: col: column 3 is out of range 1..2");
 }
 
 // ---- standard library ---------------------------------------------------------------
@@ -1295,21 +1295,21 @@ fn stdlib_conversions_and_errors() {
     );
     assert_eq!(call("int_step", &[Value::Real(0.0)], 1).0, Value::Int(0));
     let e = run_err("kernel k { step {\n  int n = to_int(positive_infinity());\n  move(q);\n} }");
-    assert_eq!(e, "t.lapkernel:2:11: to_int: inf is not in the int range");
+    assert_eq!(e, "t.lapis:2:11: to_int: inf is not in the int range");
     let e = run_err("kernel k { step {\n  real x = gamma_rng(0, 1);\n  move(q);\n} }");
     assert_eq!(
         e,
-        "t.lapkernel:2:12: gamma_rng: alpha must be positive and finite, got 0"
+        "t.lapis:2:12: gamma_rng: alpha must be positive and finite, got 0"
     );
     let e = run_err("kernel k { step {\n  int k = categorical_rng(append_row(0.5, rep_vector(0.6, 1)));\n  move(q);\n} }");
     assert_eq!(
         e,
-        "t.lapkernel:2:11: categorical_rng: theta must sum to 1, sums to 1.1"
+        "t.lapis:2:11: categorical_rng: theta must sum to 1, sums to 1.1"
     );
     let e = run_err("kernel k { step {\n  matrix[2, 2] s = rep_matrix(1, 2, 2);\n  matrix[2, 2] l = cholesky_decompose(s);\n  move(q);\n} }");
     assert_eq!(
         e,
-        "t.lapkernel:3:20: cholesky_decompose: the matrix is not positive definite"
+        "t.lapis:3:20: cholesky_decompose: the matrix is not positive definite"
     );
 }
 
@@ -1418,7 +1418,7 @@ fn linear_algebra_errors_name_the_precondition() {
     for (stmt, want) in cases {
         let e = run_err(&format!("kernel k {{ step {{\n  {stmt}\n  move(q);\n}} }}"));
         assert!(
-            e.starts_with("t.lapkernel:2:") && e.contains(want),
+            e.starts_with("t.lapis:2:") && e.contains(want),
             "{stmt}: {e}"
         );
     }
@@ -1455,13 +1455,13 @@ fn stdlib_from_a_kernel() {
     assert!(matches!(out[0], Outcome::Propose { .. }));
     // a density without `|` is an error, as for _lpdf
     let k = parse(
-        "t.lapkernel",
+        "t.lapis",
         "kernel k { step { real x = poisson_lpmf(2, 1.0); move(q); } }",
     )
     .unwrap();
     let e = format!(
         "{:?}",
-        check("t.lapkernel", &k, Some(3), &Registry::standard()).unwrap_err()
+        check("t.lapis", &k, Some(3), &Registry::standard()).unwrap_err()
     );
     assert!(e.contains("write poisson_lpmf(y | ...)"), "{e}");
 }
@@ -1501,8 +1501,8 @@ fn hessian_and_hessian_vector_from_a_kernel() {
 fn hessian_functions_type_check() {
     let bad = |body: &str| {
         let src = format!("kernel k {{ step {{ {body} move(q); }} }}");
-        let k = parse("t.lapkernel", &src).unwrap();
-        let es = check("t.lapkernel", &k, Some(3), &Registry::standard()).unwrap_err();
+        let k = parse("t.lapis", &src).unwrap();
+        let es = check("t.lapis", &k, Some(3), &Registry::standard()).unwrap_err();
         es.iter()
             .map(|e| e.to_string())
             .collect::<Vec<_>>()
@@ -1522,11 +1522,11 @@ fn hessian_functions_type_check() {
     assert!(e.contains("hessian_vector"), "{e}");
     // not in a tuning default: it needs a chain
     let k = parse(
-        "t.lapkernel",
+        "t.lapis",
         "kernel k { tuning { real x = log_density_hessian(rep_vector(0, dim)).1; } step { move(q); } }",
     )
     .unwrap();
-    let e = check("t.lapkernel", &k, Some(3), &Registry::standard()).unwrap_err();
+    let e = check("t.lapis", &k, Some(3), &Registry::standard()).unwrap_err();
     assert!(
         e[0].to_string()
             .contains("`log_density_hessian` needs a running chain"),

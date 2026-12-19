@@ -11,7 +11,7 @@ fn kernels_dir() -> String {
 }
 
 /// Load from text; relative kernel paths resolve against the shipped
-/// kernels' parent directory (so ./kernels/mala.lapkernel works).
+/// kernels' parent directory (so ./kernels/mala.lapis works).
 fn load(src: &str) -> Result<SamplerFile, Vec<String>> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     SamplerFile::from_source("s.lapsampler", src.to_string(), dir)
@@ -85,9 +85,9 @@ fn every_combinator_and_local_kernels_parse() {
 // a comment
 sampler all {
   kernel {
-    block(beta) : seq(adapt(./kernels/mala.lapkernel), repeat(3, rwm(step_size = 0.2)))
-    block(theta) : mix(1: adapt(./kernels/rwm.lapkernel, target_accept = 0.3), 2.5: hmc(steps = 5, jitter = false))
-    rest : ./kernels/mala.lapkernel(eps = 0.05)
+    block(beta) : seq(adapt(./kernels/mala.lapis), repeat(3, rwm(step_size = 0.2)))
+    block(theta) : mix(1: adapt(./kernels/rwm.lapis, target_accept = 0.3), 2.5: hmc(steps = 5, jitter = false))
+    rest : ./kernels/mala.lapis(eps = 0.05)
   }
 }"#;
     let f = load(src).unwrap_or_else(|e| panic!("{e:#?}"));
@@ -260,10 +260,10 @@ fn unknown_or_misplaced_settings() {
         e.ends_with("(adaptation is explicit here: adapt(kernel, target_accept = ...))"),
         "{e}"
     );
-    let e = one_error("sampler s {\n  kernel { rest : ./kernels/mala.lapkernel(m = 1) }\n}\n");
+    let e = one_error("sampler s {\n  kernel { rest : ./kernels/mala.lapis(m = 1) }\n}\n");
     assert_eq!(
         e,
-        "2:44: ./kernels/mala.lapkernel has no tuning value `m`; its tuning values are: eps"
+        "2:40: ./kernels/mala.lapis has no tuning value `m`; its tuning values are: eps"
     );
 }
 
@@ -284,12 +284,12 @@ fn project() -> (tempfile::TempDir, Project) {
     )
     .unwrap();
     std::fs::copy(
-        format!("{}/mala.lapkernel", kernels_dir()),
-        pkg.join("kernels/mala.lapkernel"),
+        format!("{}/mala.lapis", kernels_dir()),
+        pkg.join("kernels/mala.lapis"),
     )
     .unwrap();
     std::fs::write(
-        pkg.join("kernels/broken.lapkernel"),
+        pkg.join("kernels/broken.lapis"),
         "kernel broken {\n  step {\n    move(nope);\n  }\n}\n",
     )
     .unwrap();
@@ -330,7 +330,7 @@ fn a_library_kernel_resolves_through_the_lock_with_provenance() {
     let (_tmp, p) = project();
     let f = load_in(
         "sampler s {\n  library { import langevin }\n  kernel {\n    block(beta) : adapt(langevin::mala(eps = 0.1))\n    \
-         block(theta) : seq(langevin::mala, ./kernels/rwm.lapkernel)\n    rest : nuts()\n  }\n}\n",
+         block(theta) : seq(langevin::mala, ./kernels/rwm.lapis)\n    rest : nuts()\n  }\n}\n",
         &p,
     )
     .unwrap_or_else(|e| panic!("{e:#?}"));
@@ -349,14 +349,14 @@ fn a_library_kernel_resolves_through_the_lock_with_provenance() {
         vec![
             ("adapt(langevin::mala(eps = 0.1))", "langevin@0.1.0"),
             (
-                "seq(langevin::mala, ./kernels/rwm.lapkernel)",
+                "seq(langevin::mala, ./kernels/rwm.lapis)",
                 "langevin@0.1.0+local"
             ),
             ("nuts()", crate::VERSION),
         ]
     );
     // The hash covers the installed kernel's own source.
-    let mala = std::fs::read_to_string(format!("{}/mala.lapkernel", kernels_dir())).unwrap();
+    let mala = std::fs::read_to_string(format!("{}/mala.lapis", kernels_dir())).unwrap();
     assert!(built.lines[0].source.contains(&mala));
 }
 
@@ -394,7 +394,7 @@ fn library_kernel_errors() {
         "{e}"
     );
     assert!(
-        e.contains("langevin/kernels/broken.lapkernel:3:10:"),
+        e.contains("langevin/kernels/broken.lapis:3:10:"),
         "the kernel's own position, never the cache path: {e}"
     );
     let e = one_error_in(&src("import gps", "nuts()"), &p);
@@ -417,24 +417,24 @@ fn library_kernel_errors() {
 
 #[test]
 fn missing_or_failing_kernel_files() {
-    let e = one_error("sampler s {\n  kernel { rest : ./kernels/nope.lapkernel }\n}\n");
+    let e = one_error("sampler s {\n  kernel { rest : ./kernels/nope.lapis }\n}\n");
     assert!(e.starts_with("2:19: cannot read"), "{e}");
 }
 
-/// Q14: a .lapkernel whose @adapt(step_size) has no target_accept is a
+/// Q14: a .lapis whose @adapt(step_size) has no target_accept is a
 /// `laplace sampler check` error, reported at the line using it with the
 /// kernel's own file:line:col.
 #[test]
 fn a_kernel_without_target_accept_is_a_check_error() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(
-        tmp.path().join("k.lapkernel"),
+        tmp.path().join("k.lapis"),
         "kernel k {\n  tuning { real eps = 1 @adapt(step_size); }\n  step { move(q); }\n}\n",
     )
     .unwrap();
     let es = SamplerFile::from_source(
         "s.lapsampler",
-        "sampler s {\n  kernel { rest : adapt(./k.lapkernel) }\n}\n".into(),
+        "sampler s {\n  kernel { rest : adapt(./k.lapis) }\n}\n".into(),
         tmp.path(),
     )
     .unwrap_err();
@@ -444,12 +444,12 @@ fn a_kernel_without_target_accept_is_a_check_error() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        all.contains("s.lapsampler:2:25: ./k.lapkernel does not check:"),
+        all.contains("s.lapsampler:2:25: ./k.lapis does not check:"),
         "{all}"
     );
     assert!(
         all.contains(
-            "k.lapkernel:2:25: @adapt(step_size) needs the kernel's objective: a default acceptance target"
+            "k.lapis:2:25: @adapt(step_size) needs the kernel's objective: a default acceptance target"
         ),
         "{all}"
     );
@@ -471,13 +471,13 @@ fn adapt_needs_something_to_adapt() {
     );
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(
-        tmp.path().join("f.lapkernel"),
+        tmp.path().join("f.lapis"),
         "kernel f {\n  tuning { real<lower=0> h = 0.1; }\n  step { propose(q + h * std_normal_rng(dim), 0); }\n}\n",
     )
     .unwrap();
     let es = SamplerFile::from_source(
         "s.lapsampler",
-        "sampler s {\n  kernel { rest : adapt(./f.lapkernel) }\n}\n".into(),
+        "sampler s {\n  kernel { rest : adapt(./f.lapis) }\n}\n".into(),
         tmp.path(),
     )
     .unwrap_err();
@@ -485,7 +485,7 @@ fn adapt_needs_something_to_adapt() {
     assert!(
         es[0]
             .to_string()
-            .contains("adapt(): ./f.lapkernel has nothing to adapt: tag its step size"),
+            .contains("adapt(): ./f.lapis has nothing to adapt: tag its step size"),
         "{}",
         es[0]
     );
@@ -615,17 +615,17 @@ fn assert_frozen_after_warmup(src: &str) {
 #[test]
 fn no_combinator_re_tunes_after_warmup() {
     // seq, repeat, adapt of Rust kernels, on (every line), mix with adapt()
-    // inside (fewer warmup steps than the schedule expects), a .lapkernel.
+    // inside (fewer warmup steps than the schedule expects), a .lapis.
     assert_frozen_after_warmup(
         "sampler s {\n  kernel {\n    block(a) : seq(adapt(mala()), repeat(2, adapt(hmc(steps = 4))))\n    \
-         block(b) : mix(1: adapt(rwm()), 2: adapt(./kernels/mala.lapkernel))\n  }\n}\n",
+         block(b) : mix(1: adapt(rwm()), 2: adapt(./kernels/mala.lapis))\n  }\n}\n",
     );
     // nuts() as a block, beside adapt(); and nuts() under repeat().
     assert_frozen_after_warmup(
         "sampler s {\n  kernel {\n    block(a) : nuts()\n    block(b) : repeat(3, nuts())\n  }\n}\n",
     );
     assert_frozen_after_warmup(
-        "sampler s {\n  kernel {\n    block(a) : repeat(2, seq(nuts(), adapt(mala())))\n    rest : adapt(./kernels/rwm.lapkernel, target_accept = 0.3)\n  }\n}\n",
+        "sampler s {\n  kernel {\n    block(a) : repeat(2, seq(nuts(), adapt(mala())))\n    rest : adapt(./kernels/rwm.lapis, target_accept = 0.3)\n  }\n}\n",
     );
 }
 
@@ -662,7 +662,7 @@ fn optimize_settings_default_and_parse() {
     // B1: metric = hessian, which needs a kernel with a dense metric.
     let with_dense = |init: &str| {
         format!(
-            "sampler s {{\n  kernel {{ rest : adapt(./tests/fixtures/hmc_dense.lapkernel) }}\n  \
+            "sampler s {{\n  kernel {{ rest : adapt(./tests/fixtures/hmc_dense.lapis) }}\n  \
              init {{ {init} }}\n}}\n"
         )
     };
@@ -744,7 +744,7 @@ fn hessian_setting_and_precedence() {
     let src = |kernel: &str, h: &str| {
         format!("sampler s {{\n  kernel {{ rest : {kernel} }}\n  {h}\n}}\n")
     };
-    let probe = "./tests/fixtures/hessian_probe.lapkernel";
+    let probe = "./tests/fixtures/hessian_probe.lapis";
     let sampler = |s: String| Sampler::Composite(std::sync::Arc::new(load(&s).unwrap()));
     // Uses a Hessian.
     let s = sampler(src(probe, "hessian = autodiff;"));
@@ -792,7 +792,7 @@ fn model_project() -> (tempfile::TempDir, Project) {
     )
     .unwrap();
     std::fs::write(
-        pkg.join("models/normal.lapkernel"),
+        pkg.join("models/normal.lapis"),
         "functions {\n  real centre(real mu) { return normal_lpdf(mu | 0, 10); }\n  \
          real normal_model(vector y, real mu, real sigma) {\n    \
          return normal_lpdf(y | mu, sigma) + centre(mu);\n  }\n}\n",
@@ -826,7 +826,7 @@ fn a_target_names_a_function_of_a_model_package() {
     assert_eq!(t.label, "package gp 0.2.0");
     // The package's file is part of what runs (provenance hashes it).
     assert_eq!(t.sources.len(), 1);
-    assert_eq!(t.sources[0].0, "gp/models/normal.lapkernel");
+    assert_eq!(t.sources[0].0, "gp/models/normal.lapis");
 }
 
 #[test]
@@ -850,7 +850,7 @@ fn a_model_package_has_no_kernels() {
 fn stat_names_are_columns_without_accept() {
     let dir = std::env::temp_dir().join(format!("lap-stat-names-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let k = dir.join("walk.lapkernel");
+    let k = dir.join("walk.lapis");
     std::fs::write(
         &k,
         "kernel walk {\n  step {\n    vector[dim] z = std_normal_rng(dim);\n    \
@@ -862,7 +862,7 @@ fn stat_names_are_columns_without_accept() {
     let s = dir.join("two.lapsampler");
     std::fs::write(
         &s,
-        "sampler two {\n  kernel {\n    block(a) : ./walk.lapkernel;\n    rest : ./walk.lapkernel;\n  }\n}\n",
+        "sampler two {\n  kernel {\n    block(a) : ./walk.lapis;\n    rest : ./walk.lapis;\n  }\n}\n",
     )
     .unwrap();
     let comp = crate::runner::Sampler::from_arg(s.to_str().unwrap(), &[]).unwrap();
@@ -877,7 +877,7 @@ fn check_summarizes_a_target() {
     let dir = std::env::temp_dir().join(format!("lap-check-target-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
-        dir.join("m.lapkernel"),
+        dir.join("m.lapis"),
         "functions {\n  real m(vector y, real mu) {\n    return normal_lpdf(y | mu, 1);\n  }\n}\n",
     )
     .unwrap();
@@ -885,7 +885,7 @@ fn check_summarizes_a_target() {
     std::fs::write(
         &s,
         "sampler t {\n  target {\n    data { int<lower=1> N; vector[N] y; }\n    \
-         parameters { real mu; }\n    log_density = ./m.lapkernel::m(y, mu);\n  }\n  \
+         parameters { real mu; }\n    log_density = ./m.lapis::m(y, mu);\n  }\n  \
          kernel { rest : mala(); }\n}\n",
     )
     .unwrap();
@@ -902,12 +902,12 @@ fn check_summarizes_a_target() {
     std::fs::write(
         &s,
         "sampler t {\n  target {\n    data { int<lower=1> N; batch(10) { vector[N] y; } }\n    \
-         parameters { real mu; }\n    log_prior = ./m.lapkernel::p(mu);\n    \
-         log_likelihood = ./m.lapkernel::m(y, mu);\n  }\n  kernel { rest : sgld(); }\n}\n",
+         parameters { real mu; }\n    log_prior = ./m.lapis::p(mu);\n    \
+         log_likelihood = ./m.lapis::m(y, mu);\n  }\n  kernel { rest : sgld(); }\n}\n",
     )
     .unwrap();
     std::fs::write(
-        dir.join("m.lapkernel"),
+        dir.join("m.lapis"),
         "functions {\n  real p(real mu) { return normal_lpdf(mu | 0, 1); }\n  \
          real m(vector y, real mu) {\n    return normal_lpdf(y | mu, 1);\n  }\n}\n",
     )
@@ -918,4 +918,48 @@ fn check_summarizes_a_target() {
         "{out}"
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 0.7 renamed `.lapkernel` to `.lapis`: a sampler naming an old file (a
+/// kernel line, or a target's function file) still loads, and says so once
+/// per file.
+#[test]
+fn a_lapkernel_file_still_loads_with_a_rename_warning() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        format!("{}/rwm.lapis", kernels_dir()),
+        tmp.path().join("old.lapkernel"),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("m.lapkernel"),
+        "functions {\n  real f(vector y, real mu) { return normal_lpdf(y | mu, 1); }\n}\n",
+    )
+    .unwrap();
+    let warnings = |src: &str| -> Vec<String> {
+        SamplerFile::from_source("s.lapsampler", src.to_string(), tmp.path())
+            .unwrap_or_else(|es| panic!("{es:?}"))
+            .warnings
+            .iter()
+            .map(|w| w.to_string())
+            .filter(|w| w.contains("renamed .lapis"))
+            .collect()
+    };
+    let kernel = warnings("sampler s {\n  kernel { rest : ./old.lapkernel }\n}\n");
+    // The kernel, and the file beside it whose shared functions it reads.
+    assert_eq!(kernel.len(), 2, "{kernel:#?}");
+    assert!(
+        kernel[0].ends_with("help: rename the file to old.lapis"),
+        "{kernel:#?}"
+    );
+    assert!(
+        kernel[1].ends_with("help: rename the file to m.lapis"),
+        "{kernel:#?}"
+    );
+    let target = warnings(
+        "sampler s {\n  kernel { rest : rwm() }\n  target {\n    data { int N; vector[N] y; }\n    \
+         parameters { real mu; }\n    log_density = ./m.lapkernel::f(y, mu);\n  }\n}\n",
+    );
+    assert_eq!(target.len(), 1, "{target:#?}");
+    assert!(target[0].contains("m.lapkernel:1:1: the .lapkernel extension is renamed .lapis"));
 }

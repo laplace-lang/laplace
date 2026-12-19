@@ -2,7 +2,7 @@
 //@brief Adaptive Metropolis with a diagonal metric (extensions A1 fixture)
 //@param eps Step size, adapted toward 0.234 acceptance
 //@param m Diagonal inverse metric, adapted to the warmup variance
-// Twin of am_dense.lapkernel: same random numbers, same arithmetic when the
+// Twin of am_dense.lapis: same random numbers, same arithmetic when the
 // dense metric is a diagonal matrix.
 kernel am_diag {
   tuning {

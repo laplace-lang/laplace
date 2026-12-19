@@ -1,6 +1,6 @@
 """The JAX runtime for laplace sampler kernels.
 
-`laplace` compiles a `.lapkernel` marked `: jax` to a Python module that
+`laplace` compiles a `.lapis` marked `: jax` to a Python module that
 imports this package: `laplace_jax.builtins` holds the kernel language's
 built-ins with their laplace semantics, `laplace_jax.runtime` what every
 step shares (Metropolis-Hastings, the end of a step), and `laplace_jax.run`

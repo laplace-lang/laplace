@@ -520,7 +520,7 @@ mod tests {
         );
         assert!(HessianMode::parse("ad").is_err());
         assert!(check_hessian_mode(HessianMode::FiniteDiff, false, "nuts").is_ok());
-        assert!(check_hessian_mode(HessianMode::Autodiff, true, "k.lapkernel").is_ok());
+        assert!(check_hessian_mode(HessianMode::Autodiff, true, "k.lapis").is_ok());
         let e = check_hessian_mode(HessianMode::Autodiff, false, "nuts").unwrap_err();
         assert!(
             e.to_string()

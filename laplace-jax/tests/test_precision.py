@@ -41,7 +41,7 @@ def _rwm(precisions):
         )
 
     return types.SimpleNamespace(
-        KERNEL="rw", SOURCE="rw.lapkernel", STEP_SIZE=None, METRIC=None,
+        KERNEL="rw", SOURCE="rw.lapis", STEP_SIZE=None, METRIC=None,
         METRIC_DENSE=False, STEP_OBJECTIVE=None, PRECISIONS=precisions,
         tuning_defaults=tuning_defaults, init=init, step=step,
     )

@@ -1,5 +1,5 @@
 # How `laplace sampler test` runs the A4 reference kernel
-# (demcz.lapkernel). Pass it with --config. Format: suite.rs.
+# (demcz.lapis). Pass it with --config. Format: suite.rs.
 #
 # Each chain samples with its own archive, frozen at the end of its warmup,
 # so the chains are four slightly different (all exact) random-walk mixtures

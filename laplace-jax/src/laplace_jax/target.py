@@ -136,7 +136,7 @@ class BatchedTarget:
 
 
 def build(cfg: dict):
-    """`cfg` (laplace's `lapkernel_target`) -> `(logdensity_fn, names)`;
+    """`cfg` (laplace's `lapis_target`) -> `(logdensity_fn, names)`;
     the function is a `BatchedTarget` when `cfg` has a `batch`."""
     module = _load_module(cfg["module"])
     data = {n: _value(d["kind"], d["value"]) for n, d in cfg["data"].items()}

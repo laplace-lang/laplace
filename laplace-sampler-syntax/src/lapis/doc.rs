@@ -6,7 +6,7 @@
 //! tuning declaration), so the doc never disagrees with the file.
 
 use super::ast::{Expr, ExprKind, Span, Stmt};
-use super::file::LapKernelFile;
+use super::file::LapisFile;
 
 /// One tuning value: its declaration (without the tag), its `@adapt` tag,
 /// and its `//@param` text.
@@ -22,7 +22,7 @@ pub struct TuningDoc {
 pub struct KernelDoc {
     /// What the user writes: `langevin::mala`, or the file path.
     pub title: String,
-    /// `langevin 0.1.0, kernels/mala.lapkernel`, or the file path.
+    /// `langevin 0.1.0, kernels/mala.lapis`, or the file path.
     pub origin: String,
     pub brief: Option<String>,
     pub tuning: Vec<TuningDoc>,
@@ -69,7 +69,7 @@ fn collect_terminals(s: &Stmt, out: &mut Vec<&'static str>) {
     }
 }
 
-pub fn kernel_doc(file: &LapKernelFile, title: &str, origin: &str) -> KernelDoc {
+pub fn kernel_doc(file: &LapisFile, title: &str, origin: &str) -> KernelDoc {
     let k = &file.parsed;
     let docs = &k.docs;
     let tuning: Vec<TuningDoc> = k
@@ -178,9 +178,9 @@ pub fn render(d: &KernelDoc) -> String {
 mod tests {
     use super::*;
 
-    fn shipped(name: &str) -> LapKernelFile {
-        LapKernelFile::load(std::path::Path::new(&format!(
-            "{}/../laplace-sample/kernels/{name}.lapkernel",
+    fn shipped(name: &str) -> LapisFile {
+        LapisFile::load(std::path::Path::new(&format!(
+            "{}/../laplace-sample/kernels/{name}.lapis",
             env!("CARGO_MANIFEST_DIR")
         )))
         .unwrap()
@@ -191,7 +191,7 @@ mod tests {
         let d = kernel_doc(
             &shipped("mala"),
             "langevin::mala",
-            "langevin 0.1.0, kernels/mala.lapkernel",
+            "langevin 0.1.0, kernels/mala.lapis",
         );
         assert_eq!(
             d.brief.as_deref(),
@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(d.ends_in, vec!["propose"]);
         let r = render(&d);
         assert!(
-            r.starts_with("langevin::mala  (langevin 0.1.0, kernels/mala.lapkernel)\n"),
+            r.starts_with("langevin::mala  (langevin 0.1.0, kernels/mala.lapis)\n"),
             "{r}"
         );
         assert!(r.contains("Step: ends in propose()"), "{r}");
@@ -227,14 +227,14 @@ mod tests {
 
     #[test]
     fn a_move_kernel_without_docs_or_tags() {
-        let f = LapKernelFile::from_source(
-            "k.lapkernel",
+        let f = LapisFile::from_source(
+            "k.lapis",
             "kernel k {\n  tuning {\n    real h = 0.1;\n  }\n  step {\n    if (h > 0) {\n      move(q);\n    } else {\n      \
              propose(q, 0);\n    }\n  }\n}\n"
                 .into(),
         )
         .unwrap();
-        let d = kernel_doc(&f, "k.lapkernel", "k.lapkernel");
+        let d = kernel_doc(&f, "k.lapis", "k.lapis");
         assert_eq!(d.ends_in, vec!["move", "propose"]);
         let r = render(&d);
         assert!(r.contains("(no //@brief doc comment)"), "{r}");
@@ -244,8 +244,8 @@ mod tests {
             "{r}"
         );
         assert!(r.contains("nothing to adapt"), "{r}");
-        let only_move = LapKernelFile::from_source(
-            "m.lapkernel",
+        let only_move = LapisFile::from_source(
+            "m.lapis",
             "kernel m {\n  step {\n    move(q);\n  }\n}\n".into(),
         )
         .unwrap();
@@ -258,7 +258,7 @@ mod tests {
 pub struct FunctionDoc {
     /// `gp::gp_regression`.
     pub title: String,
-    /// `gp 0.1.0, models/regression.lapkernel:8`.
+    /// `gp 0.1.0, models/regression.lapis:8`.
     pub origin: String,
     /// The signature as written: `real gp_regression(vector y, real mu)`.
     pub signature: String,

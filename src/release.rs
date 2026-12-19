@@ -113,7 +113,7 @@ pub struct ReleasePlan {
     pub warnings: Vec<String>,
     /// Human-readable steps, in order.
     pub steps: Vec<String>,
-    /// A kernel package's `kernels/*.lapkernel` files, which the release
+    /// A kernel package's `kernels/*.lapis` files, which the release
     /// gate runs through `laplace sampler test --tier must-pass` (Phase
     /// 5.3, D6); empty for a function library.
     pub kernels: Vec<PathBuf>,
@@ -352,11 +352,7 @@ pub fn plan(package_dir: &Path, bump: &str) -> Result<ReleasePlan, ReleaseError>
                 source,
             })?
             .into_iter()
-            .map(|k| {
-                package_dir
-                    .join(package::KERNELS_DIR)
-                    .join(format!("{k}.{}", package::LAPKERNEL_EXTENSION))
-            })
+            .map(|k| package::lapis_file(&package_dir.join(package::KERNELS_DIR), &k))
             .collect()
     } else {
         vec![]
@@ -525,6 +521,10 @@ fn validate_package(
     if !pkg_manifest.kind.is_functions() {
         if let Err(problem) = package::check_package_kind(dir, pkg_manifest) {
             problems.push(format!("`{}` {problem}", pkg_manifest.name));
+        }
+        // 0.7: `.lapis` became `.lapis`; 1.0 stops reading the old name.
+        for f in package::legacy_lapis_files(dir) {
+            warnings.extend(package::legacy_extension_warning(&f));
         }
     }
     if let Err(err) = package::load_with_manifest(dir, &pkg_manifest.name, pkg_manifest) {

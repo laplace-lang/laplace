@@ -39,8 +39,8 @@ use crate::combinators::{fold, Seq};
 use crate::csv::Header;
 use crate::kernel::ChainRng;
 use crate::kernel::{Kernel, Node, StepInfo};
-use crate::lapkernel::natives::PopulationContext;
-use crate::lapkernel::types::Value;
+use crate::lapis::natives::PopulationContext;
+use crate::lapis::types::Value;
 use crate::lapsampler::{
     ArchiveSize, PopulationAdapt, PopulationSettings, SamplerFile, SamplerRuntime,
 };

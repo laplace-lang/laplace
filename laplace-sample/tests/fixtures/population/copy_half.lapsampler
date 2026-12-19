@@ -1,7 +1,7 @@
-// Extensions C2: the split-half order probe (see copy_half.lapkernel).
+// Extensions C2: the split-half order probe (see copy_half.lapis).
 sampler copy_half {
   kernel {
-    rest : ./copy_half.lapkernel
+    rest : ./copy_half.lapis
   }
   population { size = 8; }
   warmup { iterations = 1; }

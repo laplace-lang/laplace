@@ -1,5 +1,5 @@
 # How `laplace sampler test` runs the built-in mala, and the shipped
-# kernels/mala.lapkernel twin (found by convention). Format: suite.rs.
+# kernels/mala.lapis twin (found by convention). Format: suite.rs.
 kernel = "mala"
 adapt = true
 

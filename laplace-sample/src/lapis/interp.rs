@@ -934,9 +934,7 @@ impl Interp {
             Some(Native::Value(get)) => {
                 get(ctx).map_err(|m| self.err(span, format!("`{name}`: {m}")))
             }
-            _ if laplace_sampler_syntax::lapkernel::builtins::POPULATION_CONTEXT
-                .contains(&name) =>
-            {
+            _ if laplace_sampler_syntax::lapis::builtins::POPULATION_CONTEXT.contains(&name) => {
                 match ctx.population.and_then(|p| p.value(name)) {
                     Some(v) => Ok(v),
                     None => Err(self.err(
@@ -1182,7 +1180,7 @@ impl Interp {
                 };
                 let j = self.eval(&args[1], scopes, ctx)?;
                 let m = ctx.population.and_then(|p| p.get(n)).expect("matched");
-                crate::lapkernel::natives::col(m, &j)
+                crate::lapis::natives::col(m, &j)
                     .map_err(|msg| self.err(e.span, format!("`col`: {msg}")))
             }
             ExprKind::Call { name, args, .. } => {

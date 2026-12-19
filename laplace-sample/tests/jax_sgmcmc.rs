@@ -30,8 +30,8 @@ fn sampler(kernel: &str) -> String {
     format!(
         "sampler lr {{\n  target {{\n    data {{\n      int<lower=1> N;\n      int<lower=1> D;\n      \
          batch(50) {{ matrix[N, D] X; vector[N] y; }}\n    }}\n    parameters {{ vector[D] beta; }}\n    \
-         log_prior = ./model.lapkernel::prior(beta);\n    \
-         log_likelihood = ./model.lapkernel::lik(X, y, beta);\n  }}\n  kernel {{ rest : {kernel}; }}\n}}\n"
+         log_prior = ./model.lapis::prior(beta);\n    \
+         log_likelihood = ./model.lapis::lik(X, y, beta);\n  }}\n  kernel {{ rest : {kernel}; }}\n}}\n"
     )
 }
 
@@ -67,7 +67,7 @@ fn dir(name: &str) -> PathBuf {
     let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("jax_sgmcmc_{name}"));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    std::fs::write(d.join("model.lapkernel"), FUNCTIONS).unwrap();
+    std::fs::write(d.join("model.lapis"), FUNCTIONS).unwrap();
     let (x, y) = data();
     let rows: Vec<Vec<f64>> = (0..N).map(|i| x.row(i).iter().copied().collect()).collect();
     let json = json!({"N": N, "D": D, "X": rows, "y": y.iter().collect::<Vec<_>>()});
@@ -199,7 +199,7 @@ fn sgld_and_sghmc_recover_a_linear_regression() {
         let first = std::fs::read_to_string(d.join(stdout.lines().next().unwrap())).unwrap();
         assert!(
             first.contains(
-                "\n# laplace_target = prior + lik, batches of 50 (./model.lapkernel, sha256: "
+                "\n# laplace_target = prior + lik, batches of 50 (./model.lapis, sha256: "
             ),
             "{first}"
         );
@@ -257,7 +257,7 @@ fn sgld_and_sghmc_stay_bounded_on_a_neural_network() {
     let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("jax_sgmcmc_network");
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    std::fs::write(d.join("network.lapkernel"), NET).unwrap();
+    std::fs::write(d.join("network.lapis"), NET).unwrap();
     let n = 1000;
     let xs: Vec<f64> = (0..n)
         .map(|i| {
@@ -288,8 +288,8 @@ fn sgld_and_sghmc_stay_bounded_on_a_neural_network() {
                 "sampler network {{\n  target {{\n    data {{\n      int<lower=1> N;\n      \
                  int<lower=1> H;\n      batch(100) {{ matrix[N, 2] X; vector[N] y; }}\n    }}\n    \
                  parameters {{ matrix[2, H] W; vector[H] v; }}\n    \
-                 log_prior = ./network.lapkernel::prior(W, v);\n    \
-                 log_likelihood = ./network.lapkernel::likelihood(X, y, W, v);\n  }}\n  \
+                 log_prior = ./network.lapis::prior(W, v);\n    \
+                 log_likelihood = ./network.lapis::likelihood(X, y, W, v);\n  }}\n  \
                  kernel {{ rest : {kernel}(); }}\n}}\n"
             ),
         )

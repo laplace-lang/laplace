@@ -3,7 +3,7 @@ name = "laplace-sampler-syntax"
 # The compiler's version, in lockstep with laplace-sample (Q20).
 version.workspace = true
 edition = "2021"
-description = "Parsers and model-free checks for laplace's .lapkernel and .lapsampler files, without a sampler runtime (for editors)"
+description = "Parsers and model-free checks for laplace's .lapis and .lapsampler files, without a sampler runtime (for editors)"
 license = "MIT"
 publish = false
 

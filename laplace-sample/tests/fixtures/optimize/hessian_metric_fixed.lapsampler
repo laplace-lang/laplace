@@ -3,7 +3,7 @@
 // 0.75, about 2.38 / sqrt(10), the random-walk optimum for an exact metric.
 sampler hessian_metric_fixed {
   kernel {
-    rest : ../am_dense.lapkernel
+    rest : ../am_dense.lapis
   }
   init {
     optimize(starts = 4);

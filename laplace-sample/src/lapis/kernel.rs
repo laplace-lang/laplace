@@ -1,4 +1,4 @@
-//! A `.lapkernel` file as a [`Kernel`] (Phase 2.4).
+//! A `.lapis` file as a [`Kernel`] (Phase 2.4).
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -14,11 +14,11 @@ use crate::state::{ChainState, Evaluator};
 use rand::RngExt;
 
 /// Parsed and checked in laplace-sampler-syntax; re-exported at its old path.
-pub use super::file::LapKernelFile;
+pub use super::file::LapisFile;
 
 /// A checked kernel with its tuning and state values: what one chain runs.
 pub struct InterpretedKernel {
-    file: Arc<LapKernelFile>,
+    file: Arc<LapisFile>,
     /// Leaked once per kernel instance: `Kernel::name` returns `&'static str`.
     name: &'static str,
     interp: Interp,
@@ -62,11 +62,7 @@ impl InterpretedKernel {
 
     /// Check `file` for a block of `dim` coordinates and set the tuning
     /// values to their defaults, then apply `sets` (name, value) on top.
-    pub fn new(
-        file: Arc<LapKernelFile>,
-        dim: usize,
-        sets: &[(String, f64)],
-    ) -> anyhow::Result<Self> {
+    pub fn new(file: Arc<LapisFile>, dim: usize, sets: &[(String, f64)]) -> anyhow::Result<Self> {
         if !file.has_kernel() {
             anyhow::bail!(
                 "{} defines no kernel, only shared functions for the other kernels in its \
@@ -391,7 +387,7 @@ mod tests {
     use std::path::Path;
 
     fn shipped(name: &str) -> String {
-        format!("{}/kernels/{name}.lapkernel", env!("CARGO_MANIFEST_DIR"))
+        format!("{}/kernels/{name}.lapis", env!("CARGO_MANIFEST_DIR"))
     }
 
     fn target() -> Arc<dyn Target> {
@@ -430,7 +426,7 @@ mod tests {
     #[test]
     fn shipped_kernels_load_and_check() {
         for name in ["rwm", "mala"] {
-            let f = LapKernelFile::load(Path::new(&shipped(name))).unwrap();
+            let f = LapisFile::load(Path::new(&shipped(name))).unwrap();
             assert_eq!(f.name(), name);
             let c = f.check(Some(5)).unwrap();
             assert!(c.step_size.is_some() && c.metric.is_some());
@@ -485,8 +481,8 @@ mod tests {
 
     #[test]
     fn a_direct_kernel_ending_in_move() {
-        let f = LapKernelFile::from_source(
-            "walk.lapkernel",
+        let f = LapisFile::from_source(
+            "walk.lapis",
             "kernel walk { tuning { real<lower=0> h = 0.1; } step { move(q + h * std_normal_rng(dim)); } }".into(),
         )
         .unwrap();
@@ -518,7 +514,7 @@ mod tests {
     fn the_guides_slice_sampler_targets_the_right_distribution() {
         let src = guide_slice_kernel();
         assert!(src.contains("break;") && src.contains("continue;"));
-        let f = LapKernelFile::from_source("slice.lapkernel", src).unwrap();
+        let f = LapisFile::from_source("slice.lapis", src).unwrap();
         let s = Sampler::File(crate::runner::FileSampler {
             file: Arc::new(f),
             sets: vec![],
@@ -567,12 +563,11 @@ mod tests {
 
     #[test]
     fn a_file_that_does_not_check_is_rejected_up_front() {
-        let e =
-            LapKernelFile::from_source("bad.lapkernel", "kernel b { step { real x = 1; } }".into())
-                .unwrap_err();
+        let e = LapisFile::from_source("bad.lapis", "kernel b { step { real x = 1; } }".into())
+            .unwrap_err();
         assert!(
             e.to_string()
-                .starts_with("bad.lapkernel:1:17: step { } never calls"),
+                .starts_with("bad.lapis:1:17: step { } never calls"),
             "{e}"
         );
     }

@@ -1,14 +1,14 @@
 //! The built-in kernel context and function library, as one registry: what
 //! each built-in is called, its documentation, its type rule and its RNG use.
 //!
-//! Everything a `.lapkernel` can name without declaring it lives here:
+//! Everything a `.lapis` can name without declaring it lives here:
 //! context values (`q`, `lp`, `grad`, `dim`, `metric`), context functions
 //! (`log_density`, `log_density_grad`, `leapfrog`), the terminal statements
 //! (`propose`, `move`), and the small function library. Each [`Entry`]
 //! carries its type rule (used by the checker, 2.2) and its RNG use,
 //! documented because the Phase 2 equivalence tests replay the random
 //! stream draw for draw. The implementations live in laplace-sample
-//! (`lapkernel::natives`), keyed by the same names; a test there checks the
+//! (`lapis::natives`), keyed by the same names; a test there checks the
 //! two lists agree.
 //!
 //! Adding a built-in is one `entries.push(...)` in [`Registry::standard`]
@@ -1112,7 +1112,7 @@ density, rather than failing.";
 const LOG_DENSITY_GRAD_DOC: &str = "\
 The log density and its gradient at `x`, as a tuple:
 
-```lapkernel
+```lapis
 (real lp_new, vector[dim] g_new) = log_density_grad(q_new);
 ```
 
@@ -1124,7 +1124,7 @@ const LOG_DENSITY_HESSIAN_DOC: &str = "\
 *Experimental (extensions A2).* The log density, its gradient and its \
 Hessian (second derivatives, symmetric) at `x`:
 
-```lapkernel
+```lapis
 (real lp_x, vector[dim] g, matrix[dim, dim] H) = log_density_hessian(q);
 ```
 
@@ -1149,7 +1149,7 @@ const HESSIAN_VECTOR_DOC: &str = "\
 *Experimental (extensions A2).* The log density at `x` and the Hessian at \
 `x` times `v`, without forming the Hessian:
 
-```lapkernel
+```lapis
 (real lp_x, vector[dim] hv) = hessian_vector(q, v);
 ```
 

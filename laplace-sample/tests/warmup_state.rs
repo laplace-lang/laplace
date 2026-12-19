@@ -8,9 +8,9 @@ use laplace_sample::runner::{chain_rng, run_chain, Init, Sampler};
 use laplace_sample::target::analytic::DiagGaussian;
 use laplace_sample::target::Target;
 
-/// Writes `src` as `<name>.lapkernel` in the test scratch directory.
+/// Writes `src` as `<name>.lapis` in the test scratch directory.
 fn kernel_file(name: &str, src: &str) -> String {
-    let p = format!("{}/{name}.lapkernel", env!("CARGO_TARGET_TMPDIR"));
+    let p = format!("{}/{name}.lapis", env!("CARGO_TARGET_TMPDIR"));
     std::fs::write(&p, src).unwrap();
     p
 }

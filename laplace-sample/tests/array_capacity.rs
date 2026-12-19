@@ -11,7 +11,7 @@ use laplace_sample::target::analytic::DiagGaussian;
 use laplace_sample::target::Target;
 
 fn kernel_file(name: &str, src: &str) -> String {
-    let p = format!("{}/capacity_{name}.lapkernel", env!("CARGO_TARGET_TMPDIR"));
+    let p = format!("{}/capacity_{name}.lapis", env!("CARGO_TARGET_TMPDIR"));
     std::fs::write(&p, src).unwrap();
     p
 }

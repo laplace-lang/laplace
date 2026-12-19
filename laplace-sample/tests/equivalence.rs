@@ -1,14 +1,14 @@
-//! Phase 2.5: the `.lapkernel` twins of the built-in kernels
-//! (`kernels/rwm.lapkernel`, `kernels/mala.lapkernel`) produce the same draws
+//! Phase 2.5: the `.lapis` twins of the built-in kernels
+//! (`kernels/rwm.lapis`, `kernels/mala.lapis`) produce the same draws
 //! as the Rust kernels to 1e-10, with the same seed. Two conditions each:
 //!
 //! (a) fixed tuning, no adaptation: Rust `--set step_size=0.3 adapt=false`,
-//!     `.lapkernel` `--set eps=0.3 adapt=false`;
+//!     `.lapis` `--set eps=0.3 adapt=false`;
 //! (b) Level 1's default adaptation on both (dual averaging + windowed
-//!     diagonal metric, driven by the `@adapt` tags on the `.lapkernel` side).
+//!     diagonal metric, driven by the `@adapt` tags on the `.lapis` side).
 //!
 //! The Rust kernels' RNG call order (Phase 1.4) is the reference; the
-//! `.lapkernel` files match it, never the other way round.
+//! `.lapis` files match it, never the other way round.
 //!
 //! These run on closed-form targets on every `cargo test`; the same checks
 //! on real BridgeStan builds are in tests/statistical.rs (`--ignored`).
@@ -30,7 +30,7 @@ struct Trace {
 }
 
 fn kernel_path(name: &str) -> String {
-    format!("{}/kernels/{name}.lapkernel", env!("CARGO_MANIFEST_DIR"))
+    format!("{}/kernels/{name}.lapis", env!("CARGO_MANIFEST_DIR"))
 }
 
 fn trace(sampler: &Sampler, target: Arc<dyn Target>, seed: u64, chain: u64) -> Trace {

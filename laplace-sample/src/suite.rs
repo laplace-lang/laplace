@@ -363,7 +363,7 @@ pub fn builtin_config(b: BuiltIn) -> TestConfig {
 }
 
 /// Where a kernel's test file is by convention: `<package>/tests/<name>.test.toml`
-/// for `<package>/kernels/<name>.lapkernel`; `<stem>.test.toml` beside a
+/// for `<package>/kernels/<name>.lapis`; `<stem>.test.toml` beside a
 /// `.lapsampler`.
 pub fn conventional_config(kernel_file: &Path) -> PathBuf {
     let stem = kernel_file
@@ -386,7 +386,7 @@ pub fn conventional_config(kernel_file: &Path) -> PathBuf {
 pub fn config_hint(name: &str) -> String {
     let path = Path::new(name);
     match path.extension().and_then(|e| e.to_str()) {
-        Some("lapkernel") | Some("lapsampler") => {
+        Some(e) if laplace::package::is_lapis_extension(e) || e == "lapsampler" => {
             let config = conventional_config(path);
             // `kernels/../tests/x.test.toml` reads better without the `..`.
             let shown = config.to_string_lossy().replace("kernels/../", "");
@@ -398,7 +398,7 @@ pub fn config_hint(name: &str) -> String {
 
 /// Where a population kernel's test sampler is by convention (C4, Q39):
 /// `<package>/tests/<name>.lapsampler` for
-/// `<package>/kernels/<name>.lapkernel`, beside its test file. A
+/// `<package>/kernels/<name>.lapis`, beside its test file. A
 /// population kernel cannot run alone, and its population size and
 /// adaptation are the author's choices, so the package says how to run it.
 pub fn conventional_population_sampler(kernel_file: &Path) -> PathBuf {
@@ -423,7 +423,7 @@ fn population_test_sampler(kernel: &Path) -> anyhow::Result<PathBuf> {
         s.is_file(),
         "{} is a population kernel (`uses population`): `laplace sampler test` runs it through \
          its test sampler {}, which does not exist\n  help: write one, e.g.\n\n    \
-         sampler {stem}_test {{\n      kernel {{ rest : adapt(../kernels/{stem}.lapkernel) }}\n      \
+         sampler {stem}_test {{\n      kernel {{ rest : adapt(../kernels/{stem}.lapis) }}\n      \
          population {{ size = 20; }}\n    }}\n\n  and give it draws in tests/{stem}.test.toml: \
          population runs are judged by nested R-hat, which needs many draws per member \
          (20000 or more on the reference targets)",
@@ -896,7 +896,7 @@ pub fn run_suite(req: &Request, mut progress: impl FnMut(&str)) -> anyhow::Resul
 }
 
 /// A sampler to test and how: `spec` is a built-in, `pkg::kernel` (an
-/// installed kernel package), a `.lapkernel` or a `.lapsampler`. Settings
+/// installed kernel package), a `.lapis` or a `.lapsampler`. Settings
 /// come from `config` if given, else the kernel's conventional test file if
 /// it exists, else the defaults (the built-ins' are embedded). `sets` are
 /// added after the file's `[set]`.
@@ -925,7 +925,7 @@ pub fn prepare(
             Some(lib.kernel_file(name).map_err(anyhow::Error::msg)?),
             None,
         )
-    } else if spec.ends_with(".lapkernel") || spec.ends_with(".lapsampler") {
+    } else if laplace::package::is_lapis_spec(spec) || spec.ends_with(".lapsampler") {
         (Some(PathBuf::from(spec)), None)
     } else {
         (None, Some(BuiltIn::parse(spec)?))
@@ -955,8 +955,8 @@ pub fn prepare(
         .as_ref()
         .map_or(spec.to_string(), |f| f.display().to_string());
     let mut config_source = config_source;
-    if arg.ends_with(".lapkernel")
-        && crate::lapkernel::kernel::LapKernelFile::load(Path::new(&arg))?.uses_population()
+    if laplace::package::is_lapis_spec(&arg)
+        && crate::lapis::kernel::LapisFile::load(Path::new(&arg))?.uses_population()
     {
         // C4 (Q39): a population kernel runs through its test sampler,
         // with the kernel's own test file.
@@ -970,10 +970,7 @@ pub fn prepare(
             "a .lapsampler takes no settings: they are in the file (drop --set and the test file's [set]/adapt)"
         );
         let s = Sampler::from_arg(&arg, &[])?;
-        if let Some(kernel) = file
-            .as_ref()
-            .filter(|f| f.extension() == Some("lapkernel".as_ref()))
-        {
+        if let Some(kernel) = file.as_ref().filter(|f| laplace::package::is_lapis_path(f)) {
             // The test sampler must run *this* kernel, or the gate would
             // pass a package on another kernel's results.
             let want = kernel.canonicalize()?;
@@ -1268,7 +1265,7 @@ mod tests {
             }
         );
         assert_eq!(
-            conventional_config(&tmp.path().join("k/kernels/k.lapkernel")),
+            conventional_config(&tmp.path().join("k/kernels/k.lapis")),
             tmp.path().join("k/kernels/../tests/k.test.toml")
         );
     }

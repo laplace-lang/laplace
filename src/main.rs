@@ -644,7 +644,7 @@ fn sampler_version_mismatch(binary: &Path) -> Option<String> {
 }
 
 /// `pkg::name` or `pkg` where laplace.lock records `pkg` as a kernel or
-/// model package: laplace-sample, which can parse `.lapkernel`, documents
+/// model package: laplace-sample, which can parse `.lapis`, documents
 /// it.
 fn is_kernel_package_spec(spec: &str) -> bool {
     let package = spec.split_once("::").map_or(spec, |(p, _)| p);
@@ -1005,7 +1005,7 @@ fn cmd_build(
         }
         if locked.kind.is_models() {
             return Err(CliError::Message(format!(
-                "`{}` is a model package: its functions are lapkernel log densities, named by a \
+                "`{}` is a model package: its functions are Lapis log densities, named by a \
                  .lapsampler's target {{ }} (`log_density = {}::<function>(...)`), not Stan \
                  functions\n  help: remove `import {}` from this file's library {{ }} block",
                 import.name, import.name, import.name
@@ -1889,7 +1889,7 @@ fn sampler_release_gate(plan: &release::ReleasePlan, skip: bool) -> Result<(), C
     Err(CliError::Message(format!(
         "not released: {} did not pass the must-pass sampler tests (the tables above say which target and \
          why)\n  help: fix the kernel, or give it more draws if it did not converge, in the test \
-         file named after it (kernels/NAME.lapkernel reads tests/NAME.test.toml; a population \
+         file named after it (kernels/NAME.lapis reads tests/NAME.test.toml; a population \
          kernel runs through tests/NAME.lapsampler and is judged by nested R-hat); \
          --skip-sampler-tests releases without the gate",
         failed.join(", ")
@@ -1914,15 +1914,11 @@ fn run_kernel_tests(binary: &Path, kernels: &[PathBuf]) -> Result<Vec<String>, C
     Ok(failed)
 }
 
-/// A kernel package's kernel files, `kernels/<name>.lapkernel`, sorted.
+/// A kernel package's kernel files, `kernels/<name>.lapis`, sorted.
 fn kernel_files(package_dir: &Path) -> Result<Vec<PathBuf>, CliError> {
     Ok(package::kernel_names(package_dir)?
         .into_iter()
-        .map(|k| {
-            package_dir
-                .join(package::KERNELS_DIR)
-                .join(format!("{k}.{}", package::LAPKERNEL_EXTENSION))
-        })
+        .map(|k| package::lapis_file(&package_dir.join(package::KERNELS_DIR), &k))
         .collect())
 }
 
@@ -2535,11 +2531,7 @@ impl PackageGate<'_> {
             }
             let kernels: Vec<PathBuf> = package::kernel_names(self.checkout)?
                 .into_iter()
-                .map(|k| {
-                    self.checkout
-                        .join(package::KERNELS_DIR)
-                        .join(format!("{k}.{}", package::LAPKERNEL_EXTENSION))
-                })
+                .map(|k| package::lapis_file(&self.checkout.join(package::KERNELS_DIR), &k))
                 .collect();
             let binary = find_on_path(SAMPLER_BINARY).ok_or_else(|| {
                 CliError::Message(format!(

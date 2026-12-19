@@ -3,7 +3,7 @@
 An emitted module's `step` runs the kernel's own statements, which end in
 `propose(...)` or `move(...)`. Those record a `Terminal`; `finish` then does
 what the Rust runtime does after the interpreter returns (laplace-sample,
-`lapkernel/kernel.rs`): evaluate the target at the new point unless the
+`lapis/kernel.rs`): evaluate the target at the new point unless the
 kernel already did, run the Metropolis-Hastings test for `propose`, and
 build the next `KernelState`.
 

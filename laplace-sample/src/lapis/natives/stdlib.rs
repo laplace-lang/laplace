@@ -1,5 +1,5 @@
 //! Implementations of the kernel standard library
-//! (`laplace_sampler_syntax::lapkernel::builtins::stdlib`), keyed by the
+//! (`laplace_sampler_syntax::lapis::builtins::stdlib`), keyed by the
 //! same names. The registry there owns each function's type rule and
 //! documentation; this file owns what it computes.
 //!
@@ -17,7 +17,7 @@ use super::{
     real_arg, same_len, size_arg, unary_math, vec_arg, CallFn, Ctx, Native, Value, HALF_LN_2PI,
 };
 use crate::kernel::ChainRng;
-use laplace_sampler_syntax::lapkernel::types::Ty;
+use laplace_sampler_syntax::lapis::types::Ty;
 
 pub(super) fn push(entries: &mut Vec<(&'static str, Native)>) {
     let rows: &[(&'static str, CallFn)] = &[

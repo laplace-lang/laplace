@@ -9,7 +9,7 @@ use crate::lapsampler::parse::{parse, KExpr};
 
 const MALA: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../laplace-sample/kernels/mala.lapkernel"
+    "/../laplace-sample/kernels/mala.lapis"
 );
 
 // ---- builtins ----------------------------------------------------------------
@@ -167,9 +167,9 @@ fn project() -> (tempfile::TempDir, Project) {
         "name = \"langevin\"\nversion = \"0.1.0\"\nkind = \"kernels\"\nlaplace = \">=0.3\"\n",
     )
     .unwrap();
-    std::fs::copy(MALA, pkg.join("kernels/mala.lapkernel")).unwrap();
+    std::fs::copy(MALA, pkg.join("kernels/mala.lapis")).unwrap();
     std::fs::write(
-        pkg.join("kernels/broken.lapkernel"),
+        pkg.join("kernels/broken.lapis"),
         "kernel broken {\n  step {\n    move(nope);\n  }\n}\n",
     )
     .unwrap();
@@ -177,8 +177,8 @@ fn project() -> (tempfile::TempDir, Project) {
     std::fs::create_dir_all(dir.join("kernels")).unwrap();
     std::fs::create_dir_all(dir.join("samplers")).unwrap();
     std::fs::create_dir_all(dir.join(".hidden")).unwrap();
-    std::fs::copy(MALA, dir.join("kernels/mine.lapkernel")).unwrap();
-    std::fs::copy(MALA, dir.join(".hidden/skipped.lapkernel")).unwrap();
+    std::fs::copy(MALA, dir.join("kernels/mine.lapis")).unwrap();
+    std::fs::copy(MALA, dir.join(".hidden/skipped.lapis")).unwrap();
     let lock = Lockfile {
         root: vec!["gps".into(), "langevin".into()],
         packages: vec![
@@ -219,7 +219,7 @@ fn the_index_lists_built_ins_package_kernels_and_local_files() {
             "demcz",
             "langevin::broken",
             "langevin::mala",
-            "./kernels/mine.lapkernel"
+            "./kernels/mine.lapis"
         ]
     );
 }
@@ -230,11 +230,11 @@ fn local_files_are_named_relative_to_the_sampler() {
     let samplers = p.dir.join("samplers");
     let (kernels, _) = kernel_index(&p, &samplers);
     let mine = kernels.last().unwrap();
-    assert_eq!(mine.name, "../kernels/mine.lapkernel");
+    assert_eq!(mine.name, "../kernels/mine.lapis");
     assert_eq!(mine.origin, KernelOrigin::Local);
     assert_eq!(
         mine.file.as_deref(),
-        Some(p.dir.join("kernels/mine.lapkernel").as_path())
+        Some(p.dir.join("kernels/mine.lapis").as_path())
     );
     // It is what a .lapsampler there writes, and it checks.
     let src = sampler(&format!("adapt({})", mine.name));
@@ -258,7 +258,7 @@ fn a_package_kernel_has_its_tuning_values_terminals_and_doc() {
     );
     let file = mala.file.as_ref().unwrap();
     assert!(
-        file.ends_with("langevin/kernels/mala.lapkernel"),
+        file.ends_with("langevin/kernels/mala.lapis"),
         "{}",
         file.display()
     );
@@ -340,7 +340,7 @@ fn every_built_in_setting_has_a_default() {
 #[test]
 fn without_a_lockfile_there_are_built_ins_and_local_files_only() {
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::copy(MALA, tmp.path().join("k.lapkernel")).unwrap();
+    std::fs::copy(MALA, tmp.path().join("k.lapis")).unwrap();
     let (kernels, problems) = kernel_index(&empty_project(tmp.path()), tmp.path());
     assert_eq!(
         names(&kernels),
@@ -353,7 +353,7 @@ fn without_a_lockfile_there_are_built_ins_and_local_files_only() {
             "sghmc",
             "demc",
             "demcz",
-            "./k.lapkernel"
+            "./k.lapis"
         ]
     );
     assert_eq!(problems, Vec::<String>::new());
@@ -364,11 +364,11 @@ fn without_a_lockfile_only_nearby_files_are_listed() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     for f in [
-        "k.lapkernel",
-        "kernels/a.lapkernel",
-        "kernels/deep/b.lapkernel",
-        "far/c.lapkernel",
-        "far/kernels/d.lapkernel",
+        "k.lapis",
+        "kernels/a.lapis",
+        "kernels/deep/b.lapis",
+        "far/c.lapis",
+        "far/kernels/d.lapis",
     ] {
         let path = dir.join(f);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -385,39 +385,32 @@ fn without_a_lockfile_only_nearby_files_are_listed() {
     };
     assert_eq!(
         local(&empty_project(dir), dir),
-        [
-            "./k.lapkernel",
-            "./kernels/a.lapkernel",
-            "./kernels/deep/b.lapkernel"
-        ]
+        ["./k.lapis", "./kernels/a.lapis", "./kernels/deep/b.lapis"]
     );
     // The same tree with a lock is a project: every file is listed.
     std::fs::write(dir.join("laplace.lock"), "").unwrap();
     assert_eq!(
         local(&empty_project(dir), dir),
         [
-            "./far/c.lapkernel",
-            "./far/kernels/d.lapkernel",
-            "./k.lapkernel",
-            "./kernels/a.lapkernel",
-            "./kernels/deep/b.lapkernel"
+            "./far/c.lapis",
+            "./far/kernels/d.lapis",
+            "./k.lapis",
+            "./kernels/a.lapis",
+            "./kernels/deep/b.lapis"
         ]
     );
     // A sampler outside the project adds only its own nearby files.
     let outside = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(outside.path().join("x/kernels")).unwrap();
-    std::fs::copy(MALA, outside.path().join("x/kernels/e.lapkernel")).unwrap();
-    std::fs::copy(MALA, outside.path().join("f.lapkernel")).unwrap();
+    std::fs::copy(MALA, outside.path().join("x/kernels/e.lapis")).unwrap();
+    std::fs::copy(MALA, outside.path().join("f.lapis")).unwrap();
     let from = outside.path().join("x");
     let names = local(&empty_project(dir), &from);
     assert!(
-        names.contains(&"./kernels/e.lapkernel".to_string()),
+        names.contains(&"./kernels/e.lapis".to_string()),
         "{names:?}"
     );
-    assert!(
-        !names.iter().any(|n| n.ends_with("f.lapkernel")),
-        "{names:?}"
-    );
+    assert!(!names.iter().any(|n| n.ends_with("f.lapis")), "{names:?}");
 }
 
 #[test]
@@ -433,13 +426,10 @@ fn a_package_that_does_not_resolve_is_a_problem_not_an_entry() {
 #[test]
 fn relative_names() {
     let r = |from: &str, file: &str| relative_name(Path::new(from), Path::new(file));
-    assert_eq!(r("/p", "/p/k.lapkernel"), "./k.lapkernel");
-    assert_eq!(r("/p", "/p/kernels/k.lapkernel"), "./kernels/k.lapkernel");
-    assert_eq!(
-        r("/p/samplers", "/p/kernels/k.lapkernel"),
-        "../kernels/k.lapkernel"
-    );
-    assert_eq!(r("/p/a/b", "/p/k.lapkernel"), "../../k.lapkernel");
+    assert_eq!(r("/p", "/p/k.lapis"), "./k.lapis");
+    assert_eq!(r("/p", "/p/kernels/k.lapis"), "./kernels/k.lapis");
+    assert_eq!(r("/p/samplers", "/p/kernels/k.lapis"), "../kernels/k.lapis");
+    assert_eq!(r("/p/a/b", "/p/k.lapis"), "../../k.lapis");
 }
 
 #[test]
@@ -478,7 +468,7 @@ fn adapt_tags_are_the_checkers() {
         let src = format!(
             "kernel k {{\n  tuning {{\n    {sig}\n  }}\n  step {{\n    propose(q, 0);\n  }}\n}}\n"
         );
-        let ds = crate::editor::check_lapkernel("k.lapkernel", &src, None);
+        let ds = crate::editor::check_lapis("k.lapis", &src, None);
         assert!(ds.is_empty(), "{sig}: {ds:?}");
     }
     for t in adapt_tags() {
@@ -486,7 +476,7 @@ fn adapt_tags_are_the_checkers() {
             "kernel k {{\n  tuning {{\n    {}\n  }}\n  step {{\n    propose(q, 0);\n  }}\n}}\n",
             with_step(t.signature)
         );
-        let ds = crate::editor::check_lapkernel("k.lapkernel", &src, None);
+        let ds = crate::editor::check_lapis("k.lapis", &src, None);
         assert!(ds.is_empty(), "{}: {ds:?}", t.name);
     }
 }
@@ -533,7 +523,7 @@ fn doc_works_in_a_model_packages_own_folder() {
     .unwrap();
     std::fs::create_dir_all(dir.join("models")).unwrap();
     std::fs::write(
-        dir.join("models/curve.lapkernel"),
+        dir.join("models/curve.lapis"),
         "functions {\n  /// A normal model.\n  real curve(vector y, real mu) {\n    return normal_lpdf(y | mu, 1);\n  }\n}\n",
     )
     .unwrap();
@@ -552,7 +542,7 @@ fn doc_works_in_a_model_packages_own_folder() {
         .contains("no laplace.lock"));
 }
 
-/// Rough edge 68: the kernels built in by name but written as `.lapkernel`
+/// Rough edge 68: the kernels built in by name but written as `.lapis`
 /// are documented like the others, from their sources.
 #[test]
 fn doc_knows_the_shipped_kernels() {

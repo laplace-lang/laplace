@@ -1,4 +1,4 @@
-//! `laplace-sampler-syntax`: the `.lapkernel` and `.lapsampler` languages
+//! `laplace-sampler-syntax`: the `.lapis` and `.lapsampler` languages
 //! without a sampler runtime: grammars, syntax trees, the model-free
 //! checks, the built-in registry and the built-in kernels' settings, kernel
 //! documentation, and kernel-package lookup.
@@ -14,7 +14,7 @@
 
 pub mod builtin_kernels;
 pub mod editor;
-pub mod lapkernel;
+pub mod lapis;
 pub mod lapsampler;
 pub mod libraries;
 pub mod symbols;

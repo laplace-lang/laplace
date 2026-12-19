@@ -1,5 +1,5 @@
 //! The test backends. CmdStan is the only one today; the trait is there so
-//! a second backend (JAX, for `.lapkernel` libraries) is an addition, not a
+//! a second backend (JAX, for `.lapis` libraries) is an addition, not a
 //! rewrite of `laplace test`.
 
 use std::fs;

@@ -1,4 +1,4 @@
-"""The `.lapkernel` built-ins, in JAX, with the kernel language's semantics.
+"""The `.lapis` built-ins, in JAX, with the kernel language's semantics.
 
 Emitted kernels call them as `_b.<name>(...)`, with the same name and
 argument order as in the kernel source. What each one means is documented
@@ -20,7 +20,7 @@ result is NaN, or the index is clamped. Kernels that pass the checker and
 run correctly on the Rust backend never reach those cases.
 
 The list `__all__` is the set of built-ins the JAX backend supports. The
-compiler keeps the same list (`lapkernel::jax_emit::LOWERED`), and refuses
+compiler keeps the same list (`lapis::jax_emit::LOWERED`), and refuses
 a kernel that calls anything else; a test keeps the two in step.
 """
 

@@ -1,12 +1,12 @@
 //! Extensions Phase A5: package-level shared functions. A `functions { }`
 //! block outside the kernel is shared with every kernel in the package
-//! (the `.lapkernel` files of one directory, an installed package's
+//! (the `.lapis` files of one directory, an installed package's
 //! `kernels/`); a file may hold only such blocks.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use laplace_sample::lapkernel::kernel::LapKernelFile;
+use laplace_sample::lapis::kernel::LapisFile;
 use laplace_sample::libraries::KernelPackage;
 use laplace_sample::runner::{chain_rng, run_chain, Init, Sampler};
 use laplace_sample::target::analytic::DiagGaussian;
@@ -24,11 +24,11 @@ fn package(name: &str, files: &[(&str, &str)]) -> PathBuf {
     root
 }
 
-fn load(root: &Path, file: &str) -> anyhow::Result<LapKernelFile> {
-    LapKernelFile::load(&root.join("kernels").join(file))
+fn load(root: &Path, file: &str) -> anyhow::Result<LapisFile> {
+    LapisFile::load(&root.join("kernels").join(file))
 }
 
-fn err(r: anyhow::Result<LapKernelFile>) -> String {
+fn err(r: anyhow::Result<LapisFile>) -> String {
     format!("{:#}", r.expect_err("an error"))
 }
 
@@ -58,11 +58,11 @@ fn two_kernels_share_a_helper() {
     let root = package(
         "shared",
         &[
-            ("common.lapkernel", COMMON),
-            ("rw.lapkernel", &walker("rw", "")),
+            ("common.lapis", COMMON),
+            ("rw.lapis", &walker("rw", "")),
             // A kernel file may share functions too; `twice` is used by `rw2`.
             (
-                "rw2.lapkernel",
+                "rw2.lapis",
                 &walker(
                     "rw2",
                     "functions {\n  real twice(real x) {\n    return 2 * x;\n  }\n}\n",
@@ -73,7 +73,7 @@ fn two_kernels_share_a_helper() {
     );
     let t: Arc<dyn Target> = Arc::new(DiagGaussian::std_normal(3));
     for k in ["rw", "rw2"] {
-        let path = root.join("kernels").join(format!("{k}.lapkernel"));
+        let path = root.join("kernels").join(format!("{k}.lapis"));
         let sampler = Sampler::from_arg(path.to_str().unwrap(), &[]).unwrap();
         let mut kernel = sampler.build(t.clone(), 50, 50).unwrap();
         let mut n = 0;
@@ -97,9 +97,9 @@ fn two_kernels_share_a_helper() {
         assert!(src.contains("vector jump(vector x, real s)"), "{k}");
     }
     // The functions-only file checks on its own, and is not a kernel.
-    let common = load(&root, "common.lapkernel").unwrap();
+    let common = load(&root, "common.lapis").unwrap();
     assert!(!common.has_kernel());
-    let e = Sampler::from_arg(root.join("kernels/common.lapkernel").to_str().unwrap(), &[])
+    let e = Sampler::from_arg(root.join("kernels/common.lapis").to_str().unwrap(), &[])
         .and_then(|s| {
             s.build(Arc::new(DiagGaussian::std_normal(3)), 1, 1)
                 .map(|_| ())
@@ -127,7 +127,7 @@ fn two_kernels_share_a_helper() {
         "{e}"
     );
     let f = p.load_kernel("rw").unwrap();
-    assert_eq!(f.package_sources[0].0, "walks/kernels/common.lapkernel");
+    assert_eq!(f.package_sources[0].0, "walks/kernels/common.lapis");
 }
 
 /// The A5 check, second half: a kernel in another package cannot call it.
@@ -135,13 +135,10 @@ fn two_kernels_share_a_helper() {
 fn another_package_cannot() {
     package(
         "owner",
-        &[
-            ("common.lapkernel", COMMON),
-            ("rw.lapkernel", &walker("rw", "")),
-        ],
+        &[("common.lapis", COMMON), ("rw.lapis", &walker("rw", ""))],
     );
-    let other = package("other", &[("rw.lapkernel", &walker("rw", ""))]);
-    let e = err(load(&other, "rw.lapkernel"));
+    let other = package("other", &[("rw.lapis", &walker("rw", ""))]);
+    let e = err(load(&other, "rw.lapis"));
     assert!(e.contains("unknown function `jump`"), "{e}");
 }
 
@@ -152,17 +149,17 @@ fn duplicate_names_are_errors() {
     let root = package(
         "dup",
         &[
-            ("a.lapkernel", COMMON),
+            ("a.lapis", COMMON),
             (
-                "b.lapkernel",
+                "b.lapis",
                 "functions {\n  real scale(real s) {\n    return s;\n  }\n}\n",
             ),
-            ("rw.lapkernel", &walker("rw", "")),
+            ("rw.lapis", &walker("rw", "")),
         ],
     );
-    let e = err(load(&root, "rw.lapkernel"));
-    let a = root.join("kernels/a.lapkernel").display().to_string();
-    let b = root.join("kernels/b.lapkernel").display().to_string();
+    let e = err(load(&root, "rw.lapis"));
+    let a = root.join("kernels/a.lapis").display().to_string();
+    let b = root.join("kernels/b.lapis").display().to_string();
     assert!(
         e.contains(&format!("{b}:2:3: shared function `scale` is defined twice in this package: here and at {a}:6:3")),
         "{e}"
@@ -171,9 +168,9 @@ fn duplicate_names_are_errors() {
     let root = package(
         "redefine",
         &[
-            ("common.lapkernel", COMMON),
+            ("common.lapis", COMMON),
             (
-                "rw.lapkernel",
+                "rw.lapis",
                 &walker("rw", "").replace(
                     "  step {",
                     "  functions {\n    real scale(real s) {\n      return s;\n    }\n  }\n  step {",
@@ -181,7 +178,7 @@ fn duplicate_names_are_errors() {
             ),
         ],
     );
-    let e = err(load(&root, "rw.lapkernel"));
+    let e = err(load(&root, "rw.lapis"));
     assert!(
         e.contains("function `scale` is already a shared function of this package"),
         "{e}"
@@ -197,21 +194,21 @@ fn shared_code_errors_name_its_file() {
     let root = package(
         "typo",
         &[
-            ("common.lapkernel", &COMMON.replace("0.5 * s", "0.5 * q")),
-            ("rw.lapkernel", &walker("rw", "")),
+            ("common.lapis", &COMMON.replace("0.5 * s", "0.5 * q")),
+            ("rw.lapis", &walker("rw", "")),
         ],
     );
-    let e = err(load(&root, "rw.lapkernel"));
-    let common = root.join("kernels/common.lapkernel").display().to_string();
+    let e = err(load(&root, "rw.lapis"));
+    let common = root.join("kernels/common.lapis").display().to_string();
     assert!(e.contains(&format!("{common}:7:")), "{e}");
 
     // A shared function calling one kernel's own function.
     let root = package(
         "reach",
         &[
-            ("common.lapkernel", &COMMON.replace("0.5 * s", "mine(s)")),
+            ("common.lapis", &COMMON.replace("0.5 * s", "mine(s)")),
             (
-                "rw.lapkernel",
+                "rw.lapis",
                 &walker("rw", "").replace(
                     "  step {",
                     "  functions {\n    real mine(real s) {\n      return s;\n    }\n  }\n  step {",
@@ -219,7 +216,7 @@ fn shared_code_errors_name_its_file() {
             ),
         ],
     );
-    let e = err(load(&root, "rw.lapkernel"));
+    let e = err(load(&root, "rw.lapis"));
     assert!(
         e.contains("a shared function can only call built-ins and other shared functions"),
         "{e}"
@@ -230,17 +227,17 @@ fn shared_code_errors_name_its_file() {
         "runtime",
         &[
             (
-                "common.lapkernel",
+                "common.lapis",
                 "functions {\n  real third(vector v) {\n    return v[3];\n  }\n}\n",
             ),
             (
-                "rw.lapkernel",
+                "rw.lapis",
                 "kernel rw {\n  step {\n    real x = third(q);\n    propose(q, x - x);\n  }\n}\n",
             ),
         ],
     );
     let t: Arc<dyn Target> = Arc::new(DiagGaussian::std_normal(2));
-    let path = root.join("kernels/rw.lapkernel");
+    let path = root.join("kernels/rw.lapis");
     let sampler = Sampler::from_arg(path.to_str().unwrap(), &[]).unwrap();
     let mut k = sampler.build(t.clone(), 1, 1).unwrap();
     let e = run_chain(
@@ -254,7 +251,7 @@ fn shared_code_errors_name_its_file() {
         |_, _, _| Ok(()),
     )
     .unwrap_err();
-    let common = root.join("kernels/common.lapkernel").display().to_string();
+    let common = root.join("kernels/common.lapis").display().to_string();
     assert!(format!("{e:#}").contains(&format!("{common}:3:")), "{e:#}");
 }
 
@@ -265,10 +262,10 @@ fn kernels_without_shared_functions_are_unchanged() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
     for f in std::fs::read_dir(dir).unwrap() {
         let p = f.unwrap().path();
-        if p.extension().and_then(|x| x.to_str()) != Some("lapkernel") {
+        if p.extension().and_then(|x| x.to_str()) != Some("lapis") {
             continue;
         }
-        let k = LapKernelFile::load(&p).unwrap();
+        let k = LapisFile::load(&p).unwrap();
         assert!(
             k.package.is_empty() && k.package_sources.is_empty(),
             "{}",

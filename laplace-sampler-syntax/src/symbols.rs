@@ -1,5 +1,5 @@
 //! What an editor shows about the names in sampler files: the built-ins of
-//! a `.lapkernel` ([`builtins`]), the combinators of a `.lapsampler`
+//! a `.lapis` ([`builtins`]), the combinators of a `.lapsampler`
 //! ([`combinators`]), and every kernel a `.lapsampler` can name
 //! ([`kernel_index`]). Each is read from the table the checker uses, so it
 //! cannot drift from what is checked.
@@ -9,17 +9,17 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use laplace::package::{KERNELS_DIR, LAPKERNEL_EXTENSION};
+use laplace::package::{KERNELS_DIR, LAPIS_EXTENSION};
 
 use crate::builtin_kernels::BuiltIn;
-use crate::lapkernel::builtins::{Kind, Registry};
-use crate::lapkernel::doc::{
+use crate::lapis::builtins::{Kind, Registry};
+use crate::lapis::doc::{
     brief, function_text, kernel_doc, render, render_function, FunctionDoc, KernelDoc,
 };
-use crate::lapkernel::file::LapKernelFile;
+use crate::lapis::file::LapisFile;
 use crate::libraries::{installed, resolve_import, KernelPackage, Project};
 
-// ---- .lapkernel built-ins ------------------------------------------------------
+// ---- .lapis built-ins ------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltinKind {
@@ -31,7 +31,7 @@ pub enum BuiltinKind {
     Terminal,
 }
 
-/// A name a `.lapkernel` can use without declaring it.
+/// A name a `.lapis` can use without declaring it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Builtin {
     pub name: &'static str,
@@ -45,7 +45,7 @@ pub struct Builtin {
     pub needs_chain: bool,
 }
 
-/// Every `.lapkernel` built-in, from the checker's registry, in its order:
+/// Every `.lapis` built-in, from the checker's registry, in its order:
 /// context values, context functions, terminals, then the library.
 pub fn builtins() -> Vec<Builtin> {
     Registry::standard()
@@ -78,7 +78,7 @@ pub fn batch_builtins() -> Vec<Builtin> {
         .collect()
 }
 
-fn to_builtin(e: &crate::lapkernel::builtins::Entry) -> Builtin {
+fn to_builtin(e: &crate::lapis::builtins::Entry) -> Builtin {
     {
         Builtin {
             name: e.name,
@@ -101,7 +101,7 @@ fn to_builtin(e: &crate::lapkernel::builtins::Entry) -> Builtin {
 pub const ADAPT_DOC: &str = "\
 Marks a tuning value for warmup adaptation.
 
-```lapkernel
+```lapis
 real<lower=0> eps = 0.5 @adapt(step_size, target_accept = 0.574);
 vector<lower=0>[dim] m = rep_vector(1, dim) @adapt(metric);
 ```
@@ -109,7 +109,7 @@ vector<lower=0>[dim] m = rep_vector(1, dim) @adapt(metric);
 Adaptation is Stan's windowed warmup, run on the kernel from outside: the \
 kernel only reads the tagged values, and never writes them.
 
-- **When it runs.** `laplace sample --sampler k.lapkernel` adapts by default \
+- **When it runs.** `laplace sample --sampler k.lapis` adapts by default \
 (`--set adapt=false` turns it off). In a `.lapsampler` it runs only under \
 `adapt(k)`; a bare kernel there keeps its values.
 - **Warmup only.** Everything freezes when warmup ends: saved draws always \
@@ -125,7 +125,7 @@ pub const WARMUP_DOC: &str = "\
 *Experimental (sampler extensions A4).* Marks a `state` field that may only \
 be **written during warmup**:
 
-```lapkernel
+```lapis
 state {
   array[] vector[dim] archive @warmup;
 }
@@ -150,7 +150,7 @@ or a condition that is false after warmup for another reason, is not seen.";
 pub const ARRAY_DOC: &str = "\
 *Experimental (sampler extensions A4).* A **growable array**, one index:
 
-```lapkernel
+```lapis
 array[] real xs;               // empty
 append(xs, 1.5);               // size(xs) is 1, xs[1] is 1.5
 array[] vector[dim] archive;   // a[i] is a vector, a[i, j] a real
@@ -190,7 +190,7 @@ pub fn adapt_tags() -> &'static [AdaptTag] {
 Adapts a `real` step size by **dual averaging** (Hoffman & Gelman 2014, Stan's \
 constants: gamma 0.05, kappa 0.75, t0 10) toward the kernel's objective:
 
-```lapkernel
+```lapis
 @adapt(step_size, target_accept = 0.574)
 @adapt(step_size, stat = \"name\", target = x, increases = true|false)
 ```
@@ -259,7 +259,7 @@ autocorrelation, by BlackJAX's rule (`mclmc_find_L_and_step_size`, stage 3). \
 **MCLMC is approximate (unadjusted):** with no accept/reject step its \
 draws are biased, less so at smaller step sizes.
 
-```lapkernel
+```lapis
 @adapt(trajectory_length, from = \"ess\")
 @adapt(trajectory_length, from = \"ess\", factor = 0.4)
 ```
@@ -328,7 +328,7 @@ const COMBINATORS: &[Combinator] = &[
         name: "adapt",
         signature: "adapt(k, target_accept = ...)",
         doc: "adapt k's step size and metric during warmup, then freeze them. k is one kernel: a \
-              built-in other than nuts(), or a .lapkernel with @adapt tags. target_accept \
+              built-in other than nuts(), or a .lapis with @adapt tags. target_accept \
               (strictly between 0 and 1) overrides the kernel's default",
         settings: &["target_accept"],
         in_kernel_lines: true,
@@ -440,22 +440,22 @@ pub fn sampler_sections() -> &'static [&'static str] {
 
 /// Hover text for the `target` section (JAX step 5).
 pub const TARGET_DOC: &str = "\
-*Experimental (JAX backend).* The model, as lapkernel functions: runs with \
+*Experimental (JAX backend).* The model, as Lapis functions: runs with \
 `laplace sample --sampler <file> --backend jax --data data.json`.
 
 ```lapsampler
 target {
   data       { int<lower=0> N; vector[N] y; }
   parameters { real mu; real<lower=0> sigma; }
-  log_density = ./model.lapkernel::normal_model(y, mu, sigma);
+  log_density = ./model.lapis::normal_model(y, mu, sigma);
 }
 ```
 
-- `data { }` and `parameters { }` hold lapkernel declarations. Data: \
+- `data { }` and `parameters { }` hold Lapis declarations. Data: \
 `int`, `real`, `vector`, `matrix`, `array[] T` of those (its length is the \
 data's). Parameters: `real`, `vector`, `matrix`, with `<lower=...>` and/or \
 `<upper=...>`; the transforms are Stan's.
-- `log_density` names a function in a local file (`./f.lapkernel::name`, \
+- `log_density` names a function in a local file (`./f.lapis::name`, \
 with its directory's shared functions) or an imported package \
 (`pkg::name`), and passes it data and parameter names, nothing else.
 - The function must be pure and differentiable: no `*_rng`, no sampler \
@@ -528,7 +528,7 @@ transforms and their Jacobians are Stan's, and the CSV columns are Stan's \
             inside: "target",
             form: " = ",
             doc: "The **log density**: a function in a local file \
-(`./model.lapkernel::f(...)`) or an imported model package \
+(`./model.lapis::f(...)`) or an imported model package \
 (`pkg::f(...)`), given data and parameter names, nothing else. It must be \
 pure and differentiable (no `*_rng`, no sampler context).",
         },
@@ -719,16 +719,16 @@ pub struct SamplerSetting {
 #[derive(Clone, Debug, PartialEq)]
 pub enum KernelOrigin {
     /// `nuts`, `rwm`, `mala`, `hmc`: implemented in laplace-sample; and
-    /// `sgld`, `sghmc`, shipped `.lapkernel` sources run on the JAX backend.
+    /// `sgld`, `sghmc`, shipped `.lapis` sources run on the JAX backend.
     BuiltIn,
     /// A kernel package in the project's laplace.lock.
     Package { package: String, version: String },
-    /// A `.lapkernel` file in the project.
+    /// A `.lapis` file in the project.
     Local,
 }
 
 /// A value that can be set after a kernel's name: a built-in's setting or
-/// a `.lapkernel` tuning value.
+/// a `.lapis` tuning value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KernelSetting {
     pub name: String,
@@ -746,10 +746,10 @@ pub struct KernelSetting {
 #[derive(Clone, Debug, PartialEq)]
 pub struct KernelEntry {
     /// As written in a `.lapsampler`: `mala`, `langevin::mala`, or a path
-    /// relative to the sampler's directory (`./kernels/mine.lapkernel`).
+    /// relative to the sampler's directory (`./kernels/mine.lapis`).
     pub name: String,
     pub origin: KernelOrigin,
-    /// The `.lapkernel` file (`None` for a built-in; see
+    /// The `.lapis` file (`None` for a built-in; see
     /// [`BuiltIn::source`]). For a path dependency, the file in its own
     /// directory, not the cache copy builds read.
     pub file: Option<PathBuf>,
@@ -767,7 +767,7 @@ pub struct KernelEntry {
 
 /// Every kernel a `.lapsampler` in `from` can name: the built-ins, the
 /// kernels of each kernel package in `project`'s laplace.lock (installed,
-/// as `laplace sample` finds them), and local `.lapkernel` files, named by
+/// as `laplace sample` finds them), and local `.lapis` files, named by
 /// their path relative to `from`. A package that does not resolve is
 /// skipped; its message is in the second list.
 ///
@@ -805,7 +805,7 @@ pub fn kernel_index(project: &Project, from: &Path) -> (Vec<KernelEntry>, Vec<St
     files.dedup();
     for file in files {
         let name = relative_name(from, &file);
-        kernels.push(match LapKernelFile::load(&file) {
+        kernels.push(match LapisFile::load(&file) {
             // A5: shared functions only, not a kernel a sampler can name.
             Ok(f) if !f.has_kernel() => continue,
             Ok(f) => file_entry(&f, name.clone(), KernelOrigin::Local, file, "local file"),
@@ -843,7 +843,7 @@ fn builtin_entry(b: BuiltIn) -> KernelEntry {
 }
 
 /// JAX step 9: `sgld` and `sghmc`, built-in by name but written as
-/// `.lapkernel` sources (`builtin_kernels::JAX_KERNELS`), so their entries
+/// `.lapis` sources (`builtin_kernels::JAX_KERNELS`), so their entries
 /// come from those sources like a file's: docs, tuning values, terminals.
 /// `file` is `None`, as for the other built-ins.
 pub fn jax_kernel_entries() -> Vec<KernelEntry> {
@@ -856,8 +856,8 @@ pub fn jax_kernel_entries() -> Vec<KernelEntry> {
                 .map(|(name, src)| (name, src, "built-in, population")),
         )
         .map(|(name, src, label)| {
-            let file = PathBuf::from(format!("{name}.lapkernel"));
-            match LapKernelFile::from_source(&format!("{name}.lapkernel"), src.to_string()) {
+            let file = PathBuf::from(format!("{name}.lapis"));
+            match LapisFile::from_source(&format!("{name}.lapis"), src.to_string()) {
                 Ok(f) => KernelEntry {
                     file: None,
                     ..file_entry(&f, name.to_string(), KernelOrigin::BuiltIn, file, label)
@@ -876,12 +876,10 @@ fn package_entry(p: &KernelPackage, name: &str) -> KernelEntry {
     };
     // A path dependency's own file, not the cache copy that is overwritten
     // on the next resolve: that is the one to open and edit.
-    let file = p
-        .source_dir
-        .as_ref()
-        .unwrap_or(&p.dir)
-        .join(KERNELS_DIR)
-        .join(format!("{name}.{LAPKERNEL_EXTENSION}"));
+    let file = laplace::package::lapis_file(
+        &p.source_dir.as_ref().unwrap_or(&p.dir).join(KERNELS_DIR),
+        name,
+    );
     match load_package_kernel(p, name) {
         Ok(f) => file_entry(&f, spec, origin, file, &package_origin(p, name)),
         Err(e) => failed(spec, origin, file, e),
@@ -889,7 +887,7 @@ fn package_entry(p: &KernelPackage, name: &str) -> KernelEntry {
 }
 
 fn file_entry(
-    f: &LapKernelFile,
+    f: &LapisFile,
     name: String,
     origin: KernelOrigin,
     file: PathBuf,
@@ -931,16 +929,14 @@ fn failed(name: String, origin: KernelOrigin, file: PathBuf, e: anyhow::Error) -
     }
 }
 
-/// `.lapkernel` files under `dir`, skipping hidden directories and build
+/// `.lapis` files under `dir`, skipping hidden directories and build
 /// output, at most 8 levels down.
-/// The `.lapkernel` files directly in `dir`, and under `dir/kernels`.
+/// The `.lapis` files directly in `dir`, and under `dir/kernels`.
 fn find_nearby_kernel_files(dir: &Path, out: &mut Vec<PathBuf>) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file()
-                && path.extension().and_then(|e| e.to_str()) == Some(LAPKERNEL_EXTENSION)
-            {
+            if path.is_file() && laplace::package::is_lapis_path(&path) {
                 out.push(path);
             }
         }
@@ -963,14 +959,14 @@ fn find_kernel_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             if !name.starts_with('.') && name != "target" && name != "node_modules" {
                 find_kernel_files(&path, depth + 1, out);
             }
-        } else if path.extension().and_then(|e| e.to_str()) == Some(LAPKERNEL_EXTENSION) {
+        } else if laplace::package::is_lapis_path(&path) {
             out.push(path);
         }
     }
 }
 
-/// `file` as a `.lapsampler` in `from` writes it: `./x.lapkernel`,
-/// `../k/x.lapkernel`; the absolute path if they share no root.
+/// `file` as a `.lapsampler` in `from` writes it: `./x.lapis`,
+/// `../k/x.lapis`; the absolute path if they share no root.
 fn relative_name(from: &Path, file: &Path) -> String {
     let a: Vec<Component> = from.components().collect();
     let b: Vec<Component> = file.components().collect();
@@ -996,13 +992,13 @@ fn relative_name(from: &Path, file: &Path) -> String {
 // ---- documentation -------------------------------------------------------------
 
 /// A kernel of an imported package, loaded and checked.
-pub fn load_package_kernel(p: &KernelPackage, name: &str) -> anyhow::Result<LapKernelFile> {
+pub fn load_package_kernel(p: &KernelPackage, name: &str) -> anyhow::Result<LapisFile> {
     p.load_kernel(name)
 }
 
 fn package_origin(p: &KernelPackage, name: &str) -> String {
     format!(
-        "{} {}, {KERNELS_DIR}/{name}.{LAPKERNEL_EXTENSION}",
+        "{} {}, {KERNELS_DIR}/{name}.{LAPIS_EXTENSION}",
         p.name, p.version
     )
 }
@@ -1010,16 +1006,16 @@ fn package_origin(p: &KernelPackage, name: &str) -> String {
 /// A model package's functions, in file then source order, each with the
 /// file it is in (`models/<file>`) and that file's text. Files that do not
 /// parse are skipped (`laplace test` reports them).
-fn model_functions(p: &KernelPackage) -> Vec<(crate::lapkernel::ast::FunDef, String, String)> {
+fn model_functions(p: &KernelPackage) -> Vec<(crate::lapis::ast::FunDef, String, String)> {
     let dir = p.dir.join(p.functions_dir());
     let mut out = vec![];
     for stem in laplace::package::model_files(&p.dir).unwrap_or_default() {
-        let file = format!("{stem}.{LAPKERNEL_EXTENSION}");
+        let file = format!("{stem}.{LAPIS_EXTENSION}");
         let shown = format!("{}/{file}", p.functions_dir());
         let Ok(src) = std::fs::read_to_string(dir.join(&file)) else {
             continue;
         };
-        if let Ok(k) = crate::lapkernel::parse::parse(&shown, &src) {
+        if let Ok(k) = crate::lapis::parse::parse(&shown, &src) {
             for f in k.shared {
                 out.push((f, shown.clone(), src.clone()));
             }
@@ -1103,7 +1099,7 @@ fn doc_package(project: &Project, name: &str) -> Result<KernelPackage, String> {
 
 /// `laplace sampler doc <spec>`: `pkg::kernel` (a kernel package of
 /// `project`), `pkg::function` (a model package), `pkg` (either), a
-/// `.lapkernel` path, or a built-in.
+/// `.lapis` path, or a built-in.
 pub fn doc(spec: &str, project: &Project) -> anyhow::Result<String> {
     if let Some((package, name)) = spec.split_once("::") {
         let p = doc_package(project, package).map_err(anyhow::Error::msg)?;
@@ -1113,15 +1109,15 @@ pub fn doc(spec: &str, project: &Project) -> anyhow::Result<String> {
         let file = load_package_kernel(&p, name)?;
         return Ok(render(&kernel_doc(&file, spec, &package_origin(&p, name))));
     }
-    if spec.ends_with(&format!(".{LAPKERNEL_EXTENSION}")) {
-        let file = LapKernelFile::load(Path::new(spec))?;
+    if laplace::package::is_lapis_spec(spec) {
+        let file = LapisFile::load(Path::new(spec))?;
         return Ok(render(&kernel_doc(&file, spec, "local file")));
     }
     if let Ok(b) = BuiltIn::parse(spec) {
         return Ok(b.doc());
     }
     // Rough edge 68: the kernels built in by name but written as
-    // `.lapkernel` (demc, demcz, sgld, sghmc) are documented from their
+    // `.lapis` (demc, demcz, sgld, sghmc) are documented from their
     // sources, like a kernel file.
     if let Some(entry) = jax_kernel_entries().into_iter().find(|e| e.name == spec) {
         return match entry.error {
@@ -1135,7 +1131,7 @@ pub fn doc(spec: &str, project: &Project) -> anyhow::Result<String> {
         }
     }
     anyhow::bail!(
-        "expected `<package>::<kernel>`, `<package>::<function>`, `<package>` or a .lapkernel \
+        "expected `<package>::<kernel>`, `<package>::<function>`, `<package>` or a .lapis \
          file, got `{spec}`"
     )
 }

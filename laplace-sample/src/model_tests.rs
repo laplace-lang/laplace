@@ -37,13 +37,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use laplace::manifest::{self, PackageKind};
-use laplace::package::{self, LAPKERNEL_EXTENSION, MODELS_DIR};
-use laplace_sampler_syntax::lapkernel::ast::{FunDef, Span, TypeExpr};
-use laplace_sampler_syntax::lapkernel::builtins::Registry;
-use laplace_sampler_syntax::lapkernel::check::{check_target, Checked};
-use laplace_sampler_syntax::lapkernel::file::package_functions;
-use laplace_sampler_syntax::lapkernel::jax::reachable_from;
-use laplace_sampler_syntax::lapkernel::types::{Size, Ty};
+use laplace::package::{self, LAPIS_EXTENSION, MODELS_DIR};
+use laplace_sampler_syntax::lapis::ast::{FunDef, Span, TypeExpr};
+use laplace_sampler_syntax::lapis::builtins::Registry;
+use laplace_sampler_syntax::lapis::check::{check_target, Checked};
+use laplace_sampler_syntax::lapis::file::package_functions;
+use laplace_sampler_syntax::lapis::jax::reachable_from;
+use laplace_sampler_syntax::lapis::types::{Size, Ty};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -197,9 +197,9 @@ fn read_package(dir: &Path, errors: &mut Vec<String>) -> anyhow::Result<Package>
     let label = |f: &str| format!("{MODELS_DIR}/{f}");
     // Each file parses and holds functions only.
     for stem in package::model_files(dir)? {
-        let f = format!("{stem}.{LAPKERNEL_EXTENSION}");
+        let f = format!("{stem}.{LAPIS_EXTENSION}");
         let src = std::fs::read_to_string(models.join(&f))?;
-        match crate::lapkernel::parse::parse(&label(&f), &src) {
+        match crate::lapis::parse::parse(&label(&f), &src) {
             Err(e) => errors.push(e.to_string()),
             Ok(k) if k.has_kernel => errors.push(format!(
                 "{}: holds a kernel; a model package holds functions only (kernels go in a \

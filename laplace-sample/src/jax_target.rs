@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use laplace_sampler_syntax::lapkernel::builtins::Registry;
-use laplace_sampler_syntax::lapkernel::jax_emit;
+use laplace_sampler_syntax::lapis::builtins::Registry;
+use laplace_sampler_syntax::lapis::jax_emit;
 use laplace_sampler_syntax::lapsampler::target::{eval, Num, Shape, TargetSpec, TargetVar};
 
 /// One parameter on the unconstrained scale.
@@ -105,7 +105,7 @@ pub fn constrain(u: f64, lower: Option<f64>, upper: Option<f64>) -> f64 {
 /// A finite bound, or none (`-inf` as a lower bound is no bound, as in
 /// Stan).
 fn bound(
-    e: Option<&laplace_sampler_syntax::lapkernel::ast::Expr>,
+    e: Option<&laplace_sampler_syntax::lapis::ast::Expr>,
     env: &HashMap<String, Num>,
     lower: bool,
 ) -> anyhow::Result<Option<f64>> {
@@ -120,7 +120,7 @@ fn bound(
 }
 
 fn size(
-    e: &laplace_sampler_syntax::lapkernel::ast::Expr,
+    e: &laplace_sampler_syntax::lapis::ast::Expr,
     env: &HashMap<String, Num>,
     what: &str,
 ) -> anyhow::Result<usize> {
@@ -316,7 +316,7 @@ fn kind(shape: &Shape) -> Value {
 /// What the child needs for the target, and the layout this side
 /// constrains with.
 pub struct Prepared {
-    /// `cfg["lapkernel_target"]`.
+    /// `cfg["lapis_target"]`.
     pub config: Value,
     pub layout: Layout,
 }
@@ -509,7 +509,7 @@ pub fn compile(spec: &TargetSpec) -> anyhow::Result<PathBuf> {
 /// `check::check_target`) into `<cache>/targets/<hash>/target.py`, with
 /// `TARGET` its Python name. `label` names where they came from.
 pub fn compile_function(
-    checked: &laplace_sampler_syntax::lapkernel::check::Checked,
+    checked: &laplace_sampler_syntax::lapis::check::Checked,
     label: &str,
     entry: &str,
 ) -> anyhow::Result<PathBuf> {
@@ -519,7 +519,7 @@ pub fn compile_function(
 /// [`compile_function`] with several entry points, each bound to a module
 /// constant (`jax_emit::emit_target_entries`).
 pub fn compile_entries(
-    checked: &laplace_sampler_syntax::lapkernel::check::Checked,
+    checked: &laplace_sampler_syntax::lapis::check::Checked,
     label: &str,
     entries: &[(&str, &str)],
 ) -> anyhow::Result<PathBuf> {
@@ -599,14 +599,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(
-            d.join("m.lapkernel"),
+            d.join("m.lapis"),
             "functions {\n  real prior(real mu) { return normal_lpdf(mu | 0, 1); }\n  \
              real lik(vector y, vector w, real mu) { return normal_lpdf(y | mu, 1) + sum(w); }\n}\n",
         )
         .unwrap();
         let src = "sampler s {\n  target {\n    data { int N; int M; batch(2) { vector[N] y; vector[M] w; } }\n    \
-                   parameters { real mu; }\n    log_prior = ./m.lapkernel::prior(mu);\n    \
-                   log_likelihood = ./m.lapkernel::lik(y, w, mu);\n  }\n  kernel { rest : sgld(); }\n}\n";
+                   parameters { real mu; }\n    log_prior = ./m.lapis::prior(mu);\n    \
+                   log_likelihood = ./m.lapis::lik(y, w, mu);\n  }\n  kernel { rest : sgld(); }\n}\n";
         let f = laplace_sampler_syntax::lapsampler::SamplerFile::from_source(
             "s.lapsampler",
             src.into(),

@@ -51,7 +51,7 @@ toml = "0.8"
 tempfile = "3"
 
 [features]
-# Wall-time counters in the .lapkernel interpreter (A3 review): per native
+# Wall-time counters in the .lapis interpreter (A3 review): per native
 # function, per matrix/vector operator, per step. Off by default; nothing
 # is compiled in without it. See src/profile.rs.
 profile = []

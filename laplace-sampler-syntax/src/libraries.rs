@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 
 use laplace::manifest::PackageKind;
-use laplace::package::{kernel_names, KERNELS_DIR, LAPKERNEL_EXTENSION, MODELS_DIR};
+use laplace::package::{kernel_names, KERNELS_DIR, LAPIS_EXTENSION, MODELS_DIR};
 use laplace::resolve::{self, lockfile};
 
 /// The project a `.lapsampler` is used in: the current directory, as for
@@ -62,7 +62,7 @@ impl KernelPackage {
         }
     }
 
-    /// Its kernels: the stems of `kernels/*.lapkernel`, without the files
+    /// Its kernels: the stems of `kernels/*.lapis`, without the files
     /// that hold only shared functions (A5). None for a model package.
     pub fn kernels(&self) -> Vec<String> {
         if self.kind == PackageKind::Models {
@@ -75,33 +75,32 @@ impl KernelPackage {
             .collect()
     }
 
-    /// `kernels/<name>.lapkernel` parses and has no kernel (A5). A file
+    /// `kernels/<name>.lapis` parses and has no kernel (A5). A file
     /// that does not parse counts as a kernel, so its error is reported.
     fn is_functions_only(&self, name: &str) -> bool {
-        let file = self
-            .dir
-            .join(KERNELS_DIR)
-            .join(format!("{name}.{LAPKERNEL_EXTENSION}"));
+        let file = laplace::package::lapis_file(&self.dir.join(KERNELS_DIR), name);
         std::fs::read_to_string(&file)
             .ok()
-            .and_then(|src| {
-                crate::lapkernel::parse::parse(&display_path(&self.name, name), &src).ok()
-            })
+            .and_then(|src| crate::lapis::parse::parse(&display_path(&self.name, name), &src).ok())
             .is_some_and(|k| !k.has_kernel)
     }
 
     /// Load and check `name`, with the package's shared functions (A5).
     /// Messages name files `<package>/kernels/<file>`.
-    pub fn load_kernel(&self, name: &str) -> anyhow::Result<crate::lapkernel::file::LapKernelFile> {
+    pub fn load_kernel(&self, name: &str) -> anyhow::Result<crate::lapis::file::LapisFile> {
         let file = self.kernel_file(name).map_err(anyhow::Error::msg)?;
         let src = std::fs::read_to_string(&file)
             .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", file.display()))?;
         let package = self.name.clone();
-        crate::lapkernel::file::LapKernelFile::from_source_in(
+        let own = file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        crate::lapis::file::LapisFile::from_source_in(
             &display_path(&self.name, name),
             src,
             &self.dir.join(KERNELS_DIR),
-            &format!("{name}.{LAPKERNEL_EXTENSION}"),
+            &own,
             &move |f: &str| format!("{package}/{KERNELS_DIR}/{f}"),
         )
     }
@@ -115,10 +114,7 @@ impl KernelPackage {
                 self.name, self.name
             ));
         }
-        let file = self
-            .dir
-            .join(KERNELS_DIR)
-            .join(format!("{name}.{LAPKERNEL_EXTENSION}"));
+        let file = laplace::package::lapis_file(&self.dir.join(KERNELS_DIR), name);
         if file.is_file() {
             if self.is_functions_only(name) {
                 return Err(format!(
@@ -199,8 +195,8 @@ pub fn installed(project: &Project) -> Vec<Result<KernelPackage, String>> {
         .collect()
 }
 
-/// A kernel's display path: `<package>/kernels/<name>.lapkernel`, never the
+/// A kernel's display path: `<package>/kernels/<name>.lapis`, never the
 /// machine-specific cache path (messages, provenance).
 pub fn display_path(package: &str, kernel: &str) -> String {
-    format!("{package}/{KERNELS_DIR}/{kernel}.{LAPKERNEL_EXTENSION}")
+    format!("{package}/{KERNELS_DIR}/{kernel}.{LAPIS_EXTENSION}")
 }

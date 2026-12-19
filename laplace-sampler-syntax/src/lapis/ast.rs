@@ -1,4 +1,4 @@
-//! The .lapkernel syntax tree. Every node that can be the subject of an
+//! The .lapis syntax tree. Every node that can be the subject of an
 //! error carries the [`Span`] (line and column) where it starts.
 
 use std::fmt;

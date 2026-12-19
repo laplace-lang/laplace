@@ -306,11 +306,11 @@ impl PackageManifest {
 ///
 /// - `functions` (the default): `.stan` / `.laplacelib` sources, used from a
 ///   model's `library { }` block. Every package before kernel packages.
-/// - `kernels`: `.lapkernel` files under `kernels/`, used from a
+/// - `kernels`: `.lapis` files under `kernels/`, used from a
 ///   `.lapsampler`'s `library { }` block by `laplace-sample` (Phase 4). The
 ///   compiler installs, locks and checksums them like any package, and never
 ///   compiles them.
-/// - `models` (JAX step 7): functions-only `.lapkernel` files under
+/// - `models` (JAX step 7): functions-only `.lapis` files under
 ///   `models/`, the log densities a `.lapsampler`'s `target { }` names as
 ///   `package::function`. Handled like `kernels`: installed, locked and
 ///   checksummed, never compiled by this crate.

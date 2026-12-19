@@ -55,7 +55,7 @@ model {
 ",
             target: "data { int<lower=0> N; vector[N] y; }
     parameters { real mu; real<lower=0> sigma; }
-    log_density = ./normal.lapkernel::normal_model(y, mu, sigma);",
+    log_density = ./normal.lapis::normal_model(y, mu, sigma);",
             data: json!({"N": 4, "y": [0.3, -1.2, 2.5, 0.9]}),
         },
         // Every kind of bound, bounds from the data, vector parameters.
@@ -90,7 +90,7 @@ model {
       real<lower=lo, upper=hi> c;
       vector<lower=-2, upper=lo>[2] w;
     }
-    log_density = ./bounds.lapkernel::bounded(lo, hi, a, b, v, c, w);",
+    log_density = ./bounds.lapis::bounded(lo, hi, a, b, v, c, w);",
             data: json!({"lo": 0.25, "hi": 4.0}),
         },
         // A matrix parameter (its layout), sizes from the data, an int
@@ -133,7 +133,7 @@ model {
       array[] int<lower=1, upper=J> g;
     }
     parameters { matrix[J, 2] B; vector<lower=0>[J] tau; real<lower=0, upper=1> rho; }
-    log_density = ./grouped.lapkernel::grouped(X, y, g, B, tau, rho);",
+    log_density = ./grouped.lapis::grouped(X, y, g, B, tau, rho);",
             data: json!({
                 "K": 5, "J": 3,
                 "X": [[1.0, 0.5], [0.2, -1.0], [1.5, 0.3], [-0.7, 0.8], [0.4, 0.4]],
@@ -190,7 +190,7 @@ fn targets_agree_with_the_same_model_in_stan() {
     let mut stan_side = vec![];
     for c in cases() {
         std::fs::write(dir.join(format!("{}.stan", c.name)), c.stan).unwrap();
-        std::fs::write(dir.join(format!("{}.lapkernel", c.name)), c.functions).unwrap();
+        std::fs::write(dir.join(format!("{}.lapis", c.name)), c.functions).unwrap();
         let data = dir.join(format!("{}.json", c.name));
         std::fs::write(&data, c.data.to_string()).unwrap();
         let sampler = dir.join(format!("{}.lapsampler", c.name));
@@ -322,7 +322,7 @@ fn sampler(target: &str, kernel: &str) -> String {
     )
 }
 
-const DENSITY: &str = "log_density = ./model.lapkernel::normal_model(y, mu, sigma);";
+const DENSITY: &str = "log_density = ./model.lapis::normal_model(y, mu, sigma);";
 
 /// 40 observations, mean about 3.2, sd about 1.8.
 fn normal_data() -> serde_json::Value {
@@ -336,7 +336,7 @@ fn target_dir(name: &str) -> PathBuf {
     let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("jax_target_{name}"));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    std::fs::write(d.join("model.lapkernel"), NORMAL_FUNCTIONS).unwrap();
+    std::fs::write(d.join("model.lapis"), NORMAL_FUNCTIONS).unwrap();
     std::fs::write(d.join("fit.lapsampler"), sampler(DENSITY, "rest : mala();")).unwrap();
     std::fs::write(d.join("d.json"), normal_data().to_string()).unwrap();
     std::fs::write(
@@ -378,7 +378,7 @@ fn a_target_and_its_data_are_checked_first() {
     write(
         "drawing.lapsampler",
         &sampler(
-            "log_density = ./model.lapkernel::drawing(y, mu, sigma);",
+            "log_density = ./model.lapis::drawing(y, mu, sigma);",
             "rest : mala();",
         ),
     );
@@ -496,12 +496,12 @@ fn csv_columns(path: &std::path::Path) -> (Vec<String>, Vec<Vec<f64>>, String) {
 
 /// A target samples: Stan's columns, constrained draws, the posterior's
 /// mean, and a provenance line for the functions. With the built-in mala
-/// and with a `.lapkernel` inside `adapt(...)`.
+/// and with a `.lapis` inside `adapt(...)`.
 #[test]
 #[ignore = "needs LAPLACE_PYTHON with jax"]
 fn a_target_samples_on_the_jax_backend() {
     let d = target_dir("sample");
-    let mala = repo().join("laplace-sample/kernels/mala.lapkernel");
+    let mala = repo().join("laplace-sample/kernels/mala.lapis");
     std::fs::write(
         d.join("own.lapsampler"),
         sampler(
@@ -541,7 +541,7 @@ fn a_target_samples_on_the_jax_backend() {
             assert_eq!(&head[head.len() - 2..], ["mu", "sigma"], "{file}");
             assert!(text.starts_with("# model = fit\n"), "{text}");
             assert!(
-                text.contains("\n# laplace_target = normal_model (./model.lapkernel, sha256: "),
+                text.contains("\n# laplace_target = normal_model (./model.lapis, sha256: "),
                 "{text}"
             );
             assert_eq!(rows.len(), 1000);
@@ -602,7 +602,7 @@ fn a_lapsampler_kernel_runs_on_a_python_target() {
 // ---- JAX step 6: the target built-ins against Stan's own --------------------------
 
 /// Each term is one expression, written the same in Stan and in a
-/// lapkernel target; `k` in the data picks it. The matrix-valued built-ins
+/// Lapis target; `k` in the data picks it. The matrix-valued built-ins
 /// are summed against fixed weights (`.* W`), so a transposed or permuted
 /// result is caught.
 const TERMS: &[&str] = &[
@@ -697,7 +697,7 @@ model {
       matrix[4, 4] W44; matrix[3, 3] W33; matrix[4, 2] W42; matrix[3, 2] W32; matrix[2, 3] W23;
     }
     parameters { vector[4] theta; }
-    log_density = ./builtins.lapkernel::terms(k, theta, n, T, b, c, y, x, x2, p, p2, S, L, B,
+    log_density = ./builtins.lapis::terms(k, theta, n, T, b, c, y, x, x2, p, p2, S, L, B,
                                               W44, W33, W42, W32, W23);"
         .to_string();
     (stan, lap, target)
@@ -721,7 +721,7 @@ fn builtin_data(k: usize) -> serde_json::Value {
     })
 }
 
-/// Every built-in added for targets (JAX step 6), through a lapkernel
+/// Every built-in added for targets (JAX step 6), through a Lapis
 /// target on the JAX backend, against the same expression in Stan:
 /// values (with constants: `target +=` keeps them) and gradients.
 /// The Stan side's values and gradients per term, and the JAX side's
@@ -734,7 +734,7 @@ fn builtin_runs(precision: &str) -> (Vec<(Vec<f64>, Vec<Vec<f64>>)>, Vec<serde_j
     std::fs::create_dir_all(&dir).unwrap();
     let (stan, lap, target) = builtin_files();
     std::fs::write(dir.join("builtins.stan"), stan).unwrap();
-    std::fs::write(dir.join("builtins.lapkernel"), lap).unwrap();
+    std::fs::write(dir.join("builtins.lapis"), lap).unwrap();
     let sampler = dir.join("builtins.lapsampler");
     std::fs::write(
         &sampler,

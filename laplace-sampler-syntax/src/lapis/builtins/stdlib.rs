@@ -1,7 +1,7 @@
 //! The kernel standard library beyond v1: Stan's names and meanings, for
 //! the types a kernel has (`int`, `real`, `vector`, `matrix`). One row per
 //! function; the implementations are in laplace-sample
-//! (`lapkernel::natives::stdlib`), keyed by the same names.
+//! (`lapis::natives::stdlib`), keyed by the same names.
 //!
 //! Conventions, shared by every row (`docs/sampler/kernel-functions.md`):
 //! - **Elementwise** functions take a real, a vector or a matrix and return
@@ -20,7 +20,7 @@ use super::{
     bad_args, binary_math_sig, broadcast_type, const_size, reduce_sig, unary_math_sig,
     vector_map_sig, Entry, Kind, SigFn,
 };
-use crate::lapkernel::types::{Size, Ty};
+use crate::lapis::types::{Size, Ty};
 
 /// Name, signatures, documentation, RNG use ("none" for none), type rule.
 type Row = (

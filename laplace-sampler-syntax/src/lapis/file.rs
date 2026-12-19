@@ -1,4 +1,4 @@
-//! A `.lapkernel` file, parsed and checked (Phase 2.4). laplace-sample runs
+//! A `.lapis` file, parsed and checked (Phase 2.4). laplace-sample runs
 //! one as an `InterpretedKernel`.
 
 use std::path::Path;
@@ -8,16 +8,16 @@ use super::builtins::Registry;
 use super::check::{check_in_package, AdaptKind, Checked};
 use super::parse::parse;
 
-/// A parsed `.lapkernel` file, checked without a dimension (types and
-/// structure); [`LapKernelFile::check`] re-checks it with the block size.
+/// A parsed `.lapis` file, checked without a dimension (types and
+/// structure); [`LapisFile::check`] re-checks it with the block size.
 #[derive(Clone, Debug, PartialEq)]
-pub struct LapKernelFile {
+pub struct LapisFile {
     /// The path as given (messages, provenance).
     pub path: String,
     pub source: String,
     pub parsed: KernelFile,
     /// The shared functions of the other files in its package (A5): the
-    /// `.lapkernel` files in the same directory, by file name.
+    /// `.lapis` files in the same directory, by file name.
     pub package: Vec<FunDef>,
     /// The files those come from, as `(name for messages, source)`, in the
     /// same order: they are part of what runs, so provenance hashes them.
@@ -27,7 +27,7 @@ pub struct LapKernelFile {
     pub package_skipped: Vec<String>,
 }
 
-/// The shared functions of every `.lapkernel` file in `dir` except
+/// The shared functions of every `.lapis` file in `dir` except
 /// `exclude` (a file name), in file-name order. `label` names a file for
 /// messages from its file name. Files that do not parse are skipped (their
 /// own check reports them) and listed.
@@ -40,9 +40,7 @@ pub fn package_functions(
         .map(|rd| {
             rd.filter_map(|e| e.ok())
                 .map(|e| e.path())
-                .filter(|p| {
-                    p.is_file() && p.extension().and_then(|x| x.to_str()) == Some("lapkernel")
-                })
+                .filter(|p| p.is_file() && laplace::package::is_lapis_path(p))
                 .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
                 .collect()
         })
@@ -77,9 +75,9 @@ fn errors(es: Vec<super::LapError>) -> anyhow::Error {
     anyhow::anyhow!("{}", lines.join("\n"))
 }
 
-impl LapKernelFile {
+impl LapisFile {
     /// Read and check `path`, with the shared functions of the other
-    /// `.lapkernel` files in its directory (its package, A5).
+    /// `.lapis` files in its directory (its package, A5).
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let source = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
@@ -145,6 +143,10 @@ impl LapKernelFile {
             dim,
             &Registry::standard(),
         )
+        .map(|mut checked| {
+            checked.warnings.extend(self.legacy_extension_warnings());
+            checked
+        })
         .map_err(|es| {
             if self.package_skipped.is_empty() {
                 return errors(es);
@@ -156,6 +158,19 @@ impl LapKernelFile {
                 self.package_skipped.join(", ")
             )
         })
+    }
+
+    /// 0.7 renamed `.lapkernel` to `.lapis`: one warning for this file and
+    /// one for each package file it reads that still has the old name.
+    pub fn legacy_extension_warnings(&self) -> Vec<super::LapError> {
+        let start = super::ast::Span { line: 1, col: 1 };
+        std::iter::once(self.path.as_str())
+            .chain(self.package_sources.iter().map(|(label, _)| label.as_str()))
+            .filter_map(|f| {
+                laplace::package::legacy_extension_message(f)
+                    .map(|m| super::LapError::new(f, start, m))
+            })
+            .collect()
     }
 
     /// A kernel, or (A5) a file of shared functions only.

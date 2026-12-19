@@ -1,4 +1,4 @@
-//! `.lapkernel`: kernels written in a small Stan-like language (Level 3).
+//! `.lapis`: kernels written in a small Stan-like language (Level 3).
 //!
 //! - [`parse`]: grammar (pest) and syntax tree, with line/column spans;
 //! - [`check`]: static checks (2.2) against the built-in registry
@@ -22,7 +22,7 @@ use std::fmt;
 
 use ast::Span;
 
-/// An error in a `.lapkernel` file, pointing at `file:line:column`.
+/// An error in a `.lapis` file, pointing at `file:line:column`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LapError {
     pub file: String,
@@ -75,11 +75,11 @@ kernel mala {
 "#;
 
     fn ok(src: &str) -> KernelFile {
-        parse("t.lapkernel", src).unwrap_or_else(|e| panic!("{e}"))
+        parse("t.lapis", src).unwrap_or_else(|e| panic!("{e}"))
     }
 
     fn err(src: &str) -> String {
-        parse("t.lapkernel", src).unwrap_err().to_string()
+        parse("t.lapis", src).unwrap_err().to_string()
     }
 
     #[test]
@@ -262,13 +262,13 @@ kernel everything {
             let e = err(&format!(
                 "kernel k {{\n  step {{\n    real {kw} = 1;\n  }}\n}}\n"
             ));
-            assert!(e.starts_with("t.lapkernel:3:10: syntax error"), "{e}");
+            assert!(e.starts_with("t.lapis:3:10: syntax error"), "{e}");
         }
         // ... but only whole words: `breaker` is an ordinary name.
         ok("kernel k { step { real breaker = 1; real continued = breaker; move(q); } }");
         // and they take no argument, unlike `return`.
         let e = err("kernel k {\n  step {\n    while (1) { break 2; }\n  }\n}\n");
-        assert!(e.starts_with("t.lapkernel:3:17: syntax error"), "{e}");
+        assert!(e.starts_with("t.lapis:3:17: syntax error"), "{e}");
     }
 
     #[test]
@@ -286,11 +286,11 @@ kernel everything {
         let e = err("kernel k {\n  step {\n    real x = 1\n    move(q);\n  }\n}\n");
         assert_eq!(
             e,
-            "t.lapkernel:3:15: syntax error: missing `;` at the end of this line"
+            "t.lapis:3:15: syntax error: missing `;` at the end of this line"
         );
         let e = err("kernel k {\n  step {\n    real x = f(1) // note\n\n    move(q);\n  }\n}\n");
         assert!(
-            e.starts_with("t.lapkernel:3:18: syntax error: missing `;`"),
+            e.starts_with("t.lapis:3:18: syntax error: missing `;`"),
             "{e}"
         );
     }
@@ -299,19 +299,19 @@ kernel everything {
     fn unknown_section_is_reported_where_it_starts() {
         let e =
             err("kernel k {\n  tuning { }\n  params { real eps = 1; }\n  step { move(q); }\n}\n");
-        assert!(e.starts_with("t.lapkernel:3:3: syntax error"), "{e}");
+        assert!(e.starts_with("t.lapis:3:3: syntax error"), "{e}");
     }
 
     #[test]
     fn unclosed_block_is_reported_at_end_of_file() {
         let e = err("kernel k {\n  step {\n    move(q);\n");
-        assert!(e.starts_with("t.lapkernel:4:1: syntax error"), "{e}");
+        assert!(e.starts_with("t.lapis:4:1: syntax error"), "{e}");
     }
 
     #[test]
     fn keyword_as_a_name_is_rejected() {
         let e = err("kernel k {\n  step {\n    real for = 1;\n  }\n}\n");
-        assert!(e.starts_with("t.lapkernel:3:10: syntax error"), "{e}");
+        assert!(e.starts_with("t.lapis:3:10: syntax error"), "{e}");
         assert!(e.contains("a name"), "{e}");
     }
 
@@ -319,7 +319,7 @@ kernel everything {
     fn expected_lists_do_not_repeat_names() {
         let e = err("kernel k {\n  step {\n    real x = f(1) g;\n  }\n}\n");
         assert!(
-            e.starts_with("t.lapkernel:3:19: syntax error: expected "),
+            e.starts_with("t.lapis:3:19: syntax error: expected "),
             "{e}"
         );
         assert_eq!(e.matches("an operator").count(), 1, "{e}");
@@ -329,7 +329,7 @@ kernel everything {
     fn missing_kernel_keyword() {
         let e = err("//@laplace\nkernl k { step { move(q); } }\n");
         assert!(
-            e.starts_with("t.lapkernel:2:1: syntax error: expected `kernel`"),
+            e.starts_with("t.lapis:2:1: syntax error: expected `kernel`"),
             "{e}"
         );
     }
@@ -338,7 +338,7 @@ kernel everything {
     fn bad_operator_points_at_the_column() {
         let e = err("kernel k {\n  step {\n    real x = 1 +* 2;\n  }\n}\n");
         assert!(
-            e.starts_with("t.lapkernel:3:17: syntax error: expected an expression"),
+            e.starts_with("t.lapis:3:17: syntax error: expected an expression"),
             "{e}"
         );
     }

@@ -2514,8 +2514,8 @@ mod tests {
     use super::*;
 
     fn run(src: &str, dim: Option<usize>) -> Result<Checked, Vec<String>> {
-        let k = parse("k.lapkernel", src).unwrap_or_else(|e| panic!("parse: {e}"));
-        check("k.lapkernel", &k, dim, &Registry::standard())
+        let k = parse("k.lapis", src).unwrap_or_else(|e| panic!("parse: {e}"));
+        check("k.lapis", &k, dim, &Registry::standard())
             .map_err(|es| es.iter().map(|e| e.to_string()).collect())
     }
 
@@ -2523,7 +2523,7 @@ mod tests {
     fn one_error(src: &str, dim: Option<usize>) -> String {
         let es = run(src, dim).expect_err("should fail");
         assert_eq!(es.len(), 1, "expected one error, got {es:#?}");
-        es[0].trim_start_matches("k.lapkernel:").to_string()
+        es[0].trim_start_matches("k.lapis:").to_string()
     }
 
     fn kernel(step: &str) -> String {
@@ -2578,9 +2578,9 @@ mod tests {
         let src = "kernel k {\n  state {\n    array[<= 4] int idx;\n  }\n  step {\n    \
                    append(idx, 1);\n    vector[size(idx)] x = q[idx];\n    propose(q, 0);\n  }\n}\n";
         let reg = Registry::standard();
-        assert!(check("k", &parse("k.lapkernel", src).unwrap(), Some(2), &reg).is_ok());
+        assert!(check("k", &parse("k.lapis", src).unwrap(), Some(2), &reg).is_ok());
         let jax = src.replace("kernel k {", "kernel k : jax {");
-        let errs = check("k", &parse("k.lapkernel", &jax).unwrap(), Some(2), &reg).unwrap_err();
+        let errs = check("k", &parse("k.lapis", &jax).unwrap(), Some(2), &reg).unwrap_err();
         assert!(
             errs.iter()
                 .any(|e| e.to_string().contains("not available in a `: jax` kernel")),
@@ -2596,7 +2596,7 @@ mod tests {
             "kernel k {\n  step {\n    print(\"q = \", q, 1, dim);\n    propose(q, 0);\n  }\n}\n";
         let c = check(
             "k",
-            &parse("k.lapkernel", src).unwrap(),
+            &parse("k.lapis", src).unwrap(),
             Some(2),
             &Registry::standard(),
         )
@@ -2605,7 +2605,7 @@ mod tests {
         let jax = src.replace("kernel k {", "kernel k : jax {");
         let c = check(
             "k",
-            &parse("k.lapkernel", &jax).unwrap(),
+            &parse("k.lapis", &jax).unwrap(),
             Some(2),
             &Registry::standard(),
         )
@@ -2620,7 +2620,7 @@ mod tests {
         let bad = src.replace("print(\"q = \", q, 1, dim)", "print()");
         assert!(check(
             "k",
-            &parse("k.lapkernel", &bad).unwrap(),
+            &parse("k.lapis", &bad).unwrap(),
             Some(2),
             &Registry::standard()
         )
@@ -2631,7 +2631,7 @@ mod tests {
     #[test]
     fn the_shipped_population_kernels_check() {
         for (name, src) in crate::builtin_kernels::POPULATION_KERNELS {
-            let k = parse(&format!("{name}.lapkernel"), src).unwrap();
+            let k = parse(&format!("{name}.lapis"), src).unwrap();
             let c = check(name, &k, Some(4), &Registry::standard())
                 .unwrap_or_else(|e| panic!("{name}: {e:#?}"));
             assert!(c.uses_population, "{name}");
@@ -2641,7 +2641,7 @@ mod tests {
     #[test]
     fn the_built_in_sg_kernels_check() {
         for (name, src) in crate::builtin_kernels::JAX_KERNELS {
-            let k = parse(&format!("{name}.lapkernel"), src).unwrap();
+            let k = parse(&format!("{name}.lapis"), src).unwrap();
             let c = check(name, &k, Some(4), &Registry::standard())
                 .unwrap_or_else(|e| panic!("{name}: {e:#?}"));
             assert!(c.uses_batches, "{name}");
@@ -3008,8 +3008,8 @@ mod tests {
     fn step_size_objectives() {
         let obj = |tag: &str, step: &str| {
             let src = adapt_kernel(tag, step);
-            let k = super::super::parse::parse("k.lapkernel", &src).unwrap();
-            let c = check("k.lapkernel", &k, None, &Registry::standard()).unwrap();
+            let k = super::super::parse::parse("k.lapis", &src).unwrap();
+            let c = check("k.lapis", &k, None, &Registry::standard()).unwrap();
             (c.step_objective.unwrap(), c.target_accept, c.stats)
         };
         let accept = StepObjective {
@@ -3497,7 +3497,7 @@ mod tests {
             Ok(_) => vec![],
             Err(es) => es
                 .into_iter()
-                .map(|e| e.trim_start_matches("k.lapkernel:").to_string())
+                .map(|e| e.trim_start_matches("k.lapis:").to_string())
                 .collect(),
         }
     }

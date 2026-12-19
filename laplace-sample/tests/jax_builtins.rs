@@ -18,9 +18,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use laplace_sample::lapkernel::natives::{Ctx, Native, Natives};
+use laplace_sample::lapis::natives::{Ctx, Native, Natives};
 use laplace_sample::runner::chain_rng;
-use laplace_sampler_syntax::lapkernel::types::{Size, Ty, Value};
+use laplace_sampler_syntax::lapis::types::{Size, Ty, Value};
 use nalgebra::{DMatrix, DVector};
 use serde_json::{json, Value as Json};
 
@@ -126,7 +126,7 @@ fn values(x: &Value) -> Vec<f64> {
     }
 }
 
-fn native(name: &str) -> laplace_sample::lapkernel::natives::CallFn {
+fn native(name: &str) -> laplace_sample::lapis::natives::CallFn {
     match Natives::standard().get(name) {
         Some(Native::Function(f)) => f,
         _ => panic!("{name} is not a native function"),

@@ -21,7 +21,7 @@ pub mod jax;
 pub mod jax_target;
 pub mod kernel;
 pub mod kernels;
-pub mod lapkernel;
+pub mod lapis;
 pub mod lapsampler;
 pub mod model;
 pub mod model_tests;

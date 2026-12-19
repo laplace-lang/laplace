@@ -862,7 +862,7 @@ There are three levels:
 
 - **Pick a sampler** (`--sampler mala`).
 - **Compose kernels over parameter blocks** in a `.lapsampler`.
-- **Write your own kernel** in a `.lapkernel`.
+- **Write your own kernel** in a `.lapis`.
 
 Composition is a tool for geometry NUTS handles poorly, not a way to go
 faster: on every well-behaved model measured, plain NUTS was more
@@ -875,7 +875,7 @@ efficient. See
 > Experimental in laplace 0.3.0, with the custom samplers they serve.
 
 A package can hold sampler kernels instead of functions. Its manifest says
-`kind = "kernels"`, and its kernels are `.lapkernel` files under `kernels/`:
+`kind = "kernels"`, and its kernels are `.lapis` files under `kernels/`:
 
 ```toml
 # langevin/laplace.toml
@@ -888,8 +888,8 @@ laplace = ">=0.3"   # required for kernel packages, see below
 ```text
 langevin/
   laplace.toml
-  kernels/mala.lapkernel     # used as langevin::mala
-  kernels/pmala.lapkernel    # used as langevin::pmala
+  kernels/mala.lapis     # used as langevin::mala
+  kernels/pmala.lapis    # used as langevin::pmala
 ```
 
 `laplace add`, `install`, `update` and `--path` treat it like any package:
@@ -897,7 +897,7 @@ it is locked with a checksum, and its lock entry says `kind = "kernels"`.
 Its kernels are used from a `.lapsampler` (`library { import langevin }`,
 then `langevin::mala`), run by the optional `laplace-sample` binary; a
 model cannot import a kernel package, and a function library cannot depend
-on one. A kernel package holds only `kernels/*.lapkernel`: no `.stan` or
+on one. A kernel package holds only `kernels/*.lapis`: no `.stan` or
 `.laplacelib` sources, no `exports`, no `[dependencies]`. A manifest
 without `kind` is a function library, exactly as before.
 

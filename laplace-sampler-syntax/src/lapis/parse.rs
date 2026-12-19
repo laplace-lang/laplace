@@ -10,7 +10,7 @@ use super::ast::*;
 use super::LapError;
 
 #[derive(Parser)]
-#[grammar = "lapkernel/grammar.pest"]
+#[grammar = "lapis/grammar.pest"]
 struct KernelParser;
 
 fn span(p: &Pair<Rule>) -> Span {

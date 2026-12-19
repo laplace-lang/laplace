@@ -3,7 +3,7 @@
 //@param eps Step size (adapted toward 0.234 acceptance)
 //@param m Diagonal inverse metric (adapted in warmup)
 //
-// laplace-sample/kernels/rwm.lapkernel, line for line, with `uses
+// laplace-sample/kernels/rwm.lapis, line for line, with `uses
 // population`. It reads nothing of its population, so under
 // `adapt = per_member` each member must reproduce the ordinary kernel's
 // draws on the member's stream exactly (the C2 reduction check).

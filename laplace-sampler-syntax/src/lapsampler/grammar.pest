@@ -12,16 +12,16 @@
 //     init   { optimize(starts = 4); }        // extensions E5 (experimental)
 //     population { size = 32; adapt = shared; }  // extensions C2 (experimental)
 //     target {                                    // JAX step 5: the model as
-//       data       { int N; vector[N] y; }        // lapkernel functions
+//       data       { int N; vector[N] y; }        // Lapis functions
 //       parameters { real mu; real<lower=0> sigma; }
-//       log_density = ./model.lapkernel::normal_model(y, mu, sigma);
+//       log_density = ./model.lapis::normal_model(y, mu, sigma);
 //     }
 //   }
 //
 // A kernel line is `<block> : <kernel expression>`; `kernel { }` is sugar
 // for seq(on(block, k), ...). Kernel expressions are built-in kernels with
-// optional settings (`mala(step_size = 0.1)`), local `.lapkernel` paths with
-// optional tuning values (`./kernels/mala.lapkernel(eps = 0.05)`), library
+// optional settings (`mala(step_size = 0.1)`), local `.lapis` paths with
+// optional tuning values (`./kernels/mala.lapis(eps = 0.05)`), library
 // kernels (`langevin::mala`, Phase 4), and the combinators seq, mix, repeat,
 // adapt and on.
 
@@ -58,13 +58,13 @@ shared_archive   = { kw_shared_archive ~ "{" ~ setting* ~ "}" }
 hessian_setting = { kw_hessian ~ "=" ~ hessian_mode ~ ";" }
 hessian_mode    = @{ ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "_" | "-")* }
 
-// JAX step 5: the target, written as lapkernel functions. `data { }` and
-// `parameters { }` hold lapkernel declarations (`int<lower=0> N;`,
-// `vector<lower=0>[K] tau;`); their text is parsed with the .lapkernel
+// JAX step 5: the target, written as Lapis functions. `data { }` and
+// `parameters { }` hold Lapis declarations (`int<lower=0> N;`,
+// `vector<lower=0>[K] tau;`); their text is parsed with the .lapis
 // grammar, so the two languages share types and bounds. `log_density`
 // names a function and passes it data and parameter names only: no
 // expressions here. The function is `package::name` (an imported package)
-// or `./file.lapkernel::name` (a local file and its directory's shared
+// or `./file.lapis::name` (a local file and its directory's shared
 // functions).
 //
 // JAX step 9: `data { }` may hold one `batch(n) { ... }` group: data split
@@ -83,7 +83,9 @@ decl_text      = { (!"}" ~ ANY)* }
 target_density = { density_role ~ "=" ~ density_fn ~ "(" ~ (ident ~ ("," ~ ident)*)? ~ ")" ~ ";" }
 density_role   = { kw_log_density | kw_log_prior | kw_log_likelihood }
 density_fn     = { (fn_path | ident) ~ "::" ~ ident | ident }
-fn_path        = @{ ("./" | "../" | "/") ~ (!(".lapkernel" | "(" | ")" | "," | ";" | ":" | " " | "\t" | "\r" | "\n") ~ ANY)* ~ ".lapkernel" }
+// `.lapkernel` is the extension before 0.7, read (with a warning) until 1.0.
+fn_path        = @{ ("./" | "../" | "/") ~ (!(lapis_ext | "(" | ")" | "," | ";" | ":" | " " | "\t" | "\r" | "\n") ~ ANY)* ~ lapis_ext }
+lapis_ext      = _{ ".lapis" | ".lapkernel" }
 
 kernel_line = { line_target ~ ":" ~ kexpr ~ ";"? }
 line_target = { kw_rest | block_ref ~ (kw_as ~ ident)? }

@@ -3,7 +3,7 @@
 //@param eps Step size (adapted toward 0.574 acceptance)
 //@param m Diagonal inverse metric (adapted in warmup)
 //
-// The .lapkernel twin of the built-in `mala` (src/kernels/mala.rs): same
+// The .lapis twin of the built-in `mala` (src/kernels/mala.rs): same
 // proposal, same arithmetic in the same order, same random numbers in the
 // same order (dim normal draws, then propose()'s one uniform), so with the
 // same seed the two produce the same draws (Phase 2.5 equivalence tests).

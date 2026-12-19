@@ -2,6 +2,6 @@
 // rwm kernel on the same single block.
 sampler rwm_ordinary {
   kernel {
-    rest : adapt(../../../kernels/rwm.lapkernel)
+    rest : adapt(../../../kernels/rwm.lapis)
   }
 }

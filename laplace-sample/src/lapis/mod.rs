@@ -1,4 +1,4 @@
-//! `.lapkernel`: kernels written in a small Stan-like language (Level 3).
+//! `.lapis`: kernels written in a small Stan-like language (Level 3).
 //!
 //! The grammar, syntax tree, static checks, built-in registry and kernel
 //! documentation are in the `laplace-sampler-syntax` crate, so the editor
@@ -8,9 +8,7 @@
 //! - [`interp`]: the interpreter (2.3);
 //! - [`kernel`]: the `Kernel` implementation (2.4).
 
-pub use laplace_sampler_syntax::lapkernel::{
-    ast, builtins, check, doc, file, parse, types, LapError,
-};
+pub use laplace_sampler_syntax::lapis::{ast, builtins, check, doc, file, parse, types, LapError};
 
 pub mod interp;
 pub mod kernel;

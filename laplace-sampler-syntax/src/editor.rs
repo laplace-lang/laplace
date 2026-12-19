@@ -1,4 +1,4 @@
-//! Library API for editor support: parse and check `.lapkernel` and
+//! Library API for editor support: parse and check `.lapis` and
 //! `.lapsampler` source text and get diagnostics back, without BridgeStan,
 //! a C++ toolchain or a compiled model. Also what an editor shows about
 //! names ([`builtins`], [`combinators`], [`kernel_index`], from
@@ -12,8 +12,8 @@
 //! `docs/sampler/lsp-integration.md`.
 //!
 //! ```
-//! use laplace_sampler_syntax::editor::{check_lapkernel, Severity};
-//! let ds = check_lapkernel("k.lapkernel", "kernel k {\n  step {\n    move(nope);\n  }\n}\n", None);
+//! use laplace_sampler_syntax::editor::{check_lapis, Severity};
+//! let ds = check_lapis("k.lapis", "kernel k {\n  step {\n    move(nope);\n  }\n}\n", None);
 //! assert_eq!(ds.len(), 1);
 //! assert_eq!((ds[0].line, ds[0].column, ds[0].severity), (3, 10, Severity::Error));
 //! assert_eq!(ds[0].message, "unknown name `nope`");
@@ -21,10 +21,10 @@
 
 use std::path::Path;
 
-use crate::lapkernel::ast::{FunDef, TypeExpr};
-use crate::lapkernel::builtins::Registry;
-use crate::lapkernel::file::package_functions;
-use crate::lapkernel::{check, parse, LapError};
+use crate::lapis::ast::{FunDef, TypeExpr};
+use crate::lapis::builtins::Registry;
+use crate::lapis::file::package_functions;
+use crate::lapis::{check, parse, LapError};
 use crate::lapsampler::SamplerFile;
 pub use crate::libraries::Project;
 pub use crate::symbols::{
@@ -52,7 +52,7 @@ pub enum Severity {
 pub struct Diagnostic {
     /// The file the problem is in: the `path` passed in, or another file it
     /// refers to (a library kernel is reported as
-    /// `<package>/kernels/<name>.lapkernel`, a local one by its path).
+    /// `<package>/kernels/<name>.lapis`, a local one by its path).
     pub file: String,
     /// 1-based line and column (columns count characters) of where the
     /// problem starts. A position is a point, not a range. `0, 0` means
@@ -79,10 +79,10 @@ impl From<LapError> for Diagnostic {
     }
 }
 
-/// Parse and check one `.lapkernel`. `dim` is the size of the block the
+/// Parse and check one `.lapis`. `dim` is the size of the block the
 /// kernel will update, if known (it only sharpens size checks); pass
 /// `None` in an editor. Sorted by position; empty means the kernel checks.
-pub fn check_lapkernel(path: &str, source: &str, dim: Option<usize>) -> Vec<Diagnostic> {
+pub fn check_lapis(path: &str, source: &str, dim: Option<usize>) -> Vec<Diagnostic> {
     let parsed = match parse::parse(path, source) {
         Ok(p) => p,
         // A syntax error stops parsing: there is exactly one.
@@ -107,7 +107,7 @@ pub fn check_lapkernel(path: &str, source: &str, dim: Option<usize>) -> Vec<Diag
     out
 }
 
-/// The shared functions of the other `.lapkernel` files in `path`'s
+/// The shared functions of the other `.lapis` files in `path`'s
 /// directory, its package (A5), named as `path` names its directory.
 fn package_of(path: &str) -> (Vec<FunDef>, Vec<(String, String)>, Vec<String>) {
     let p = Path::new(path);
@@ -174,7 +174,7 @@ pub fn shared_functions(path: &str, source: &str) -> Vec<SharedFunction> {
 /// The functions a `.lapsampler` target can name as `package::f`: those of
 /// the imported kernel or model package `package` (its `kernels/` or
 /// `models/` directory), as [`shared_functions`] gives them. Empty if the
-/// package does not resolve or has no `.lapkernel` files.
+/// package does not resolve or has no `.lapis` files.
 pub fn library_functions(project: &Project, package: &str) -> Vec<SharedFunction> {
     let Ok(lib) = crate::libraries::resolve_import(project, package) else {
         return vec![];
@@ -185,7 +185,7 @@ pub fn library_functions(project: &Project, package: &str) -> Vec<SharedFunction
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "lapkernel"))
+        .filter(|p| laplace::package::is_lapis_path(p))
         .collect();
     files.sort();
     // Any one file: its package's functions come with it.
@@ -238,7 +238,7 @@ fn doc_above(text: &str, line: usize) -> Option<String> {
 }
 
 /// Parse and check one `.lapsampler`: syntax, structure, run settings,
-/// built-in kernels and their settings, local `.lapkernel` files (read
+/// built-in kernels and their settings, local `.lapis` files (read
 /// from disk, relative to `dir`, and checked), library kernels (`import`
 /// resolved in `project`'s laplace.lock, as `laplace sample` does), the
 /// `adapt()` contracts. Block coverage needs a model and is not checked.
@@ -272,16 +272,16 @@ mod tests {
     fn a_kernel_that_checks_has_no_diagnostics() {
         let src = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../laplace-sample/kernels/mala.lapkernel"
+            "/../laplace-sample/kernels/mala.lapis"
         ))
         .unwrap();
-        assert_eq!(check_lapkernel("mala.lapkernel", &src, None), vec![]);
+        assert_eq!(check_lapis("mala.lapis", &src, None), vec![]);
     }
 
     #[test]
     fn kernel_syntax_and_check_errors_carry_positions() {
-        let ds = check_lapkernel(
-            "k.lapkernel",
+        let ds = check_lapis(
+            "k.lapis",
             "kernel k {\n  step {\n    move(q)\n  }\n}\n",
             None,
         );
@@ -290,7 +290,7 @@ mod tests {
         // `move(q)` (rough edge 56).
         assert_eq!(
             (ds[0].file.as_str(), ds[0].line, ds[0].column),
-            ("k.lapkernel", 3, 12)
+            ("k.lapis", 3, 12)
         );
         assert!(
             ds[0].message.starts_with("syntax error"),
@@ -298,8 +298,8 @@ mod tests {
             ds[0].message
         );
 
-        let ds = check_lapkernel(
-            "k.lapkernel",
+        let ds = check_lapis(
+            "k.lapis",
             "kernel k {\n  tuning {\n    real eps = 1 @adapt(step_size);\n  }\n  step {\n    move(x);\n  }\n}\n",
             None,
         );
@@ -322,16 +322,16 @@ mod tests {
             "/../laplace-sample/tests/fixtures"
         );
         for f in ["am_dense", "hmc_dense"] {
-            let src = std::fs::read_to_string(format!("{dir}/{f}.lapkernel")).unwrap();
+            let src = std::fs::read_to_string(format!("{dir}/{f}.lapis")).unwrap();
             assert_eq!(
-                check_lapkernel(&format!("{f}.lapkernel"), &src, None),
+                check_lapis(&format!("{f}.lapis"), &src, None),
                 vec![],
                 "{f}"
             );
         }
         // a non-square dense metric, and the dense context used as a vector
-        let ds = check_lapkernel(
-            "k.lapkernel",
+        let ds = check_lapis(
+            "k.lapis",
             "kernel k {\n  tuning {\n    matrix[dim, 3] S = rep_matrix(0, dim, 3) @adapt(metric);\n  }\n  step {\n    move(q);\n  }\n}\n",
             Some(4),
         );
@@ -342,8 +342,8 @@ mod tests {
             "{}",
             ds[0].message
         );
-        let ds = check_lapkernel(
-            "k.lapkernel",
+        let ds = check_lapis(
+            "k.lapis",
             "kernel k {\n  tuning {\n    matrix[dim, dim] S @adapt(metric);\n  }\n  step {\n    move(q + metric .* q);\n  }\n}\n",
             Some(2),
         );
@@ -359,8 +359,8 @@ mod tests {
             e.signatures,
             ["tuple(matrix, vector) eigendecompose_sym(matrix m)"]
         );
-        let ds = check_lapkernel(
-            "k.lapkernel",
+        let ds = check_lapis(
+            "k.lapis",
             "kernel k {\n  step {\n    (matrix[dim, dim] V, vector[dim] l) = eigendecompose_sym(identity_matrix(dim));\n    (vector[dim] w, matrix[dim, dim] U) = eigendecompose_sym(identity_matrix(dim));\n    move(q);\n  }\n}\n",
             Some(2),
         );
@@ -385,17 +385,13 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         let common = "functions {\n  // Half of s.\n  // Used by every walker.\n  real half(real s) {\n    return 0.5 * s;\n  }\n}\n";
-        std::fs::write(pkg.join("common.lapkernel"), common).unwrap();
+        std::fs::write(pkg.join("common.lapis"), common).unwrap();
         let kernel =
             "kernel rw {\n  step {\n    propose(q + half(1) * std_normal_rng(dim), 0);\n  }\n}\n";
         // The edited file need not be saved: only its siblings are read.
-        let path = pkg.join("rw.lapkernel").display().to_string();
-        assert_eq!(check_lapkernel(&path, kernel, None), vec![]);
-        let ds = check_lapkernel(
-            &other.join("rw.lapkernel").display().to_string(),
-            kernel,
-            None,
-        );
+        let path = pkg.join("rw.lapis").display().to_string();
+        assert_eq!(check_lapis(&path, kernel, None), vec![]);
+        let ds = check_lapis(&other.join("rw.lapis").display().to_string(), kernel, None);
         assert_eq!(ds.len(), 1, "{ds:#?}");
         assert_eq!((ds[0].line, ds[0].column), (3, 17));
         assert_eq!(ds[0].message, "unknown function `half`");
@@ -404,7 +400,7 @@ mod tests {
             "  step {",
             "  functions {\n    real half(real s) {\n      return s;\n    }\n  }\n  step {",
         );
-        let ds = check_lapkernel(&path, &mine, None);
+        let ds = check_lapis(&path, &mine, None);
         assert_eq!(ds.len(), 1, "{ds:#?}");
         assert_eq!((ds[0].file.as_str(), ds[0].line), (path.as_str(), 3));
         assert!(ds[0]
@@ -412,21 +408,18 @@ mod tests {
             .contains("already a shared function of this package"));
         assert!(ds[0]
             .message
-            .contains(&format!("{}:4:3", pkg.join("common.lapkernel").display())));
+            .contains(&format!("{}:4:3", pkg.join("common.lapis").display())));
         // An error inside a sibling's shared function is that file's.
         std::fs::write(
-            pkg.join("common.lapkernel"),
+            pkg.join("common.lapis"),
             common.replace("0.5 * s", "0.5 * nope"),
         )
         .unwrap();
-        let ds = check_lapkernel(&path, kernel, None);
+        let ds = check_lapis(&path, kernel, None);
         assert_eq!(ds.len(), 1, "{ds:#?}");
-        assert_eq!(
-            ds[0].file,
-            pkg.join("common.lapkernel").display().to_string()
-        );
+        assert_eq!(ds[0].file, pkg.join("common.lapis").display().to_string());
         assert_eq!(ds[0].line, 5);
-        std::fs::write(pkg.join("common.lapkernel"), common).unwrap();
+        std::fs::write(pkg.join("common.lapis"), common).unwrap();
         // Hover / go-to-definition: the package's, then the file's own.
         let own = format!("functions {{\n  int one() {{\n    return 1;\n  }}\n}}\n{kernel}");
         let fs = shared_functions(&path, &own);
@@ -439,10 +432,7 @@ mod tests {
                 ("one", "int one()", 2, 3)
             ]
         );
-        assert_eq!(
-            fs[0].file,
-            pkg.join("common.lapkernel").display().to_string()
-        );
+        assert_eq!(fs[0].file, pkg.join("common.lapis").display().to_string());
         assert_eq!(
             fs[0].doc.as_deref(),
             Some("Half of s.\nUsed by every walker.")
@@ -453,8 +443,8 @@ mod tests {
         );
         // A functions-only file checks on its own.
         assert_eq!(
-            check_lapkernel(
-                &pkg.join("common.lapkernel").display().to_string(),
+            check_lapis(
+                &pkg.join("common.lapis").display().to_string(),
                 common,
                 None
             ),
@@ -569,10 +559,10 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../laplace-sample/tests/fixtures"
         );
-        let src = std::fs::read_to_string(format!("{dir}/demcz.lapkernel")).unwrap();
+        let src = std::fs::read_to_string(format!("{dir}/demcz.lapis")).unwrap();
         // The archive has no capacity (JAX step 0): a warning, at its
         // declaration, and nothing else.
-        let ds = check_lapkernel("demcz.lapkernel", &src, None);
+        let ds = check_lapis("demcz.lapis", &src, None);
         assert_eq!(ds.len(), 1, "{ds:#?}");
         assert_eq!(ds[0].severity, Severity::Warning);
         assert!(ds[0]
@@ -580,13 +570,13 @@ mod tests {
             .contains("`archive` is a growable array without a capacity"));
         // @warmup on a local: at the tag.
         let k = "kernel k {\n  step {\n    real x = 1 @warmup;\n    propose(q, x);\n  }\n}\n";
-        let ds = check_lapkernel("k.lapkernel", k, None);
+        let ds = check_lapis("k.lapis", k, None);
         assert_eq!(ds.len(), 1, "{ds:#?}");
         assert_eq!((ds[0].line, ds[0].column), (3, 16));
         assert!(ds[0].message.contains("only allowed on state fields"));
         // Appending the wrong element type: at the call.
         let k = "kernel k {\n  state {\n    array[<= 10] vector[dim] a @warmup;\n  }\n  step {\n    append(a, 1.0);\n    propose(q, 0);\n  }\n}\n";
-        let ds = check_lapkernel("k.lapkernel", k, None);
+        let ds = check_lapis("k.lapis", k, None);
         assert_eq!(ds.len(), 2, "{ds:#?}");
         assert_eq!(
             (ds[0].line, ds[0].column, ds[0].severity),
@@ -599,7 +589,7 @@ mod tests {
             (6, 5, Severity::Warning)
         );
         // A syntax slip in the new type: an error, not a crash.
-        let ds = check_lapkernel("k.lapkernel", &k.replace("array[<= 10]", "array[2]"), None);
+        let ds = check_lapis("k.lapis", &k.replace("array[<= 10]", "array[2]"), None);
         assert!(
             ds.iter()
                 .any(|d| d.message.starts_with("syntax error") && d.line == 3),
@@ -607,7 +597,7 @@ mod tests {
         );
         // Q33: an unguarded write is a warning, beside any errors.
         let k = "kernel k {\n  state {\n    real s @warmup;\n  }\n  step {\n    s = 1;\n    propose(q, nope);\n  }\n}\n";
-        let ds = check_lapkernel("k.lapkernel", k, None);
+        let ds = check_lapis("k.lapis", k, None);
         assert_eq!(ds.len(), 2, "{ds:#?}");
         assert_eq!(
             (ds[0].line, ds[0].column, ds[0].severity),
@@ -638,15 +628,15 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../laplace-sample/tests/fixtures"
         );
-        for f in ["ghmc.lapkernel", "hmc_energy.lapkernel"] {
+        for f in ["ghmc.lapis", "hmc_energy.lapis"] {
             let src = std::fs::read_to_string(format!("{dir}/{f}")).unwrap();
-            assert_eq!(check_lapkernel(f, &src, None), vec![], "{f}");
+            assert_eq!(check_lapis(f, &src, None), vec![], "{f}");
         }
         let ok = "kernel k {\n  tuning {\n    real<lower=0> h = 0.5 @adapt(step_size, stat = \"err\", target = 0.1, increases = true);\n  }\n  step {\n    stat(\"err\", h);\n    propose(q + h * std_normal_rng(dim), 0);\n  }\n}\n";
-        assert_eq!(check_lapkernel("k.lapkernel", ok, None), vec![]);
+        assert_eq!(check_lapis("k.lapis", ok, None), vec![]);
         // Q24: a move() kernel adapting toward an acceptance it never reports.
-        let ds = check_lapkernel(
-            "k.lapkernel",
+        let ds = check_lapis(
+            "k.lapis",
             "kernel k {\n  tuning {\n    real<lower=0> h = 0.5 @adapt(step_size, target_accept = 0.6);\n  }\n  step {\n    move(q);\n  }\n}\n",
             None,
         );
@@ -654,13 +644,13 @@ mod tests {
         assert_eq!((ds[0].line, ds[0].column), (3, 27), "on the tag");
         assert!(ds[0].message.contains("stat(\"accept\", a)"));
         // The tagged statistic is never reported: the error is on the tag.
-        let ds = check_lapkernel("k.lapkernel", &ok.replace("stat(\"err\", h);", ""), None);
+        let ds = check_lapis("k.lapis", &ok.replace("stat(\"err\", h);", ""), None);
         assert_eq!(ds.len(), 1, "{ds:#?}");
         assert_eq!(ds[0].line, 3);
         assert!(ds[0].message.contains("never reports stat(\"err\", ...)"));
         // A malformed string: a syntax error, not a crash.
-        let ds = check_lapkernel(
-            "k.lapkernel",
+        let ds = check_lapis(
+            "k.lapis",
             &ok.replace("stat(\"err\", h)", "stat(\"err, h)"),
             None,
         );
@@ -686,8 +676,8 @@ mod tests {
         assert!(tag.doc.contains("shorthand"));
         assert!(tag.doc.contains("`gain = x`") && tag.doc.contains("0.25"));
         // gain is diagnosed at its value.
-        let ds = check_lapkernel(
-            "k.lapkernel",
+        let ds = check_lapis(
+            "k.lapis",
             &ok.replace("increases = true", "increases = true, gain = 0"),
             None,
         );
@@ -701,10 +691,10 @@ mod tests {
     fn trajectory_length_in_the_editor() {
         let src = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../laplace-sample/tests/fixtures/mclmc.lapkernel"
+            "/../laplace-sample/tests/fixtures/mclmc.lapis"
         ))
         .unwrap();
-        assert!(check_lapkernel("mclmc.lapkernel", &src, None).is_empty());
+        assert!(check_lapis("mclmc.lapis", &src, None).is_empty());
         let tag = crate::symbols::adapt_tags()
             .iter()
             .find(|t| t.name == "trajectory_length")
@@ -713,7 +703,7 @@ mod tests {
         assert!(tag.doc.contains("approximate (unadjusted)"));
         assert!(tag.doc.contains("laplace_trajectory_length"));
         let bad = src.replace("from = \"ess\")", "from = \"ess\", factor = 0)");
-        let ds = check_lapkernel("mclmc.lapkernel", &bad, None);
+        let ds = check_lapis("mclmc.lapis", &bad, None);
         assert_eq!(ds.len(), 1, "{ds:#?}");
         assert!(ds[0].message.contains("factor must be a positive number"));
         let line = bad.lines().position(|l| l.contains("factor = 0")).unwrap() + 1;
@@ -732,11 +722,8 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../laplace-sample/tests/fixtures"
         );
-        let src = std::fs::read_to_string(format!("{dir}/smmala_softabs.lapkernel")).unwrap();
-        assert_eq!(
-            check_lapkernel("smmala_softabs.lapkernel", &src, None),
-            vec![]
-        );
+        let src = std::fs::read_to_string(format!("{dir}/smmala_softabs.lapis")).unwrap();
+        assert_eq!(check_lapis("smmala_softabs.lapis", &src, None), vec![]);
         let b = builtins();
         for (name, sig) in [
             (
@@ -758,8 +745,8 @@ mod tests {
             );
         }
         // wrong arity, wrong destructuring, and use in a tuning default
-        let ds = check_lapkernel(
-            "k.lapkernel",
+        let ds = check_lapis(
+            "k.lapis",
             "kernel k {\n  tuning {\n    real x = hessian_vector(rep_vector(0, dim), rep_vector(0, dim)).1;\n  }\n  step {\n    (real a, vector[dim] g) = log_density_hessian(q);\n    (real b, vector[dim] w) = hessian_vector(q);\n    move(q);\n  }\n}\n",
             Some(2),
         );
@@ -791,12 +778,12 @@ mod tests {
         let read = "propose(q + 0 * (col(others, 1) + col(shared_archive, 1)) \
                     + 0 * (n_others + n_shared_archive + sum(others_lp)), 0);";
         assert_eq!(
-            check_lapkernel("k.lapkernel", &k(" uses population", read), None),
+            check_lapis("k.lapis", &k(" uses population", read), None),
             vec![]
         );
         // ...and is unknown elsewhere, with a pointer to `uses population`.
-        let ds = msgs(check_lapkernel(
-            "k.lapkernel",
+        let ds = msgs(check_lapis(
+            "k.lapis",
             &k("", "propose(col(others, 1), 0);"),
             None,
         ));
@@ -808,17 +795,13 @@ mod tests {
         );
         // Outside a population kernel the names stay ordinary identifiers.
         let ok = "vector[dim] others = q;\n    propose(others, 0);";
-        assert_eq!(check_lapkernel("k.lapkernel", &k("", ok), None), vec![]);
+        assert_eq!(check_lapis("k.lapis", &k("", ok), None), vec![]);
         // Inside one they cannot be redeclared.
-        let ds = msgs(check_lapkernel(
-            "k.lapkernel",
-            &k(" uses population", ok),
-            None,
-        ));
+        let ds = msgs(check_lapis("k.lapis", &k(" uses population", ok), None));
         assert!(ds[0].3.contains("cannot be redeclared"), "{ds:?}");
         // `uses` is not reserved either.
         let uses = "real uses = 1;\n    propose(q * uses, 0);";
-        assert_eq!(check_lapkernel("k.lapkernel", &k("", uses), None), vec![]);
+        assert_eq!(check_lapis("k.lapis", &k("", uses), None), vec![]);
         // Hover data: the population names, separately from the others.
         let pop = population_builtins();
         let names: Vec<&str> = pop.iter().map(|b| b.name).collect();
@@ -855,13 +838,13 @@ mod tests {
         // Every setting and every word checks.
         let full = "  population {\n    size = 8; adapt = per_member; init_jitter = 0;\n    \
                     shared_archive { initial = 20; thin = 2; max = 50; }\n  }\n";
-        assert_eq!(check(&s("adapt(./demcz.lapkernel)", full)), vec![]);
+        assert_eq!(check(&s("adapt(./demcz.lapis)", full)), vec![]);
         for w in population_settings()[1].words {
             let p = format!("  population {{ size = 6; adapt = {w}; }}\n");
-            assert_eq!(check(&s("adapt(./demc.lapkernel)", &p)), vec![]);
+            assert_eq!(check(&s("adapt(./demc.lapis)", &p)), vec![]);
         }
         // A population kernel needs the section, at the kernel.
-        let ds = check(&s("adapt(./demc.lapkernel)", ""));
+        let ds = check(&s("adapt(./demc.lapis)", ""));
         assert_eq!((ds[0].0, ds[0].1), (2, 25), "{ds:?}");
         assert!(ds[0].3.contains("needs a `population { size = N; }`"));
         // The section needs a population kernel.
@@ -873,10 +856,7 @@ mod tests {
             "{ds:?}"
         );
         // E11: size >= 6.
-        let ds = check(&s(
-            "adapt(./demc.lapkernel)",
-            "  population { size = 5; }\n",
-        ));
+        let ds = check(&s("adapt(./demc.lapis)", "  population { size = 5; }\n"));
         assert_eq!((ds[0].0, ds[0].1), (3, 16), "{ds:?}");
         assert!(ds[0].3.contains("at least 6"), "{ds:?}");
         // Settings: values, names, duplicates.
@@ -901,14 +881,14 @@ mod tests {
             ),
         ] {
             let ds = check(&s(
-                "adapt(./demcz.lapkernel)",
+                "adapt(./demcz.lapis)",
                 &format!("  population {{ {p} }}\n"),
             ));
             assert!(ds.iter().any(|d| d.3.contains(want)), "{p}: {ds:?}");
         }
         // Warnings: an archive nobody reads; a reader with no archive.
         let ds = check(&s(
-            "adapt(./demc.lapkernel)",
+            "adapt(./demc.lapis)",
             "  population { size = 8; shared_archive { } }\n",
         ));
         assert_eq!(ds.len(), 1, "{ds:?}");
@@ -916,15 +896,12 @@ mod tests {
         assert!(ds[0].3.contains("no kernel reads `shared_archive`"));
         // Rough edge 54: a reader with no archive is an error now, since
         // such a run always stops.
-        let ds = check(&s(
-            "adapt(./demcz.lapkernel)",
-            "  population { size = 8; }\n",
-        ));
+        let ds = check(&s("adapt(./demcz.lapis)", "  population { size = 8; }\n"));
         assert_eq!(ds[0].2, Severity::Error, "{ds:?}");
         assert!(ds[0].3.contains("has no `shared_archive { }` section"));
         // Q27: not with init { optimize }.
         let ds = check(&s(
-            "adapt(./demc.lapkernel)",
+            "adapt(./demc.lapis)",
             "  population { size = 8; }\n  init { optimize(); }\n",
         ));
         assert!(
@@ -949,7 +926,7 @@ mod tests {
             dir: dir.to_path_buf(),
             cache_root: dir.join("no-cache"),
         };
-        let ok = "sampler s {\n  kernel {\n    block(beta) : adapt(./kernels/mala.lapkernel)\n    rest : nuts()\n  }\n}\n";
+        let ok = "sampler s {\n  kernel {\n    block(beta) : adapt(./kernels/mala.lapis)\n    rest : nuts()\n  }\n}\n";
         assert_eq!(check_lapsampler("s.lapsampler", ok, dir, &project), vec![]);
         let bad = "sampler s {\n  kernel {\n    block(beta) : nuts(step = 1)\n    rest : frob()\n  }\n}\n";
         let ds = check_lapsampler("s.lapsampler", bad, dir, &project);

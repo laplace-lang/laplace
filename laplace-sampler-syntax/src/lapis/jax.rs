@@ -359,7 +359,7 @@ mod tests {
     #[test]
     fn reachability_recursion_and_assignments() {
         let src = "kernel k : jax {\n  functions {\n    real a(real x) { return b(x); }\n    real b(real x) { return x; }\n    real unused(real x) { return unused(x); }\n    real loop1(real x) { return loop2(x); }\n    real loop2(real x) { return loop1(x); }\n  }\n  step {\n    int n = 3;\n    int m = 1;\n    m += 1;\n    for (i in 1:n) { }\n    (n, m) = (1, 2);\n    propose(q, a(1.0));\n  }\n}\n";
-        let k = parse("k.lapkernel", src).unwrap();
+        let k = parse("k.lapis", src).unwrap();
         assert_eq!(k.backend.as_ref().map(|b| b.0.as_str()), Some("jax"));
         let r = reachable(&k);
         assert_eq!(r, BTreeSet::from(["a".to_string(), "b".to_string()]));

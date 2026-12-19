@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use laplace_sample::lapkernel::kernel::{InterpretedKernel, LapKernelFile};
+use laplace_sample::lapis::kernel::{InterpretedKernel, LapisFile};
 use laplace_sample::runner::{chain_rng, run_chain, Init};
 use laplace_sample::state::{Evaluator, View};
 use laplace_sample::target::analytic::{DiagGaussian, Gaussian};
@@ -182,9 +182,8 @@ fn the_hessian_cache_keeps_the_current_point_and_the_last_proposal() {
 /// both are cached).
 #[test]
 fn smmala_pays_one_hessian_per_step_on_both_paths() {
-    let file = Arc::new(
-        LapKernelFile::load(std::path::Path::new(&fixture("smmala_softabs.lapkernel"))).unwrap(),
-    );
+    let file =
+        Arc::new(LapisFile::load(std::path::Path::new(&fixture("smmala_softabs.lapis"))).unwrap());
     // a large step so that both paths occur
     let mut k = InterpretedKernel::new(file, 3, &[("eps".into(), 1.5)]).unwrap();
     let t = DiagGaussian {
@@ -223,9 +222,8 @@ fn smmala_pays_one_hessian_per_step_on_both_paths() {
 /// and the runner sees them in `StepInfo::n_hess`.
 #[test]
 fn hessian_calls_reach_the_step_statistics() {
-    let file = Arc::new(
-        LapKernelFile::load(std::path::Path::new(&fixture("hessian_probe.lapkernel"))).unwrap(),
-    );
+    let file =
+        Arc::new(LapisFile::load(std::path::Path::new(&fixture("hessian_probe.lapis"))).unwrap());
     assert!(file.uses_hessian());
     let t = DiagGaussian {
         mu: vec![0.0, 1.0, -1.0],
@@ -550,7 +548,7 @@ model {
                     .collect(),
             )
         };
-        let k = super::fixture("hessian_probe.lapkernel");
+        let k = super::fixture("hessian_probe.lapis");
         let p = &sample(&args(&k, HessianMode::FiniteDiff)).unwrap()[0];
         let (h, rows) = header(p);
         assert_eq!(&h[7..10], ["n_grad__", "n_logp__", "n_hess__"]);

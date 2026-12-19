@@ -285,8 +285,8 @@ impl Objective {
         }
     }
 
-    /// A `.lapkernel` tag's objective.
-    pub fn from_tag(o: &crate::lapkernel::check::StepObjective) -> Self {
+    /// A `.lapis` tag's objective.
+    pub fn from_tag(o: &crate::lapis::check::StepObjective) -> Self {
         if o.is_accept() {
             Objective::Accept {
                 target: o.target,
@@ -692,7 +692,7 @@ impl SharedAdapter {
 /// Stan's windowed adaptation (dual averaging toward `target_accept`, the
 /// diagonal metric from the slow windows) driven through `k`'s tuning
 /// hooks, for whatever `k` declares adaptable ([`Kernel::adaptable`]: the
-/// `@adapt` tags of a `.lapkernel`, the tuning of a built-in). The schedule
+/// `@adapt` tags of a `.lapis`, the tuning of a built-in). The schedule
 /// is sized to the warmup steps `k` is expected to take (warmup x uses per
 /// sweep); at `end_warmup` everything freezes wherever the schedule is.
 pub struct Adapt {
@@ -712,7 +712,7 @@ pub struct Adapt {
 
 impl Adapt {
     /// `target_accept`: `adapt(k, target_accept = ...)`, else `k`'s own
-    /// default (a `.lapkernel`'s tag, a built-in's documented default).
+    /// default (a `.lapis`'s tag, a built-in's documented default).
     /// `expected_warmup_steps`: warmup iterations x the times `k` runs per
     /// iteration.
     pub fn new(
@@ -1085,15 +1085,15 @@ mod adapt_combinator_tests {
     use super::*;
     use crate::combinators::Mix;
     use crate::kernels::{mala::Mala, nuts::Nuts};
-    use crate::lapkernel::kernel::{InterpretedKernel, LapKernelFile};
+    use crate::lapis::kernel::{InterpretedKernel, LapisFile};
     use crate::runner::{chain_rng, run_chain, Init};
     use crate::target::analytic::DiagGaussian;
     use crate::target::Target;
     use std::sync::Arc;
 
-    fn shipped(name: &str) -> Arc<LapKernelFile> {
-        let p = format!("{}/kernels/{name}.lapkernel", env!("CARGO_MANIFEST_DIR"));
-        Arc::new(LapKernelFile::load(std::path::Path::new(&p)).unwrap())
+    fn shipped(name: &str) -> Arc<LapisFile> {
+        let p = format!("{}/kernels/{name}.lapis", env!("CARGO_MANIFEST_DIR"));
+        Arc::new(LapisFile::load(std::path::Path::new(&p)).unwrap())
     }
 
     fn mean_accept(k: &mut dyn Kernel, t: &dyn Target, seed: u64, chain: u64) -> f64 {
@@ -1115,12 +1115,12 @@ mod adapt_combinator_tests {
         acc.iter().sum::<f64>() / acc.len() as f64
     }
 
-    /// 3.3: adapt(./kernels/mala.lapkernel) reaches its target acceptance
+    /// 3.3: adapt(./kernels/mala.lapis) reaches its target acceptance
     /// (0.574, the tag's) on the standard normal: the mean over 5 seeds x 4
     /// chains is within +-0.15, the band the Phase 1 review set for Stan's
     /// dual averaging.
     #[test]
-    fn adapt_of_the_mala_lapkernel_reaches_its_target() {
+    fn adapt_of_the_mala_lapis_reaches_its_target() {
         let t = DiagGaussian::std_normal(10);
         let mut means = vec![];
         for seed in [11, 22, 33, 44, 55] {
@@ -1145,8 +1145,8 @@ mod adapt_combinator_tests {
     #[test]
     fn nothing_to_adapt_names_the_missing_tag() {
         let f = Arc::new(
-            LapKernelFile::from_source(
-                "fixed.lapkernel",
+            LapisFile::from_source(
+                "fixed.lapis",
                 "kernel fixed { tuning { real<lower=0> h = 0.1; } step { propose(q + h * std_normal_rng(dim), 0); } }"
                     .into(),
             )
@@ -1204,17 +1204,17 @@ mod adapt_combinator_tests {
 #[cfg(test)]
 mod objective_tests {
     use super::*;
-    use crate::lapkernel::kernel::{InterpretedKernel, LapKernelFile};
+    use crate::lapis::kernel::{InterpretedKernel, LapisFile};
     use crate::runner::{chain_rng, run_chain, Init};
     use crate::target::analytic::DiagGaussian;
     use std::sync::Arc;
 
-    fn file(name: &str, src: &str) -> Arc<LapKernelFile> {
-        Arc::new(LapKernelFile::from_source(name, src.into()).unwrap())
+    fn file(name: &str, src: &str) -> Arc<LapisFile> {
+        Arc::new(LapisFile::from_source(name, src.into()).unwrap())
     }
 
     /// Every draw and the step size it used, for one adapted chain.
-    fn trace(f: Arc<LapKernelFile>, seed: u64) -> anyhow::Result<Vec<(Vec<f64>, Option<f64>)>> {
+    fn trace(f: Arc<LapisFile>, seed: u64) -> anyhow::Result<Vec<(Vec<f64>, Option<f64>)>> {
         let t = DiagGaussian::std_normal(5);
         let inner = InterpretedKernel::new(f, 5, &[])?;
         let mut k = Adapt::new(Box::new(inner), None, 300)?;
@@ -1276,19 +1276,17 @@ mod objective_tests {
     /// the same draws and step sizes, bit for bit.
     #[test]
     fn target_accept_is_shorthand_for_the_accept_statistic() {
-        let src = std::fs::read_to_string(format!(
-            "{}/kernels/mala.lapkernel",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap();
+        let src =
+            std::fs::read_to_string(format!("{}/kernels/mala.lapis", env!("CARGO_MANIFEST_DIR")))
+                .unwrap();
         let long = src.replace(
             "target_accept = 0.574",
             "stat = \"accept\", target = 0.574, increases = false",
         );
         assert_ne!(src, long);
         for seed in [1, 2, 3] {
-            let a = trace(file("short.lapkernel", &src), seed).unwrap();
-            let b = trace(file("long.lapkernel", &long), seed).unwrap();
+            let a = trace(file("short.lapis", &src), seed).unwrap();
+            let b = trace(file("long.lapis", &long), seed).unwrap();
             assert_eq!(a, b, "seed {seed}");
         }
     }
@@ -1306,7 +1304,7 @@ mod objective_tests {
     /// warmup stops the run with a message naming it and the iteration.
     #[test]
     fn a_missing_stat_during_warmup_is_a_clear_error() {
-        let e = trace(file("k.lapkernel", STAT_ON_SOME_STEPS), 1).unwrap_err();
+        let e = trace(file("k.lapis", STAT_ON_SOME_STEPS), 1).unwrap_err();
         let m = format!("{e:#}");
         assert!(m.contains("k: warmup iteration "), "{m}");
         assert!(
@@ -1319,7 +1317,7 @@ mod objective_tests {
         let neg = STAT_ON_SOME_STEPS
             .replace("uniform_rng(0, 1) < 0.9", "1")
             .replace("stat(\"err\", h)", "stat(\"err\", -h)");
-        let m = format!("{:#}", trace(file("k.lapkernel", &neg), 1).unwrap_err());
+        let m = format!("{:#}", trace(file("k.lapis", &neg), 1).unwrap_err());
         assert!(m.contains("warmup iteration 1: stat(\"err\") is -0.5: a statistic adapted on ln(stat / target) must be >= 0"), "{m}");
     }
 
@@ -1328,7 +1326,7 @@ mod objective_tests {
     #[test]
     fn target_accept_does_not_override_another_statistic() {
         let src = STAT_ON_SOME_STEPS.replace("uniform_rng(0, 1) < 0.9", "1");
-        let inner = InterpretedKernel::new(file("k.lapkernel", &src), 2, &[]).unwrap();
+        let inner = InterpretedKernel::new(file("k.lapis", &src), 2, &[]).unwrap();
         let e = Adapt::new(Box::new(inner), Some(0.6), 10).err().unwrap();
         assert!(
             e.to_string().contains(
@@ -1336,7 +1334,7 @@ mod objective_tests {
             ),
             "{e}"
         );
-        let inner = InterpretedKernel::new(file("k.lapkernel", &src), 2, &[]).unwrap();
+        let inner = InterpretedKernel::new(file("k.lapis", &src), 2, &[]).unwrap();
         let k = Adapt::new(Box::new(inner), None, 10).unwrap();
         assert_eq!(
             k.objective(),
@@ -1363,7 +1361,7 @@ mod objective_tests {
   }
 }";
         let t = DiagGaussian::std_normal(5);
-        let inner = InterpretedKernel::new(file("k.lapkernel", src), 5, &[]).unwrap();
+        let inner = InterpretedKernel::new(file("k.lapis", src), 5, &[]).unwrap();
         let mut k = Adapt::new(Box::new(inner), None, 500).unwrap();
         let mut acc = vec![];
         run_chain(

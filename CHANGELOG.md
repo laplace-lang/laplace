@@ -7,6 +7,28 @@ project uses [Semantic Versioning](https://semver.org/).
 This file tracks *compiler* releases (the `laplace` binary). A Stan library's
 own versions are its business, tagged with `laplace release`.
 
+## [Unreleased] - 0.7.0
+
+The consistency release: the language changes 1.0 needs, so that 1.0
+itself changes only documentation.
+
+### Changed
+
+- **The `.lapkernel` language is now called Lapis, extension `.lapis`.**
+  "Kernel" was a working name, and already too narrow: the same language
+  writes a model package's functions. Every file laplace writes or
+  scaffolds (`laplace new kernel`, `laplace new model`) is `.lapis`, and
+  the shipped kernels are `rwm.lapis`, `mala.lapis`, `sgld.lapis`, ...
+  The `kernel` keyword, the `kernels`/`models` package kinds and the
+  `kernels/` and `models/` directories keep their names: they say what a
+  file holds, not its language.
+- **`.lapkernel` files are still read, until 1.0,** with a warning naming
+  the file to rename: as `--sampler`, on a `.lapsampler` kernel line, as a
+  `target { }` function file, as a file beside a kernel whose shared
+  functions it reads, and inside a kernel or model package (also from
+  `laplace release`). A package with both `mala.lapis` and a leftover
+  `mala.lapkernel` uses the `.lapis` file. laplace 1.0 reads `.lapis` only.
+
 ## [0.6.0] - 2026-12-19
 
 `posterior quantities` (experimental): a last block that runs once over

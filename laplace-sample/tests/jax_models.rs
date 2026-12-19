@@ -86,7 +86,7 @@ fn every_kind_of_argument_reaches_the_function() {
     let tmp = tempfile::tempdir().unwrap();
     let pkg = scaffold(tmp.path());
     std::fs::write(
-        pkg.join("models/logistic.lapkernel"),
+        pkg.join("models/logistic.lapis"),
         "functions {\n  real logistic(matrix X, vector beta, array[] int y, int k) {\n    \
          return bernoulli_logit_lpmf(y | X * beta) + k * normal_lpdf(beta | 0, 1);\n  }\n}\n",
     )
@@ -125,7 +125,7 @@ fn wrong_values_and_broken_gradients_fail() {
     let tmp = tempfile::tempdir().unwrap();
     let pkg = scaffold(tmp.path());
     append(
-        &pkg.join("models/normal.lapkernel"),
+        &pkg.join("models/normal.lapis"),
         "functions {\n  real kinked(real a) { return -sqrt(square(a - 0.9)); }\n}\n",
     );
     append(
@@ -165,7 +165,7 @@ fn coverage_and_package_shape_are_enforced() {
     let tmp = tempfile::tempdir().unwrap();
     let pkg = scaffold(tmp.path());
     append(
-        &pkg.join("models/normal.lapkernel"),
+        &pkg.join("models/normal.lapis"),
         "functions {\n  real unused(real a) { return a; }\n}\n",
     );
     let (ok, out, err) = test(&pkg, &[]);
@@ -180,14 +180,14 @@ fn coverage_and_package_shape_are_enforced() {
 
     // A kernel has no place in a model package.
     std::fs::write(
-        pkg.join("models/walk.lapkernel"),
+        pkg.join("models/walk.lapis"),
         "kernel walk {\n  step {\n    move(q);\n  }\n}\n",
     )
     .unwrap();
     let (ok, out, err) = test(&pkg, &[]);
     assert!(!ok, "{out}{err}");
     assert!(
-        err.contains("models/walk.lapkernel: holds a kernel; a model package holds functions only"),
+        err.contains("models/walk.lapis: holds a kernel; a model package holds functions only"),
         "{err}"
     );
 }

@@ -1,7 +1,7 @@
 //! `laplace-sample sample --backend jax` (experimental, JAX step 2).
 //!
 //! The kernel, marked `: jax`, is compiled to Python
-//! (`laplace_sampler_syntax::lapkernel::jax_emit`) and run by the
+//! (`laplace_sampler_syntax::lapis::jax_emit`) and run by the
 //! `laplace-jax` package in a child process (`python -m laplace_jax.cli`),
 //! every chain at once. The child streams the saved draws back in frames
 //! (see that module for the protocol) and this side writes them with the
@@ -34,12 +34,12 @@ use std::sync::Arc;
 
 use bridgestan::{Model, StanLibrary};
 
-use laplace_sampler_syntax::lapkernel::builtins::Registry;
-use laplace_sampler_syntax::lapkernel::jax_emit;
+use laplace_sampler_syntax::lapis::builtins::Registry;
+use laplace_sampler_syntax::lapis::jax_emit;
 
 use crate::csv::{adaptation_lines, num, Header, KernelLine, Writer};
 use crate::kernel::{InvMetric, Kernel, Tuning};
-use crate::lapkernel::kernel::InterpretedKernel;
+use crate::lapis::kernel::InterpretedKernel;
 use crate::runner::{gq_seed, Sampler};
 use crate::sample::{data_arg, names, resolve_run, SampleArgs, DEFAULT_CHAINS};
 
@@ -77,10 +77,10 @@ struct StanSide {
     out: Vec<f64>,
 }
 
-/// The built-in kernels that have a `.lapkernel` twin, marked `: jax`.
+/// The built-in kernels that have a `.lapis` twin, marked `: jax`.
 const BUILTIN_KERNELS: [(&str, &str); 2] = [
-    ("rwm", include_str!("../kernels/rwm.lapkernel")),
-    ("mala", include_str!("../kernels/mala.lapkernel")),
+    ("rwm", include_str!("../kernels/rwm.lapis")),
+    ("mala", include_str!("../kernels/mala.lapis")),
 ];
 
 /// Where compiled kernels go: `$LAPLACE_JAX_CACHE`, else
@@ -109,16 +109,16 @@ fn write_if_changed(path: &Path, text: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `--sampler` as a `.lapkernel` path: a file as given, or a built-in's
+/// `--sampler` as a `.lapis` path: a file as given, or a built-in's
 /// twin written to the cache.
 fn kernel_path(sampler: &str) -> anyhow::Result<String> {
-    if sampler.ends_with(".lapkernel") {
+    if laplace::package::is_lapis_spec(sampler) {
         return Ok(sampler.to_string());
     }
     anyhow::ensure!(
         !sampler.ends_with(".lapsampler"),
         "a .lapsampler does not run on the JAX backend yet: give --sampler a kernel \
-         (rwm, mala, or a .lapkernel marked `: jax`)"
+         (rwm, mala, or a .lapis marked `: jax`)"
     );
     let found = BUILTIN_KERNELS
         .iter()
@@ -128,16 +128,14 @@ fn kernel_path(sampler: &str) -> anyhow::Result<String> {
         anyhow::ensure!(
             sampler != "nuts",
             "the default sampler, nuts, does not run on the JAX backend yet. help: give \
-             --sampler rwm, mala, or a .lapkernel marked `: jax`"
+             --sampler rwm, mala, or a .lapis marked `: jax`"
         );
         anyhow::bail!(
             "`{sampler}` does not run on the JAX backend yet. help: use rwm, mala, or a \
-             .lapkernel marked `: jax`"
+             .lapis marked `: jax`"
         );
     };
-    let p = cache_root()?
-        .join("builtin")
-        .join(format!("{name}.lapkernel"));
+    let p = cache_root()?.join("builtin").join(format!("{name}.lapis"));
     write_if_changed(&p, src)?;
     Ok(p.to_string_lossy().into_owned())
 }
@@ -340,7 +338,7 @@ pub fn sample(
         let (spec, label) = lapsampler_kernel(&f)?;
         (spec, label, Some(f))
     } else {
-        let label = if args.sampler.ends_with(".lapkernel") {
+        let label = if laplace::package::is_lapis_spec(&args.sampler) {
             None
         } else {
             Some(format!("{} (built-in)", args.sampler))
@@ -453,7 +451,7 @@ pub fn sample(
                 stem,
                 f.ast.name.clone(),
                 Constrain::Target(prepared.layout, vec![]),
-                ("lapkernel_target", prepared.config),
+                ("lapis_target", prepared.config),
             )
         }
         JaxTarget::Stan => {
@@ -557,8 +555,8 @@ pub fn sample(
 
 /// The kernel of a `.lapsampler` on this backend: its one kernel line,
 /// `rest : <kernel>` or `rest : adapt(<kernel>, ...)`, where the kernel is
-/// rwm, mala, a local `.lapkernel` or a library kernel, with its settings.
-/// As on the CPU backend, a `.lapkernel` adapts only inside `adapt(...)`;
+/// rwm, mala, a local `.lapis` or a library kernel, with its settings.
+/// As on the CPU backend, a `.lapis` adapts only inside `adapt(...)`;
 /// the built-ins adapt unless told `adapt = false`. The label is the
 /// built-in's, `None` for a file.
 fn lapsampler_kernel(
@@ -597,7 +595,7 @@ fn lapsampler_kernel(
     match k {
         KExpr::BuiltIn { name, args, .. } => {
             let twin = kernel_path(name)?;
-            let file = crate::lapkernel::kernel::LapKernelFile::load(Path::new(&twin))?;
+            let file = crate::lapis::kernel::LapisFile::load(Path::new(&twin))?;
             // The built-in's `step_size` is the twin's @adapt(step_size) value.
             let step = file
                 .check(None)?
@@ -664,7 +662,7 @@ fn lapsampler_kernel(
 pub struct JaxKernel {
     /// A `Sampler::File`: the kernel and its settings.
     pub spec: Sampler,
-    pub checked: laplace_sampler_syntax::lapkernel::check::Checked,
+    pub checked: laplace_sampler_syntax::lapis::check::Checked,
     /// The emitted module.
     pub module: PathBuf,
     /// What the suite and SBC run it in: `float64` unless asked for
@@ -736,12 +734,12 @@ impl JaxKernel {
     }
 }
 
-/// Check, mark and emit a `.lapkernel` sampler. `label`: what the module
+/// Check, mark and emit a `.lapis` sampler. `label`: what the module
 /// says it came from (default: the file).
 pub fn compile(spec: Sampler, label: Option<String>) -> anyhow::Result<JaxKernel> {
     let Sampler::File(fs) = &spec else {
         anyhow::bail!(
-            "only a single .lapkernel kernel runs on the JAX backend (not `{}`)",
+            "only a single .lapis kernel runs on the JAX backend (not `{}`)",
             spec.name()
         )
     };
@@ -779,7 +777,7 @@ pub fn compile(spec: Sampler, label: Option<String>) -> anyhow::Result<JaxKernel
 }
 
 /// The JAX twin of a sampler the reference suite or SBC was asked to
-/// test: a `.lapkernel` as it is, a built-in through its marked twin with
+/// test: a `.lapis` as it is, a built-in through its marked twin with
 /// `sets` (the test file's and `--set`).
 pub fn for_test(sampler: &Sampler, sets: &[String]) -> anyhow::Result<JaxKernel> {
     match sampler {
@@ -793,7 +791,7 @@ pub fn for_test(sampler: &Sampler, sets: &[String]) -> anyhow::Result<JaxKernel>
         }
         other => anyhow::bail!(
             "`{}` does not run on the JAX backend: it takes a kernel (rwm, mala, or a \
-             .lapkernel marked `: jax`), not a .lapsampler",
+             .lapis marked `: jax`), not a .lapsampler",
             other.name()
         ),
     }
@@ -933,7 +931,7 @@ fn consume(
     args: &SampleArgs,
     spec: &Sampler,
     fs: &crate::runner::FileSampler,
-    checked: &laplace_sampler_syntax::lapkernel::check::Checked,
+    checked: &laplace_sampler_syntax::lapis::check::Checked,
     run: crate::sample::Run,
     chains: u64,
     seed: u64,
@@ -1004,7 +1002,7 @@ fn consume(
                         warmup: run.warmup,
                         draws: run.draws,
                         thin: run.thin,
-                        sampler: if args.sampler.ends_with(".lapkernel") {
+                        sampler: if laplace::package::is_lapis_spec(&args.sampler) {
                             spec.name()
                         } else {
                             args.sampler.clone()

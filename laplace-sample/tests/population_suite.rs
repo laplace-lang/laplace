@@ -6,7 +6,7 @@
 //!
 //! C4 (Q39): a population kernel in a kernel package runs through its test
 //! sampler `tests/<kernel>.lapsampler`, which is what `laplace release`'s
-//! gate (`laplace sampler test kernels/<kernel>.lapkernel --tier
+//! gate (`laplace sampler test kernels/<kernel>.lapis --tier
 //! must-pass`) now does: a correct kernel passes, a broken one fails.
 //!
 //! Long (minutes each; the nested R-hat threshold needs a large ESS per
@@ -146,10 +146,10 @@ fn sbc_passes_the_stretch_move() {
 #[ignore]
 fn the_release_gate_passes_a_correct_population_kernel_and_fails_a_broken_one() {
     // DE-MC through tests/demc.lapsampler: passes.
-    assert!(must_pass_spec(&package("kernels/demc.lapkernel")));
+    assert!(must_pass_spec(&package("kernels/demc.lapis")));
     // The stretch move without its (d - 1) log z correction: fails.
     assert!(!must_pass_spec(&package(
-        "kernels/stretch_uncorrected.lapkernel"
+        "kernels/stretch_uncorrected.lapis"
     )));
 }
 
@@ -163,16 +163,12 @@ fn prepare_in_scratch(test_sampler: Option<&str>) -> anyhow::Result<suite::Prepa
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("kernels")).unwrap();
     std::fs::create_dir_all(dir.join("tests")).unwrap();
-    std::fs::copy(fixture("demc.lapkernel"), dir.join("kernels/k.lapkernel")).unwrap();
-    std::fs::copy(
-        fixture("demc.lapkernel"),
-        dir.join("kernels/other.lapkernel"),
-    )
-    .unwrap();
+    std::fs::copy(fixture("demc.lapis"), dir.join("kernels/k.lapis")).unwrap();
+    std::fs::copy(fixture("demc.lapis"), dir.join("kernels/other.lapis")).unwrap();
     if let Some(text) = test_sampler {
         std::fs::write(dir.join("tests/k.lapsampler"), text).unwrap();
     }
-    let spec = dir.join("kernels/k.lapkernel").display().to_string();
+    let spec = dir.join("kernels/k.lapis").display().to_string();
     suite::prepare(&spec, &[], None, &Project::current())
 }
 
@@ -190,7 +186,7 @@ fn a_population_kernel_without_a_test_sampler_is_refused_with_the_fix() {
 #[test]
 fn a_population_kernels_test_sampler_runs_a_population() {
     let p = prepare_in_scratch(Some(
-        "sampler k_test {\n  kernel { rest : adapt(../kernels/k.lapkernel) }\n  \
+        "sampler k_test {\n  kernel { rest : adapt(../kernels/k.lapis) }\n  \
          population { size = 12; }\n}\n",
     ))
     .unwrap();
@@ -203,7 +199,7 @@ fn a_population_kernels_test_sampler_runs_a_population() {
     // A test sampler that runs another kernel of the package would test
     // that one instead: refused.
     let err = prepare_in_scratch(Some(
-        "sampler k_test {\n  kernel { rest : adapt(../kernels/other.lapkernel) }\n  \
+        "sampler k_test {\n  kernel { rest : adapt(../kernels/other.lapis) }\n  \
          population { size = 12; }\n}\n",
     ))
     .err()

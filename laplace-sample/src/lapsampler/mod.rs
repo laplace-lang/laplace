@@ -21,9 +21,9 @@ use crate::combinators::{Mix, On, Repeat, Seq};
 use crate::csv::KernelLine;
 use crate::kernel::Kernel;
 use crate::kernels::nuts::Nuts;
-use crate::lapkernel::ast::Span;
-use crate::lapkernel::kernel::{InterpretedKernel, LapKernelFile};
-use crate::lapkernel::LapError;
+use crate::lapis::ast::Span;
+use crate::lapis::kernel::{InterpretedKernel, LapisFile};
+use crate::lapis::LapError;
 use crate::runner::{BuildKernel, BuiltIn, SamplerSpec};
 use crate::target::Target;
 use parse::{ArgValue, KExpr, LineTarget};
@@ -209,7 +209,7 @@ impl SamplerRuntime for SamplerFile {
 
 /// Building one kernel line (private to [`SamplerRuntime::instantiate`]).
 trait Build {
-    fn kernel_file(&self, path: &str) -> Arc<LapKernelFile>;
+    fn kernel_file(&self, path: &str) -> Arc<LapisFile>;
     fn provenance(&self, k: &KExpr) -> (String, String);
     fn build(
         &self,
@@ -223,7 +223,7 @@ trait Build {
 }
 
 impl Build for SamplerFile {
-    fn kernel_file(&self, path: &str) -> Arc<LapKernelFile> {
+    fn kernel_file(&self, path: &str) -> Arc<LapisFile> {
         self.kernels
             .iter()
             .find(|(p, _)| p == path)
@@ -244,7 +244,7 @@ impl Build for SamplerFile {
             match k {
                 KExpr::BuiltIn { name, .. } => match BuiltIn::parse(name) {
                     Ok(b) => sources += &builtin_source(b),
-                    // A shipped `.lapkernel` (demc, demcz): its own source.
+                    // A shipped `.lapis` (demc, demcz): its own source.
                     Err(_) => sources += &self.kernel_file(name).full_source(),
                 },
                 KExpr::Path { path, .. } => {

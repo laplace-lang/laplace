@@ -1,5 +1,5 @@
 //! Built-in Rust kernels: the fast path (D3). Each documents its RNG call
-//! order, because the Phase 2 `.lapkernel` versions must reproduce it draw for
+//! order, because the Phase 2 `.lapis` versions must reproduce it draw for
 //! draw (equivalence to 1e-10).
 //!
 //! Shared conventions:

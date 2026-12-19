@@ -1,6 +1,6 @@
 //@laplace
 //@brief Static HMC with a diagonal metric (extensions A1 fixture)
-// Twin of hmc_dense.lapkernel.
+// Twin of hmc_dense.lapis.
 kernel hmc_diag {
   tuning {
     real<lower=0> eps = 0.2 @adapt(step_size, target_accept = 0.8);

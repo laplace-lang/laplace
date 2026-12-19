@@ -1,5 +1,5 @@
 //! The implementations of the built-in kernel context and function library:
-//! what each built-in in `laplace_sampler_syntax::lapkernel::builtins` does
+//! what each built-in in `laplace_sampler_syntax::lapis::builtins` does
 //! when a chain runs, keyed by the same name.
 //!
 //! The registry there owns each built-in's name, documentation, type rule

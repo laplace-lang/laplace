@@ -1,4 +1,4 @@
-//! Wall-time counters for the `.lapkernel` interpreter (A3 review, item 2).
+//! Wall-time counters for the `.lapis` interpreter (A3 review, item 2).
 //!
 //! Only with `--features profile`; otherwise [`time`] is a plain call and
 //! nothing is recorded. Counters are per thread: run one chain per thread
