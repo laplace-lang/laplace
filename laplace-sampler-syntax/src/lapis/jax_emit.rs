@@ -479,6 +479,9 @@ struct Var {
     py: String,
     /// A Python int, fixed for the run.
     fixed: bool,
+    /// S8: for an array, which nesting levels were declared `array[N]`
+    /// (exactly N elements): `exact[0]` the variable itself.
+    exact: Vec<bool>,
 }
 
 #[derive(Clone)]
@@ -642,9 +645,23 @@ impl<'a> Emitter<'a> {
                 ty,
                 py: py.clone(),
                 fixed,
+                exact: vec![],
             },
         );
         py
+    }
+
+    /// S8: record which levels of an array declaration are `array[N]`.
+    fn set_exact(&mut self, name: &str, t: &TypeExpr) {
+        let mut exact = vec![];
+        let mut t = t;
+        while let TypeExpr::Array(inner, size) = t {
+            exact.push(size.as_ref().is_some_and(|s| s.fixed));
+            t = inner;
+        }
+        if let Some(v) = self.scopes.last_mut().unwrap().get_mut(name) {
+            v.exact = exact;
+        }
     }
 
     fn push(&mut self) {
@@ -1433,14 +1450,21 @@ impl<'a> Emitter<'a> {
                 self.err(d.span, "a growable array without a capacity");
                 return;
             };
-            let (cap, _, _) = self.expr(cap);
+            let fixed = cap.fixed;
+            let (cap, _, _) = self.expr(&cap.expr);
             let py = py_name(&d.name);
             match &d.init {
                 Some(e) => {
                     let (code, _, _) = self.expr(e);
-                    self.line(format!("{py}, _over = _rt.array_fit({cap}, {code})"));
+                    let exact = if fixed { ", exact=True" } else { "" };
+                    self.line(format!("{py}, _over = _rt.array_fit({cap}, {code}{exact})"));
                     let k = self.c.kernel.name.clone();
-                    self.check("_over", d.span, capacity_msg(&d.name, &k));
+                    let msg = if fixed {
+                        fixed_msg(&d.name)
+                    } else {
+                        capacity_msg(&d.name, &k)
+                    };
+                    self.check("_over", d.span, msg);
                 }
                 None => {
                     let z = self.zero(&d.ty);
@@ -1448,6 +1472,7 @@ impl<'a> Emitter<'a> {
                 }
             }
             self.declare(&d.name, ty, false);
+            self.set_exact(&d.name, &d.ty);
             return;
         }
         let fixed = ty == Ty::Int
@@ -1486,9 +1511,14 @@ impl<'a> Emitter<'a> {
                 format!("jnp.zeros(({r}, {c}))")
             }
             TypeExpr::Array(t, Some(cap)) => {
-                let (cap, _, _) = self.expr(cap);
+                let fixed = cap.fixed;
+                let (cap, _, _) = self.expr(&cap.expr);
                 let elem = self.zero(t);
-                format!("_rt.array_empty({cap}, {elem})")
+                if fixed {
+                    format!("_rt.array_full({cap}, {elem})")
+                } else {
+                    format!("_rt.array_empty({cap}, {elem})")
+                }
             }
             TypeExpr::Tuple(ts) => {
                 let parts: Vec<String> = ts.iter().map(|t| self.zero(t)).collect();
@@ -1535,8 +1565,9 @@ impl<'a> Emitter<'a> {
             return;
         };
         self.warmup_guard(&target.name, target.span);
+        let idx = lvalue_idx(target);
         if let Ty::Array(elem, _) = &var.ty {
-            self.assign_array(target, &var, elem, op, value);
+            self.assign_array(target, &idx, &var, elem, op, value);
             return;
         }
         let rhs = self.expr(value);
@@ -1547,7 +1578,7 @@ impl<'a> Emitter<'a> {
             AssignOp::Mul => Some(BinOp::Mul),
             AssignOp::Div => Some(BinOp::Div),
         };
-        if target.index.is_empty() {
+        if idx.is_empty() {
             let new = match bin {
                 None => rhs,
                 Some(op) => self.binop(op, (var.py.clone(), var.ty.clone(), ATOM), rhs),
@@ -1560,8 +1591,9 @@ impl<'a> Emitter<'a> {
             }
             return;
         } else {
-            let idx = self.indices(&target.index);
-            let elem = (format!("{}[{idx}]", var.py), Ty::Real, ATOM);
+            let ety = sliced_ty(&var.ty, &idx);
+            let idx = self.py_index(&idx);
+            let elem = (format!("{}[{idx}]", var.py), ety, ATOM);
             let new = match bin {
                 None => rhs,
                 Some(op) => self.binop(op, elem, rhs),
@@ -1571,24 +1603,72 @@ impl<'a> Emitter<'a> {
         self.invalidate(&var.py);
     }
 
-    /// `a = b`, `a[i] = x`, `a[i, j] += x` on a growable array.
-    fn assign_array(&mut self, target: &LValue, var: &Var, elem: &Ty, op: AssignOp, value: &Expr) {
+    /// `a = b`, `a[i] = x`, `a[i, j] += x`, `a[2:3] = b` on an array.
+    fn assign_array(
+        &mut self,
+        target: &LValue,
+        idx: &[Idx],
+        var: &Var,
+        elem: &Ty,
+        op: AssignOp,
+        value: &Expr,
+    ) {
         let k = self.c.kernel.name.clone();
         if self.in_fn {
-            self.err(target.span, "writing a growable array inside a function");
+            self.err(target.span, "writing an array inside a function");
             return;
         }
-        if target.index.is_empty() {
+        let exact = |level: usize| var.exact.get(level).copied().unwrap_or(false);
+        let msg = |level: usize| {
+            if exact(level) {
+                fixed_msg(&target.name)
+            } else {
+                capacity_msg(&target.name, &k)
+            }
+        };
+        if idx.is_empty() {
             let (code, _, _) = self.expr(value);
+            let ex = if exact(0) { ", exact=True" } else { "" };
             self.line(format!(
-                "{0}, _over = _rt.array_assign({0}, {code})",
+                "{0}, _over = _rt.array_assign({0}, {code}{ex})",
                 var.py
             ));
-            self.check("_over", target.span, capacity_msg(&target.name, &k));
+            self.check("_over", target.span, msg(0));
             self.invalidate(&var.py);
             return;
         }
-        let i = self.expr(&target.index[0]).0;
+        if let [Idx::Range(lo, hi)] = idx {
+            // S7: `a[lo:hi] = b` (a whole array of the same length).
+            let (lo, hi) = self.py_range(lo.as_ref(), hi.as_ref());
+            self.check(
+                &format!("_rt.slice_out_of_range({}, {lo}, {hi})", var.py),
+                target.span,
+                format!(
+                    "`{}`: a slice out of range 1..size({})",
+                    target.name, target.name
+                ),
+            );
+            let (code, _, _) = self.expr(value);
+            self.line(format!(
+                "{0}, _over = _rt.array_set_slice({0}, {lo}, {hi}, {code})",
+                var.py
+            ));
+            self.check(
+                "_over",
+                target.span,
+                format!(
+                    "`{}`: a slice is assigned an array of a different length",
+                    target.name
+                ),
+            );
+            self.invalidate(&var.py);
+            return;
+        }
+        let Idx::At(first) = &idx[0] else {
+            self.err(target.span, "a range over an array before another index");
+            return;
+        };
+        let i = self.expr(first).0;
         self.check(
             &format!("_rt.out_of_range({}, {i})", var.py),
             target.span,
@@ -1598,13 +1678,14 @@ impl<'a> Emitter<'a> {
             ),
         );
         let current = format!("_rt.array_get({}, {i})", var.py);
-        let new = self.update_elem((current, elem.clone()), &target.index[1..], op, value);
+        let new = self.update_elem((current, elem.clone()), &idx[1..], op, value);
+        let ex = if exact(1) { ", exact=True" } else { "" };
         self.line(format!(
-            "{0}, _over = _rt.array_set({0}, {i}, {new})",
+            "{0}, _over = _rt.array_set({0}, {i}, {new}{ex})",
             var.py
         ));
         if matches!(elem, Ty::Array(..)) {
-            self.check("_over", target.span, capacity_msg(&target.name, &k));
+            self.check("_over", target.span, msg(1));
         }
         self.invalidate(&var.py);
     }
@@ -1613,7 +1694,7 @@ impl<'a> Emitter<'a> {
     fn update_elem(
         &mut self,
         (cur, ty): (String, Ty),
-        rest: &[Expr],
+        rest: &[Idx],
         op: AssignOp,
         value: &Expr,
     ) -> String {
@@ -1633,13 +1714,23 @@ impl<'a> Emitter<'a> {
             return cast(&ty, &new.1, &new.0);
         }
         if let Ty::Array(inner, _) = &ty {
-            let i = self.expr(&rest[0]).0;
-            let get = format!("_rt.array_get({cur}, {i})");
-            let new = self.update_elem((get, (**inner).clone()), &rest[1..], op, value);
-            return format!("_rt.array_set({cur}, {i}, {new})[0]");
+            match &rest[0] {
+                Idx::At(i) => {
+                    let i = self.expr(i).0;
+                    let get = format!("_rt.array_get({cur}, {i})");
+                    let new = self.update_elem((get, (**inner).clone()), &rest[1..], op, value);
+                    return format!("_rt.array_set({cur}, {i}, {new})[0]");
+                }
+                Idx::Range(lo, hi) => {
+                    let (lo, hi) = self.py_range(lo.as_ref(), hi.as_ref());
+                    let (code, _, _) = self.expr(value);
+                    return format!("_rt.array_set_slice({cur}, {lo}, {hi}, {code})[0]");
+                }
+            }
         }
-        let idx = self.indices(rest);
-        let elem = (format!("{cur}[{idx}]"), Ty::Real, ATOM);
+        let ety = sliced_ty(&ty, rest);
+        let idx = self.py_index(rest);
+        let elem = (format!("{cur}[{idx}]"), ety, ATOM);
         let rhs = self.expr(value);
         let new = match bin {
             None => rhs,
@@ -2074,7 +2165,7 @@ impl<'a> Emitter<'a> {
             }
             Stmt::Assign { target, value, .. } => {
                 exprs.push(value);
-                exprs.extend(target.index.iter());
+                exprs.extend(target.exprs());
                 if self.c.warmup_fields.contains(&target.name)
                     || local.contains(&target.name)
                     || matches!(
@@ -2195,7 +2286,7 @@ impl<'a> Emitter<'a> {
         let array_index = |e: &Expr| {
             let mut found = false;
             scan_expr(e, &mut |x| {
-                if let ExprKind::Index(b, _) = &x.kind {
+                if let ExprKind::Index(b, _) | ExprKind::Slice(b, _) = &x.kind {
                     let n = base_name(b);
                     if local.contains(&n)
                         || matches!(self.lookup(&n).map(|v| &v.ty), Some(Ty::Array(..)))
@@ -2319,9 +2410,38 @@ impl<'a> Emitter<'a> {
                 let (a, _, _) = self.expr(a);
                 (format!("_rt.not_({a})"), Ty::Int, ATOM)
             }
+            ExprKind::Unary(UnOp::Transpose, a) => {
+                let (a, t, p) = self.expr(a);
+                let t = match t {
+                    Ty::Matrix(r, c) => Ty::Matrix(c, r),
+                    t => t,
+                };
+                (format!("{}.T", wrap(&a, p, ATOM)), t, ATOM)
+            }
+            ExprKind::Cond(c, a, b) => {
+                if self.draws(a) || self.draws(b) {
+                    self.err(
+                        e.span,
+                        "random numbers in a branch of `? :` (JAX evaluates both)",
+                    );
+                }
+                let c = self.cond(c);
+                let (a, at, _) = self.expr(a);
+                let (b, bt, _) = self.expr(b);
+                let ty = match (&at, &bt) {
+                    (Ty::Int, Ty::Int) => Ty::Int,
+                    (Ty::Int | Ty::Real, Ty::Int | Ty::Real) => Ty::Real,
+                    _ => at,
+                };
+                (format!("_rt.where({c}, {a}, {b})"), ty, ATOM)
+            }
             ExprKind::Index(base, idx) => {
                 let (b, bt, bp) = self.expr(base);
                 self.index_expr((b, bt, bp), idx, e.span, &base_name(base))
+            }
+            ExprKind::Slice(base, idx) => {
+                let (b, bt, bp) = self.expr(base);
+                self.slice_expr((b, bt, bp), idx, e.span, &base_name(base))
             }
             ExprKind::TupleIndex(t, k) => {
                 let (code, ty, p) = self.expr(t);
@@ -2382,6 +2502,84 @@ impl<'a> Emitter<'a> {
         (format!("{}[{i}]", wrap(&b, bp, ATOM)), Ty::Real, ATOM)
     }
 
+    /// S7: `base[...]` with a range: array elements first (checked), then
+    /// a range over the array, or Python slicing of a vector or matrix.
+    fn slice_expr(
+        &mut self,
+        (b, bt, bp): (String, Ty, u8),
+        idx: &[Idx],
+        span: Span,
+        name: &str,
+    ) -> (String, Ty, u8) {
+        if let Ty::Array(elem, _) = &bt {
+            match idx {
+                [Idx::At(i), rest @ ..] => {
+                    let (i, _, _) = self.expr(i);
+                    self.check(
+                        &format!("_rt.out_of_range({b}, {i})"),
+                        span,
+                        format!("`{name}`: index out of range 1..size({name})"),
+                    );
+                    let got = (format!("_rt.array_get({b}, {i})"), (**elem).clone(), ATOM);
+                    return self.slice_expr(got, rest, span, name);
+                }
+                [Idx::Range(lo, hi)] => {
+                    let (lo, hi) = self.py_range(lo.as_ref(), hi.as_ref());
+                    self.check(
+                        &format!("_rt.slice_out_of_range({b}, {lo}, {hi})"),
+                        span,
+                        format!("`{name}`: a slice out of range 1..size({name})"),
+                    );
+                    return (format!("_rt.array_slice({b}, {lo}, {hi})"), bt, ATOM);
+                }
+                _ => {}
+            }
+        }
+        let ty = sliced_ty(&bt, idx);
+        let i = self.py_index(idx);
+        (format!("{}[{i}]", wrap(&b, bp, ATOM)), ty, ATOM)
+    }
+
+    /// A range's bounds, 1-based and inclusive, as Python: `lo` and `hi`
+    /// (`None` for an open end, which `_rt` reads as the array's end).
+    fn py_range(&mut self, lo: Option<&Expr>, hi: Option<&Expr>) -> (String, String) {
+        let lo = match lo {
+            Some(e) => self.expr(e).0,
+            None => "1".into(),
+        };
+        let hi = match hi {
+            Some(e) => self.expr(e).0,
+            None => "None".into(),
+        };
+        (lo, hi)
+    }
+
+    /// Positions in a vector or matrix as a Python index: an int becomes
+    /// 0-based, a range `a:b` the slice `a - 1:b`.
+    fn py_index(&mut self, idx: &[Idx]) -> String {
+        let parts: Vec<String> = idx
+            .iter()
+            .map(|i| match i {
+                Idx::At(e) => self.indices(std::slice::from_ref(e)),
+                Idx::Range(lo, hi) => {
+                    let lo = match lo {
+                        Some(e) => self.indices(std::slice::from_ref(e)),
+                        None => String::new(),
+                    };
+                    let hi = match hi {
+                        Some(e) => {
+                            let (c, _, p) = self.expr(e);
+                            wrap(&c, p, ADD)
+                        }
+                        None => String::new(),
+                    };
+                    format!("{lo}:{hi}")
+                }
+            })
+            .collect();
+        parts.join(", ")
+    }
+
     /// 1-based indices as 0-based Python ones.
     fn indices(&mut self, idx: &[Expr]) -> String {
         let parts: Vec<String> = idx
@@ -2431,8 +2629,21 @@ impl<'a> Emitter<'a> {
                 };
                 infix("@", MUL, ty)
             }
-            BinOp::Div if both_int => (format!("_rt.idiv({ac}, {bc})"), Ty::Int, ATOM),
-            BinOp::Div => infix("/", MUL, shape(&at, &bt)),
+            BinOp::Div | BinOp::IntDiv if both_int => {
+                (format!("_rt.idiv({ac}, {bc})"), Ty::Int, ATOM)
+            }
+            // S6: B / A and A \ b are mdivide_right and mdivide_left.
+            BinOp::Div if matches!((&at, &bt), (Ty::Matrix(..), Ty::Matrix(..))) => {
+                (format!("_b.mdivide_right({ac}, {bc})"), at.clone(), ATOM)
+            }
+            BinOp::LDiv => (format!("_b.mdivide_left({ac}, {bc})"), bt.clone(), ATOM),
+            BinOp::Div | BinOp::IntDiv => infix("/", MUL, shape(&at, &bt)),
+            BinOp::ElPow if scalar(&at) && scalar(&bt) => (
+                format!("{} ** {}", wrap(&ac, ap, POW + 1), wrap(&bc, bp, UNARY)),
+                Ty::Real,
+                POW,
+            ),
+            BinOp::ElPow => (format!("jnp.power({ac}, {bc})"), shape(&at, &bt), ATOM),
             BinOp::Mod => (format!("_rt.imod({ac}, {bc})"), Ty::Int, ATOM),
             BinOp::Pow => (
                 format!("{} ** {}", wrap(&ac, ap, POW + 1), wrap(&bc, bp, UNARY)),
@@ -2683,6 +2894,34 @@ fn decl_ty(t: &TypeExpr) -> Option<Ty> {
     })
 }
 
+fn fixed_msg(name: &str) -> String {
+    format!(
+        "`{name}` is declared `array[N]` and holds exactly N elements; the value has a \
+         different number. help: declare it `array[<= N]` if its length changes"
+    )
+}
+
+/// The brackets of an assignment's target, plain or with a range.
+fn lvalue_idx(lv: &LValue) -> Vec<Idx> {
+    match &lv.slice {
+        Some(s) => s.clone(),
+        None => lv.index.iter().cloned().map(Idx::At).collect(),
+    }
+}
+
+/// The type of `base[idx]` for a vector or matrix (S7).
+fn sliced_ty(base: &Ty, idx: &[Idx]) -> Ty {
+    use super::types::Size::Unknown;
+    let range = |i: &Idx| matches!(i, Idx::Range(..));
+    match (base, idx) {
+        (Ty::Vector(_), [i]) if range(i) => Ty::Vector(Unknown),
+        (Ty::Matrix(..), [i]) if range(i) => Ty::Matrix(Unknown, Unknown),
+        (Ty::Matrix(..), [r, c]) if range(r) && range(c) => Ty::Matrix(Unknown, Unknown),
+        (Ty::Matrix(..), [r, _]) if range(r) => Ty::Vector(Unknown),
+        _ => Ty::Real,
+    }
+}
+
 fn capacity_msg(name: &str, kernel: &str) -> String {
     format!(
         "`{name}` holds at most its capacity (a capacity kernel `{kernel}` declared), the value \
@@ -2700,7 +2939,7 @@ fn py_str(s: &str) -> String {
 fn base_name(e: &Expr) -> String {
     match &e.kind {
         ExprKind::Var(n) => n.clone(),
-        ExprKind::Index(b, _) | ExprKind::TupleIndex(b, _) => base_name(b),
+        ExprKind::Index(b, _) | ExprKind::Slice(b, _) | ExprKind::TupleIndex(b, _) => base_name(b),
         _ => "array".into(),
     }
 }
@@ -2866,7 +3105,7 @@ fn scan_stmt(s: &Stmt, f: &mut impl FnMut(&Expr)) {
             }
         }
         Stmt::Assign { target, value, .. } => {
-            target.index.iter().for_each(|e| scan_expr(e, f));
+            target.exprs().into_iter().for_each(|e| scan_expr(e, f));
             scan_expr(value, f);
         }
         Stmt::Destructure { value, .. } => scan_expr(value, f),
@@ -2896,21 +3135,7 @@ fn scan_stmt(s: &Stmt, f: &mut impl FnMut(&Expr)) {
 
 fn scan_expr(e: &Expr, f: &mut impl FnMut(&Expr)) {
     f(e);
-    match &e.kind {
-        ExprKind::Call { args, .. } | ExprKind::Tuple(args) => {
-            args.iter().for_each(|a| scan_expr(a, f))
-        }
-        ExprKind::Binary(_, a, b) => {
-            scan_expr(a, f);
-            scan_expr(b, f);
-        }
-        ExprKind::Unary(_, a) | ExprKind::TupleIndex(a, _) => scan_expr(a, f),
-        ExprKind::Index(a, idx) => {
-            scan_expr(a, f);
-            idx.iter().for_each(|i| scan_expr(i, f));
-        }
-        ExprKind::Int(_) | ExprKind::Real(_) | ExprKind::Str(_) | ExprKind::Var(_) => {}
-    }
+    e.children().into_iter().for_each(|a| scan_expr(a, f));
 }
 
 #[cfg(test)]
@@ -2952,6 +3177,73 @@ mod tests {
                 eprintln!("{py}");
             }
         }
+    }
+
+    /// S6-S9 (0.7): every new construct, as written in a `: jax` kernel.
+    const OPS07: &str = "kernel ops : jax {
+  step {
+    int h = dim %/% 2;
+    array[3] vector[dim] dirs;
+    for (k in 1:3) {
+      dirs[k] = std_normal_rng(dim);
+    }
+    matrix[dim, 3] D = rep_matrix(0, dim, 3);
+    for (k in 1:3) {
+      D[:, k] = dirs[k];
+    }
+    matrix[3, 3] G = add_diag(D' * D, 1.0);
+    vector[3] w = G \\ (D' * grad);
+    matrix[3, 3] H = crossprod(D, D) / add_diag(tcrossprod(D', D'), 1.0);
+    vector[dim] q_new = q + 0.1 * (D * (H * w)) / (1 + dot_self(w));
+    q_new[1:h] = q_new[1:h] + 0.01 * (q[1:h] .^ 2);
+    real scale = h > 1 ? 1 : 0.5;
+    q_new[h + 1:] = q_new[h + 1:] * scale;
+    array[2] vector[dim] two = dirs[2:3];
+    two[1, 1:h] = q[1:h];
+    propose(q_new, 0);
+  }
+}
+";
+
+    #[test]
+    fn the_new_constructs_lower() {
+        let py = emit_src(OPS07).unwrap_or_else(|e| panic!("{e:#?}"));
+        if std::env::var_os("SHOW_EMIT").is_some() {
+            eprintln!("{py}");
+        }
+        for want in [
+            "    h = _rt.idiv(dim, 2)\n",
+            "    dirs = _rt.array_full(3, jnp.zeros(dim))\n",
+            "        D = D.at[:, k - 1].set(_rt.array_get(dirs, k))\n",
+            "    G = _b.add_diag(D.T @ D, 1.0)\n",
+            "    w = _b.mdivide_left(G, D.T @ grad)\n",
+            "    H = _b.mdivide_right(_b.crossprod(D, D), _b.add_diag(_b.tcrossprod(D.T, D.T), 1.0))\n",
+            "    q_new = q_new.at[0:h].set(q_new[0:h] + 0.01 * jnp.power(q[0:h], 2))\n",
+            "    scale = _rt.real(_rt.where(h > 1, 1, 0.5))\n",
+            "    _err = _rt.fail(_err, _rt.slice_out_of_range(dirs, 2, 3), 102)\n",
+            "    two, _over = _rt.array_fit(2, _rt.array_slice(dirs, 2, 3), exact=True)\n",
+            "    two, _over = _rt.array_set(two, 1, _rt.array_get(two, 1).at[0:h].set(q[0:h]))\n",
+        ] {
+            assert!(py.contains(want), "missing {want:?} in\n{py}");
+        }
+        assert!(
+            py.contains("is declared `array[N]` and holds exactly N elements"),
+            "{py}"
+        );
+        assert_eq!(py, emit_src(OPS07).unwrap());
+    }
+
+    /// S6: JAX evaluates both branches of `? :`, so a draw in one would
+    /// change the draw order the CPU backend has.
+    #[test]
+    fn a_draw_in_a_conditional_branch_is_refused() {
+        let src = "kernel k : jax {\n  step {\n    real s = dim > 1 ? normal_rng(0, 1) : 0;\n    move(q + s);\n  }\n}\n";
+        let es = emit_src(src).unwrap_err();
+        assert!(
+            es.iter()
+                .any(|e| e.contains("random numbers in a branch of `? :`")),
+            "{es:#?}"
+        );
     }
 
     const MALA: &str = "//@brief MALA\nkernel mala : jax {\n  tuning {\n    real<lower=0> eps = 1 @adapt(step_size, target_accept = 0.574);\n    vector<lower=0>[dim] m = rep_vector(1, dim) @adapt(metric);\n  }\n  step {\n    vector[dim] mu_fwd = q + 0.5 * eps^2 * m .* grad;\n    vector[dim] q_new = mu_fwd + eps * sqrt(m) .* std_normal_rng(dim);\n    (real lp_new, vector[dim] g_new) = log_density_grad(q_new);\n    vector[dim] mu_bwd = q_new + 0.5 * eps^2 * m .* g_new;\n    propose(q_new, normal_lpdf(q | mu_bwd, eps * sqrt(m)) - normal_lpdf(q_new | mu_fwd, eps * sqrt(m)));\n  }\n}\n";

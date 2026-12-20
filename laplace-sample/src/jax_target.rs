@@ -279,10 +279,19 @@ impl DataCheck<'_> {
                 }
                 Value::Array(out)
             }
-            Shape::Array(e) => {
+            Shape::Array(e, len) => {
                 let xs = v.as_array().ok_or_else(|| {
                     anyhow::anyhow!("--data: `{name}`{at} should be an array, got {}", short(v))
                 })?;
+                // S8: `array[N]` is checked against the data, as vector[N] is.
+                if let Some(n) = len {
+                    let n = size(n, env, &format!("`{name}`'s length"))?;
+                    anyhow::ensure!(
+                        xs.len() == n,
+                        "--data: `{name}`{at} has {} elements; it is declared with {n}",
+                        xs.len()
+                    );
+                }
                 Value::Array(
                     xs.iter()
                         .enumerate()
@@ -309,7 +318,7 @@ fn kind(shape: &Shape) -> Value {
         Shape::Real => json!("real"),
         Shape::Vector(_) => json!("vector"),
         Shape::Matrix(..) => json!("matrix"),
-        Shape::Array(e) => json!(["array", kind(e)]),
+        Shape::Array(e, _) => json!(["array", kind(e)]),
     }
 }
 

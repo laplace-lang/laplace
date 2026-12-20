@@ -105,6 +105,10 @@ pub struct Checked {
     pub reads_others: bool,
     /// The kernel reads `shared_archive` or `n_shared_archive`.
     pub reads_shared_archive: bool,
+    /// S6: every `c ? a : b` with one `int` and one `real` branch, as
+    /// (file, line, column of the `?`): its value is a `real` whichever
+    /// branch runs. The interpreter evaluates only one, so it promotes.
+    pub real_conds: BTreeSet<(String, usize, usize)>,
 }
 
 /// What dual averaging steers the step size toward (E3).
@@ -173,6 +177,8 @@ struct Var {
     /// JAX step 1: an `int` whose value is fixed for the whole run, so it
     /// may size a vector, matrix or array (`jax::STATIC_HELP`).
     static_int: bool,
+    /// S8: declared `array[N] T`, so it cannot grow.
+    fixed_array: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -184,6 +190,7 @@ struct FunSig {
 }
 
 struct Checker<'r> {
+    real_conds: BTreeSet<(String, usize, usize)>,
     file: String,
     reg: &'r Registry,
     dim: Option<usize>,
@@ -419,15 +426,15 @@ fn merged(k: &KernelFile, package: &[FunDef]) -> KernelFile {
 fn mentions(e: &Expr, n: &str) -> bool {
     match &e.kind {
         ExprKind::Var(v) => v == n,
-        ExprKind::Int(_) | ExprKind::Real(_) | ExprKind::Str(_) => false,
-        ExprKind::Call { args, .. } | ExprKind::Tuple(args) => args.iter().any(|a| mentions(a, n)),
-        ExprKind::Binary(_, a, b) => mentions(a, n) || mentions(b, n),
-        ExprKind::Unary(_, a) | ExprKind::TupleIndex(a, _) => mentions(a, n),
-        ExprKind::Index(a, idx) => mentions(a, n) || idx.iter().any(|i| mentions(i, n)),
+        _ => e.children().into_iter().any(|a| mentions(a, n)),
     }
 }
 
 const TERMINALS: &str = "propose()/move()";
+
+/// F4: `M[i]` and `M[i, a:b]` would be row vectors.
+const ROW_HELP: &str = "a row of a matrix is a row vector, and kernels have no row_vector yet. \
+                        help: row(M, i) gives row i as a vector; M[i, j] is one element";
 
 impl<'r> Checker<'r> {
     fn new(file: &str, reg: &'r Registry, dim: Option<usize>) -> Self {
@@ -462,6 +469,7 @@ impl<'r> Checker<'r> {
             jax_assigned: BTreeSet::new(),
             target: None,
             target_rules: false,
+            real_conds: BTreeSet::new(),
         }
     }
 
@@ -800,6 +808,7 @@ impl<'r> Checker<'r> {
             jax_float32: self.jax_float32,
             reads_others: self.reads_others,
             reads_shared_archive: self.reads_shared_archive,
+            real_conds: self.real_conds.clone(),
         }
     }
 
@@ -1203,6 +1212,7 @@ impl<'r> Checker<'r> {
                 what,
                 span,
                 static_int: false,
+                fixed_array: false,
             },
         );
     }
@@ -1222,7 +1232,7 @@ impl<'r> Checker<'r> {
                     BinOp::Add => a.checked_add(b),
                     BinOp::Sub => a.checked_sub(b),
                     BinOp::Mul => a.checked_mul(b),
-                    BinOp::Div if b != 0 => Some(a / b),
+                    BinOp::Div | BinOp::IntDiv if b != 0 => Some(a / b),
                     BinOp::Mod if b != 0 => Some(a % b),
                     _ => None,
                 }
@@ -1419,29 +1429,31 @@ impl<'r> Checker<'r> {
             TypeExpr::Tuple(ts) => {
                 Ty::Tuple(ts.iter().map(|t| self.declared_ty(t, span)).collect())
             }
-            TypeExpr::Array(t, capacity) => {
-                if let Some(c) = capacity {
-                    self.capacity(c);
-                    self.static_size(c, "an array's capacity");
+            TypeExpr::Array(t, size) => {
+                if let Some(c) = size {
+                    let what = if c.fixed { "length" } else { "capacity" };
+                    self.capacity(&c.expr, what);
+                    self.static_size(&c.expr, &format!("an array's {what}"));
                 }
                 Ty::Array(Box::new(self.declared_ty(t, span)), None)
             }
         }
     }
 
-    /// `array[<= N] T` (JAX step 0): `N` is an int, at least 1 when it is
-    /// a constant. Anything else is checked when the array is declared.
-    fn capacity(&mut self, e: &Expr) {
+    /// `array[<= N] T` (JAX step 0) and `array[N] T` (S8, `what` is
+    /// "length"): `N` is an int, at least 1 when it is a constant.
+    /// Anything else is checked when the array is declared.
+    fn capacity(&mut self, e: &Expr, what: &str) {
         if let Some(t) = self.expr(e) {
             if t != Ty::Int {
-                self.err(e.span, format!("a capacity must be an int, this is {t}"));
+                self.err(e.span, format!("a {what} must be an int, this is {t}"));
             }
         }
         if let Some(n) = self.const_int(e) {
             if n < 1 {
                 self.err(
                     e.span,
-                    format!("capacity {n}: an array's capacity must be at least 1"),
+                    format!("{what} {n}: an array's {what} must be at least 1"),
                 );
             }
         }
@@ -1535,8 +1547,8 @@ impl<'r> Checker<'r> {
             self.err(
                 d.span,
                 format!(
-                    "`{}`: a growable array cannot have bounds; check its elements where \
-                     they are computed",
+                    "`{}`: an array cannot have bounds; check its elements where they are \
+                     computed",
                     d.name
                 ),
             );
@@ -1553,6 +1565,11 @@ impl<'r> Checker<'r> {
         self.declare(&d.name, ty, writable, what, d.span);
         if fixed {
             self.mark_static(&d.name);
+        }
+        if let TypeExpr::Array(_, Some(ArraySize { fixed: true, .. })) = &d.ty {
+            if let Some(v) = self.scopes.last_mut().unwrap().get_mut(&d.name) {
+                v.fixed_array = true;
+            }
         }
     }
 
@@ -1656,11 +1673,7 @@ impl<'r> Checker<'r> {
                         }
                         DestructTarget::Existing(name, sp) => {
                             self.warmup_write(name, *sp);
-                            let lv = LValue {
-                                name: name.clone(),
-                                index: vec![],
-                                span: *sp,
-                            };
+                            let lv = LValue::plain(name.clone(), *sp);
                             if let (Some(tt), Some(et)) = (self.lvalue(&lv), &et) {
                                 self.assignable(&tt, et, *sp, &format!("`{name}`"));
                             }
@@ -1821,6 +1834,9 @@ impl<'r> Checker<'r> {
             );
             return None;
         }
+        if let Some(slice) = &lv.slice {
+            return self.slice_ty(&v.ty, slice, &lv.name, lv.span);
+        }
         if lv.index.is_empty() {
             return Some(v.ty);
         }
@@ -1864,11 +1880,192 @@ impl<'r> Checker<'r> {
             // E4: a[i] is an element; a[i, ...] indexes into it.
             (Ty::Array(t, _), 1) => Some(t.as_ref().clone()),
             (Ty::Array(t, _), _) => self.index_ty(t, &idx[1..], span, rvalue),
+            // F4: kept an error until there is a row_vector, so that it
+            // never means anything else.
+            (Ty::Matrix(..), 1) => {
+                self.err(span, ROW_HELP);
+                None
+            }
             (t, n) => {
                 self.err(
                     span,
                     format!("cannot index a {t} with {n} index(es); use v[i] or m[i, j]"),
                 );
+                None
+            }
+        }
+    }
+
+    /// S7: `base[...]` where a position is a range. Leading plain indices
+    /// pick array elements; a range over an array must come last; a vector
+    /// takes one position, a matrix one (rows) or two.
+    fn slice_ty(&mut self, base: &Ty, idx: &[Idx], name: &str, span: Span) -> Option<Ty> {
+        let mut ok = true;
+        for i in idx {
+            for e in i.exprs() {
+                if let Some(t) = self.expr(e) {
+                    if t != Ty::Int {
+                        self.err(e.span, format!("an index must be an int, this is {t}"));
+                        ok = false;
+                    }
+                }
+            }
+        }
+        if !ok {
+            return None;
+        }
+        match (base, idx) {
+            (Ty::Array(t, _), [Idx::At(_), rest @ ..]) => self.slice_ty(t, rest, name, span),
+            (Ty::Array(_, _), [r @ Idx::Range(..)]) => {
+                self.range_size(r, Size::Unknown, name, span, true);
+                Some(base.clone())
+            }
+            (Ty::Array(..), [Idx::Range(..), ..]) => {
+                self.err(
+                    span,
+                    format!(
+                        "`{name}[a:b, ...]`: a range over an array's elements must be the last \
+                         index. help: take the elements first (`x = {name}[a:b];`), or index \
+                         each one in a loop"
+                    ),
+                );
+                None
+            }
+            (Ty::Vector(n), [r]) => Some(Ty::Vector(self.range_size(r, *n, name, span, false))),
+            (Ty::Matrix(r, c), [ri]) => {
+                Some(Ty::Matrix(self.range_size(ri, *r, name, span, false), *c))
+            }
+            (Ty::Matrix(r, c), [ri @ Idx::Range(..), ci]) => {
+                let rows = self.range_size(ri, *r, name, span, false);
+                match ci {
+                    Idx::At(_) => Some(Ty::Vector(rows)),
+                    Idx::Range(..) => {
+                        Some(Ty::Matrix(rows, self.range_size(ci, *c, name, span, false)))
+                    }
+                }
+            }
+            (Ty::Matrix(..), [Idx::At(_), Idx::Range(..)]) => {
+                self.err(span, ROW_HELP);
+                None
+            }
+            (t, _) => {
+                self.err(
+                    span,
+                    format!(
+                        "cannot index a {t} with {} index(es); a range goes in v[a:b], \
+                         m[a:b, c:d], m[:, j] or a[a:b]",
+                        idx.len()
+                    ),
+                );
+                None
+            }
+        }
+    }
+
+    /// The length of one range position over a dimension of size `n`, and
+    /// its checks: int bounds, inside `1..n` when both are known (an empty
+    /// range, `b < a`, is fine anywhere, as in Stan), and under `: jax` a
+    /// length fixed for the whole run.
+    fn range_size(&mut self, i: &Idx, n: Size, name: &str, span: Span, array: bool) -> Size {
+        let Idx::Range(lo, hi) = i else {
+            return Size::Known(1);
+        };
+        if self.jax_rules {
+            for e in [lo, hi].into_iter().flatten() {
+                if !self.is_static(e) {
+                    self.err(
+                        e.span,
+                        format!(
+                            "{}, so a slice's length must be fixed for the whole run, and this \
+                             bound can change. help: segment(v, i, n) with a fixed n takes n \
+                             elements from a changing start",
+                            self.jax_subject()
+                        ),
+                    );
+                }
+            }
+            if array && lo.is_some() && hi.is_none() && !self.target_rules {
+                self.err(
+                    span,
+                    format!(
+                        "`{name}[a:]`: {}, and an array's length changes as it grows, so the \
+                         slice would have no fixed length. help: give the end, `{name}[a:b]`",
+                        self.jax_subject()
+                    ),
+                );
+            }
+        }
+        let lo_v = match lo {
+            Some(e) => self.const_int(e),
+            None => Some(1),
+        };
+        let hi_v = match (hi, n) {
+            (Some(e), _) => self.const_int(e),
+            (None, Size::Known(n)) => Some(n as i64),
+            (None, Size::Unknown) => None,
+        };
+        if let (Some(a), Some(b), Size::Known(len)) = (lo_v, hi_v, n) {
+            if b >= a && (a < 1 || b > len as i64) {
+                self.err(span, format!("`{name}[{a}:{b}]` is out of range 1..{len}"));
+                // Reported; no size, so no second error about it.
+                return Size::Unknown;
+            }
+        }
+        match (lo_v, hi_v) {
+            (Some(a), Some(b)) => Size::Known((b - a + 1).max(0) as usize),
+            _ => Size::Unknown,
+        }
+    }
+
+    /// S6: `c ? a : b`. The branches have one type (`int` promotes).
+    fn cond_ty(&mut self, c: &Expr, a: &Expr, b: &Expr, span: Span) -> Option<Ty> {
+        if let Some(t) = self.expr(c) {
+            if t != Ty::Int {
+                self.err(
+                    c.span,
+                    format!(
+                        "the condition of `? :` must be an int, this is {t}. help: compare it, \
+                         as in `x > 0 ? a : b`"
+                    ),
+                );
+            }
+        }
+        let (ta, tb) = (self.expr(a)?, self.expr(b)?);
+        match (&ta, &tb) {
+            (Ty::Int, Ty::Int) => Some(Ty::Int),
+            (x, y) if x.is_scalar() && y.is_scalar() => {
+                if x != y {
+                    self.real_conds
+                        .insert((self.file.clone(), span.line, span.col));
+                }
+                Some(Ty::Real)
+            }
+            (Ty::Vector(n), Ty::Vector(m)) if n.agrees(*m) => Some(Ty::Vector(n.meet(*m))),
+            (Ty::Matrix(r, c), Ty::Matrix(r2, c2)) if r.agrees(*r2) && c.agrees(*c2) => {
+                Some(Ty::Matrix(r.meet(*r2), c.meet(*c2)))
+            }
+            _ if ta.accepts(&tb) => Some(ta),
+            _ if tb.accepts(&ta) => Some(tb),
+            _ => {
+                self.err(
+                    span,
+                    format!("the two branches of `? :` differ: {ta} and {tb}"),
+                );
+                None
+            }
+        }
+    }
+
+    /// The type a built-in gives these argument types (`\` and matrix `/`
+    /// are `mdivide_left` and `mdivide_right`, so they share its rule).
+    fn builtin_ty(&mut self, name: &str, args: &[Ty], sym: &str, span: Span) -> Option<Ty> {
+        let Some(Kind::Function { sig, .. }) = self.reg.get(name).map(|e| &e.kind) else {
+            return None;
+        };
+        match sig(args, &vec![None; args.len()], self.dim) {
+            Ok(t) => Some(t),
+            Err(m) => {
+                self.err(span, format!("`{sym}` ({name}): {m}"));
                 None
             }
         }
@@ -1977,6 +2174,15 @@ impl<'r> Checker<'r> {
                 let bt = self.expr(b)?;
                 self.index_ty(&bt, idx, e.span, true)
             }
+            ExprKind::Slice(b, idx) => {
+                let bt = self.expr(b)?;
+                let name = match &b.kind {
+                    ExprKind::Var(n) => n.clone(),
+                    _ => "x".to_string(),
+                };
+                self.slice_ty(&bt, idx, &name, e.span)
+            }
+            ExprKind::Cond(c, a, b) => self.cond_ty(c, a, b, e.span),
             ExprKind::Unary(op, x) => {
                 let t = self.expr(x)?;
                 match op {
@@ -1986,8 +2192,32 @@ impl<'r> Checker<'r> {
                         Some(t)
                     }
                     UnOp::Not if t.is_scalar() => Some(Ty::Int),
+                    UnOp::Transpose => match t {
+                        Ty::Matrix(r, c) => Some(Ty::Matrix(c, r)),
+                        // F4: an error until there is a row_vector.
+                        Ty::Vector(_) => {
+                            let v = match &x.kind {
+                                ExprKind::Var(n) => n.as_str(),
+                                _ => "v",
+                            };
+                            self.err(
+                                e.span,
+                                format!(
+                                    "`{v}'`: the transpose of a vector is a row vector, and \
+                                     kernels have no row_vector yet. help: dot_product({v}, w) \
+                                     for v' * w, to_matrix({v})' for a 1-row matrix, or \
+                                     crossprod for products"
+                                ),
+                            );
+                            None
+                        }
+                        t => {
+                            self.err(e.span, format!("cannot apply `'` to a {t}"));
+                            None
+                        }
+                    },
                     _ => {
-                        let sym = if *op == UnOp::Neg { "-" } else { "!" };
+                        let sym = op.symbol();
                         self.err(e.span, format!("cannot apply `{sym}` to a {t}"));
                         None
                     }
@@ -2299,6 +2529,14 @@ impl<'r> Checker<'r> {
                     span,
                     format!("cannot append to `{n}`: it is a read-only {what}"),
                 );
+            } else if v.fixed_array {
+                self.err(
+                    span,
+                    format!(
+                        "cannot append to `{n}`: it is declared `array[N]`, with exactly N \
+                         elements. help: declare it `array[<= N]` to grow it"
+                    ),
+                );
             }
         }
         let n = n.clone();
@@ -2355,8 +2593,36 @@ impl<'r> Checker<'r> {
             | BinOp::Le
             | BinOp::Gt
             | BinOp::Ge => (num(a) && num(b)).then_some(Ty::Int),
-            BinOp::Mod => (*a == Ty::Int && *b == Ty::Int).then_some(Ty::Int),
-            BinOp::Pow => (num(a) && num(b)).then_some(Ty::Real),
+            BinOp::Mod | BinOp::IntDiv => (*a == Ty::Int && *b == Ty::Int).then_some(Ty::Int),
+            BinOp::Pow if num(a) && num(b) => Some(Ty::Real),
+            BinOp::Pow => {
+                self.err(
+                    span,
+                    format!("`^` is not defined for {a} and {b}. help: `.^` raises each element"),
+                );
+                return None;
+            }
+            BinOp::ElPow => match (a, b) {
+                (x, y) if num(x) && num(y) => Some(Ty::Real),
+                (Ty::Vector(n), Ty::Vector(m)) => self.same(*n, *m, sym, span).map(Ty::Vector),
+                (Ty::Matrix(r1, c1), Ty::Matrix(r2, c2)) => {
+                    let r = self.same(*r1, *r2, sym, span)?;
+                    Some(Ty::Matrix(r, self.same(*c1, *c2, sym, span)?))
+                }
+                (t @ (Ty::Vector(_) | Ty::Matrix(..)), s)
+                | (s, t @ (Ty::Vector(_) | Ty::Matrix(..)))
+                    if num(s) =>
+                {
+                    Some(t.clone())
+                }
+                _ => None,
+            },
+            BinOp::LDiv => match (a, b) {
+                (Ty::Matrix(..), Ty::Vector(_) | Ty::Matrix(..)) => {
+                    return self.builtin_ty("mdivide_left", &[a.clone(), b.clone()], sym, span)
+                }
+                _ => None,
+            },
             BinOp::Add | BinOp::Sub => match (a, b) {
                 (x, y) if num(x) && num(y) => Some(scal(x, y)),
                 (Ty::Vector(n), Ty::Vector(m)) => self.same(*n, *m, sym, span).map(Ty::Vector),
@@ -2395,6 +2661,10 @@ impl<'r> Checker<'r> {
             BinOp::Div => match (a, b) {
                 (x, y) if num(x) && num(y) => Some(scal(x, y)),
                 (t @ (Ty::Vector(_) | Ty::Matrix(_, _)), s) if num(s) => Some(t.clone()),
+                // S6: B / A is mdivide_right(B, A).
+                (Ty::Matrix(..), Ty::Matrix(..)) => {
+                    return self.builtin_ty("mdivide_right", &[a.clone(), b.clone()], sym, span)
+                }
                 _ => None,
             },
             BinOp::ElMul | BinOp::ElDiv => match (a, b) {
@@ -3684,5 +3954,191 @@ mod tests {
         ] {
             assert_eq!(warnings(good), Vec::<String>::new(), "{good}");
         }
+    }
+
+    // ---- 0.7: operators, slices, fixed-size arrays (S6-S9) ------------------
+
+    /// The one error a step body produces, without its position.
+    fn step_error(step: &str) -> String {
+        let e = one_error(&kernel(step), Some(3));
+        e.split_once(": ").map(|(_, m)| m.to_string()).unwrap_or(e)
+    }
+
+    #[test]
+    fn the_new_operators_and_slices_type_check() {
+        let src = kernel(
+            "    matrix[3, 2] A = rep_matrix(1, 3, 2);
+    matrix[2, 3] t = A';
+    matrix[2, 2] c = crossprod(A, A);
+    matrix[3, 3] tc = tcrossprod(A, A);
+    vector[2] s = add_diag(c, 1) \\ rep_vector(1, 2);
+    matrix[3, 2] r = A / add_diag(c, 1);
+    int i = 7 %/% 2;
+    vector[dim] p = q .^ 2;
+    matrix[3, 2] pa = 2 .^ A;
+    real x = i > 2 ? 1 : 0.5;
+    vector[dim] v = i > 2 ? q : 2 * q;
+    vector[2] h = q[1:2];
+    vector[3] col2 = tc[:, 2];
+    matrix[2, 2] sub = tc[2:3, 1:2];
+    matrix[2, 3] top = tc[1:2];
+    array[3] vector[dim] xs;
+    xs[1] = q;
+    xs[2, 2:3] = h;
+    array[2] vector[dim] two = xs[2:3];
+    vector[2] e = xs[1, :2];
+    propose(q, 0);",
+        );
+        let c = run(&src, Some(3)).unwrap_or_else(|e| panic!("{e:#?}"));
+        // `i > 2 ? 1 : 0.5` mixes int and real: recorded at its `?`.
+        assert_eq!(
+            c.real_conds.iter().collect::<Vec<_>>(),
+            vec![&("k.lapis".to_string(), 15, 20)]
+        );
+    }
+
+    #[test]
+    fn row_vectors_stay_errors() {
+        let help = "kernels have no row_vector yet. help: row(M, i) gives row i as a vector";
+        for step in [
+            "    matrix[3, 3] M = identity_matrix(3);\n    vector[3] r = M[1];\n    move(q);",
+            "    matrix[3, 3] M = identity_matrix(3);\n    vector[2] r = M[1, 2:3];\n    move(q);",
+        ] {
+            assert!(step_error(step).contains(help), "{step}");
+        }
+        assert_eq!(
+            step_error("    vector[3] w = q';\n    move(q);"),
+            "`q'`: the transpose of a vector is a row vector, and kernels have no row_vector \
+             yet. help: dot_product(q, w) for v' * w, to_matrix(q)' for a 1-row matrix, or \
+             crossprod for products"
+        );
+    }
+
+    #[test]
+    fn operator_mistakes() {
+        for (step, want) in [
+            (
+                "    real x = 2.5 %/% 2;",
+                "`%/%` is not defined for real and int",
+            ),
+            (
+                "    vector[3] w = q ^ 2;",
+                "`^` is not defined for vector[3] and int. help: `.^` raises each element",
+            ),
+            (
+                "    vector[3] w = q[1] > 0 ? 1 : q;",
+                "the two branches of `? :` differ: int and vector[3]",
+            ),
+            (
+                "    real x = 0.5 ? 1 : 2;",
+                "the condition of `? :` must be an int, this is real",
+            ),
+            (
+                "    vector[2] s = rep_matrix(1, 2, 2) \\ q;",
+                "`\\` (mdivide_left): a 2 x 2 matrix with a right-hand side of 3 rows",
+            ),
+            (
+                "    matrix[2, 2] c = crossprod(rep_matrix(1, 3, 2), rep_matrix(1, 2, 2));",
+                "crossprod(A, B) is A' * B, so A and B need as many rows: 3 and 2",
+            ),
+            (
+                "    matrix[3, 3] c = tcrossprod(rep_matrix(1, 3, 2), rep_matrix(1, 3, 3));",
+                "tcrossprod(A, B) is A * B', so A and B need as many columns: 2 and 3",
+            ),
+        ] {
+            let e = step_error(&format!("{step}\n    move(q);"));
+            assert!(e.contains(want), "{step}: {e}");
+        }
+    }
+
+    #[test]
+    fn slice_mistakes() {
+        for (step, want) in [
+            ("    vector[2] w = q[2:5];", "`q[2:5]` is out of range 1..3"),
+            (
+                "    vector[2] w = q[1:3];",
+                "`w` is vector[2], but this is vector[3]",
+            ),
+            (
+                "    vector[2] w = q[1.5:3];",
+                "an index must be an int, this is real",
+            ),
+            (
+                "    array[3] vector[3] xs;\n    vector[2] z = xs[1:2, 1];",
+                "`xs[a:b, ...]`: a range over an array's elements must be the last index",
+            ),
+        ] {
+            let e = step_error(&format!("{step}\n    move(q);"));
+            assert!(e.contains(want), "{step}: {e}");
+        }
+    }
+
+    #[test]
+    fn fixed_size_array_mistakes() {
+        for (step, want) in [
+            (
+                "    array[3] real a;\n    append(a, 1.0);",
+                "cannot append to `a`: it is declared `array[N]`, with exactly N elements. help: \
+                 declare it `array[<= N]` to grow it",
+            ),
+            (
+                "    array[0] real a;",
+                "length 0: an array's length must be at least 1",
+            ),
+            (
+                "    array[1.5] real a;",
+                "a length must be an int, this is real",
+            ),
+            (
+                "    array[2] real<lower=0> a;",
+                "`a`: an array cannot have bounds",
+            ),
+        ] {
+            let e = step_error(&format!("{step}\n    move(q);"));
+            assert!(e.contains(want), "{step}: {e}");
+        }
+        // A fixed-size array is not a growable one without a capacity.
+        let src = kernel("    array[3] real a;\n    move(q);");
+        assert!(run(&src, Some(3)).unwrap().warnings.is_empty());
+    }
+
+    /// Under `: jax` a slice's length and a fixed array's length are
+    /// static; an open-ended slice of a kernel's array is not.
+    #[test]
+    fn jax_slices_have_static_lengths() {
+        let src =
+            |step: &str| format!("kernel k : jax {{\n  step {{\n{step}\n    move(q);\n  }}\n}}\n");
+        let es = jax_errors(&src(
+            "    int j = categorical_rng(rep_vector(0.5, 2));\n    vector[2] w = q[j:j + 1];",
+        ));
+        assert!(
+            es.iter().any(
+                |e| e.contains("a slice's length must be fixed for the whole run")
+                    && e.contains("help: segment(v, i, n) with a fixed n")
+            ),
+            "{es:#?}"
+        );
+        let es = jax_errors(&src(
+            "    array[<= 4] real xs;\n    append(xs, 1.0);\n    array[<= 4] real ys = xs[2:];",
+        ));
+        assert!(
+            es.iter()
+                .any(|e| e.contains("`xs[a:]`") && e.contains("help: give the end, `xs[a:b]`")),
+            "{es:#?}"
+        );
+        let es = jax_errors(&src(
+            "    int j = categorical_rng(rep_vector(0.5, 2));\n    array[j] real xs;",
+        ));
+        assert!(
+            es.iter()
+                .any(|e| e.contains("so an array's length must be fixed for the whole run")),
+            "{es:#?}"
+        );
+        // Static bounds, `M[:, j]` with any j, and array[N] with a static N
+        // all meet the rules.
+        assert!(jax_errors(&src(
+            "    int h = dim %/% 2;\n    vector[h] a = q[1:h];\n    int j = categorical_rng(rep_vector(0.5, 2));\n    matrix[dim, dim] M = identity_matrix(dim);\n    vector[dim] c = M[:, j];\n    array[h] real xs;"
+        ))
+        .is_empty());
     }
 }

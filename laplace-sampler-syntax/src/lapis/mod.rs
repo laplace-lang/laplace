@@ -441,4 +441,115 @@ kernel everything {
             "{e}"
         );
     }
+
+    /// S6-S8 (0.7): the new operators, slices and `array[N]` parse into
+    /// the shapes the checker and both backends read.
+    #[test]
+    fn operators_slices_and_fixed_arrays_parse() {
+        fn show(e: &Expr) -> String {
+            match &e.kind {
+                ExprKind::Var(n) => n.clone(),
+                ExprKind::Int(i) => i.to_string(),
+                ExprKind::Real(x) => format!("{x:?}"),
+                ExprKind::Binary(op, a, b) => format!("({} {} {})", show(a), op.symbol(), show(b)),
+                ExprKind::Unary(op, a) => match op {
+                    UnOp::Transpose => format!("({})'", show(a)),
+                    _ => format!("({}{})", op.symbol(), show(a)),
+                },
+                ExprKind::Cond(c, a, b) => format!("({} ? {} : {})", show(c), show(a), show(b)),
+                ExprKind::Index(b, idx) => format!(
+                    "{}[{}]",
+                    show(b),
+                    idx.iter().map(show).collect::<Vec<_>>().join(", ")
+                ),
+                ExprKind::Slice(b, idx) => format!(
+                    "{}[{}]",
+                    show(b),
+                    idx.iter()
+                        .map(|i| match i {
+                            Idx::At(e) => show(e),
+                            Idx::Range(lo, hi) => format!(
+                                "{}:{}",
+                                lo.as_ref().map(show).unwrap_or_default(),
+                                hi.as_ref().map(show).unwrap_or_default()
+                            ),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                ExprKind::Call { name, args, .. } => format!(
+                    "{name}({})",
+                    args.iter().map(show).collect::<Vec<_>>().join(", ")
+                ),
+                other => format!("{other:?}"),
+            }
+        }
+        let init = |e: &str| {
+            let k = ok(&format!("kernel k {{ step {{ real x = {e}; move(q); }} }}"));
+            let Stmt::Decl(d) = &k.step.as_ref().unwrap().stmts[0] else {
+                panic!()
+            };
+            show(d.init.as_ref().unwrap())
+        };
+        for (src, want) in [
+            // `'` after indexing, tighter than unary minus.
+            ("-A'[1, 2]", "(-(A)'[1, 2])"),
+            ("A' * B'", "((A)' * (B)')"),
+            // `? :`: loosest, right-associative, any expression in the middle.
+            (
+                "a || b ? c + 1 : d ? e : f",
+                "((a || b) ? (c + 1) : (d ? e : f))",
+            ),
+            ("v[c ? 1 : 2]", "v[(c ? 1 : 2)]"),
+            // `%/%` and `\` with `*`, left-associative; `.^` with `^`.
+            ("a * b %/% c", "((a * b) %/% c)"),
+            ("A \\ b * c", "((A \\ b) * c)"),
+            ("-a .^ 2 .^ 3", "(-(a .^ (2 .^ 3)))"),
+            // `2.^x` is the int 2, not the real `2.`.
+            ("2.^x", "(2 .^ x)"),
+            ("2.5^x", "(2.5 ^ x)"),
+            // Slices: every form, and plain indices stay `Index`.
+            (
+                "v[a:b] + v[a:] + v[:b] + v[:]",
+                "(((v[a:b] + v[a:]) + v[:b]) + v[:])",
+            ),
+            ("M[:, j] + M[i, j]", "(M[:, j] + M[i, j])"),
+            ("xs[i, 2:n - 1]", "xs[i, 2:(n - 1)]"),
+        ] {
+            assert_eq!(init(src), want, "{src}");
+        }
+        // `for (i in a:b)` keeps its range.
+        let k = ok("kernel k { step { for (i in 1:dim) { } move(q); } }");
+        assert!(matches!(
+            k.step.as_ref().unwrap().stmts[0],
+            Stmt::For { .. }
+        ));
+        // Assignable slices, and `array[N]` beside `array[<= N]`.
+        let k = ok("kernel k { step { array[3] real a; array[<= 3] real b; w[2:3] = x; M[:, j] += y; move(q); } }");
+        let st = &k.step.as_ref().unwrap().stmts;
+        let size = |i: usize| match &st[i] {
+            Stmt::Decl(Decl {
+                ty: TypeExpr::Array(_, Some(s)),
+                ..
+            }) => s.fixed,
+            other => panic!("{other:?}"),
+        };
+        assert!(size(0) && !size(1));
+        let Stmt::Assign { target, .. } = &st[2] else {
+            panic!()
+        };
+        assert!(target.index.is_empty());
+        assert!(matches!(
+            target.slice.as_deref(),
+            Some([Idx::Range(Some(_), Some(_))])
+        ));
+        let Stmt::Assign { target, op, .. } = &st[3] else {
+            panic!()
+        };
+        assert_eq!(*op, AssignOp::Add);
+        assert!(matches!(
+            target.slice.as_deref(),
+            Some([Idx::Range(None, None), Idx::At(_)])
+        ));
+    }
 }

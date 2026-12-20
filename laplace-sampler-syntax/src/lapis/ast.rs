@@ -98,9 +98,30 @@ pub enum TypeExpr {
     Matrix(Option<(Box<Expr>, Box<Expr>)>),
     Tuple(Vec<TypeExpr>),
     /// `array[] T` (E4): growable, one index. Bounds on a declaration
-    /// apply to every element. The expression is the declared capacity,
-    /// `array[<= N] T` (JAX step 0): always `None` in a function signature.
-    Array(Box<TypeExpr>, Option<Box<Expr>>),
+    /// apply to every element. The size is the declared capacity,
+    /// `array[<= N] T` (JAX step 0), or (S8) the exact length,
+    /// `array[N] T`: always `None` in a function signature, where every
+    /// array is `array[] T`.
+    Array(Box<TypeExpr>, Option<ArraySize>),
+}
+
+/// The size an array declaration gives: `array[<= N]` (a capacity) or
+/// `array[N]` (S8: exactly `N` elements, from the declaration on; it
+/// cannot grow). Fixedness belongs to the declaration, not to the type:
+/// a function's `array[] T` accepts both.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArraySize {
+    pub expr: Box<Expr>,
+    pub fixed: bool,
+}
+
+impl ArraySize {
+    pub fn capacity(e: Expr) -> Self {
+        ArraySize {
+            expr: Box::new(e),
+            fixed: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -162,8 +183,48 @@ pub enum AssignOp {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LValue {
     pub name: String,
+    /// `x[i, j] = ...`: plain indices only. Empty when `slice` is set.
     pub index: Vec<Expr>,
+    /// S7: `x[a:b] = ...`, `m[:, j] = ...`: the brackets hold a range.
+    /// `None` for a plain index (then `index` holds it) or none.
+    pub slice: Option<Vec<Idx>>,
     pub span: Span,
+}
+
+impl LValue {
+    pub fn plain(name: impl Into<String>, span: Span) -> Self {
+        LValue {
+            name: name.into(),
+            index: vec![],
+            slice: None,
+            span,
+        }
+    }
+}
+
+/// S7: one position in brackets that hold a range: `i`, or `a:b` with
+/// either end left out (`a:`, `:b`, `:`). Bounds are inclusive and
+/// 1-based, as in Stan.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Idx {
+    At(Expr),
+    Range(Option<Expr>, Option<Expr>),
+}
+
+impl Idx {
+    pub fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        let (a, b, c) = match self {
+            Idx::At(e) => (Some(e), None, None),
+            Idx::Range(lo, hi) => (None, lo.as_ref(), hi.as_ref()),
+        };
+        a.into_iter().chain(b).chain(c)
+    }
+    pub fn exprs_mut(&mut self) -> Vec<&mut Expr> {
+        match self {
+            Idx::At(e) => vec![e],
+            Idx::Range(lo, hi) => lo.iter_mut().chain(hi.iter_mut()).collect(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -251,6 +312,12 @@ pub enum BinOp {
     ElDiv,
     Mod,
     Pow,
+    /// S6: `%/%`, integer division (truncating, the same as int `/`).
+    IntDiv,
+    /// S6: `.^`, elementwise power.
+    ElPow,
+    /// S6: `A \ b`, `mdivide_left(A, b)`.
+    LDiv,
 }
 
 impl BinOp {
@@ -272,6 +339,9 @@ impl BinOp {
             BinOp::ElDiv => "./",
             BinOp::Mod => "%",
             BinOp::Pow => "^",
+            BinOp::IntDiv => "%/%",
+            BinOp::ElPow => ".^",
+            BinOp::LDiv => "\\",
         }
     }
 }
@@ -280,6 +350,18 @@ impl BinOp {
 pub enum UnOp {
     Neg,
     Not,
+    /// S6: postfix `'` on a matrix.
+    Transpose,
+}
+
+impl UnOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            UnOp::Neg => "-",
+            UnOp::Not => "!",
+            UnOp::Transpose => "'",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -299,6 +381,11 @@ pub enum ExprKind {
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Unary(UnOp, Box<Expr>),
     Index(Box<Expr>, Vec<Expr>),
+    /// S7: `v[a:b]`, `m[:, j]`, `a[i, 2:3]`: brackets with at least one
+    /// range (otherwise the expression is an `Index`).
+    Slice(Box<Expr>, Vec<Idx>),
+    /// S6: `c ? a : b`.
+    Cond(Box<Expr>, Box<Expr>, Box<Expr>),
     /// `t.1` (1-based, as in Stan).
     TupleIndex(Box<Expr>, usize),
     /// `(a, b, ...)`, two or more elements.
@@ -309,4 +396,52 @@ pub enum ExprKind {
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
+}
+
+impl Expr {
+    /// The expressions directly inside this one, in evaluation order.
+    pub fn children(&self) -> Vec<&Expr> {
+        match &self.kind {
+            ExprKind::Int(_) | ExprKind::Real(_) | ExprKind::Str(_) | ExprKind::Var(_) => vec![],
+            ExprKind::Call { args, .. } | ExprKind::Tuple(args) => args.iter().collect(),
+            ExprKind::Binary(_, a, b) => vec![a, b],
+            ExprKind::Unary(_, a) | ExprKind::TupleIndex(a, _) => vec![a],
+            ExprKind::Index(a, idx) => std::iter::once(a.as_ref()).chain(idx).collect(),
+            ExprKind::Slice(a, idx) => std::iter::once(a.as_ref())
+                .chain(idx.iter().flat_map(Idx::exprs))
+                .collect(),
+            ExprKind::Cond(c, a, b) => vec![c, a, b],
+        }
+    }
+
+    pub fn children_mut(&mut self) -> Vec<&mut Expr> {
+        match &mut self.kind {
+            ExprKind::Int(_) | ExprKind::Real(_) | ExprKind::Str(_) | ExprKind::Var(_) => vec![],
+            ExprKind::Call { args, .. } | ExprKind::Tuple(args) => args.iter_mut().collect(),
+            ExprKind::Binary(_, a, b) => vec![a, b],
+            ExprKind::Unary(_, a) | ExprKind::TupleIndex(a, _) => vec![a],
+            ExprKind::Index(a, idx) => std::iter::once(a.as_mut()).chain(idx).collect(),
+            ExprKind::Slice(a, idx) => std::iter::once(a.as_mut())
+                .chain(idx.iter_mut().flat_map(Idx::exprs_mut))
+                .collect(),
+            ExprKind::Cond(c, a, b) => vec![c, a, b],
+        }
+    }
+}
+
+impl LValue {
+    /// Every expression in the brackets, in source order.
+    pub fn exprs(&self) -> Vec<&Expr> {
+        match &self.slice {
+            Some(s) => s.iter().flat_map(Idx::exprs).collect(),
+            None => self.index.iter().collect(),
+        }
+    }
+
+    pub fn exprs_mut(&mut self) -> Vec<&mut Expr> {
+        match &mut self.slice {
+            Some(s) => s.iter_mut().flat_map(Idx::exprs_mut).collect(),
+            None => self.index.iter_mut().collect(),
+        }
+    }
 }

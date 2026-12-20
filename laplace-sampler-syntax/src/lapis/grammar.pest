@@ -69,8 +69,11 @@ tuple_type  = { kw_tuple ~ "(" ~ sized_type ~ ("," ~ sized_type)* ~ ")" }
 // `array[<= N] ...` cannot be expressions. JAX step 0: `<= N` declares a
 // capacity, the most elements the array may ever hold (an int expression,
 // evaluated when the array is declared, so it may name a tuning value).
-array_type  = { kw_array ~ "[" ~ capacity? ~ "]" ~ sized_type }
+// S8 (0.7): `array[N] T` declares exactly N elements (also an int
+// expression evaluated when the array is declared); it cannot grow.
+array_type  = { kw_array ~ "[" ~ (capacity | fixed_size)? ~ "]" ~ sized_type }
 capacity    = { "<=" ~ arith_expr }
+fixed_size  = { arith_expr }
 bounds      = { "<" ~ bound ~ ("," ~ bound)? ~ ">" }
 bound       = { (kw_lower | kw_upper) ~ "=" ~ arith_expr }
 
@@ -112,12 +115,15 @@ continue_stmt = { kw_continue ~ ";" }
 expr_stmt   = { expr ~ ";" }
 
 // ---- expressions (precedence climbing in parse.rs) -----------------------
+// S6 (0.7): `c ? a : b` is an infix operator whose middle is an
+// expression: `? a :` binds `c` on its left and `b` on its right.
 expr       = { operand ~ (infix ~ operand)* }
 arith_expr = { operand ~ (arith_infix ~ operand)* }
 operand    = { prefix* ~ primary ~ postfix* }
 
-infix       = _{ or | and | eq | ne | le | ge | lt | gt | arith_infix }
-arith_infix = _{ add | sub | elmul | eldiv | mul | div | modulo | pow }
+infix       = _{ cond_op | or | and | eq | ne | le | ge | lt | gt | arith_infix }
+arith_infix = _{ add | sub | elmul | eldiv | elpow | mul | div | intdiv | modulo | ldiv | pow }
+cond_op = { "?" ~ expr ~ ":" }
 or     = { "||" }
 and    = { "&&" }
 eq     = { "==" }
@@ -134,13 +140,24 @@ mul    = { "*" }
 div    = { "/" }
 modulo = { "%" }
 pow    = { "^" }
+// S6 (0.7): integer division, elementwise power, left division.
+intdiv = { "%/%" }
+elpow  = { ".^" }
+ldiv   = { "\\" }
 
 prefix = _{ neg | not }
 neg    = { "-" }
 not    = { "!" }
 
-postfix   = _{ index | tuple_idx }
-index     = { "[" ~ expr ~ ("," ~ expr)* ~ "]" }
+postfix   = _{ index | tuple_idx | transpose }
+// S7 (0.7): a position may be a range, `a:b`, `a:`, `:b` or `:`.
+index     = { "[" ~ idx ~ ("," ~ idx)* ~ "]" }
+idx       = _{ range_idx | expr }
+range_idx = { range_lo? ~ ":" ~ range_hi? }
+range_lo  = { expr }
+range_hi  = { expr }
+// S6 (0.7): `A'`, the transpose of a matrix.
+transpose = { "'" }
 tuple_idx = ${ "." ~ ASCII_DIGIT+ }
 
 primary  = _{ string_lit | real_lit | int_lit | call | ident | tuple_lit | "(" ~ expr ~ ")" }
@@ -151,9 +168,10 @@ callee   = ${ (ident ~ "::")? ~ ident }
 args     = { expr ~ (cond_bar ~ expr)? ~ ("," ~ expr)* }
 cond_bar = { "|" ~ !"|" }
 
-int_lit  = @{ ASCII_DIGIT+ ~ !("." ~ !"*" ~ !"/") ~ !(^"e") }
+// `2.*x`, `2./x` and `2.^x` are an int and an elementwise operator.
+int_lit  = @{ ASCII_DIGIT+ ~ !("." ~ !"*" ~ !"/" ~ !"^") ~ !(^"e") }
 real_lit = @{
-    ( ASCII_DIGIT+ ~ "." ~ !("*" | "/") ~ ASCII_DIGIT* ~ exponent?
+    ( ASCII_DIGIT+ ~ "." ~ !("*" | "/" | "^") ~ ASCII_DIGIT* ~ exponent?
     | "." ~ ASCII_DIGIT+ ~ exponent?
     | ASCII_DIGIT+ ~ exponent )
 }

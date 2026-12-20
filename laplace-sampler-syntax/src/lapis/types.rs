@@ -50,11 +50,29 @@ pub enum Ty {
     /// variable, parameter or return value can have this type.
     Str,
     /// `array[] T` (E4): growable; its length is a run-time matter. The
-    /// second field is the capacity (`array[<= N] T`, JAX step 0), also a
-    /// run-time matter: the checker always writes `None`, the interpreter
-    /// fills it in for a declared capacity so that nested arrays keep
-    /// theirs. It never affects which values a type accepts.
-    Array(Box<Ty>, Option<usize>),
+    /// second field is the declared size (`array[<= N] T`, JAX step 0, or
+    /// S8's `array[N] T`), also a run-time matter: the checker always
+    /// writes `None`, the interpreter fills it in so that nested arrays
+    /// keep theirs. It never affects which values a type accepts.
+    Array(Box<Ty>, Option<ArrayLen>),
+}
+
+/// The size a declaration gives an array, evaluated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrayLen {
+    /// `array[<= N]`: a capacity.
+    AtMost(usize),
+    /// `array[N]` (S8): exactly `N` elements, always.
+    Exactly(usize),
+}
+
+impl ArrayLen {
+    /// The most elements the array may hold.
+    pub fn max(self) -> usize {
+        match self {
+            ArrayLen::AtMost(n) | ArrayLen::Exactly(n) => n,
+        }
+    }
 }
 
 impl Ty {
@@ -124,7 +142,7 @@ pub enum Value {
     Array {
         elem: Ty,
         items: Vec<Value>,
-        capacity: Option<usize>,
+        capacity: Option<ArrayLen>,
     },
 }
 

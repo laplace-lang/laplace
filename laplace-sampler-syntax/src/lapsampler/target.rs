@@ -51,8 +51,9 @@ pub enum Shape {
     Vector(Expr),
     /// `matrix[r, c]`.
     Matrix(Expr, Expr),
-    /// `array[] T` (data only): as many elements as the data has.
-    Array(Box<Shape>),
+    /// `array[] T` (data only): as many elements as the data has; S8,
+    /// `array[N] T`: exactly `N`, checked against the data.
+    Array(Box<Shape>, Option<Expr>),
 }
 
 impl Shape {
@@ -63,7 +64,7 @@ impl Shape {
             Shape::Real => Ty::Real,
             Shape::Vector(_) => Ty::Vector(Size::Unknown),
             Shape::Matrix(..) => Ty::Matrix(Size::Unknown, Size::Unknown),
-            Shape::Array(e) => Ty::Array(Box::new(e.ty()), None),
+            Shape::Array(e, _) => Ty::Array(Box::new(e.ty()), None),
         }
     }
 }
@@ -277,13 +278,26 @@ fn declaration(
                 size(c, k, "a matrix's column count");
                 Shape::Matrix((**r).clone(), (**k).clone())
             }
-            TypeExpr::Array(_, Some(cap)) if top => {
+            TypeExpr::Array(_, Some(cap)) if top && data && !cap.fixed => {
                 c.err(
-                    cap.span,
+                    cap.expr.span,
                     format!(
-                        "`{}`: an array in a target takes its length from the data; write \
-                         `array[] ...` without a capacity",
+                        "`{}`: an array in a target takes its length from the data \
+                         (`array[] ...`) or declares it (`array[N] ...`); a capacity, \
+                         `array[<= N]`, is for a kernel's arrays that grow",
                         d.name
+                    ),
+                );
+                return None;
+            }
+            // S16: an array parameter is not "in a target's data".
+            TypeExpr::Array(..) if top && !data => {
+                c.err(
+                    d.span,
+                    format!(
+                        "`{}` is an array: a target's parameters cannot be arrays in this \
+                         release. help: declare a vector (`vector[N] {}`) or a matrix",
+                        d.name, d.name
                     ),
                 );
                 return None;
@@ -306,9 +320,13 @@ fn declaration(
         })
     };
     let shape = match &d.ty {
-        TypeExpr::Array(inner, None) if data => {
+        TypeExpr::Array(inner, size) if data && size.as_ref().is_none_or(|s| s.fixed) => {
+            let len = size.as_ref().map(|s| {
+                int_size(c, &s.expr, scalars, "an array's length");
+                (*s.expr).clone()
+            });
             let inner = shape_of(c, inner, false)?;
-            Shape::Array(Box::new(inner))
+            Shape::Array(Box::new(inner), len)
         }
         t => shape_of(c, t, true)?,
     };
@@ -1017,7 +1035,7 @@ mod tests {
             // S1: target declarations follow the Lapis name rule.
             ("    data { int n__obs; }\n    parameters { real mu; }\n    log_density = ./model.lapis::helper(mu);", "`n__obs`: `__` is reserved for names laplace generates"),
             // S16: an array parameter is not "in a target's data".
-            ("    parameters { real mu; array[2] real z; }\n    log_density = ./model.lapis::helper(mu);", "`array[2] real z`: a target's parameters cannot be arrays in this release"),
+            ("    parameters { real mu; array[2] real z; }\n    log_density = ./model.lapis::helper(mu);", "`z` is an array: a target's parameters cannot be arrays in this release"),
             ("    parameters { real mu; real mu; }\n    log_density = ./model.lapis::helper(mu);", "`mu` is already declared"),
             ("    parameters { real mu; }\n    parameters { real nu; }\n    log_density = ./model.lapis::helper(mu);", "`parameters` is given twice"),
         ] {
@@ -1115,10 +1133,10 @@ mod tests {
                 "`k` in batch(n) { } is a single number",
             ),
             (
-                // Rough edge 61.
-                "    data { int N; batch(10) { array[N] int k; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapis::prior(beta);\n    log_likelihood = ./model.lapis::prior(beta);".to_string(),
-                "`array[N] int k`: an array in a target's data takes its length from the data. \
-                 help: write `array[] int k`, without a length",
+                // Rough edge 61, after S8: a size that is not an int.
+                "    data { int N; batch(10) { array[real] int k; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapis::prior(beta);\n    log_likelihood = ./model.lapis::prior(beta);".to_string(),
+                "`array[real] int k`: an array's length is an int, `array[N] ...`. help: or \
+                 write `array[] int k` to take the length from the data",
             ),
             (
                 "    data { int N; batch(0) { vector[N] y; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapis::prior(beta);\n    log_likelihood = ./model.lapis::prior(beta);".to_string(),

@@ -63,6 +63,7 @@ const KERNELS: &[&str] = &[
     "tests/fixtures/hmc_diag",
     "tests/fixtures/hmc_diag_jitter",
     "tests/fixtures/mclmc",
+    "tests/fixtures/ops07",
     "tests/fixtures/smmala_softabs",
 ];
 

@@ -426,7 +426,7 @@ fn ty(t: &mut TypeExpr, f: &mut OnCall) {
         TypeExpr::Array(t, cap) => {
             ty(t, f);
             if let Some(c) = cap {
-                expr(c, f);
+                expr(&mut c.expr, f);
             }
         }
         _ => {}
@@ -437,7 +437,7 @@ fn stmt(s: &mut Stmt, f: &mut OnCall) {
     match s {
         Stmt::Decl(d) => decl(d, f),
         Stmt::Assign { target, value, .. } => {
-            target.index.iter_mut().for_each(|e| expr(e, f));
+            target.exprs_mut().into_iter().for_each(|e| expr(e, f));
             expr(value, f);
         }
         Stmt::Destructure { targets, value, .. } => {
@@ -474,21 +474,8 @@ fn stmt(s: &mut Stmt, f: &mut OnCall) {
 
 fn expr(e: &mut Expr, f: &mut OnCall) {
     let span = e.span;
-    match &mut e.kind {
-        ExprKind::Call { name, args, .. } => {
-            f(name, span);
-            args.iter_mut().for_each(|a| expr(a, f));
-        }
-        ExprKind::Binary(_, a, b) => {
-            expr(a, f);
-            expr(b, f);
-        }
-        ExprKind::Unary(_, a) | ExprKind::TupleIndex(a, _) => expr(a, f),
-        ExprKind::Index(a, idx) => {
-            expr(a, f);
-            idx.iter_mut().for_each(|i| expr(i, f));
-        }
-        ExprKind::Tuple(es) => es.iter_mut().for_each(|x| expr(x, f)),
-        ExprKind::Int(_) | ExprKind::Real(_) | ExprKind::Str(_) | ExprKind::Var(_) => {}
+    if let ExprKind::Call { name, .. } = &mut e.kind {
+        f(name, span);
     }
+    e.children_mut().into_iter().for_each(|a| expr(a, f));
 }

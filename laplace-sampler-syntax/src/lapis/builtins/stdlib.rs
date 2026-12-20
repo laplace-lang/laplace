@@ -195,8 +195,12 @@ pub(super) fn push(entries: &mut Vec<Entry>) {
             "eigenvectors (as columns) and eigenvalues (ascending) of a symmetric matrix in one call, \
              as Stan: the same values as eigenvectors_sym (signs included) and eigenvalues_sym", NONE,
             eigendecompose_sig),
-        ("crossprod", &["matrix crossprod(matrix m)"], "m' * m", NONE, crossprod_sig),
-        ("tcrossprod", &["matrix tcrossprod(matrix m)"], "m * m'", NONE, tcrossprod_sig),
+        ("crossprod", &["matrix crossprod(matrix m)", "matrix crossprod(matrix A, matrix B)"],
+            "m' * m; with two arguments A' * B (a laplace extension: Stan's is unary), without \
+             forming the transpose", NONE, crossprod_sig),
+        ("tcrossprod", &["matrix tcrossprod(matrix m)", "matrix tcrossprod(matrix A, matrix B)"],
+            "m * m'; with two arguments A * B' (a laplace extension: Stan's is unary), without \
+             forming the transpose", NONE, tcrossprod2_sig),
         ("multiply_lower_tri_self_transpose", &["matrix multiply_lower_tri_self_transpose(matrix L)"],
             "L * L', reading only the lower triangle of L (as Stan)", NONE, tcrossprod_sig),
         ("quad_form", &["real quad_form(matrix A, vector v)"], "v' * A * v", NONE, quad_form_sig),
@@ -739,7 +743,38 @@ fn eigendecompose_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, Strin
 fn crossprod_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
     match a {
         [Ty::Matrix(_, c)] => Ok(Ty::Matrix(*c, *c)),
-        _ => Err(bad_args("crossprod(matrix m)", a)),
+        // S9: A' * B.
+        [Ty::Matrix(r, c), Ty::Matrix(r2, c2)] => {
+            if !r.agrees(*r2) {
+                return Err(format!(
+                    "crossprod(A, B) is A' * B, so A and B need as many rows: {r} and {r2}"
+                ));
+            }
+            Ok(Ty::Matrix(*c, *c2))
+        }
+        _ => Err(bad_args(
+            "crossprod(matrix m) or crossprod(matrix A, matrix B)",
+            a,
+        )),
+    }
+}
+
+/// S9: `tcrossprod(m)` or `tcrossprod(A, B)` = `A * B'`.
+fn tcrossprod2_sig(a: &[Ty], k: Consts, d: Option<usize>) -> Result<Ty, String> {
+    match a {
+        [Ty::Matrix(r, c), Ty::Matrix(r2, c2)] => {
+            if !c.agrees(*c2) {
+                return Err(format!(
+                    "tcrossprod(A, B) is A * B', so A and B need as many columns: {c} and {c2}"
+                ));
+            }
+            Ok(Ty::Matrix(*r, *r2))
+        }
+        [_] => tcrossprod_sig(a, k, d),
+        _ => Err(bad_args(
+            "tcrossprod(matrix m) or tcrossprod(matrix A, matrix B)",
+            a,
+        )),
     }
 }
 

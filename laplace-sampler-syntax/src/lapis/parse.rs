@@ -42,6 +42,9 @@ fn rule_name(r: &Rule) -> String {
         Rule::adapt_tag => "`@adapt(...)`".into(),
         Rule::assign_op => "`=`".into(),
         Rule::index => "`[`".into(),
+        Rule::range_idx | Rule::range_lo | Rule::range_hi => "an index".into(),
+        Rule::transpose => "`'`".into(),
+        Rule::fixed_size | Rule::capacity => "an array size".into(),
         Rule::tuple_idx => "`.N`".into(),
         Rule::args => "arguments".into(),
         Rule::cond_bar => "`|`".into(),
@@ -61,7 +64,11 @@ fn rule_name(r: &Rule) -> String {
         | Rule::mul
         | Rule::div
         | Rule::modulo
-        | Rule::pow => "an operator".into(),
+        | Rule::pow
+        | Rule::intdiv
+        | Rule::elpow
+        | Rule::ldiv
+        | Rule::cond_op => "an operator".into(),
         other => format!("{other:?}"),
     }
 }
@@ -344,18 +351,20 @@ pub fn parse_decls(
                 .split_whitespace()
                 .collect::<Vec<_>>();
             let written = written.join(" ");
+            // S8: `array[N]` parses now, so what is left is a size that is
+            // not an int expression.
             let message = match close.filter(|c| *c < decl_end) {
                 Some(close) if data => {
                     let fixed = format!("array[]{}", &blanked[close + 1..decl_end]);
                     let fixed = fixed.split_whitespace().collect::<Vec<_>>().join(" ");
                     format!(
-                        "`{written}`: an array in a target's data takes its length from the \
-                         data. help: write `{fixed}`, without a length"
+                        "`{written}`: an array's length is an int, `array[N] ...`. help: or \
+                         write `{fixed}` to take the length from the data"
                     )
                 }
                 _ if data => format!(
-                    "`{written}`: an array in a target's data takes its length from the data. \
-                     help: write `array[] ...`, without a length"
+                    "`{written}`: an array's length is an int, `array[N] ...`. help: or write \
+                     `array[] ...` to take the length from the data"
                 ),
                 _ => format!(
                     "`{written}`: a target's parameters cannot be arrays in this release. help: \
@@ -521,9 +530,13 @@ fn build_sized_type(p: Pair<Rule>) -> (TypeExpr, Bounds) {
         let mut elem = None;
         for c in inner.into_inner() {
             match c.as_rule() {
-                Rule::capacity => {
-                    let e = c.into_inner().next().expect("capacity expression");
-                    capacity = Some(Box::new(build_expr(e)));
+                Rule::capacity | Rule::fixed_size => {
+                    let fixed = c.as_rule() == Rule::fixed_size;
+                    let e = c.into_inner().next().expect("size expression");
+                    capacity = Some(ArraySize {
+                        expr: Box::new(build_expr(e)),
+                        fixed,
+                    });
                 }
                 Rule::sized_type => elem = Some(c),
                 _ => {}
@@ -689,10 +702,13 @@ fn build_stmt(p: Pair<Rule>) -> Stmt {
             let lsp = span(&lv);
             let mut li = lv.into_inner();
             let name = li.next().expect("name").as_str().to_string();
-            let index = li
-                .next()
-                .map(|ix| ix.into_inner().map(build_expr).collect())
-                .unwrap_or_default();
+            let (index, slice) = match li.next() {
+                Some(ix) => match build_index(ix) {
+                    Ok(index) => (index, None),
+                    Err(slice) => (vec![], Some(slice)),
+                },
+                None => (vec![], None),
+            };
             let op = match it.next().expect("op").as_str() {
                 "+=" => AssignOp::Add,
                 "-=" => AssignOp::Sub,
@@ -704,6 +720,7 @@ fn build_stmt(p: Pair<Rule>) -> Stmt {
                 target: LValue {
                     name,
                     index,
+                    slice,
                     span: lsp,
                 },
                 op,
@@ -799,8 +816,11 @@ fn build_stmt(p: Pair<Rule>) -> Stmt {
 }
 
 fn pratt() -> PrattParser<Rule> {
-    // Lowest to highest, as in Stan.
+    // Lowest to highest, as in Stan. `%/%` and `\` (S6) join `*`; `.*`
+    // and `./` stay there too (Stan's manual puts them a level tighter),
+    // so that no expression that parsed before 0.7 changes meaning.
     PrattParser::new()
+        .op(Op::infix(Rule::cond_op, Assoc::Right))
         .op(Op::infix(Rule::or, Assoc::Left))
         .op(Op::infix(Rule::and, Assoc::Left))
         .op(Op::infix(Rule::eq, Assoc::Left) | Op::infix(Rule::ne, Assoc::Left))
@@ -812,11 +832,13 @@ fn pratt() -> PrattParser<Rule> {
         .op(Op::infix(Rule::mul, Assoc::Left)
             | Op::infix(Rule::div, Assoc::Left)
             | Op::infix(Rule::modulo, Assoc::Left)
+            | Op::infix(Rule::intdiv, Assoc::Left)
+            | Op::infix(Rule::ldiv, Assoc::Left)
             | Op::infix(Rule::elmul, Assoc::Left)
             | Op::infix(Rule::eldiv, Assoc::Left))
         .op(Op::prefix(Rule::neg) | Op::prefix(Rule::not))
-        .op(Op::infix(Rule::pow, Assoc::Right))
-        .op(Op::postfix(Rule::index) | Op::postfix(Rule::tuple_idx))
+        .op(Op::infix(Rule::pow, Assoc::Right) | Op::infix(Rule::elpow, Assoc::Right))
+        .op(Op::postfix(Rule::index) | Op::postfix(Rule::tuple_idx) | Op::postfix(Rule::transpose))
 }
 
 fn binop(r: Rule) -> BinOp {
@@ -837,6 +859,9 @@ fn binop(r: Rule) -> BinOp {
         Rule::elmul => BinOp::ElMul,
         Rule::eldiv => BinOp::ElDiv,
         Rule::pow => BinOp::Pow,
+        Rule::intdiv => BinOp::IntDiv,
+        Rule::elpow => BinOp::ElPow,
+        Rule::ldiv => BinOp::LDiv,
         r => unreachable!("op {r:?}"),
     }
 }
@@ -872,8 +897,15 @@ fn build_expr(p: Pair<Rule>) -> Expr {
             let sp = lhs.span;
             match op.as_rule() {
                 Rule::index => Expr {
-                    kind: ExprKind::Index(Box::new(lhs), op.into_inner().map(build_expr).collect()),
+                    kind: match build_index(op) {
+                        Ok(idx) => ExprKind::Index(Box::new(lhs), idx),
+                        Err(slice) => ExprKind::Slice(Box::new(lhs), slice),
+                    },
                     span: sp,
+                },
+                Rule::transpose => Expr {
+                    kind: ExprKind::Unary(UnOp::Transpose, Box::new(lhs)),
+                    span: span(&op),
                 },
                 _ => Expr {
                     kind: ExprKind::TupleIndex(
@@ -886,12 +918,56 @@ fn build_expr(p: Pair<Rule>) -> Expr {
         })
         .map_infix(|lhs, op, rhs| {
             let sp = lhs.span;
+            if op.as_rule() == Rule::cond_op {
+                // At the `?`, so that each conditional has its own span
+                // (`Checked::real_conds`).
+                let qsp = span(&op);
+                let then = build_expr(op.into_inner().next().expect("middle"));
+                return Expr {
+                    kind: ExprKind::Cond(Box::new(lhs), Box::new(then), Box::new(rhs)),
+                    span: qsp,
+                };
+            }
             Expr {
                 kind: ExprKind::Binary(binop(op.as_rule()), Box::new(lhs), Box::new(rhs)),
                 span: sp,
             }
         })
         .parse(flat.into_iter())
+}
+
+/// The positions in `[ ... ]`: `Ok` when every one is a plain index,
+/// `Err` (S7) when one is a range.
+fn build_index(p: Pair<Rule>) -> Result<Vec<Expr>, Vec<Idx>> {
+    let mut idx = vec![];
+    let mut ranged = false;
+    for c in p.into_inner() {
+        if c.as_rule() == Rule::range_idx {
+            ranged = true;
+            let (mut lo, mut hi) = (None, None);
+            for b in c.into_inner() {
+                let rule = b.as_rule();
+                let e = build_expr(b.into_inner().next().expect("bound"));
+                match rule {
+                    Rule::range_lo => lo = Some(e),
+                    _ => hi = Some(e),
+                }
+            }
+            idx.push(Idx::Range(lo, hi));
+        } else {
+            idx.push(Idx::At(build_expr(c)));
+        }
+    }
+    if ranged {
+        return Err(idx);
+    }
+    Ok(idx
+        .into_iter()
+        .map(|i| match i {
+            Idx::At(e) => e,
+            Idx::Range(..) => unreachable!(),
+        })
+        .collect())
 }
 
 fn build_primary(p: Pair<Rule>) -> Expr {

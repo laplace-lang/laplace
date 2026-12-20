@@ -199,7 +199,7 @@ fn decl_sizes(t: &super::ast::TypeExpr, f: &mut impl FnMut(&Expr)) {
         TypeExpr::Tuple(ts) => ts.iter().for_each(|t| decl_sizes(t, f)),
         TypeExpr::Array(e, cap) => {
             if let Some(c) = cap {
-                f(c);
+                f(&c.expr);
             }
             decl_sizes(e, f);
         }
@@ -223,7 +223,7 @@ fn calls_in_stmt(s: &Stmt, out: &mut BTreeSet<String>) {
             }
         }
         Stmt::Assign { target, value, .. } => {
-            target.index.iter().for_each(&mut e);
+            target.exprs().into_iter().for_each(&mut e);
             e(value);
         }
         Stmt::Destructure { targets, value, .. } => {
@@ -259,23 +259,10 @@ fn calls_in_stmt(s: &Stmt, out: &mut BTreeSet<String>) {
 }
 
 fn calls_in_expr(e: &Expr, out: &mut BTreeSet<String>) {
-    match &e.kind {
-        ExprKind::Call { name, args, .. } => {
-            out.insert(name.clone());
-            args.iter().for_each(|a| calls_in_expr(a, out));
-        }
-        ExprKind::Tuple(args) => args.iter().for_each(|a| calls_in_expr(a, out)),
-        ExprKind::Binary(_, a, b) => {
-            calls_in_expr(a, out);
-            calls_in_expr(b, out);
-        }
-        ExprKind::Unary(_, a) | ExprKind::TupleIndex(a, _) => calls_in_expr(a, out),
-        ExprKind::Index(a, idx) => {
-            calls_in_expr(a, out);
-            idx.iter().for_each(|i| calls_in_expr(i, out));
-        }
-        ExprKind::Int(_) | ExprKind::Real(_) | ExprKind::Str(_) | ExprKind::Var(_) => {}
+    if let ExprKind::Call { name, .. } = &e.kind {
+        out.insert(name.clone());
     }
+    e.children().into_iter().for_each(|a| calls_in_expr(a, out));
 }
 
 fn assigned_in_block(b: &Block, out: &mut BTreeSet<String>) {

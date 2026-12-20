@@ -1,0 +1,33 @@
+//@laplace
+//@brief Test fixture: the 0.7 operators, slices and fixed-size arrays in one step
+//
+// Not a valid MCMC kernel (its proposal is not symmetric): it exists so
+// that jax_conformance.rs replays every construct S6-S9 added, on both
+// backends, step by step.
+kernel ops07 {
+  tuning {
+    real<lower=0> eps = 0.4;
+  }
+  step {
+    int h = dim %/% 2;
+    array[3] vector[dim] dirs;
+    for (k in 1:3) {
+      dirs[k] = std_normal_rng(dim);
+    }
+    matrix[dim, 3] D = rep_matrix(0, dim, 3);
+    for (k in 1:3) {
+      D[:, k] = dirs[k];
+    }
+    matrix[3, 3] G = add_diag(D' * D, 1.0);
+    vector[3] w = G \ (D' * grad);
+    matrix[3, 3] H = crossprod(D, D) / add_diag(tcrossprod(D', D'), 1.0);
+    vector[dim] q_new = q + eps * (D * (H * w)) / (1 + dot_self(w));
+    q_new[1:h] = q_new[1:h] + 0.01 * (q[1:h] .^ 2);
+    real scale = lp > -3 ? 1 : 0.9;
+    q_new[h + 1:] = q_new[h + 1:] * scale;
+    array[2] vector[dim] two = dirs[2:3];
+    two[1, 1:h] = q[1:h];
+    q_new[dim] = q_new[dim] + 0.001 * (two[1][1] - two[2][dim]);
+    propose(q_new, 0);
+  }
+}

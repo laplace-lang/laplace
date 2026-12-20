@@ -1186,12 +1186,14 @@ def eigendecompose_sym(m):
     return _signed(v), w
 
 
-def crossprod(m):
-    return m.T @ m
+def crossprod(m, b=None):
+    """`m' * m`, or (S9) `A' * B`."""
+    return m.T @ (m if b is None else b)
 
 
-def tcrossprod(m):
-    return m @ m.T
+def tcrossprod(m, b=None):
+    """`m * m'`, or (S9) `A * B'`."""
+    return m @ (m if b is None else b).T
 
 
 def multiply_lower_tri_self_transpose(m):

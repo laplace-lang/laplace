@@ -35,6 +35,59 @@ struct Case {
 
 fn cases() -> Vec<Case> {
     vec![
+        // S6-S9 (0.7): the new operators, slices and `array[N]` data,
+        // against the same Stan (which has all of them but the
+        // two-argument crossprod and tcrossprod, written out there).
+        Case {
+            name: "operators",
+            stan: "data { int<lower=2> N; array[N] real y; matrix[N, 2] X; }
+parameters { vector[2] beta; real<lower=0> sigma; }
+model {
+  int h = N %/% 2;
+  vector[N] yv = to_vector(y);
+  vector[N] mu = X * beta;
+  vector[2] b_ls = (X' * X) \\ (X' * yv);
+  array[h] real head = y[1:h];
+  matrix[2, 2] G = (X' * X) / add_diag(X' * X, 1);
+  target += normal_lpdf(to_vector(head) | mu[1:h], sigma);
+  target += normal_lpdf(yv[h + 1:] | mu[h + 1:], 2 * sigma);
+  target += normal_lpdf(beta | b_ls, 1) - 0.5 * sum(beta .^ 2) - 0.01 * (G[1, 1] + G[2, 2]);
+  target += sigma > 1 ? -sigma : -1;
+  target += exponential_lpdf(sigma | 1);
+}
+",
+            functions: "functions {
+  real ops_model(array[] real y, matrix X, vector beta, real sigma) {
+    int n = rows(X);
+    int h = n %/% 2;
+    vector[n] yv;
+    for (i in 1:n) {
+      yv[i] = y[i];
+    }
+    array[h] real head = y[1:h];
+    vector[h] hv;
+    for (i in 1:h) {
+      hv[i] = head[i];
+    }
+    vector[n] mu = X * beta;
+    vector[2] b_ls = (X' * X) \\ (X' * yv);
+    matrix[2, 2] G = crossprod(X, X) / add_diag(tcrossprod(X', X'), 1);
+    real total = normal_lpdf(hv | mu[1:h], sigma) + normal_lpdf(yv[h + 1:] | mu[h + 1:], 2 * sigma);
+    total += normal_lpdf(beta | b_ls, 1) - 0.5 * sum(beta .^ 2) - 0.01 * (G[1, 1] + G[2, 2]);
+    total += sigma > 1 ? -sigma : -1;
+    return total + exponential_lpdf(sigma | 1);
+  }
+}
+",
+            target: "data { int<lower=2> N; array[N] real y; matrix[N, 2] X; }
+    parameters { vector[2] beta; real<lower=0> sigma; }
+    log_density = ./operators.lapis::ops_model(y, X, beta, sigma);",
+            data: json!({
+                "N": 6,
+                "y": [0.3, -1.2, 2.5, 0.9, 1.4, -0.2],
+                "X": [[1.0, 0.1], [1.0, -0.4], [1.0, 1.3], [1.0, 0.2], [1.0, 0.8], [1.0, -1.1]],
+            }),
+        },
         // Lower bounds, a vectorized density.
         Case {
             name: "normal",

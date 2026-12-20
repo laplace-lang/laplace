@@ -28,6 +28,31 @@ itself changes only documentation.
   provenance. `laplace test` in a model package takes the dependencies
   from the package's own `laplace.lock`, and its coverage counts only the
   package's own functions. The editor finds the project above the file.
+- **Lapis has Stan's remaining operators**: `A'` (transpose of a
+  matrix), `c ? a : b`, `i %/% j` (integer division, truncating as int
+  `/` does), `x .^ y` (elementwise power, a real broadcasts), `A \ b`
+  (`mdivide_left`) and `B / A` for matrices (`mdivide_right`), with
+  Stan's precedence. `? :` evaluates only the branch taken on the CPU, as
+  Stan does; JAX evaluates both (as `select`), so a random draw in a
+  branch is an error there, and in a target the rule is to guard inputs
+  (`log(c ? x : 1)`), not outputs. Every one of these was an error before,
+  so no expression changes meaning.
+- **Slices**: `v[a:b]`, `v[a:]`, `v[:b]`, `M[a:b, c:d]`, `M[:, j]`,
+  `M[a:b, j]`, `M[a:b]` (rows) and `xs[a:b]` on arrays, read and assigned
+  (`v[2:3] = w;`, `M[:, j] += x;`, sizes checked). Bounds are inclusive
+  and 1-based; `b < a` is empty, as in Stan. Under `: jax` a slice's
+  bounds must be fixed for the run (`segment(v, i, n)` takes a fixed
+  length from a changing start).
+- **Fixed-size arrays, `array[N] T`**: exactly N elements from the
+  declaration on, filled by index; `append` is an error (`array[<= N]`
+  grows). Function signatures stay `array[] T` and take both. In a
+  `target { data { } }`, `array[N] T y;` is checked against the data like
+  `vector[N]`; `array[] T y;` still takes its length from the data.
+- **`crossprod(A, B)` = `A' * B` and `tcrossprod(A, B)` = `A * B'`**, a
+  laplace extension (Stan's are unary), sizes checked.
+- `v'` on a vector, `M[i]` and `M[i, a:b]` are errors that say why
+  (kernels have no `row_vector` yet) and what to write instead; `^` on a
+  vector suggests `.^`.
 
 ### Changed
 
@@ -67,10 +92,10 @@ itself changes only documentation.
   `.laplace` `library { }` block: the lock must pin exactly that version,
   or loading fails with the same message. An `@` version that is not exact
   semver is an error.
-- **Clearer messages for arrays in a `target { }`**: an array in `data`
-  takes its length from the data (`array[] int y`, help shows the fix), and
-  a parameter cannot be an array in this release (help: a vector or
-  matrix).
+- **Clearer messages for arrays in a `target { }`**: a parameter cannot
+  be an array in this release (help: a vector or matrix), and a capacity,
+  `array[<= N]`, is for a kernel's arrays (a target's data is `array[]` or
+  `array[N]`).
 
 ## [0.6.0] - 2026-12-19
 

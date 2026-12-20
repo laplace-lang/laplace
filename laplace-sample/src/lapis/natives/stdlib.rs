@@ -300,11 +300,39 @@ pub(super) fn push(entries: &mut Vec<(&'static str, Native)>) {
         }),
         ("crossprod", |_, a| {
             let m = mat_arg(&a[0])?;
-            Ok(Value::Matrix(m.tr_mul(m)))
+            match a.get(1) {
+                // S9: A' * B, without forming A'.
+                Some(b) => {
+                    let b = mat_arg(b)?;
+                    if m.nrows() != b.nrows() {
+                        return Err(format!(
+                            "A and B need as many rows: {} and {}",
+                            m.nrows(),
+                            b.nrows()
+                        ));
+                    }
+                    Ok(Value::Matrix(m.tr_mul(b)))
+                }
+                None => Ok(Value::Matrix(m.tr_mul(m))),
+            }
         }),
         ("tcrossprod", |_, a| {
             let m = mat_arg(&a[0])?;
-            Ok(Value::Matrix(m * m.transpose()))
+            match a.get(1) {
+                // S9: A * B'.
+                Some(b) => {
+                    let b = mat_arg(b)?;
+                    if m.ncols() != b.ncols() {
+                        return Err(format!(
+                            "A and B need as many columns: {} and {}",
+                            m.ncols(),
+                            b.ncols()
+                        ));
+                    }
+                    Ok(Value::Matrix(m * b.transpose()))
+                }
+                None => Ok(Value::Matrix(m * m.transpose())),
+            }
         }),
         ("multiply_lower_tri_self_transpose", |_, a| {
             let l = mat_arg(&a[0])?.lower_triangle();

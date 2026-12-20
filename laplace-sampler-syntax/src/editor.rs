@@ -630,8 +630,9 @@ mod tests {
             (ds[1].line, ds[1].column, ds[1].severity),
             (6, 5, Severity::Warning)
         );
-        // A syntax slip in the new type: an error, not a crash.
-        let ds = check_lapis("k.lapis", &k.replace("array[<= 10]", "array[2]"), None);
+        // A syntax slip in the new type: an error, not a crash. (Before
+        // S8 the slip was `array[2]`, which is now a fixed-size array.)
+        let ds = check_lapis("k.lapis", &k.replace("array[<= 10]", "array[<= ]"), None);
         assert!(
             ds.iter()
                 .any(|d| d.message.starts_with("syntax error") && d.line == 3),

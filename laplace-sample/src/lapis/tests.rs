@@ -1563,3 +1563,244 @@ fn a_vector_indexed_by_an_array_is_a_gather() {
         run_err(&bad)
     );
 }
+
+// ---- 0.7: operators, slices, fixed-size arrays (S6-S9) -------------------------------
+
+fn mat_of(x: &Value) -> nalgebra::DMatrix<f64> {
+    match x {
+        Value::Matrix(m) => m.clone(),
+        other => panic!("not a matrix: {other:?}"),
+    }
+}
+
+fn close_all(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-12)
+}
+
+/// S6, S9: each operator is the function it abbreviates, on this backend.
+#[test]
+fn operators_are_the_functions_they_abbreviate() {
+    let (vars, _) = run(
+        "kernel k {
+           state {
+             matrix[2, 2] t; vector[2] l; vector[2] lf; matrix[2, 2] r; matrix[2, 2] rf;
+             int a; int b; vector[3] p; vector[3] pf; matrix[2, 2] mp; matrix[2, 2] mpf;
+             real s; matrix[2, 3] cp; matrix[2, 3] cpf; matrix[3, 3] tc; matrix[3, 3] tcf;
+           }
+           step {
+             matrix[2, 2] M = rep_matrix(0, 2, 2);
+             M[1, 1] = 4; M[1, 2] = 1; M[2, 1] = 2; M[2, 2] = 3;
+             vector[2] v = rep_vector(1, 2);
+             v[2] = -2;
+             matrix[2, 3] A = rep_matrix(0.5, 2, 3);
+             A[1, 3] = -1; A[2, 1] = 2;
+             t = M';
+             l = M \\ v;
+             lf = mdivide_left(M, v);
+             r = M / add_diag(M, 1);
+             rf = mdivide_right(M, add_diag(M, 1));
+             a = -7 %/% 2;
+             b = -7 / 2;
+             p = q .^ 2;
+             pf = q .* q;
+             mp = M .^ 3;
+             mpf = M .* M .* M;
+             s = 2 .^ 3;
+             cp = crossprod(M, A);
+             cpf = M' * A;
+             tc = tcrossprod(A', A');
+             tcf = A' * A;
+             move(q);
+           }
+         }",
+        1,
+        1,
+    );
+    let m = |i: usize| mat_of(&vars[i]);
+    // M' has M's rows as its columns.
+    assert_eq!(m(0)[(0, 1)], 2.0);
+    assert_eq!(m(0)[(1, 0)], 1.0);
+    assert!(close_all(&vec_of(&vars[1]), &vec_of(&vars[2])));
+    // And it solves M x = v.
+    let x = vec_of(&vars[1]);
+    assert!(
+        (4.0 * x[0] + x[1] - 1.0).abs() < 1e-12 && (2.0 * x[0] + 3.0 * x[1] + 2.0).abs() < 1e-12
+    );
+    assert!(close_all(m(3).as_slice(), m(4).as_slice()));
+    // Integer division truncates toward zero, like int `/`.
+    assert_eq!(
+        (vars[5].clone(), vars[6].clone()),
+        (Value::Int(-3), Value::Int(-3))
+    );
+    assert!(close_all(&vec_of(&vars[7]), &vec_of(&vars[8])));
+    assert!(close_all(m(9).as_slice(), m(10).as_slice()));
+    // int .^ int is a real, as in Stan.
+    assert_eq!(vars[11], Value::Real(8.0));
+    assert!(close_all(m(12).as_slice(), m(13).as_slice()));
+    assert!(close_all(m(14).as_slice(), m(15).as_slice()));
+}
+
+/// S6: `'` binds tighter than unary minus and after indexing; `? :` is
+/// the loosest and right-associative; `.^` binds like `^`.
+#[test]
+fn new_operator_precedence() {
+    let (vars, _) = run(
+        "kernel k {
+           state { real a; real b; int c; int d; real e; }
+           step {
+             matrix[2, 2] M = rep_matrix(0, 2, 2);
+             M[1, 2] = 5;
+             a = -M'[2, 1];
+             b = -2 .^ 2;
+             c = 0 ? 1 : 1 ? 2 : 3;
+             d = 1 + 1 > 1 ? 10 : 20;
+             e = 2 * 3 .^ 2;
+             move(q);
+           }
+         }",
+        1,
+        1,
+    );
+    assert_eq!(
+        vars,
+        vec![
+            Value::Real(-5.0),
+            Value::Real(-4.0),
+            Value::Int(2),
+            Value::Int(10),
+            Value::Real(18.0),
+        ]
+    );
+}
+
+/// S6: only the branch taken runs (no draw from the other), and an int
+/// branch of a real conditional is a real.
+#[test]
+fn a_conditional_runs_one_branch_and_has_one_type() {
+    let (vars, _) = run(
+        "kernel k {
+           state { real a; real b; real h; }
+           step {
+             a = 1 ? 3 : 0.5;
+             b = (1 ? 3 : 0.5) / 2;
+             h = 0 ? normal_rng(0, 1) : 1;
+             move(q);
+           }
+         }",
+        1,
+        1,
+    );
+    assert_eq!(
+        vars,
+        vec![Value::Real(3.0), Value::Real(1.5), Value::Real(1.0)]
+    );
+    // The draw in the branch not taken is never made: the next draw is the
+    // stream's first.
+    let (with, _) = run(
+        "kernel k { state { real x; } step { real h = 0 ? normal_rng(0, 1) : 1; x = normal_rng(0, 1) + 0 * h; move(q); } }",
+        1,
+        7,
+    );
+    let (without, _) = run(
+        "kernel k { state { real x; } step { x = normal_rng(0, 1); move(q); } }",
+        1,
+        7,
+    );
+    assert_eq!(with, without);
+}
+
+/// S7: reads and writes, bounds inclusive and 1-based, empty when b < a.
+#[test]
+fn slices_read_and_write() {
+    let (vars, _) = run(
+        "kernel k {
+           state { vector[2] head; vector[2] tail; int empty; vector[3] w; matrix[3, 3] M; vector[3] c;
+                   matrix[2, 3] top; matrix[2, 2] sub; int n; }
+           step {
+             head = q[1:2];
+             tail = q[2:];
+             empty = rows(q[3:2]);
+             w = q;
+             w[2:3] = rep_vector(9, 2);
+             w[:1] += rep_vector(1, 1);
+             M = rep_matrix(0, 3, 3);
+             M[:, 2] = q;
+             M[2:3, 3] = rep_vector(7, 2);
+             c = M[:, 2];
+             top = M[1:2];
+             sub = M[2:3, 2:3];
+             array[3] vector[3] xs;
+             xs[1] = q;
+             xs[2] = 2 * q;
+             xs[3] = 3 * q;
+             array[2] vector[3] two = xs[2:3];
+             n = size(two);
+             two[1, 1:2] = rep_vector(0, 2);
+             move(q);
+           }
+         }",
+        1,
+        1,
+    );
+    let q = [0.2, 0.3, -0.4];
+    assert_eq!(vec_of(&vars[0]), vec![0.2, 0.3]);
+    assert_eq!(vec_of(&vars[1]), vec![0.3, -0.4]);
+    assert_eq!(vars[2], Value::Int(0));
+    assert_eq!(vec_of(&vars[3]), vec![1.2, 9.0, 9.0]);
+    let m = mat_of(&vars[4]);
+    assert_eq!(m.column(1).as_slice(), &q);
+    assert_eq!(m.column(2).as_slice(), &[0.0, 7.0, 7.0]);
+    assert_eq!(vec_of(&vars[5]), q.to_vec());
+    assert_eq!(mat_of(&vars[6]).shape(), (2, 3));
+    assert_eq!(mat_of(&vars[7]).as_slice(), &[0.3, -0.4, 7.0, 7.0]);
+    assert_eq!(vars[8], Value::Int(2));
+}
+
+#[test]
+fn slice_mistakes_at_run_time() {
+    let e = run_err("kernel k { step { int i = 4; vector[2] v = q[2:i]; move(q); } }");
+    assert!(e.contains("slice 2:4 out of range 1..3"), "{e}");
+    let e = run_err(
+        "kernel k { step { vector[3] w = q; int i = 3; w[1:i] = rep_vector(1, 2); move(q); } }",
+    );
+    assert!(
+        e.contains("size mismatch assigning to a slice of `w`: it is a vector[3], the value has 2"),
+        "{e}"
+    );
+}
+
+/// S8: `array[N]` starts with N elements, keeps exactly N, and nests.
+#[test]
+fn fixed_size_arrays() {
+    let (vars, _) = run(
+        "kernel k {
+           state { int n; real first; int inner; }
+           step {
+             array[3] real a;
+             a[2] = 5;
+             n = size(a);
+             first = a[1] + a[2];
+             array[2] array[4] int grid;
+             inner = size(grid[2]);
+             move(q);
+           }
+         }",
+        1,
+        1,
+    );
+    assert_eq!(vars, vec![Value::Int(3), Value::Real(5.0), Value::Int(4)]);
+    let e = run_err(
+        "kernel k { step { array[3] real a; array[<= 5] real b; append(b, 1.0); a = b; move(q); } }",
+    );
+    assert!(
+        e.contains("`a` is declared `array[3]` and holds exactly 3 elements; the value has 1"),
+        "{e}"
+    );
+    let e = run_err(
+        "kernel k { step { array[2] array[2] real g; array[<= 3] real r; append(r, 1.0); g[1] = r; move(q); } }",
+    );
+    assert!(
+        e.contains("declared `array[2]` and holds exactly 2 elements; the value has 1"),
+        "{e}"
+    );
+}

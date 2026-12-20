@@ -20,7 +20,7 @@ use super::ast::*;
 use super::builtins::{Kind, Registry};
 use super::check::{AdaptKind, Checked};
 use super::natives::{Ctx, Native, Natives};
-use super::types::{Size, Ty, Value};
+use super::types::{ArrayLen, Size, Ty, Value};
 use super::LapError;
 
 /// How a step ended (the terminal statement and its arguments).
@@ -362,7 +362,7 @@ impl Interp {
                                 format!("append(): `{a}` holds {elem}, this is a {}", x.ty()),
                             ));
                         }
-                        if let Some(c) = *capacity {
+                        if let Some(c) = capacity.map(ArrayLen::max) {
                             if items.len() >= c {
                                 return Err(self.err(
                                     e.span,
@@ -423,7 +423,10 @@ impl Interp {
                     AssignOp::Set => v,
                     _ => {
                         let cur = self.lookup(&target.name, scopes, ctx, target.span)?;
-                        let cur = if target.index.is_empty() {
+                        let cur = if let Some(slice) = &target.slice {
+                            let idx = self.slice_indices(slice, scopes, ctx)?;
+                            self.slice(&cur, &idx, target.span)?
+                        } else if target.index.is_empty() {
                             cur
                         } else {
                             let idx = self.indices(&target.index, scopes, ctx)?;
@@ -455,11 +458,7 @@ impl Interp {
                             scopes.last_mut().unwrap().insert(name.clone(), v);
                         }
                         DestructTarget::Existing(name, sp) => {
-                            let lv = LValue {
-                                name: name.clone(),
-                                index: vec![],
-                                span: *sp,
-                            };
+                            let lv = LValue::plain(name.clone(), *sp);
                             self.assign(&lv, v, scopes, ctx)?;
                         }
                     }
@@ -552,6 +551,17 @@ impl Interp {
         scopes: &mut [Scope],
         ctx: &mut Ctx<'_, '_>,
     ) -> Result<(), LapError> {
+        if let Some(slice) = &lv.slice {
+            let mut sc = scopes.to_vec();
+            let idx = self.slice_indices(slice, &mut sc, ctx)?;
+            self.warmup_guard(&lv.name, scopes, ctx, lv.span)?;
+            let slot = scopes
+                .iter_mut()
+                .rev()
+                .find_map(|s| s.get_mut(&lv.name))
+                .ok_or_else(|| self.err(lv.span, format!("unknown variable `{}`", lv.name)))?;
+            return self.set_slice(slot, &idx, v, &lv.name, lv.span);
+        }
         let idx = if lv.index.is_empty() {
             vec![]
         } else {
@@ -701,10 +711,18 @@ impl Interp {
                     .map(|t| self.runtime_ty(t, scopes, ctx))
                     .collect::<Result<_, _>>()?,
             ),
-            TypeExpr::Array(t, capacity) => Ty::Array(
+            TypeExpr::Array(t, size) => Ty::Array(
                 Box::new(self.runtime_ty(t, scopes, ctx)?),
-                match capacity {
-                    Some(c) => Some(self.capacity_of(c, scopes, ctx)?),
+                match size {
+                    Some(c) => {
+                        let what = if c.fixed { "length" } else { "capacity" };
+                        let n = self.capacity_of(&c.expr, what, scopes, ctx)?;
+                        Some(if c.fixed {
+                            ArrayLen::Exactly(n)
+                        } else {
+                            ArrayLen::AtMost(n)
+                        })
+                    }
                     None => None,
                 },
             ),
@@ -713,11 +731,13 @@ impl Interp {
 
     // ---- values ------------------------------------------------------------------
 
-    /// `array[<= N] T` (JAX step 0): `N`, evaluated when the array is
-    /// declared. The checker has already refused a constant below 1.
+    /// `array[<= N] T` (JAX step 0) or `array[N] T` (S8, `what` is
+    /// "length"): `N`, evaluated when the array is declared. The checker
+    /// has already refused a constant below 1.
     fn capacity_of(
         &self,
         e: &Expr,
+        what: &str,
         scopes: &mut Vec<Scope>,
         ctx: &mut Ctx<'_, '_>,
     ) -> Result<usize, LapError> {
@@ -726,7 +746,7 @@ impl Interp {
             Ok(n) if n >= 1 => Ok(n),
             _ => Err(self.err(
                 e.span,
-                format!("capacity {n}: an array's capacity must be at least 1"),
+                format!("{what} {n}: an array's {what} must be at least 1"),
             )),
         }
     }
@@ -738,7 +758,20 @@ impl Interp {
         match (ty, v) {
             (Ty::Real, Value::Int(i)) => Ok(Value::Real(i as f64)),
             (Ty::Array(elem, capacity), Value::Array { items, .. }) => {
-                if let Some(c) = *capacity {
+                if let Some(ArrayLen::Exactly(n)) = *capacity {
+                    if items.len() != n {
+                        return Err(self.err(
+                            span,
+                            format!(
+                                "`{name}` is declared `array[{n}]` and holds exactly {n} \
+                                 elements; the value has {}. help: declare it `array[<= N]` \
+                                 if its length changes",
+                                items.len()
+                            ),
+                        ));
+                    }
+                }
+                if let Some(ArrayLen::AtMost(c)) = *capacity {
                     if items.len() > c {
                         return Err(self.err(
                             span,
@@ -876,13 +909,22 @@ impl Interp {
                     .map(|t| self.zero(t, scopes, ctx, span))
                     .collect::<Result<_, _>>()?,
             ),
-            TypeExpr::Array(..) => {
+            TypeExpr::Array(inner, _) => {
                 let Ty::Array(elem, capacity) = self.runtime_ty(ty, scopes, ctx)? else {
                     unreachable!()
                 };
+                // S8: `array[N]` starts with N elements, each as a
+                // declaration without a value would start.
+                let items = match capacity {
+                    Some(ArrayLen::Exactly(n)) => {
+                        let z = self.zero(inner, scopes, ctx, span)?;
+                        vec![z; n]
+                    }
+                    _ => vec![],
+                };
                 Value::Array {
                     elem: *elem,
-                    items: vec![],
+                    items,
                     capacity,
                 }
             }
@@ -1071,6 +1113,196 @@ impl Interp {
         }
     }
 
+    /// S7: the positions of a slice, evaluated (an open end stays open).
+    fn slice_indices(
+        &self,
+        idx: &[Idx],
+        scopes: &mut Vec<Scope>,
+        ctx: &mut Ctx<'_, '_>,
+    ) -> Result<Vec<RtIdx>, LapError> {
+        idx.iter()
+            .map(|i| {
+                Ok(match i {
+                    Idx::At(e) => RtIdx::At(self.int(e, scopes, ctx)?),
+                    Idx::Range(lo, hi) => RtIdx::Range(
+                        match lo {
+                            Some(e) => self.int(e, scopes, ctx)?,
+                            None => 1,
+                        },
+                        match hi {
+                            Some(e) => Some(self.int(e, scopes, ctx)?),
+                            None => None,
+                        },
+                    ),
+                })
+            })
+            .collect()
+    }
+
+    /// A range over `len` elements as (0-based start, count): inclusive and
+    /// 1-based; `hi < lo` is empty anywhere, as in Stan.
+    fn range(
+        &self,
+        lo: i64,
+        hi: Option<i64>,
+        len: usize,
+        span: Span,
+    ) -> Result<(usize, usize), LapError> {
+        let hi = hi.unwrap_or(len as i64);
+        if hi < lo {
+            return Ok((0, 0));
+        }
+        if lo < 1 || hi > len as i64 {
+            return Err(self.err(span, format!("slice {lo}:{hi} out of range 1..{len}")));
+        }
+        Ok((lo as usize - 1, (hi - lo + 1) as usize))
+    }
+
+    /// S7: `base[...]` with a range.
+    fn slice(&self, base: &Value, idx: &[RtIdx], span: Span) -> Result<Value, LapError> {
+        match (base, idx) {
+            (Value::Array { items, .. }, [RtIdx::At(i), rest @ ..]) => {
+                let x = &items[self.pos(*i, items.len(), span)?];
+                self.slice(x, rest, span)
+            }
+            (Value::Array { elem, items, .. }, [RtIdx::Range(lo, hi)]) => {
+                let (s, n) = self.range(*lo, *hi, items.len(), span)?;
+                Ok(Value::Array {
+                    elem: elem.clone(),
+                    items: items[s..s + n].to_vec(),
+                    capacity: None,
+                })
+            }
+            (Value::Vector(v), [RtIdx::Range(lo, hi)]) => {
+                let (s, n) = self.range(*lo, *hi, v.len(), span)?;
+                Ok(Value::Vector(v.rows(s, n).into_owned()))
+            }
+            (Value::Matrix(m), [RtIdx::Range(lo, hi)]) => {
+                let (s, n) = self.range(*lo, *hi, m.nrows(), span)?;
+                Ok(Value::Matrix(m.rows(s, n).into_owned()))
+            }
+            (Value::Matrix(m), [RtIdx::Range(lo, hi), RtIdx::At(j)]) => {
+                let (s, n) = self.range(*lo, *hi, m.nrows(), span)?;
+                let j = self.pos(*j, m.ncols(), span)?;
+                Ok(Value::Vector(m.view((s, j), (n, 1)).column(0).into_owned()))
+            }
+            (Value::Matrix(m), [RtIdx::Range(lo, hi), RtIdx::Range(lo2, hi2)]) => {
+                let (s, n) = self.range(*lo, *hi, m.nrows(), span)?;
+                let (s2, n2) = self.range(*lo2, *hi2, m.ncols(), span)?;
+                Ok(Value::Matrix(m.view((s, s2), (n, n2)).into_owned()))
+            }
+            _ => Err(self.err(span, "bad slice")),
+        }
+    }
+
+    /// S7: `slot[...] = v` with a range: the value has the slice's shape.
+    fn set_slice(
+        &self,
+        slot: &mut Value,
+        idx: &[RtIdx],
+        v: Value,
+        name: &str,
+        span: Span,
+    ) -> Result<(), LapError> {
+        let mismatch = |want: String, got: String| {
+            self.err(
+                span,
+                format!(
+                    "size mismatch assigning to a slice of `{name}`: it is {want}, the value {got}"
+                ),
+            )
+        };
+        match (slot, idx) {
+            (Value::Array { items, .. }, [RtIdx::At(i), rest @ ..]) => {
+                let p = self.pos(*i, items.len(), span)?;
+                self.set_slice(&mut items[p], rest, v, name, span)
+            }
+            (Value::Array { elem, items, .. }, [RtIdx::Range(lo, hi)]) => {
+                let (s, n) = self.range(*lo, *hi, items.len(), span)?;
+                let Value::Array { items: new, .. } = v else {
+                    return Err(self.err(span, format!("a slice of `{name}` is an array")));
+                };
+                if new.len() != n {
+                    return Err(mismatch(
+                        format!("{n} elements"),
+                        format!("has {}", new.len()),
+                    ));
+                }
+                if let Some(x) = new.iter().find(|x| !elem.accepts(&x.ty())) {
+                    return Err(self.err(
+                        span,
+                        format!("`{name}` holds {elem}, the value has a {}", x.ty()),
+                    ));
+                }
+                let elem = elem.clone();
+                for (k, x) in new.into_iter().enumerate() {
+                    items[s + k] = self.fit(&elem, x, name, span)?;
+                }
+                Ok(())
+            }
+            (Value::Vector(vec), [RtIdx::Range(lo, hi)]) => {
+                let (s, n) = self.range(*lo, *hi, vec.len(), span)?;
+                let Value::Vector(x) = v else {
+                    return Err(mismatch(
+                        format!("a vector[{n}]"),
+                        format!("is a {}", v.type_name()),
+                    ));
+                };
+                if x.len() != n {
+                    return Err(mismatch(
+                        format!("a vector[{n}]"),
+                        format!("has {}", x.len()),
+                    ));
+                }
+                vec.rows_mut(s, n).copy_from(&x);
+                Ok(())
+            }
+            (Value::Matrix(m), [RtIdx::Range(lo, hi)]) => {
+                let (s, n) = self.range(*lo, *hi, m.nrows(), span)?;
+                let c = m.ncols();
+                match v {
+                    Value::Matrix(x) if x.shape() == (n, c) => {
+                        m.rows_mut(s, n).copy_from(&x);
+                        Ok(())
+                    }
+                    v => Err(mismatch(
+                        format!("a matrix[{n}, {c}]"),
+                        format!("is {}", show_shape(&v)),
+                    )),
+                }
+            }
+            (Value::Matrix(m), [RtIdx::Range(lo, hi), RtIdx::At(j)]) => {
+                let (s, n) = self.range(*lo, *hi, m.nrows(), span)?;
+                let j = self.pos(*j, m.ncols(), span)?;
+                match v {
+                    Value::Vector(x) if x.len() == n => {
+                        m.view_mut((s, j), (n, 1)).column_mut(0).copy_from(&x);
+                        Ok(())
+                    }
+                    v => Err(mismatch(
+                        format!("a vector[{n}]"),
+                        format!("is {}", show_shape(&v)),
+                    )),
+                }
+            }
+            (Value::Matrix(m), [RtIdx::Range(lo, hi), RtIdx::Range(lo2, hi2)]) => {
+                let (s, n) = self.range(*lo, *hi, m.nrows(), span)?;
+                let (s2, n2) = self.range(*lo2, *hi2, m.ncols(), span)?;
+                match v {
+                    Value::Matrix(x) if x.shape() == (n, n2) => {
+                        m.view_mut((s, s2), (n, n2)).copy_from(&x);
+                        Ok(())
+                    }
+                    v => Err(mismatch(
+                        format!("a matrix[{n}, {n2}]"),
+                        format!("is {}", show_shape(&v)),
+                    )),
+                }
+            }
+            _ => Err(self.err(span, "bad slice")),
+        }
+    }
+
     fn args(
         &self,
         args: &[Expr],
@@ -1124,6 +1356,38 @@ impl Interp {
                 let idx = self.indices(idx, scopes, ctx)?;
                 self.index(&base, &idx, e.span)
             }
+            ExprKind::Slice(b, idx) => {
+                let base = self.eval(b, scopes, ctx)?;
+                let idx = self.slice_indices(idx, scopes, ctx)?;
+                self.slice(&base, &idx, e.span)
+            }
+            ExprKind::Cond(c, a, b) => {
+                // Only the branch taken is evaluated, as in Stan.
+                let v = if self.truthy(c, scopes, ctx)? {
+                    self.eval(a, scopes, ctx)?
+                } else {
+                    self.eval(b, scopes, ctx)?
+                };
+                let file = match self.fn_files.borrow().last() {
+                    Some(Some(f)) => f.clone(),
+                    _ => self.checked.file.clone(),
+                };
+                match v {
+                    Value::Int(i)
+                        if self
+                            .checked
+                            .real_conds
+                            .contains(&(file, e.span.line, e.span.col)) =>
+                    {
+                        Ok(Value::Real(i as f64))
+                    }
+                    v => Ok(v),
+                }
+            }
+            ExprKind::Unary(UnOp::Transpose, x) => match self.eval(x, scopes, ctx)? {
+                Value::Matrix(m) => Ok(Value::Matrix(m.transpose())),
+                v => Err(self.err(e.span, format!("cannot transpose a {}", v.type_name()))),
+            },
             ExprKind::Unary(op, x) => {
                 let v = self.eval(x, scopes, ctx)?;
                 match (op, v) {
@@ -1154,6 +1418,19 @@ impl Interp {
             ExprKind::Binary(op, a, b) => {
                 let va = self.eval(a, scopes, ctx)?;
                 let vb = self.eval(b, scopes, ctx)?;
+                // S6: `A \ b` and matrix `B / A` are these built-ins.
+                let solve = match (op, &va, &vb) {
+                    (BinOp::LDiv, ..) => Some("mdivide_left"),
+                    (BinOp::Div, Value::Matrix(_), Value::Matrix(_)) => Some("mdivide_right"),
+                    _ => None,
+                };
+                if let Some(name) = solve {
+                    let Some(Native::Function(call)) = self.natives.get(name) else {
+                        return Err(self.err(e.span, format!("`{name}` is missing")));
+                    };
+                    return call(ctx, &[va, vb])
+                        .map_err(|m| self.err(e.span, format!("`{}` ({name}): {m}", op.symbol())));
+                }
                 // Operators on vectors and matrices are linear algebra.
                 if matches!(va, Value::Vector(_) | Value::Matrix(_))
                     || matches!(vb, Value::Vector(_) | Value::Matrix(_))
@@ -1274,10 +1551,10 @@ impl Interp {
             (BinOp::Add, Int(x), Int(y)) => Int(x.wrapping_add(y)),
             (BinOp::Sub, Int(x), Int(y)) => Int(x.wrapping_sub(y)),
             (BinOp::Mul, Int(x), Int(y)) => Int(x.wrapping_mul(y)),
-            (BinOp::Div | BinOp::Mod, Int(_), Int(0)) => {
+            (BinOp::Div | BinOp::IntDiv | BinOp::Mod, Int(_), Int(0)) => {
                 return Err(self.err(span, "integer division by zero"))
             }
-            (BinOp::Div, Int(x), Int(y)) => Int(x / y),
+            (BinOp::Div | BinOp::IntDiv, Int(x), Int(y)) => Int(x.wrapping_div(y)),
             (BinOp::Mod, Int(x), Int(y)) => Int(x % y),
             (BinOp::Pow, a, b) => Real(scalar(&a).powf(scalar(&b))),
             (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, a, b) => {
@@ -1296,13 +1573,21 @@ impl Interp {
                 Real(arith(op, scalar(&a), scalar(&b)))
             }
             // vector/matrix with vector/matrix, elementwise in index order
-            (BinOp::Add | BinOp::Sub | BinOp::ElMul | BinOp::ElDiv, Vector(x), Vector(y)) => {
+            (
+                BinOp::Add | BinOp::Sub | BinOp::ElMul | BinOp::ElDiv | BinOp::ElPow,
+                Vector(x),
+                Vector(y),
+            ) => {
                 if x.len() != y.len() {
                     return Err(mismatch(x.len(), y.len()));
                 }
                 Vector(x.zip_map(&y, |p, q| arith(op, p, q)))
             }
-            (BinOp::Add | BinOp::Sub | BinOp::ElMul | BinOp::ElDiv, Matrix(x), Matrix(y)) => {
+            (
+                BinOp::Add | BinOp::Sub | BinOp::ElMul | BinOp::ElDiv | BinOp::ElPow,
+                Matrix(x),
+                Matrix(y),
+            ) => {
                 if x.shape() != y.shape() {
                     return Err(self.err(span, format!("size mismatch in `{sym}`")));
                 }
@@ -1352,6 +1637,21 @@ impl Interp {
     }
 }
 
+/// S7: one evaluated position of a slice.
+#[derive(Clone, Copy, Debug)]
+enum RtIdx {
+    At(i64),
+    Range(i64, Option<i64>),
+}
+
+fn show_shape(v: &Value) -> String {
+    match v {
+        Value::Vector(x) => format!("a vector[{}]", x.len()),
+        Value::Matrix(m) => format!("a matrix[{}, {}]", m.nrows(), m.ncols()),
+        v => format!("a {}", v.type_name()),
+    }
+}
+
 fn scalar(v: &Value) -> f64 {
     v.as_real().unwrap_or(f64::NAN)
 }
@@ -1364,7 +1664,7 @@ fn arith(op: BinOp, x: f64, y: f64) -> f64 {
         BinOp::Mul | BinOp::ElMul => x * y,
         BinOp::Div | BinOp::ElDiv => x / y,
         BinOp::Mod => x % y,
-        BinOp::Pow => x.powf(y),
+        BinOp::Pow | BinOp::ElPow => x.powf(y),
         _ => f64::NAN,
     }
 }
