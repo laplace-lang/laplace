@@ -150,6 +150,31 @@ pub struct Decl {
     pub span: Span,
 }
 
+/// S13: what a target's parameter declares beyond `<lower, upper>`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Constraint {
+    #[default]
+    None,
+    /// `<offset=..., multiplier=...>`, either or both.
+    Affine {
+        offset: Option<Expr>,
+        multiplier: Option<Expr>,
+    },
+    Simplex,
+    Ordered,
+    PositiveOrdered,
+    CholeskyFactorCorr,
+}
+
+/// A declaration in a `.lapsampler`'s `target { }`. `decl.ty` is the plain
+/// type the value has: a vector for `simplex[K]`, a K x K matrix for
+/// `cholesky_factor_corr[K]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TargetDecl {
+    pub decl: Decl,
+    pub constraint: Constraint,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FunDef {
     pub ret: TypeExpr,

@@ -31,7 +31,9 @@ fn rule_name(r: &Rule) -> String {
         Rule::expr | Rule::operand | Rule::arith_expr => "an expression".into(),
         Rule::stmt => "a statement".into(),
         Rule::decl => "a declaration".into(),
-        Rule::sized_type => "a type".into(),
+        Rule::sized_type | Rule::constrained_type | Rule::affine_type => "a type".into(),
+        Rule::constrained_decl | Rule::affine_decl => "a declaration".into(),
+        Rule::affine => "`<offset=..., multiplier=...>`".into(),
         Rule::fundef => "a function definition".into(),
         Rule::tuning_block => "`tuning {`".into(),
         Rule::state_block => "`state {`".into(),
@@ -290,23 +292,28 @@ pub fn parse(file: &str, src: &str) -> Result<KernelFile, LapError> {
     Ok(k)
 }
 
-/// JAX step 5: the declarations in `src[start..end]` (a `.lapsampler`'s
-/// `target { data { ... } }`), with spans in `src`'s own lines and columns:
-/// everything outside the range is blanked before parsing.
-/// Stan's constrained container types, which a target does not have.
+/// Stan's types that a target does not have.
 const STAN_ONLY_TYPES: &[&str] = &[
-    "simplex",
     "unit_vector",
     "sum_to_zero_vector",
-    "ordered",
-    "positive_ordered",
-    "cholesky_factor_corr",
     "cholesky_factor_cov",
     "corr_matrix",
     "cov_matrix",
     "row_vector",
 ];
 
+/// S13: those it does have, as `name[K]` in `parameters { }`.
+const CONSTRAINED_TYPES: &[&str] = &[
+    "simplex",
+    "ordered",
+    "positive_ordered",
+    "cholesky_factor_corr",
+];
+
+/// JAX step 5: the declarations in `src[start..end]` (a `.lapsampler`'s
+/// `target { data { ... } }`), with spans in `src`'s own lines and columns:
+/// everything outside the range is blanked before parsing.
+///
 /// `data`: the text is a target's `data { }` (else its `parameters { }`),
 /// which only changes the wording of errors.
 pub fn parse_decls(
@@ -315,7 +322,7 @@ pub fn parse_decls(
     start: usize,
     end: usize,
     data: bool,
-) -> Result<Vec<Decl>, LapError> {
+) -> Result<Vec<TargetDecl>, LapError> {
     let blanked: String = src
         .char_indices()
         .map(|(i, c)| {
@@ -379,14 +386,33 @@ pub fn parse_decls(
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
             .collect();
+        // `simplex[K] x` parses, so this one is inside something else.
+        if CONSTRAINED_TYPES.contains(&word.as_str()) && before.ends_with(']') {
+            return LapError::new(
+                file,
+                Span { line, col },
+                if data {
+                    format!(
+                        "`{word}` is for a target's parameters. help: in `data {{ }}` declare \
+                         the plain type, `array[] vector[K]` or `array[] matrix[K, K]`"
+                    )
+                } else {
+                    format!(
+                        "an array of `{word}`: a target's parameters cannot be arrays in this \
+                         release. help: declare each one, `{word}[K] a;` and `{word}[K] b;`"
+                    )
+                },
+            );
+        }
         if STAN_ONLY_TYPES.contains(&word.as_str()) {
             return LapError::new(
                 file,
                 Span { line, col },
                 format!(
                     "`{word}` is a Stan type that a target does not have in this release: a \
-                     target's types are int, real, vector, matrix and array[] of those, with \
-                     <lower=...> and <upper=...>. help: declare the unconstrained values and \
+                     target's types are int, real, vector, matrix and array[] of those, and for \
+                     parameters simplex, ordered, positive_ordered and \
+                     cholesky_factor_corr. help: declare the unconstrained values and \
                      transform them in the function (with the log Jacobian), or keep this \
                      model in Stan"
                 ),
@@ -403,9 +429,83 @@ pub fn parse_decls(
     check_names(file, &decls)?;
     Ok(decls
         .into_inner()
-        .filter(|p| p.as_rule() == Rule::decl)
-        .map(build_decl)
+        .filter(|p| p.as_rule() != Rule::EOI)
+        .map(build_target_decl)
         .collect())
+}
+
+/// S13: a target's declaration, with the plain type its value has.
+fn build_target_decl(p: Pair<Rule>) -> TargetDecl {
+    let sp = span(&p);
+    let plain = |ty, name: Pair<Rule>| Decl {
+        ty,
+        bounds: Bounds::default(),
+        name: name.as_str().to_string(),
+        init: None,
+        adapt: None,
+        warmup: None,
+        span: sp,
+    };
+    match p.as_rule() {
+        Rule::constrained_decl => {
+            let mut it = p.into_inner();
+            let word = it.next().expect("type");
+            let size = Box::new(build_expr(it.next().expect("size")));
+            let name = it.next().expect("name");
+            let (ty, constraint) = match word.as_str() {
+                "simplex" => (TypeExpr::Vector(Some(size)), Constraint::Simplex),
+                "ordered" => (TypeExpr::Vector(Some(size)), Constraint::Ordered),
+                "positive_ordered" => (TypeExpr::Vector(Some(size)), Constraint::PositiveOrdered),
+                _ => (
+                    TypeExpr::Matrix(Some((size.clone(), size))),
+                    Constraint::CholeskyFactorCorr,
+                ),
+            };
+            TargetDecl {
+                decl: plain(ty, name),
+                constraint,
+            }
+        }
+        Rule::affine_decl => {
+            let mut it = p.into_inner();
+            let ty = it.next().expect("type").into_inner().next().expect("type");
+            let name = it.next().expect("name");
+            let rule = ty.as_rule();
+            let (mut offset, mut multiplier, mut sizes) = (None, None, vec![]);
+            for c in ty.into_inner() {
+                match c.as_rule() {
+                    Rule::affine => {
+                        for a in c.into_inner() {
+                            let mut it = a.into_inner();
+                            let word = it.next().expect("word").as_rule();
+                            let e = build_expr(it.next().expect("value"));
+                            match word {
+                                Rule::kw_offset => offset = Some(e),
+                                _ => multiplier = Some(e),
+                            }
+                        }
+                    }
+                    Rule::expr => sizes.push(Box::new(build_expr(c))),
+                    _ => {}
+                }
+            }
+            let mut sizes = sizes.into_iter();
+            let mut size = || sizes.next().expect("size");
+            let ty = match rule {
+                Rule::affine_real => TypeExpr::Real,
+                Rule::affine_vector => TypeExpr::Vector(Some(size())),
+                _ => TypeExpr::Matrix(Some((size(), size()))),
+            };
+            TargetDecl {
+                decl: plain(ty, name),
+                constraint: Constraint::Affine { offset, multiplier },
+            }
+        }
+        _ => TargetDecl {
+            decl: build_decl(p),
+            constraint: Constraint::None,
+        },
+    }
 }
 
 /// A kernel's documentation: `// @laplace`, then `// @brief text` and

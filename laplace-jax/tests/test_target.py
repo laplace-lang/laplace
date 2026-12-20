@@ -57,9 +57,9 @@ def _config(tmp_path):
             "g": {"kind": ["array", "int"], "value": [4, 5, 6]},
         },
         "parameters": [
-            {"name": "a", "shape": [], "lower": None, "upper": None},
-            {"name": "B", "shape": [2, 3], "lower": None, "upper": None},
-            {"name": "v", "shape": [2], "lower": 0.0, "upper": None},
+            {"name": "a", "shape": [], "transform": {"kind": "bounds", "lower": None, "upper": None}},
+            {"name": "B", "shape": [2, 3], "transform": {"kind": "bounds", "lower": None, "upper": None}},
+            {"name": "v", "shape": [2], "transform": {"kind": "bounds", "lower": 0.0, "upper": None}},
         ],
         "args": [{"data": "n"}, {"data": "m"}, {"data": "g"}, {"param": 0}, {"param": 1}, {"param": 2}],
         "names": ["a", "B.1.1", "B.2.1", "B.1.2", "B.2.2", "B.1.3", "B.2.3", "v.1", "v.2"],
@@ -137,7 +137,7 @@ def _batched(tmp_path, size, n=6):
             "X": {"kind": "matrix", "value": rng.normal(size=(n, 2)).tolist()},
             "y": {"kind": "vector", "value": rng.normal(size=n).tolist()},
         },
-        "parameters": [{"name": "mu", "shape": [], "lower": 0.0, "upper": None}],
+        "parameters": [{"name": "mu", "shape": [], "transform": {"kind": "bounds", "lower": 0.0, "upper": None}}],
         "args": [{"param": 0}],
         "names": ["mu"],
         "batch": {"size": size, "data_size": n, "vars": ["X", "y"],
@@ -327,3 +327,50 @@ def test_array_data_is_read_from_its_file(tmp_path):
     cfg["data"]["g"]["upper"] = 4.0
     with pytest.raises(DataError, match=r"`g`\[2\] is 5, above its upper bound 4.0"):
         build(cfg)
+
+
+@pytest.mark.parametrize("kind,k,free", [
+    ("simplex", 5, 4), ("ordered", 4, 4), ("positive_ordered", 4, 4), ("cholesky_factor_corr", 4, 6),
+])
+def test_the_constrained_types_log_jacobians(kind, k, free):
+    """Against the determinant of the autodiff Jacobian of the values that
+    determine the rest: a simplex's first K - 1, a factor's lower part."""
+    from laplace_jax.target import free_size, parameter
+    p = {"shape": [k, k] if "corr" in kind else [k], "transform": {"kind": kind}}
+    assert free_size(p) == free
+    u = jnp.array([0.4, -1.3, 2.1, 0.2, -0.6, 1.1])[:free]
+
+    def independent(v):
+        x = parameter(p, v, [])[0]
+        if kind == "cholesky_factor_corr":
+            return x[np.tril_indices(k, -1)]
+        return x[:free]
+
+    x, lj = parameter(p, u, [])
+    np.testing.assert_allclose(lj, jnp.linalg.slogdet(jax.jacobian(independent)(u))[1], rtol=1e-12)
+    if kind == "simplex":
+        np.testing.assert_allclose(jnp.sum(x), 1.0, rtol=1e-14)
+    elif kind == "cholesky_factor_corr":
+        np.testing.assert_allclose(jnp.sum(x**2, axis=1), 1.0, rtol=1e-14)
+        np.testing.assert_array_equal(jnp.triu(x, 1), 0.0)
+    else:
+        assert bool(jnp.all(jnp.diff(x) > 0))
+    # Far out, finite values and gradients.
+    far = 40.0 * jnp.sign(u)
+    value, grad = jax.value_and_grad(lambda v: parameter(p, v, [])[1])(far)
+    assert np.isfinite(float(value)) and bool(jnp.all(jnp.isfinite(grad)))
+
+
+def test_offset_and_multiplier_read_earlier_parameters():
+    from laplace_jax.target import parameter
+    p = {"shape": [2], "transform": {
+        "kind": "affine", "offset": ["-", {"param": 0}], "multiplier": ["+", ["*", {"param": 1}, 2.0], 1.0],
+    }}
+    u = jnp.array([1.0, -1.0])
+    x, lj = parameter(p, u, [jnp.array(3.0), jnp.array(0.5)])
+    np.testing.assert_allclose(x, [-1.0, -5.0])
+    np.testing.assert_allclose(lj, 2 * math.log(2.0))
+    # A multiplier that is not positive: no density there.
+    for tau in (-0.5, -2.0):
+        lj = parameter(p, u, [jnp.array(3.0), jnp.array(tau)])[1]
+        assert not np.isfinite(float(lj)) and not float(lj) > 0

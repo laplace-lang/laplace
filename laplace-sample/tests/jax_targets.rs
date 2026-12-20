@@ -137,6 +137,97 @@ model {
                 "y": [[0.3, -1.2], [0.9, 0.4], [-0.2, 1.1]],
             }),
         },
+        // S13 (0.7): offset and multiplier, from parameters, data and
+        // expressions of both.
+        Case {
+            name: "noncentered",
+            stan: "data { int<lower=0> J; vector[J] y; vector<lower=0>[J] sigma; real m0; }
+parameters {
+  real<offset=m0> mu;
+  real<lower=0> tau;
+  vector<offset=mu, multiplier=tau>[J] theta;
+  matrix<multiplier=tau / 2 + 1>[2, 3] W;
+  real<offset=-mu * 2, multiplier=3> z;
+}
+model {
+  y ~ normal(theta, sigma);
+  theta ~ normal(mu, tau);
+  mu ~ normal(0, 5);
+  tau ~ normal(0, 5);
+  to_vector(W) ~ normal(1, tau);
+  z ~ normal(W[2, 1], 2);
+}
+",
+            functions: "functions {
+  real schools(vector y, vector sigma, real mu, real tau, vector theta, matrix W, real z) {
+    return normal_lpdf(y | theta, sigma) + normal_lpdf(theta | mu, tau) + normal_lpdf(mu | 0, 5)
+           + normal_lpdf(tau | 0, 5) + normal_lpdf(to_vector(W) | 1, tau)
+           + normal_lpdf(z | W[2, 1], 2);
+  }
+}
+",
+            target: "data { int<lower=0> J; vector[J] y; vector<lower=0>[J] sigma; real m0; }
+    parameters {
+      real<offset=m0> mu;
+      real<lower=0> tau;
+      vector<offset=mu, multiplier=tau>[J] theta;
+      matrix<multiplier=tau / 2 + 1>[2, 3] W;
+      real<offset=-mu * 2, multiplier=3> z;
+    }
+    log_density = ./noncentered.lapis::schools(y, sigma, mu, tau, theta, W, z);",
+            data: json!({"J": 3, "y": [28, 8, -3], "sigma": [15, 10, 16], "m0": 1.5}),
+        },
+        // S13: the constrained types, size 1 and a later parameter too
+        // (every type but `ordered` and `positive_ordered` has fewer free
+        // elements than values). The densities Lapis lacks are written
+        // out.
+        Case {
+            name: "constrained",
+            stan: "data { int<lower=1> K; vector<lower=0>[K] a; }
+parameters {
+  simplex[K] s;
+  simplex[1] unit;
+  ordered[K] c;
+  positive_ordered[2] p;
+  cholesky_factor_corr[K] L;
+  cholesky_factor_corr[1] L1;
+  real<lower=0> t;
+}
+model {
+  s ~ dirichlet(a);
+  c ~ normal(0, 2);
+  p ~ exponential(0.7);
+  L ~ lkj_corr_cholesky(2.5);
+  t ~ normal(L[K, 1] + c[1] + unit[1] + L1[1, 1], 1);
+}
+",
+            functions: "functions {
+  real lkj(matrix L, real eta) {
+    real total = 0;
+    for (k in 2:rows(L)) {
+      total += (rows(L) - k + 2 * eta - 2) * log(L[k, k]);
+    }
+    return total;
+  }
+  real constrained(vector a, vector s, vector unit, vector c, vector p, matrix L, matrix L1, real t) {
+    return dot_product(a - 1, log(s)) + normal_lpdf(c | 0, 2) + exponential_lpdf(p | 0.7)
+           + lkj(L, 2.5) + normal_lpdf(t | L[rows(L), 1] + c[1] + unit[1] + L1[1, 1], 1);
+  }
+}
+",
+            target: "data { int<lower=1> K; vector<lower=0>[K] a; }
+    parameters {
+      simplex[K] s;
+      simplex[1] unit;
+      ordered[K] c;
+      positive_ordered[2] p;
+      cholesky_factor_corr[K] L;
+      cholesky_factor_corr[1] L1;
+      real<lower=0> t;
+    }
+    log_density = ./constrained.lapis::constrained(a, s, unit, c, p, L, L1, t);",
+            data: json!({"K": 4, "a": [0.8, 2.0, 3.5, 1.2]}),
+        },
         // Lower bounds, a vectorized density.
         Case {
             name: "normal",
@@ -333,11 +424,14 @@ fn targets_agree_with_the_same_model_in_stan() {
             .map(String::from)
             .collect();
         assert_eq!(layout.columns(), stan_names, "{}: column names", c.name);
+        let free = model.param_unc_names();
+        let free: Vec<String> = free.split(',').map(String::from).collect();
+        assert_eq!(layout.free_names(), free, "{}: free names", c.name);
 
         let pts = points(dim, 12);
         let mut lps = vec![];
         let mut grads = vec![];
-        let mut out = vec![0.0; dim];
+        let mut out = vec![0.0; stan_names.len()];
         let mut mine = vec![];
         for x in &pts {
             let mut g = vec![0.0; dim];
@@ -354,6 +448,7 @@ fn targets_agree_with_the_same_model_in_stan() {
                 )
                 .unwrap();
             layout.constrain(x, &mut mine);
+            assert_eq!(mine.len(), out.len());
             for (a, b) in mine.iter().zip(&out) {
                 assert!(
                     close(*a, *b, 1e-13),
@@ -578,6 +673,98 @@ fn a_target_and_its_data_are_checked_first() {
     ] {
         let (ok, _, err) = cli(&d, &args);
         assert!(!ok && err.contains(want), "{args:?}: {err}");
+    }
+}
+
+/// S13 end to end: a Dirichlet's and an LKJ's known moments, and the
+/// constraints in every saved draw.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn constrained_parameters_sample() {
+    let d = target_dir("constrained");
+    std::fs::write(
+        d.join("c.lapis"),
+        "functions {
+  real f(vector a, vector s, matrix L, real mu, real z) {
+    return dot_product(a - 1, log(s)) + 2 * log(L[2, 2]) + normal_lpdf(mu | 3, 1)
+           + normal_lpdf(z | mu, 0.01);
+  }
+}
+",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("c.lapsampler"),
+        "sampler c {
+  target {
+    data { vector[3] a; }
+    parameters {
+      simplex[3] s;
+      cholesky_factor_corr[2] L;
+      real mu;
+      real<offset=mu, multiplier=0.01> z;
+    }
+    log_density = ./c.lapis::f(a, s, L, mu, z);
+  }
+  kernel { rest : mala(); }
+}
+",
+    )
+    .unwrap();
+    std::fs::write(d.join("a.json"), r#"{"a": [2, 3, 5]}"#).unwrap();
+    let (ok, stdout, err) = cli(
+        &d,
+        &[
+            "sample",
+            "--sampler",
+            "c.lapsampler",
+            "--backend",
+            "jax",
+            "--data",
+            "a.json",
+            "--chains",
+            "4",
+            "--draws",
+            "4000",
+            "--seed",
+            "8",
+        ],
+    );
+    assert!(ok, "{err}");
+    let mut sums = vec![];
+    let mut n = 0.0;
+    for p in stdout.lines() {
+        let (head, rows, _) = csv_columns(&d.join(p));
+        let at = head.iter().position(|h| h == "s.1").unwrap();
+        assert_eq!(
+            head[at..],
+            ["s.1", "s.2", "s.3", "L.1.1", "L.2.1", "L.1.2", "L.2.2", "mu", "z"]
+        );
+        sums.resize(6, 0.0);
+        for r in rows {
+            let v = &r[at..];
+            assert!((v[0] + v[1] + v[2] - 1.0).abs() < 1e-12);
+            assert_eq!((v[3], v[5]), (1.0, 0.0));
+            assert!((v[4] * v[4] + v[6] * v[6] - 1.0).abs() < 1e-12);
+            // Correlation r ~ LKJ(2): r^2 has mean 1/5.
+            for (s, x) in sums
+                .iter_mut()
+                .zip([v[0], v[1], v[2], v[4] * v[4], v[7], v[8]])
+            {
+                *s += x;
+            }
+            n += 1.0;
+        }
+    }
+    for (s, (want, tol)) in sums.iter().zip([
+        (0.2, 0.01),
+        (0.3, 0.01),
+        (0.5, 0.01),
+        (0.2, 0.02),
+        (3.0, 0.08),
+        (3.0, 0.08),
+    ]) {
+        assert!((s / n - want).abs() < tol, "{} vs {want}", s / n);
     }
 }
 

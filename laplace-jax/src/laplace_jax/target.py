@@ -11,6 +11,9 @@ kernels see:
    `lower`: `a + exp(u)`, Jacobian `u`; `upper`: `b - exp(u)`, Jacobian
    `u`; both: `a + (b - a) inv_logit(u)`, Jacobian
    `log(b - a) + log_inv_logit(u) + log1m_inv_logit(u)`;
+   `offset`, `multiplier`: `m + s u`, Jacobian `log(s)` per element (`m`
+   and `s` may read real parameters before it); and Stan's `simplex`,
+   `ordered`, `positive_ordered` and `cholesky_factor_corr`;
 3. call the function with the data and the constrained parameters, in the
    order `log_density = f(...)` names them.
 
@@ -30,6 +33,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import operator
 import sys
 from pathlib import Path
 
@@ -132,6 +136,101 @@ def constrain(u, lower, upper):
     return x, jnp.sum(lj)
 
 
+def simplex(u):
+    """Stan's simplex, the inverse isometric log-ratio transform: the K - 1
+    values are coordinates on an orthonormal basis of the sum-to-zero
+    vectors, then softmax."""
+    n = jnp.arange(1, u.shape[0] + 1, dtype=u.dtype)
+    w = u / jnp.sqrt(n * (n + 1))
+    zero = jnp.zeros((1,), u.dtype)
+    after = jnp.concatenate([jnp.cumsum(w[::-1])[::-1], zero])  # w_k + ... + w_{K-1}
+    z = after - jnp.concatenate([zero, n * w])
+    k = z.shape[0]
+    return jax.nn.softmax(z), -k * jax.nn.logsumexp(z) + 0.5 * math.log(k)
+
+
+def ordered(u):
+    return jnp.cumsum(jnp.concatenate([u[:1], jnp.exp(u[1:])])), jnp.sum(u[1:])
+
+
+def positive_ordered(u):
+    return jnp.cumsum(jnp.exp(u)), jnp.sum(u)
+
+
+def cholesky_factor_corr(u, k: int):
+    """Stan's Cholesky factor of a k x k correlation matrix: `tanh(u)` are
+    the canonical partial correlations, row by row, and each entry is one
+    times the length its row has left. Lengths are kept as logs, so the
+    gradient is finite far out."""
+    at = np.tril_indices(k, -1)
+    z = jnp.zeros((k, k), u.dtype).at[at].set(jnp.tanh(u))
+    # log(1 - tanh(u)^2)
+    s = jnp.zeros((k, k), u.dtype).at[at].set(
+        2 * (math.log(2) - u - jax.nn.softplus(-2 * u))
+    )
+    left = 0.5 * (jnp.cumsum(s, axis=1) - s)  # log length left before column j
+    x = jnp.tril(z, -1) * jnp.exp(left) + jnp.diag(jnp.exp(jnp.diagonal(left)))
+    return x, jnp.sum(s) + jnp.sum(jnp.tril(left, -1))
+
+
+def _scalar(e, values):
+    """An `offset` or `multiplier`: a number, a parameter before it, or
+    `[op, a, b]` of those."""
+    if isinstance(e, dict):
+        return values[e["param"]]
+    if not isinstance(e, list):
+        return e
+    a = [_scalar(x, values) for x in e[1:]]
+    if len(a) == 1:
+        return -a[0]
+    op = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": operator.truediv}
+    return op[e[0]](*a)
+
+
+def free_size(p: dict) -> int:
+    """How many unconstrained elements parameter `p` has."""
+    kind, shape = p["transform"]["kind"], p["shape"]
+    if kind == "simplex":
+        return shape[0] - 1
+    if kind == "cholesky_factor_corr":
+        return shape[0] * (shape[0] - 1) // 2
+    return math.prod(shape)
+
+
+def parameter(p: dict, u, values):
+    """`(x, log_jacobian)` of parameter `p` from its unconstrained elements
+    `u`, in its own shape; `values` are the parameters before it."""
+    t, shape = p["transform"], p["shape"]
+    kind = t["kind"]
+    if kind == "simplex":
+        return simplex(u)
+    if kind == "ordered":
+        return ordered(u)
+    if kind == "positive_ordered":
+        return positive_ordered(u)
+    if kind == "cholesky_factor_corr":
+        return cholesky_factor_corr(u, shape[0])
+    if kind == "affine":
+        x, lj = u, jnp.zeros((), u.dtype)
+        if t["multiplier"] is not None:
+            s = jnp.asarray(_scalar(t["multiplier"], values), u.dtype)
+            # Not positive: log(s) is nan or -inf, and so the log density
+            # is -inf, where Stan rejects.
+            x, lj = s * x, u.shape[0] * jnp.log(s)
+        if t["offset"] is not None:
+            x = _scalar(t["offset"], values) + x
+    elif kind == "bounds":
+        x, lj = constrain(u, t["lower"], t["upper"])
+    else:
+        raise ValueError(f"unknown transform {kind!r}")
+    if len(shape) == 0:
+        x = x[0]
+    elif len(shape) == 2:
+        # Column by column: Stan's order.
+        x = x.reshape(shape[1], shape[0]).T
+    return x, lj
+
+
 def take(value, idx):
     """The observations `idx` of batched data: elements of a vector or an
     array, rows of a matrix."""
@@ -179,7 +278,7 @@ def build(cfg: dict):
         for n, d in cfg["data"].items()
     }
     params = cfg["parameters"]
-    sizes = [math.prod(p["shape"]) for p in params]
+    sizes = [free_size(p) for p in params]
     starts = np.concatenate([[0], np.cumsum(sizes)]).astype(int).tolist()
     args = cfg["args"]
 
@@ -187,14 +286,7 @@ def build(cfg: dict):
         q = jnp.asarray(q)
         values, lj = [], jnp.zeros((), q.dtype)
         for p, a, n in zip(params, starts, sizes):
-            u = q[a : a + n]
-            x, j = constrain(u, p["lower"], p["upper"])
-            shape = p["shape"]
-            if len(shape) == 0:
-                x = x[0]
-            elif len(shape) == 2:
-                # Column by column: Stan's order.
-                x = x.reshape(shape[1], shape[0]).T
+            x, j = parameter(p, q[a : a + n], values)
             values.append(x)
             lj = lj + j
         return values, lj

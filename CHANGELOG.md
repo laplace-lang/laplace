@@ -57,6 +57,16 @@ itself changes only documentation.
   `A[i]'`. On JAX each is one batched product. A laplace extension: Stan
   writes the loop. Two arrays of different length are an error when it
   runs, on both backends.
+- **Constrained parameters in a `target { }`**: `simplex[K]`,
+  `ordered[K]`, `positive_ordered[K]` and `cholesky_factor_corr[K]`, and
+  `<offset=..., multiplier=...>` on `real`, `vector` and `matrix`, with
+  Stan's transforms and Jacobians. An offset or multiplier may read real
+  parameters declared before it, so `vector<offset=mu, multiplier=tau>[J]
+  theta;` is the non-centred hierarchical model (a bound still reads data
+  only). The function receives a plain vector, or a matrix for the
+  Cholesky factor, and the draws are the constrained values under Stan's
+  names. They are for `parameters { }`; arrays of them, and Stan's other
+  constrained types, are errors that say so.
 - **Data as NumPy arrays.** `--data` (of `laplace sample`, `laplace
   sampler check` and `laplace posterior`) takes an `.npz` or a directory
   of `.npy` files as well as JSON: one array per variable, in Stan's index

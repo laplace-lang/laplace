@@ -15,11 +15,15 @@
 //!   of those (one level; its length is the data's). Bounds are checked
 //!   against the data.
 //! - **parameters**: `real`, `vector[n]`, `matrix[r, c]`, each with
-//!   `<lower=a>`, `<upper=b>` or both: Stan's transforms, so the
-//!   unconstrained scale is Stan's.
+//!   `<lower=a>`, `<upper=b>` or both, or with `<offset=m, multiplier=s>`;
+//!   and (S13) `simplex[K]`, `ordered[K]`, `positive_ordered[K]` and
+//!   `cholesky_factor_corr[K]`. Stan's transforms, so the unconstrained
+//!   scale is Stan's. The function receives the plain type (a vector; a
+//!   matrix for the Cholesky factor).
 //! - **sizes** are int expressions of earlier int data and numbers (`+ - *
 //!   /`, `/` rounding toward zero as in Stan); **bounds** are expressions of
-//!   earlier int or real data and numbers.
+//!   earlier int or real data and numbers; an `offset` or `multiplier` may
+//!   also use real parameters declared before it (`multiplier=tau`).
 //!
 //! `log_density` names a function in a local `.lapis` file (with the
 //! shared functions of its directory, as for kernels) or in an imported
@@ -31,7 +35,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::lapis::ast::{BinOp, Decl, Expr, ExprKind, FunDef, Span, TypeExpr, UnOp};
+use crate::lapis::ast::{
+    BinOp, Constraint, Expr, ExprKind, FunDef, Span, TargetDecl, TypeExpr, UnOp,
+};
 use crate::lapis::builtins::Registry;
 use crate::lapis::check::{check_target, Checked};
 use crate::lapis::file::{package_functions, with_imports};
@@ -76,6 +82,8 @@ pub struct TargetVar {
     pub shape: Shape,
     pub lower: Option<Expr>,
     pub upper: Option<Expr>,
+    /// S13 (parameters only).
+    pub constraint: Constraint,
     pub span: Span,
 }
 
@@ -181,9 +189,16 @@ impl Ctx<'_> {
     }
 }
 
-/// The type of a size or bound expression over `scalars` (earlier data:
-/// name -> int or real), or an error at the first thing it may not use.
-fn scalar_expr(c: &mut Ctx, e: &Expr, scalars: &HashMap<String, Ty>, what: &str) -> Option<Ty> {
+/// The type of a size or bound expression over `scalars` (what `allowed`
+/// describes: name -> int or real), or an error at the first thing it may
+/// not use.
+fn scalar_expr(
+    c: &mut Ctx,
+    e: &Expr,
+    scalars: &HashMap<String, Ty>,
+    what: &str,
+    allowed: &str,
+) -> Option<Ty> {
     match &e.kind {
         ExprKind::Int(_) => Some(Ty::Int),
         ExprKind::Real(_) => Some(Ty::Real),
@@ -193,18 +208,17 @@ fn scalar_expr(c: &mut Ctx, e: &Expr, scalars: &HashMap<String, Ty>, what: &str)
                 c.err(
                     e.span,
                     format!(
-                        "`{n}` in {what}: it may use only numbers and int or real data declared \
-                         before it"
+                        "`{n}` in {what}: it may use only numbers and {allowed} declared before it"
                     ),
                 );
                 None
             }
         },
-        ExprKind::Unary(UnOp::Neg, a) => scalar_expr(c, a, scalars, what),
+        ExprKind::Unary(UnOp::Neg, a) => scalar_expr(c, a, scalars, what, allowed),
         ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, a, b) => {
             let (a, b) = (
-                scalar_expr(c, a, scalars, what),
-                scalar_expr(c, b, scalars, what),
+                scalar_expr(c, a, scalars, what, allowed),
+                scalar_expr(c, b, scalars, what, allowed),
             );
             match (a?, b?) {
                 (Ty::Int, Ty::Int) => Some(Ty::Int),
@@ -214,28 +228,33 @@ fn scalar_expr(c: &mut Ctx, e: &Expr, scalars: &HashMap<String, Ty>, what: &str)
         _ => {
             c.err(
                 e.span,
-                format!("{what} may use only numbers, data names, `+`, `-`, `*` and `/`"),
+                format!("{what} may use only numbers, names, `+`, `-`, `*` and `/`"),
             );
             None
         }
     }
 }
 
+const DATA: &str = "int or real data";
+
 fn int_size(c: &mut Ctx, e: &Expr, scalars: &HashMap<String, Ty>, what: &str) {
-    if let Some(t) = scalar_expr(c, e, scalars, what) {
+    if let Some(t) = scalar_expr(c, e, scalars, what, DATA) {
         if t != Ty::Int {
             c.err(e.span, format!("{what} must be an int, this is a {t}"));
         }
     }
 }
 
-/// One declaration, data (`data = true`) or a parameter.
+/// One declaration, data (`data = true`) or a parameter. `reals`: the real
+/// parameters before it.
 fn declaration(
     c: &mut Ctx,
-    d: &Decl,
+    d: &TargetDecl,
     data: bool,
     scalars: &HashMap<String, Ty>,
+    reals: &[String],
 ) -> Option<TargetVar> {
+    let (d, constraint) = (&d.decl, &d.constraint);
     let block = if data { "data" } else { "parameters" };
     if d.init.is_some() {
         c.err(
@@ -311,7 +330,8 @@ fn declaration(
                         if data {
                             "int, real, vector, matrix, or array[] of those"
                         } else {
-                            "real, vector or matrix"
+                            "real, vector, matrix, simplex, ordered, positive_ordered or \
+                             cholesky_factor_corr"
                         }
                     ),
                 );
@@ -332,14 +352,37 @@ fn declaration(
     };
     for (b, which) in [(&d.bounds.lower, "lower"), (&d.bounds.upper, "upper")] {
         if let Some(e) = b {
-            scalar_expr(c, e, scalars, &format!("a {which} bound"));
+            scalar_expr(c, e, scalars, &format!("a {which} bound"), DATA);
         }
+    }
+    // S13.
+    let refused = match constraint {
+        Constraint::None => None,
+        Constraint::Affine { offset, multiplier } => {
+            let mut scalars = scalars.clone();
+            scalars.extend(reals.iter().map(|n| (n.clone(), Ty::Real)));
+            for (e, what) in [(offset, "an offset"), (multiplier, "a multiplier")] {
+                if let (Some(e), false) = (e, data) {
+                    let allowed = "int or real data and real parameters";
+                    scalar_expr(c, e, &scalars, what, allowed);
+                }
+            }
+            Some("`offset` and `multiplier` change how a parameter is sampled")
+        }
+        Constraint::CholeskyFactorCorr => {
+            Some("`cholesky_factor_corr` is for parameters. help: declare `matrix[K, K]`")
+        }
+        _ => Some("a constrained type is for parameters. help: declare `vector[K]`"),
+    };
+    if let (Some(why), true) = (refused, data) {
+        c.err(d.span, format!("`{}` is data: {why}", d.name));
     }
     Some(TargetVar {
         name: d.name.clone(),
         shape,
         lower: d.bounds.lower.clone(),
         upper: d.bounds.upper.clone(),
+        constraint: constraint.clone(),
         span: d.span,
     })
 }
@@ -373,21 +416,26 @@ pub fn check(
     let mut scalars: HashMap<String, Ty> = HashMap::new();
     let mut names: HashMap<String, Span> = HashMap::new();
     let (mut data, mut parameters) = (vec![], vec![]);
+    let mut reals: Vec<String> = vec![];
     for (list, is_data) in [(&t.data, true), (&t.parameters, false)] {
-        for d in list {
+        for t in list {
+            let d = &t.decl;
             if let Some(sp) = names.get(&d.name) {
                 let sp = *sp;
                 c.err(d.span, format!("`{}` is already declared at {sp}", d.name));
                 continue;
             }
             names.insert(d.name.clone(), d.span);
-            if let Some(v) = declaration(&mut c, d, is_data, &scalars) {
+            if let Some(v) = declaration(&mut c, t, is_data, &scalars, &reals) {
                 if is_data {
                     if matches!(v.shape, Shape::Int | Shape::Real) {
                         scalars.insert(v.name.clone(), v.shape.ty());
                     }
                     data.push(v);
                 } else {
+                    if v.shape == Shape::Real {
+                        reals.push(v.name.clone());
+                    }
                     parameters.push(v);
                 }
             }
@@ -752,6 +800,7 @@ fn density_functions(
 #[cfg(test)]
 mod tests {
     use super::super::SamplerFile;
+    use super::{Constraint, Shape};
     use crate::lapis::builtins::Registry;
     use crate::lapis::jax_emit::emit_target;
 
@@ -925,20 +974,117 @@ mod tests {
         assert!(!errs.iter().any(|e| e.contains("uses batches")), "{errs:?}");
     }
 
-    /// Stan's constrained types name themselves, not "expected a type".
+    /// S13: the constrained types and offset/multiplier, and what they
+    /// become in the function.
+    #[test]
+    fn constrained_parameters_parse_and_check() {
+        let d = dir(
+            "s13",
+            "functions {
+  real m(vector y, real mu, real tau, vector th, vector s, vector c, vector p, matrix L) {
+    return normal_lpdf(y | mu, tau) + sum(th) + sum(s) + sum(c) + sum(p) + L[2, 1];
+  }
+}
+",
+        );
+        let body = |params: &str| {
+            format!(
+                "    data {{ int N; int K; vector[N] y; }}\n    parameters {{ {params} }}\n    \
+                 log_density = ./model.lapis::m(y, mu, tau, th, s, c, p, L);"
+            )
+        };
+        let rest = "simplex[K] s; ordered[K - 1] c; positive_ordered[2] p; \
+                    cholesky_factor_corr[K] L;";
+        let f = load(
+            &d,
+            &body(&format!(
+                "real mu; real<lower=0> tau; vector<offset=mu, multiplier=2 * tau>[N] th; {rest}"
+            )),
+        )
+        .unwrap();
+        let p = &f.target.as_ref().unwrap().parameters;
+        assert!(matches!(
+            &p[2].constraint,
+            Constraint::Affine {
+                offset: Some(_),
+                multiplier: Some(_)
+            }
+        ));
+        assert_eq!(
+            p[3..].iter().map(|v| &v.constraint).collect::<Vec<_>>(),
+            [
+                &Constraint::Simplex,
+                &Constraint::Ordered,
+                &Constraint::PositiveOrdered,
+                &Constraint::CholeskyFactorCorr
+            ]
+        );
+        assert!(matches!(p[6].shape, Shape::Matrix(..)));
+
+        for (params, want) in [
+            // Only what is declared before it, and only scalars.
+            (
+                "vector<offset=mu>[N] th; real mu; real<lower=0> tau;",
+                "`mu` in an offset: it may use only numbers and int or real data and real \
+                 parameters declared before it",
+            ),
+            (
+                "real mu; real<lower=0> tau; vector<multiplier=y>[N] th;",
+                "`y` in a multiplier",
+            ),
+            // A bound still reads data only.
+            (
+                "real mu; real<lower=mu> tau; vector[N] th;",
+                "`mu` in a lower bound: it may use only numbers and int or real data declared",
+            ),
+        ] {
+            let errs = load(&d, &body(&format!("{params} {rest}"))).unwrap_err();
+            assert!(errs.iter().any(|e| e.contains(want)), "{params}: {errs:?}");
+        }
+        for (data, params, want) in [
+            (
+                "simplex[3] y;",
+                "real mu;",
+                "`y` is data: a constrained type is for parameters. help: declare `vector[K]`",
+            ),
+            (
+                "real<offset=1> y;",
+                "real mu;",
+                "`y` is data: `offset` and `multiplier`",
+            ),
+            (
+                "array[2] simplex[3] y;",
+                "real mu;",
+                "`simplex` is for a target's parameters",
+            ),
+            ("int K;", "array[K] ordered[3] mu;", "an array of `ordered`"),
+        ] {
+            let errs = load(
+                &d,
+                &format!(
+                    "    data {{ {data} }}\n    parameters {{ {params} }}\n    \
+                     log_density = ./model.lapis::m(mu);"
+                ),
+            )
+            .unwrap_err();
+            assert!(errs.iter().any(|e| e.contains(want)), "{params}: {errs:?}");
+        }
+    }
+
+    /// Stan's other constrained types name themselves, not "expected a type".
     #[test]
     fn a_stan_only_type_is_named() {
         let d = dir("simplex", MODEL);
         let errs = load(
             &d,
             "    data { int<lower=0> N; vector[N] y; }
-    parameters { simplex[3] mu; real<lower=0> sigma; }
+    parameters { unit_vector[3] mu; real<lower=0> sigma; }
     log_density = ./model.lapis::m(y, mu, sigma);",
         )
         .unwrap_err();
         assert!(
             errs.iter().any(|e| e.contains(
-                "s.lapsampler:4:18: `simplex` is a Stan type that a target does not have"
+                "s.lapsampler:4:18: `unit_vector` is a Stan type that a target does not have"
             )),
             "{errs:?}"
         );

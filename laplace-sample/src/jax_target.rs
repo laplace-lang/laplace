@@ -12,7 +12,9 @@
 //! constrained here, with the same transforms.
 //!
 //! The transforms are Stan's: `lower`: `x = a + exp(u)`; `upper`:
-//! `x = b - exp(u)`; both: `x = a + (b - a) inv_logit(u)`.
+//! `x = b - exp(u)`; both: `x = a + (b - a) inv_logit(u)`; S13:
+//! `offset`/`multiplier`: `x = m + s u`, and `simplex`, `ordered`,
+//! `positive_ordered` and `cholesky_factor_corr` ([`Transform`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -20,23 +22,209 @@ use std::path::{Path, PathBuf};
 use laplace::arrays::{is_array_data, python_shape, Arrays, Values};
 use serde_json::{json, Value};
 
+use laplace_sampler_syntax::lapis::ast::{BinOp, Constraint, Expr, ExprKind, UnOp};
 use laplace_sampler_syntax::lapis::builtins::Registry;
 use laplace_sampler_syntax::lapis::jax_emit;
 use laplace_sampler_syntax::lapsampler::target::{eval, Num, Shape, TargetSpec, TargetVar};
 
-/// One parameter on the unconstrained scale.
+/// An `offset` or `multiplier`: the data is already filled in, real
+/// parameters are read from the draw.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Scalar {
+    Const(f64),
+    /// A real parameter declared earlier: its position among the
+    /// parameters, and its CSV column.
+    Param {
+        index: usize,
+        column: usize,
+    },
+    Neg(Box<Scalar>),
+    Op(BinOp, Box<Scalar>, Box<Scalar>),
+}
+
+impl Scalar {
+    /// `e` with the data's values `env` put in. `reals`: the real
+    /// parameters before it, name -> (position, column).
+    fn new(
+        e: &Expr,
+        env: &HashMap<String, Num>,
+        reals: &HashMap<String, (usize, usize)>,
+    ) -> Result<Scalar, String> {
+        fn uses(e: &Expr, reals: &HashMap<String, (usize, usize)>) -> bool {
+            match &e.kind {
+                ExprKind::Var(n) => reals.contains_key(n),
+                ExprKind::Unary(_, a) => uses(a, reals),
+                ExprKind::Binary(_, a, b) => uses(a, reals) || uses(b, reals),
+                _ => false,
+            }
+        }
+        if !uses(e, reals) {
+            return Ok(Scalar::Const(eval(e, env)?.as_f64()));
+        }
+        let sub = |e| Scalar::new(e, env, reals).map(Box::new);
+        Ok(match &e.kind {
+            ExprKind::Var(n) => {
+                let (index, column) = reals[n];
+                Scalar::Param { index, column }
+            }
+            ExprKind::Unary(UnOp::Neg, a) => Scalar::Neg(sub(a)?),
+            ExprKind::Binary(op, a, b) => Scalar::Op(*op, sub(a)?, sub(b)?),
+            _ => unreachable!("checked"),
+        })
+    }
+
+    /// Its value at the constrained `columns` written so far.
+    fn at(&self, columns: &[f64]) -> f64 {
+        match self {
+            Scalar::Const(x) => *x,
+            Scalar::Param { column, .. } => columns[*column],
+            Scalar::Neg(a) => -a.at(columns),
+            Scalar::Op(op, a, b) => {
+                let (a, b) = (a.at(columns), b.at(columns));
+                match op {
+                    BinOp::Add => a + b,
+                    BinOp::Sub => a - b,
+                    BinOp::Mul => a * b,
+                    _ => a / b,
+                }
+            }
+        }
+    }
+
+    /// For `laplace_jax.target`.
+    fn json(&self) -> Value {
+        match self {
+            Scalar::Const(x) => json!(x),
+            Scalar::Param { index, .. } => json!({ "param": index }),
+            Scalar::Neg(a) => json!(["-", a.json()]),
+            Scalar::Op(op, a, b) => {
+                let op = match op {
+                    BinOp::Add => "+",
+                    BinOp::Sub => "-",
+                    BinOp::Mul => "*",
+                    _ => "/",
+                };
+                json!([op, a.json(), b.json()])
+            }
+        }
+    }
+}
+
+/// How a parameter gets its constrained value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Transform {
+    Bounds {
+        lower: Option<f64>,
+        upper: Option<f64>,
+    },
+    Affine {
+        offset: Option<Scalar>,
+        multiplier: Option<Scalar>,
+    },
+    Simplex,
+    Ordered,
+    PositiveOrdered,
+    CholeskyCorr,
+}
+
+/// One parameter.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParamLayout {
     pub name: String,
     /// `[]` (real), `[n]` (vector), `[r, c]` (matrix).
     pub shape: Vec<usize>,
-    pub lower: Option<f64>,
-    pub upper: Option<f64>,
+    pub transform: Transform,
 }
 
 impl ParamLayout {
+    fn columns(&self) -> Vec<String> {
+        let name = &self.name;
+        match self.shape[..] {
+            [] => vec![name.clone()],
+            [n] => (1..=n).map(|i| format!("{name}.{i}")).collect(),
+            [r, c] => (1..=c)
+                .flat_map(|j| (1..=r).map(move |i| format!("{name}.{i}.{j}")))
+                .collect(),
+            _ => unreachable!("reals, vectors and matrices"),
+        }
+    }
+
+    /// Its CSV columns.
     pub fn size(&self) -> usize {
         self.shape.iter().product()
+    }
+
+    /// Its elements on the unconstrained scale.
+    pub fn free_size(&self) -> usize {
+        match self.transform {
+            Transform::Simplex => self.shape[0] - 1,
+            Transform::CholeskyCorr => self.shape[0] * (self.shape[0] - 1) / 2,
+            _ => self.size(),
+        }
+    }
+
+    /// The constrained value of `u`, appended to `out`, which holds the
+    /// parameters before it.
+    fn constrain(&self, u: &[f64], out: &mut Vec<f64>) {
+        match &self.transform {
+            Transform::Bounds { lower, upper } => {
+                out.extend(u.iter().map(|x| constrain(*x, *lower, *upper)));
+            }
+            Transform::Affine { offset, multiplier } => {
+                let m = offset.as_ref().map_or(0.0, |e| e.at(out));
+                let s = multiplier.as_ref().map_or(1.0, |e| e.at(out));
+                out.extend(u.iter().map(|x| m + s * x));
+            }
+            Transform::Simplex => simplex(u, out),
+            Transform::Ordered | Transform::PositiveOrdered => {
+                let mut last = 0.0;
+                for (i, &x) in u.iter().enumerate() {
+                    last = if i == 0 && self.transform == Transform::Ordered {
+                        x
+                    } else {
+                        last + x.exp()
+                    };
+                    out.push(last);
+                }
+            }
+            Transform::CholeskyCorr => cholesky_corr(u, self.shape[0], out),
+        }
+    }
+}
+
+/// Stan's simplex (the inverse isometric log-ratio transform): `u`'s
+/// K - 1 coordinates on an orthonormal basis of the sum-to-zero vectors,
+/// then softmax.
+fn simplex(u: &[f64], out: &mut Vec<f64>) {
+    let mut z = vec![0.0; u.len() + 1];
+    let mut sum = 0.0;
+    for i in (1..=u.len()).rev() {
+        let n = i as f64;
+        let w = u[i - 1] / (n * (n + 1.0)).sqrt();
+        sum += w;
+        z[i - 1] += sum;
+        z[i] -= w * n;
+    }
+    let max = z.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let total: f64 = z.iter().map(|x| (x - max).exp()).sum();
+    out.extend(z.iter().map(|x| (x - max).exp() / total));
+}
+
+/// Stan's Cholesky factor of a k x k correlation matrix: `tanh(u)` are the
+/// canonical partial correlations, row by row. Written column by column.
+fn cholesky_corr(u: &[f64], k: usize, out: &mut Vec<f64>) {
+    let start = out.len();
+    out.resize(start + k * k, 0.0);
+    let mut u = u.iter();
+    for i in 0..k {
+        // 1 - the squares so far in the row, as a product: never negative.
+        let mut left = 1.0f64;
+        for j in 0..i {
+            let z = u.next().expect("k (k - 1) / 2").tanh();
+            out[start + j * k + i] = z * left.sqrt();
+            left *= 1.0 - z * z;
+        }
+        out[start + i * k + i] = left.sqrt();
     }
 }
 
@@ -48,29 +236,30 @@ pub struct Layout {
 
 impl Layout {
     pub fn dim(&self) -> usize {
-        self.params.iter().map(|p| p.size()).sum()
+        self.params.iter().map(|p| p.free_size()).sum()
+    }
+
+    /// Stan's names for the unconstrained elements: as [`Layout::columns`],
+    /// but `s.1` ... `s.K-1` for a simplex, and one index for a Cholesky
+    /// factor.
+    pub fn free_names(&self) -> Vec<String> {
+        let mut out = vec![];
+        for p in &self.params {
+            match p.transform {
+                Transform::Simplex | Transform::CholeskyCorr => {
+                    out.extend((1..=p.free_size()).map(|i| format!("{}.{i}", p.name)))
+                }
+                _ => out.extend(p.columns()),
+            }
+        }
+        out
     }
 
     /// Stan's column names: `mu`, `beta.1`, `m.1.1`, `m.2.1`, ... (a
     /// matrix column by column, as Stan writes it and as the unconstrained
     /// vector holds it).
     pub fn columns(&self) -> Vec<String> {
-        let mut out = vec![];
-        for p in &self.params {
-            match p.shape[..] {
-                [] => out.push(p.name.clone()),
-                [n] => out.extend((1..=n).map(|i| format!("{}.{i}", p.name))),
-                [r, c] => {
-                    for j in 1..=c {
-                        for i in 1..=r {
-                            out.push(format!("{}.{i}.{j}", p.name));
-                        }
-                    }
-                }
-                _ => unreachable!("reals, vectors and matrices"),
-            }
-        }
-        out
+        self.params.iter().flat_map(ParamLayout::columns).collect()
     }
 
     /// The constrained values of an unconstrained point, into `out`.
@@ -78,10 +267,9 @@ impl Layout {
         out.clear();
         let mut i = 0;
         for p in &self.params {
-            for &x in &u[i..i + p.size()] {
-                out.push(constrain(x, p.lower, p.upper));
-            }
-            i += p.size();
+            let n = p.free_size();
+            p.constrain(&u[i..i + n], out);
+            i += n;
         }
     }
 }
@@ -503,12 +691,23 @@ pub fn prepare_with(
             );
         }
     }
-    let mut params = vec![];
+    let mut params: Vec<ParamLayout> = vec![];
+    let mut reals = HashMap::new();
+    let mut column = 0;
     for p in &spec.parameters {
-        params.push(param_layout(p, &env)?);
+        let l = param_layout(p, &env, &reals)?;
+        if l.shape.is_empty() {
+            reals.insert(l.name.clone(), (params.len(), column));
+        }
+        column += l.size();
+        params.push(l);
     }
     for p in &params {
-        if let (Some(a), Some(b)) = (p.lower, p.upper) {
+        if let Transform::Bounds {
+            lower: Some(a),
+            upper: Some(b),
+        } = p.transform
+        {
             anyhow::ensure!(
                 a < b,
                 "parameter `{}`: its lower bound {a} is not below its upper bound {b}",
@@ -571,11 +770,23 @@ pub fn prepare_with(
         "parameters": layout.params.iter().map(|p| json!({
             "name": p.name,
             "shape": p.shape,
-            "lower": p.lower,
-            "upper": p.upper,
+            "transform": match &p.transform {
+                Transform::Bounds { lower, upper } => {
+                    json!({"kind": "bounds", "lower": lower, "upper": upper})
+                }
+                Transform::Affine { offset, multiplier } => json!({
+                    "kind": "affine",
+                    "offset": offset.as_ref().map(Scalar::json),
+                    "multiplier": multiplier.as_ref().map(Scalar::json),
+                }),
+                Transform::Simplex => json!({"kind": "simplex"}),
+                Transform::Ordered => json!({"kind": "ordered"}),
+                Transform::PositiveOrdered => json!({"kind": "positive_ordered"}),
+                Transform::CholeskyCorr => json!({"kind": "cholesky_factor_corr"}),
+            },
         })).collect::<Vec<_>>(),
         "args": args,
-        "names": layout.columns(),
+        "names": layout.free_names(),
         "batch": batch,
     });
     Ok(Prepared {
@@ -585,7 +796,11 @@ pub fn prepare_with(
     })
 }
 
-fn param_layout(p: &TargetVar, env: &HashMap<String, Num>) -> anyhow::Result<ParamLayout> {
+fn param_layout(
+    p: &TargetVar,
+    env: &HashMap<String, Num>,
+    reals: &HashMap<String, (usize, usize)>,
+) -> anyhow::Result<ParamLayout> {
     let what = |s: &str| format!("parameter `{}`'s {s}", p.name);
     let shape = match &p.shape {
         Shape::Real => vec![],
@@ -596,11 +811,58 @@ fn param_layout(p: &TargetVar, env: &HashMap<String, Num>) -> anyhow::Result<Par
         ],
         _ => unreachable!("checked: reals, vectors, matrices"),
     };
+    let transform = match &p.constraint {
+        Constraint::None => Transform::Bounds {
+            lower: bound(p.lower.as_ref(), env, true)?,
+            upper: bound(p.upper.as_ref(), env, false)?,
+        },
+        Constraint::Affine { offset, multiplier } => {
+            let scalar = |e: &Option<Expr>, which: &str, positive: bool| {
+                let Some(e) = e else { return Ok(None) };
+                let s = Scalar::new(e, env, reals)
+                    .map_err(|e| anyhow::anyhow!("{}: {e}", what(which)))?;
+                // One that reads a parameter is checked where it is used:
+                // there the log density is -inf.
+                if let Scalar::Const(x) = s {
+                    anyhow::ensure!(
+                        x.is_finite() && (!positive || x > 0.0),
+                        "{} is {x}; it must be {}",
+                        what(which),
+                        if positive {
+                            "positive and finite"
+                        } else {
+                            "finite"
+                        }
+                    );
+                }
+                Ok(Some(s))
+            };
+            Transform::Affine {
+                offset: scalar(offset, "offset", false)?,
+                multiplier: scalar(multiplier, "multiplier", true)?,
+            }
+        }
+        Constraint::Simplex => Transform::Simplex,
+        Constraint::Ordered => Transform::Ordered,
+        Constraint::PositiveOrdered => Transform::PositiveOrdered,
+        Constraint::CholeskyFactorCorr => Transform::CholeskyCorr,
+    };
+    if matches!(transform, Transform::Simplex | Transform::CholeskyCorr) {
+        anyhow::ensure!(
+            shape[0] > 0,
+            "{} is 0; a {} needs at least 1",
+            what("size"),
+            if transform == Transform::Simplex {
+                "simplex"
+            } else {
+                "cholesky_factor_corr"
+            }
+        );
+    }
     Ok(ParamLayout {
         name: p.name.clone(),
         shape,
-        lower: bound(p.lower.as_ref(), env, true)?,
-        upper: bound(p.upper.as_ref(), env, false)?,
+        transform,
     })
 }
 
@@ -678,20 +940,26 @@ mod tests {
                 ParamLayout {
                     name: "a".into(),
                     shape: vec![],
-                    lower: None,
-                    upper: None,
+                    transform: Transform::Bounds {
+                        lower: None,
+                        upper: None,
+                    },
                 },
                 ParamLayout {
                     name: "v".into(),
                     shape: vec![2],
-                    lower: None,
-                    upper: None,
+                    transform: Transform::Bounds {
+                        lower: None,
+                        upper: None,
+                    },
                 },
                 ParamLayout {
                     name: "m".into(),
                     shape: vec![2, 3],
-                    lower: None,
-                    upper: None,
+                    transform: Transform::Bounds {
+                        lower: None,
+                        upper: None,
+                    },
                 },
             ],
         };
@@ -835,5 +1103,64 @@ mod tests {
         );
         std::fs::remove_file(data.join("k.npy")).unwrap();
         assert!(error().contains("--data has no `k`"), "{}", error());
+    }
+
+    /// S13: values only known with the data are checked with it.
+    #[test]
+    fn constrained_parameters_are_laid_out_and_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(
+            d.join("m.lapis"),
+            "functions {\n  real f(real mu, vector th, vector s, matrix L) { return mu; }\n}\n",
+        )
+        .unwrap();
+        let src = "sampler s {\n  target {\n    data { int K; real a; }\n    parameters { real mu; \
+                   vector<offset=mu * a, multiplier=a>[2] th; simplex[K] s; \
+                   cholesky_factor_corr[K] L; }\n    log_density = ./m.lapis::f(mu, th, s, L);\n  }\n  \
+                   kernel { rest : mala(); }\n}\n";
+        let f = laplace_sampler_syntax::lapsampler::SamplerFile::from_source(
+            "s.lapsampler",
+            src.into(),
+            d,
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let spec = f.target.as_ref().unwrap();
+        let with = |k: i64, a: f64| {
+            let p = d.join("d.json");
+            std::fs::write(&p, json!({"K": k, "a": a}).to_string()).unwrap();
+            prepare(spec, Some(&p))
+        };
+        let ok = with(3, 2.0).unwrap();
+        assert_eq!(ok.layout.dim(), 1 + 2 + 2 + 3);
+        assert_eq!(
+            ok.config["names"],
+            json!(["mu", "th.1", "th.2", "s.1", "s.2", "L.1", "L.2", "L.3"])
+        );
+        assert_eq!(
+            ok.config["parameters"][1]["transform"],
+            json!({"kind": "affine", "offset": ["*", {"param": 0}, 2.0], "multiplier": 2.0})
+        );
+        let mut out = vec![];
+        ok.layout
+            .constrain(&[1.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], &mut out);
+        let third = 1.0 / 3.0;
+        assert_eq!(out[..6], [1.5, 3.0, 5.0, third, third, third]);
+        assert_eq!(out[6..], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        // Far out, still a simplex and a Cholesky factor.
+        ok.layout
+            .constrain(&[0.0, 0.0, 0.0, 900.0, -900.0, 50.0, -50.0, 50.0], &mut out);
+        assert!(out.iter().all(|x| x.is_finite()), "{out:?}");
+        assert!((out[3..6].iter().sum::<f64>() - 1.0).abs() < 1e-12);
+
+        let error = |k, a| with(k, a).err().unwrap().to_string();
+        assert_eq!(
+            error(3, -1.0),
+            "parameter `th`'s multiplier is -1; it must be positive and finite"
+        );
+        assert_eq!(
+            error(0, 1.0),
+            "parameter `s`'s size is 0; a simplex needs at least 1"
+        );
     }
 }

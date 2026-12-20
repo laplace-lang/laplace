@@ -454,7 +454,11 @@ target {
 - `data { }` and `parameters { }` hold Lapis declarations. Data: \
 `int`, `real`, `vector`, `matrix`, `array[] T` of those (its length is the \
 data's). Parameters: `real`, `vector`, `matrix`, with `<lower=...>` and/or \
-`<upper=...>`; the transforms are Stan's.
+`<upper=...>`, or `<offset=..., multiplier=...>` (which may read real \
+parameters declared before: `vector<offset=mu, multiplier=tau>[J] theta`); \
+`simplex[K]`, `ordered[K]`, `positive_ordered[K]` (vectors in the \
+function) and `cholesky_factor_corr[K]` (a matrix). The transforms are \
+Stan's.
 - `log_density` names a function in a local file (`./f.lapis::name`, \
 with its directory's shared functions) or an imported package \
 (`pkg::name`), and passes it data and parameter names, nothing else.

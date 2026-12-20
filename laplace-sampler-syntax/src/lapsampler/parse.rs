@@ -4,7 +4,7 @@ use pest::iterators::Pair;
 use pest::Parser;
 use pest_derive::Parser;
 
-use crate::lapis::ast::{Decl, Span};
+use crate::lapis::ast::{Span, TargetDecl};
 use crate::lapis::LapError;
 
 #[derive(Parser)]
@@ -38,9 +38,9 @@ pub struct SamplerAst {
 pub struct TargetBlock {
     pub span: Span,
     /// `data { }`'s declarations (Lapis syntax).
-    pub data: Vec<Decl>,
+    pub data: Vec<TargetDecl>,
     /// `parameters { }`'s declarations.
-    pub parameters: Vec<Decl>,
+    pub parameters: Vec<TargetDecl>,
     pub density: Option<Density>,
     /// `log_prior = ...;` and `log_likelihood = ...;` (JAX step 9).
     pub prior: Option<Density>,
@@ -412,7 +412,7 @@ fn build_target(file: &str, src: &str, p: Pair<Rule>) -> Result<TargetBlock, Lap
                             if first && t.batch.is_none() {
                                 t.batch = Some(BatchGroup {
                                     size,
-                                    names: group.iter().map(|d| d.name.clone()).collect(),
+                                    names: group.iter().map(|d| d.decl.name.clone()).collect(),
                                     span: bsp,
                                 });
                             }

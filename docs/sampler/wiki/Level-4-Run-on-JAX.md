@@ -80,6 +80,26 @@ laplace sample --sampler fit.lapsampler --backend jax --data data.json --chains 
   `<lower=...>`, `<upper=...>` or both. The transforms are Stan's, so the
   unconstrained scale, the log density and the CSV columns (`beta.1`,
   `m.1.2`) are those of the same model written in Stan.
+- **Non-centred parameters**: `vector<offset=mu, multiplier=tau>[J] theta;`
+  samples `(theta - mu) / tau`, while your function sees `theta`. An offset
+  or multiplier may use data and the real parameters declared before it.
+- **Constrained vectors and matrices**: `simplex[K]`, `ordered[K]` and
+  `positive_ordered[K]` reach the function as a `vector`, and
+  `cholesky_factor_corr[K]` as a `matrix`. The log Jacobians are added for
+  you. For example, up to a constant:
+
+  ```lapis
+  // s ~ dirichlet(a)
+  real dirichlet(vector s, vector a) { return dot_product(a - 1, log(s)); }
+  // L ~ lkj_corr_cholesky(eta)
+  real lkj(matrix L, real eta) {
+    real total = 0;
+    for (k in 2:rows(L)) {
+      total += (rows(L) - k + 2 * eta - 2) * log(L[k, k]);
+    }
+    return total;
+  }
+  ```
 - **`log_density = f(...)`** passes data and parameter names, nothing else.
   `f` is in a local file (`./file.lapkernel::f`, which also sees the shared
   functions of the files beside it) or a model package (`pkg::f`, below).
@@ -444,9 +464,11 @@ cheap on a GPU, effective draws are not.
   differentiation). JAX runs on a CPU too.
 - One kernel line; no blocks of parameters with different kernels, no
   `population { }`, no `init { optimize }` with a target.
-- Parameter constraints: `lower`, `upper`, both. `simplex`,
-  `cholesky_factor_corr` (and with it `lkj_corr_cholesky`), `ordered` and
-  the covariance types come later.
+- Parameter constraints: those listed above. A bound reads data only.
+  `unit_vector`, `sum_to_zero_vector`, `corr_matrix`, `cov_matrix`,
+  `cholesky_factor_cov` and arrays of parameters come later. So do the
+  densities `lkj_corr_cholesky`, `dirichlet` and `ordered_logistic`; until
+  then write them out, as below.
 - NUTS does not run on the JAX backend yet; `rwm`, `mala` and `: jax`
   `.lapkernel` kernels (HMC, MCLMC, ...) do.
 - Stochastic-gradient kernels run only on a batched `target { }`, and

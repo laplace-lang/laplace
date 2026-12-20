@@ -33,7 +33,19 @@ version_text  = @{ (ASCII_ALPHANUMERIC | "." | "-" | "+")+ }
 shared_functions = { kw_functions ~ "{" ~ fundef* ~ "}" }
 // JAX step 5: the declarations of a `.lapsampler`'s `target { data { } parameters { } }`,
 // parsed with this grammar so the two languages share their types and bounds.
-decls = { SOI ~ decl* ~ EOI }
+// S13 (0.7): a target's parameters may also have Stan's `offset` and
+// `multiplier`, or one of four constrained types. Only here: a kernel's
+// declarations have neither, and none of these words is reserved.
+decls = { SOI ~ (constrained_decl | affine_decl | decl)* ~ EOI }
+constrained_decl = { constrained_type ~ "[" ~ expr ~ "]" ~ ident ~ ";" }
+constrained_type = @{ ("simplex" | "ordered" | "positive_ordered" | "cholesky_factor_corr") ~ !ident_char }
+affine_decl   = { affine_type ~ ident ~ ";" }
+affine_type   = { affine_real | affine_vector | affine_matrix }
+affine_real   = { kw_real ~ affine }
+affine_vector = { kw_vector ~ affine ~ "[" ~ expr ~ "]" }
+affine_matrix = { kw_matrix ~ affine ~ "[" ~ expr ~ "," ~ expr ~ "]" }
+affine        = { "<" ~ affine_arg ~ ("," ~ affine_arg)? ~ ">" }
+affine_arg    = { (kw_offset | kw_multiplier) ~ "=" ~ arith_expr }
 kernel = { kw_pub? ~ kw_kernel ~ ident ~ backend_marker? ~ (uses_population | uses_batches)? ~ "{" ~ section* ~ "}" }
 // JAX step 1: `kernel mala : jax { ... }` asks the checker to hold the
 // kernel (and every function it reaches) to the rules that let it lower to
@@ -212,6 +224,8 @@ kw_array     = @{ "array" ~ !ident_char }
 kw_void      = @{ "void" ~ !ident_char }
 kw_lower     = @{ "lower" ~ !ident_char }
 kw_upper     = @{ "upper" ~ !ident_char }
+kw_offset     = @{ "offset" ~ !ident_char }
+kw_multiplier = @{ "multiplier" ~ !ident_char }
 kw_if        = @{ "if" ~ !ident_char }
 kw_else      = @{ "else" ~ !ident_char }
 kw_for       = @{ "for" ~ !ident_char }
