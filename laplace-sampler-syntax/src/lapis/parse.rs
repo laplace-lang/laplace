@@ -521,6 +521,13 @@ pub fn doc_comments(src: &str) -> Docs {
         .map(|l| l.trim())
         .take_while(|t| !t.starts_with("kernel"))
         .collect();
+    // Comments above a `library { }` or a shared function are not the
+    // kernel's: only what follows the last line of code counts.
+    let code = |t: &&str| !t.is_empty() && !t.starts_with("//");
+    let header = match header.iter().rposition(code) {
+        Some(last) => &header[last + 1..],
+        None => &header[..],
+    };
     let is_marker = |t: &str| t.strip_prefix("//").map(str::trim) == Some("@laplace");
     // S4: the doc block is the run of comment lines from `@laplace` to the
     // first bare `//` (prose about the method follows it in every shipped

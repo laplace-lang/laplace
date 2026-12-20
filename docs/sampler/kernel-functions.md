@@ -1,11 +1,11 @@
 # Kernel function library
 
-Every function a `.lapkernel` can call without defining it. A kernel step
+Every function a `.lapis` can call without defining it. A kernel step
 runs in laplace-sample's interpreter, not as compiled Stan, so a kernel
 gets **this list, not Stan's whole library**. The source of truth is the
-registry in `laplace-sampler-syntax/src/lapkernel/builtins.rs` and
+registry in `laplace-sampler-syntax/src/lapis/builtins.rs` and
 `builtins/stdlib.rs` (names, type rules, docs) and
-`laplace-sample/src/lapkernel/natives.rs` and `natives/stdlib.rs` (what each
+`laplace-sample/src/lapis/natives.rs` and `natives/stdlib.rs` (what each
 one computes). A test checks that the two lists agree, and the deterministic
 functions are checked against SciPy to 1e-12. Editors show the same text on
 hover.
@@ -168,15 +168,14 @@ for an `int`.
 
 ## Matrices
 
-There are no arrays and no slices (`m[:, j]`) in a kernel. A set of K
-vectors is a `matrix[dim, K]`, one vector per column, and these functions
-move whole rows and columns in and out. Indexing is 1-based, and `m[i, j]`
-still reads or writes one element.
+A set of K vectors is a `matrix[dim, K]`, one vector per column. These
+functions move whole rows and columns in and out; slices do the same for
+columns (`y[:, j] = v;`). Indexing is 1-based.
 
 A function cannot change its argument, so `set_col` and `set_row` return a
 new matrix. Assign it back:
 
-```lapkernel
+```lapis
 matrix[dim, K] y;
 for (j in 1:K) {
   y = set_col(y, j, q + s .* std_normal_rng(dim));
@@ -372,20 +371,17 @@ which lets the SoftAbs map be one vector expression, 32% faster), not a
 `softabs_metric`.
 - **In one kernel** it is a function in the kernel's own `functions { }`
   block (`softabs` in
-  `laplace-sample/tests/fixtures/smmala_softabs.lapkernel`).
+  `laplace-sample/tests/fixtures/smmala_softabs.lapis`).
 - **In a kernel package** it belongs to the package, written once and
   shared by every kernel that needs it (*experimental*, extensions A5).
   Put a `functions { }` block outside the kernel, typically in a file
-  holding only shared functions, such as `kernels/common.lapkernel`. See
+  holding only shared functions, such as `kernels/common.lapis`. See
   Level 3, "Shared functions".
 
 ## Candidates, not yet added
 
-- **A transpose operator** (`m'`) and a `row_vector` type: a grammar change,
-  so not a library addition. `crossprod`, `tcrossprod` and `mdivide_` cover
-  most uses.
-- **Fixed-size arrays** (`array[K] vector[dim]`): a grammar change. Use the
-  columns of a matrix, or (*experimental*, A4) a growable `array[] T`.
+- **A `row_vector` type**: a grammar change, so not a library addition.
+  `row(m, i)` gives a row as a `vector`.
 - **Integer `min`/`max`/`abs`**: they return `real` today, and changing
   that would change what existing kernels compute.
 - **More distributions** as needed: `frechet`, `wishart`,

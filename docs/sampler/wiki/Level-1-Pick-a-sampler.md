@@ -1,6 +1,6 @@
 # Level 1: pick a sampler
 
-> **Experimental in laplace 0.3.0.** Draft wiki page. Stan's NUTS through
+> **Experimental.** Written for laplace 0.7. Stan's NUTS through
 > CmdStan stays the default way to run a model.
 
 Run a laplace model with a sampler other than CmdStan's, without writing
@@ -27,7 +27,7 @@ CmdStan-style CSV per chain. `cmdstanr::as_cmdstan_fit()` reads them.
 | `mala` | Metropolis-adjusted Langevin | step size (to 0.574), diagonal metric | `step_size`, `target_accept`, `adapt` |
 | `hmc` | Static HMC, path length jittered | step size (to 0.8), diagonal metric | the same plus `steps`, `jitter` |
 | `rwm` | Random-walk Metropolis | step size (to 0.234), diagonal metric | `step_size`, `target_accept`, `adapt` |
-| `path/to/k.lapkernel` | your own kernel (Level 3) | whatever it tags `@adapt` | its tuning values, `adapt`, `target_accept` |
+| `path/to/k.lapis` | your own kernel (Level 3) | whatever it tags `@adapt` | its tuning values, `adapt`, `target_accept` |
 | `langevin::mala` | a kernel from an installed kernel package | as the kernel says | as the kernel says |
 | `file.lapsampler` | a composed sampler (Level 2) | per kernel, as the file says | the first kernel's, or `<label>.<name>` for a labelled line (Level 2) |
 
@@ -99,7 +99,7 @@ line, never the warnings.
 
   ```text
   # laplace_sampler = mala (sha256: ...)
-  # laplace_kernel_rest = mala 0.3.0 sha256:...
+  # laplace_kernel_rest = mala 0.7.0 sha256:...
   # laplace_settings = adapt:true step_size:1 target_accept:0.574
   # lp__ = stan (constants dropped by ~)
   ```

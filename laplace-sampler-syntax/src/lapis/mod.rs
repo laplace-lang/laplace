@@ -131,6 +131,20 @@ kernel mala {
 
     /// S4: kernel docs use the `.laplacelib` tag reader: a space after
     /// `//` or none, and the block ends at a bare `//`, before the prose.
+    /// A shared function's comment is not the kernel's, and a `/** */`
+    /// block above the kernel is.
+    #[test]
+    fn kernel_docs_start_after_the_code_above_the_kernel() {
+        let shared = "functions {\n  /** @brief Moves x. */\n  real f(real x) { return x; }\n}\n";
+        let kernel = "kernel k { step { move(q); } }";
+        let k = ok(&format!("{shared}{kernel}"));
+        assert_eq!(k.docs.brief, None);
+        let k = ok(&format!(
+            "{shared}/**\n * @laplace\n * @brief Short.\n */\n{kernel}"
+        ));
+        assert_eq!(k.docs.brief.as_deref(), Some("Short."));
+    }
+
     #[test]
     fn kernel_docs_read_both_spellings_and_stop_at_the_prose() {
         let k = ok("// @laplace\n//@brief Short.\n// @param eps Step\n//   size.\n//\n// About the method, not a tag.\nkernel k { tuning { real eps = 1; } step { move(q); } }");
