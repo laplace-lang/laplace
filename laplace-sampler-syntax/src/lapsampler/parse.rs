@@ -176,6 +176,20 @@ pub enum LineTarget {
     Rest,
 }
 
+impl LineTarget {
+    /// The line's label: its `as` name, else its parameters joined with
+    /// `_`, else `rest`. Names its CSV columns, its `laplace_kernel_<label>`
+    /// line and its `--set <label>.<name>`.
+    pub fn label(&self) -> String {
+        match self {
+            LineTarget::Rest => "rest".to_string(),
+            LineTarget::Block { params, label } => {
+                label.clone().unwrap_or_else(|| params.join("_"))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
     pub target: LineTarget,

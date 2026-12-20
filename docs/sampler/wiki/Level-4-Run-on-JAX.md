@@ -72,7 +72,10 @@ laplace sample --sampler fit.lapsampler --backend jax --data data.json --chains 
 - **Data** is CmdStan-style JSON (`cmdstanr::write_stan_json`), checked
   against the declarations before anything compiles. Types: `int`, `real`,
   `vector[n]`, `matrix[r, c]` and `array[] T` of those. Sizes are int
-  expressions of earlier data.
+  expressions of earlier data. For large data give `--data` an `.npz` or a
+  directory of `.npy` files ([Level 1](Level-1-Pick-a-sampler.md)): NumPy
+  loads them, so the numbers never pass through text, and a directory is
+  memory-mapped.
 - **Parameters** are `real`, `vector[n]` and `matrix[r, c]`, each with
   `<lower=...>`, `<upper=...>` or both. The transforms are Stan's, so the
   unconstrained scale, the log density and the CSV columns (`beta.1`,
@@ -270,7 +273,8 @@ chain is *approximate*.
   steps that shrink to the sampling step. It costs three batch gradients
   per step. Give it at least 1,000 iterations.
 - **`lp__`** in the CSV is the log density estimated on that step's batch,
-  not the exact one. `stepsize__` is empty: nothing is adapted by name.
+  not the exact one; the header says so (`# lp__ = batch estimate (50 of
+  2000)`). `stepsize__` is empty: nothing is adapted by name.
 
 ```sh
 laplace sample --sampler lr.lapsampler --backend jax --data lr.json \

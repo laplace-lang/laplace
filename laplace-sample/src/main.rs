@@ -9,8 +9,10 @@ use clap::{Parser, Subcommand};
 
 use laplace_sample::authoring;
 use laplace_sample::model::HessianMode;
+use laplace_sample::output::Run;
 use laplace_sample::runner::Sampler;
 use laplace_sample::sample::{check_sampler, display, sample, SampleArgs};
+use laplace_sample::summary::{Context, Summary};
 
 #[derive(Parser)]
 #[command(
@@ -26,13 +28,16 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Sample a .laplace or .stan model and write one CmdStan-style CSV per
-    /// chain (readable with cmdstanr::as_cmdstan_fit()). Prints the CSV
-    /// paths, one per line.
+    /// chain (readable with cmdstanr::as_cmdstan_fit()), or one .npz with
+    /// --output-format npz. Prints the files' paths, one per line, and a
+    /// summary (R-hat, ESS, divergences) on stderr.
     Sample {
         /// The model: a .laplace file (compiled with `laplace build` first)
         /// or a .stan file. Not with --target
         model: Option<PathBuf>,
-        /// Data as a JSON file (cmdstanr::write_stan_json format)
+        /// The data: a JSON file (cmdstanr::write_stan_json format), an
+        /// .npz, or a directory of .npy files, with one array per variable
+        /// in Stan's index order (`array[J] vector[K]` has shape (J, K))
         #[arg(long)]
         data: Option<PathBuf>,
         /// A built-in sampler (nuts, rwm, mala, hmc; on the JAX backend also
@@ -71,12 +76,27 @@ enum Command {
         /// adapt. hmc: the same plus steps, jitter. A .lapis file: its
         /// int and real tuning values, adapt, and target_accept if it has
         /// an @adapt(step_size) value (default: the tag's). A .lapsampler:
-        /// the first kernel in the file.
+        /// the first kernel in the file, or with <label>.<key>=<value> the
+        /// kernel of the line so labelled (`block(a, b) as sc` is sc, a
+        /// line without `as` its parameters joined with _, or rest).
         #[arg(long = "set", value_name = "KEY=VALUE")]
         set: Vec<String>,
-        /// Directory for the CSV files (`<model>-<chain>.csv`)
+        /// Directory for the draws (`<model>-<chain>.csv`, or `<model>.npz`)
         #[arg(long, default_value = ".")]
         output_dir: PathBuf,
+        /// csv: one CmdStan-style file per chain. npz: one NumPy file per
+        /// run, each variable an array of shape (chains, draws, ...), with
+        /// the CSV header's contents in _provenance.json
+        #[arg(long, default_value = "csv", value_parser = ["csv", "npz"])]
+        output_format: String,
+        /// Save only these variables (whole ones: mu,beta), and always
+        /// lp__ and the sampler's columns. A `posterior quantities` block
+        /// still sees every variable (default: all)
+        #[arg(long, value_delimiter = ',', value_name = "NAMES")]
+        variables: Option<Vec<String>>,
+        /// Do not print the summary line; warnings are still printed
+        #[arg(long)]
+        quiet: bool,
         /// How a kernel's log_density_hessian / hessian_vector are computed:
         /// finite-diff (finite differences of the gradient; no rebuild,
         /// every model) or autodiff (rebuilds the model with nested
@@ -122,6 +142,14 @@ enum Command {
 
 #[derive(Subcommand)]
 enum NewWhat {
+    /// A function library (`.laplacelib`): a new package `<name>/` with
+    /// laplace.toml, <name>.laplacelib (one documented `pub` function) and
+    /// tests/<name>.laplacetest covering it. `laplace init` adopts a
+    /// directory that already has sources.
+    Library {
+        /// The package's name
+        name: String,
+    },
     /// A kernel. Outside a kernel package: a new package `<name>/` with
     /// laplace.toml, kernels/<name>.lapis, tests/<name>.test.toml and
     /// README.md. Inside one: only the kernel and its test file.
@@ -373,6 +401,18 @@ fn main() -> ExitCode {
                 ),
             }
         }
+        // The compiler runs this one itself; it is here for `new --help`
+        // and for `laplace-sample` called directly.
+        Command::New {
+            what: NewWhat::Library { name },
+        } => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            report(
+                laplace::init::new_library(&name, &cwd)
+                    .map(|files| laplace::init::new_library_summary(&name, &files))
+                    .map_err(Into::into),
+            )
+        }
         Command::New {
             what:
                 NewWhat::Kernel {
@@ -440,6 +480,9 @@ test it with `laplace test` in the package directory",
             init,
             set,
             output_dir,
+            output_format,
+            variables,
+            quiet,
             hessian,
             backend,
             target,
@@ -490,6 +533,15 @@ test it with `laplace test` in the package directory",
                 init,
                 set,
                 output_dir,
+                output: laplace_sample::output::Options {
+                    format: if output_format == "npz" {
+                        laplace_sample::output::Format::Npz
+                    } else {
+                        laplace_sample::output::Format::Csv
+                    },
+                    variables: variables.map(|v| v.iter().map(|s| s.trim().to_string()).collect()),
+                    stage2: vec![],
+                },
                 hessian: hessian.map(|h| HessianMode::parse(&h).expect("clap checked it")),
             };
             if backend == "jax" {
@@ -505,7 +557,7 @@ test it with `laplace test` in the package directory",
                     t,
                     precision.as_deref().unwrap_or("float64"),
                 ) {
-                    Ok(paths) => finish_sample(&args, &paths),
+                    Ok(run) => finish_sample(&args, &run, quiet),
                     Err(e) => {
                         eprintln!("error: {e:#}");
                         ExitCode::FAILURE
@@ -519,7 +571,7 @@ test it with `laplace test` in the package directory",
                 return ExitCode::FAILURE;
             }
             match sample(&args) {
-                Ok(paths) => finish_sample(&args, &paths),
+                Ok(run) => finish_sample(&args, &run, quiet),
                 Err(e) => {
                     eprintln!("error: {e:#}");
                     ExitCode::FAILURE
@@ -529,42 +581,53 @@ test it with `laplace test` in the package directory",
     }
 }
 
-/// Print the CSV paths, then read them back for what a normal-looking
-/// file can hide (rough edges 57 and 60): absurd values fail the command,
-/// chains that never moved are a warning.
-fn finish_sample(args: &SampleArgs, paths: &[PathBuf]) -> ExitCode {
-    for p in paths {
+/// Print the files' paths, then look at the draws for what a normal-looking
+/// file can hide: absurd values fail the command (rough edge 60), chains
+/// that never moved are a warning (rough edge 57). Then the summary (S14).
+fn finish_sample(args: &SampleArgs, run: &Run, quiet: bool) -> ExitCode {
+    for p in &run.files {
         println!("{}", display(p));
     }
-    let population = Sampler::from_arg(&args.sampler, &args.set)
-        .map(|s| s.population().is_some())
-        .unwrap_or(false);
-    match laplace_sample::health::check(paths, population) {
+    match laplace_sample::health::check(&run.chains, run.populations.is_some()) {
         Ok(warnings) => {
             for w in warnings {
                 eprintln!("warning: {w}");
             }
-            posterior_quantities(args, paths)
         }
         Err(e) => {
             eprintln!("error: {e:#}");
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
         }
     }
+    let sampler = Sampler::from_arg(&args.sampler, &args.set).ok();
+    let summary = Summary::of(
+        run,
+        &Context {
+            ensemble: sampler.as_ref().is_some_and(|s| s.optimize().is_some()),
+            max_depth: sampler.map_or(vec![], |s| s.max_tree_depths()),
+        },
+    );
+    if !quiet {
+        eprintln!("{}", summary.line());
+    }
+    for w in summary.warnings() {
+        eprintln!("warning: {w}");
+    }
+    posterior_quantities(args, run)
 }
 
 /// A model with a `posterior quantities` block: run stage 2 over the
-/// chains just written. The result's path goes to stderr, so stdout stays
-/// the list of CSV files.
-fn posterior_quantities(args: &SampleArgs, paths: &[PathBuf]) -> ExitCode {
+/// chains just sampled. The result's path goes to stderr, so stdout stays
+/// the list of draw files.
+fn posterior_quantities(args: &SampleArgs, run: &Run) -> ExitCode {
     let Some(manifest) = laplace_sample::posterior::manifest_for(&args.model) else {
         return ExitCode::SUCCESS;
     };
     eprintln!(
-        "Running the posterior quantities block over {} draw files",
-        paths.len()
+        "Running the posterior quantities block over {} chains",
+        run.chains.len()
     );
-    match laplace_sample::posterior::run(&manifest, paths, args.data.as_deref(), &args.output_dir) {
+    match laplace_sample::posterior::run(&manifest, run, args.data.as_deref(), &args.output_dir) {
         Ok(path) => {
             eprintln!("wrote {}", display(&path));
             ExitCode::SUCCESS
@@ -572,7 +635,7 @@ fn posterior_quantities(args: &SampleArgs, paths: &[PathBuf]) -> ExitCode {
         Err(e) => {
             eprintln!(
                 "error: posterior quantities: {e:#}\n  note: the draws are written; once fixed, \
-                 run the block alone with `laplace posterior {} --draws <csv files>{}`",
+                 run the block alone with `laplace posterior {} --csv <csv files>{}`",
                 manifest.display(),
                 if args.data.is_some() {
                     " --data <file>"

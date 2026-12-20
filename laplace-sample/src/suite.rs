@@ -685,7 +685,7 @@ fn run_population(
         init: &crate::sample::InitSpec::Radius(2.0),
         seed,
         lib: &m.lib,
-        data: m.data.clone(),
+        data: crate::sample::data_arg(&m.data)?,
         parallel: None,
         hessian: None,
         populations: n.chains,

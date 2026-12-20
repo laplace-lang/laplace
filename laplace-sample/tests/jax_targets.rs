@@ -518,7 +518,7 @@ fn a_target_and_its_data_are_checked_first() {
             "not both",
         ),
         (jax(&["--target", "gauss.py:logdensity"]), "not both"),
-        (jax(&[]), "give it with --data file.json"),
+        (jax(&[]), "give it with --data (a .json or .npz file"),
         (jax(&["--data", "no_y.json"]), "--data has no `y`"),
         (
             jax(&["--data", "short.json"]),

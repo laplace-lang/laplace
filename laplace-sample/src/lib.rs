@@ -26,6 +26,7 @@ pub mod lapsampler;
 pub mod model;
 pub mod model_tests;
 pub mod optimize;
+pub mod output;
 pub mod population;
 pub mod posterior;
 pub mod profile;
@@ -34,6 +35,7 @@ pub mod sample;
 pub mod sbc;
 pub mod state;
 pub mod suite;
+pub mod summary;
 pub mod target;
 
 // Parsing, the model-free checks and kernel-package lookup live in

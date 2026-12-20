@@ -334,6 +334,12 @@ will require both, and refuses a `license` that isn't an SPDX expression.
 `laplace doc <pkg>` shows them (see
 [Looking up documentation](#looking-up-documentation)).
 
+### Starting a library with `laplace new library`
+
+`laplace new library stats` creates `stats/` with a `laplace.toml`, a
+`stats.laplacelib` holding one documented `pub` function, and a test that
+covers it. For a directory that already has Stan code, use `laplace init`.
+
 ### Scaffolding the manifest with `laplace init`
 
 Rather than hand-writing `laplace.toml`, run `laplace init` inside a
@@ -850,7 +856,8 @@ adding one dependency never silently bumps the rest of your graph.
 > nothing below changes `laplace build` or its output.
 
 The optional `laplace-sample` binary runs a built model through BridgeStan
-with another sampler, and writes CmdStan-style CSVs that cmdstanr reads:
+with another sampler, and writes CmdStan-style CSVs that cmdstanr reads (or
+one NumPy `.npz` with `--output-format npz`):
 
 ```sh
 laplace sample model.laplace --data data.json --sampler mala

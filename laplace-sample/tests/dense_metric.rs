@@ -333,9 +333,10 @@ mod bridgestan {
                 init: vec![],
                 set: vec![],
                 output_dir: tmp.path().to_path_buf(),
+                output: Default::default(),
                 hessian: None,
             };
-            std::fs::read_to_string(&sample(&args).unwrap()[0]).unwrap()
+            std::fs::read_to_string(&sample(&args).unwrap().files[0]).unwrap()
         };
         let dense = run(fixture_path("am_dense"));
         assert!(dense.lines().any(|l| l == "# metric = dense_e"));

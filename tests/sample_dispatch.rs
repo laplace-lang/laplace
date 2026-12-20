@@ -37,6 +37,22 @@ fn fake_sampler_reporting(dir: &Path, version: Option<&str>) {
     fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// `new library` is the compiler's own: no `laplace-sample` needed.
+#[test]
+fn new_library_needs_no_sampler() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_laplace"))
+        .args(["new", "library", "stats"])
+        .env("PATH", "/nonexistent")
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(said.contains("created stats/stats.laplacelib"), "{said}");
+    assert!(tmp.path().join("stats/tests/stats.laplacetest").is_file());
+}
+
 #[test]
 fn sampler_subcommands_forward_arguments_and_exit_status() {
     let tmp = tempfile::tempdir().unwrap();

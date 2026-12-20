@@ -249,8 +249,9 @@ def main() -> int:
         return 0
     except Exception as e:  # noqa: BLE001 - reported to laplace-sample
         from .run import ChainError, PrecisionError
+        from .target import DataError
 
-        if isinstance(e, (ChainError, TargetError, PrecisionError)):
+        if isinstance(e, (ChainError, DataError, TargetError, PrecisionError)):
             message = str(e)
         else:
             traceback.print_exc()

@@ -57,12 +57,51 @@ itself changes only documentation.
   `A[i]'`. On JAX each is one batched product. A laplace extension: Stan
   writes the loop. Two arrays of different length are an error when it
   runs, on both backends.
+- **Data as NumPy arrays.** `--data` (of `laplace sample`, `laplace
+  sampler check` and `laplace posterior`) takes an `.npz` or a directory
+  of `.npy` files as well as JSON: one array per variable, in Stan's index
+  order (`array[J] vector[K]` is `(J, K)`). An `int` needs an integer
+  dtype. A missing array, a wrong dtype or a wrong shape is an error
+  naming the variable, its declared type and the array. On the JAX backend
+  NumPy loads them (a directory memory-mapped) and the numbers never pass
+  through text; for a Stan model they become JSON in memory, so there it
+  is a convenience, not a speed-up. The draws are those of the JSON run.
+- **Draws as one `.npz`: `laplace sample --output-format npz`** writes
+  `<model>.npz`, each variable an array of shape `(chains, draws, ...)`
+  and each sampler column one of `(chains, draws)`, with the CSV header's
+  contents and the adapted tuning in `_provenance.json`. The same run is
+  the same bytes. CSV stays the default, and is what cmdstanr and
+  `laplace posterior` read.
+- **`laplace sample --variables mu,sigma`** saves only those variables
+  (whole ones), plus `lp__` and the sampler's columns, in either format; an
+  unknown name is an error that lists the model's. A `posterior quantities`
+  block still runs on every variable. `laplace posterior` on a cut-down
+  file names what is missing.
+- **A summary after every `laplace sample` run**, on stderr: the largest
+  rank-normalised R-hat and the smallest bulk and tail ESS, with the
+  variables they belong to, divergences, and draws at NUTS's tree-depth
+  limit. R-hat above 1.01, ESS below 100 per chain and any divergence are
+  warnings. `--quiet` drops the line, not the warnings. A population run
+  compares its populations (nested R-hat, population ESS).
+- **The CSV header says what `lp__` is**: `stan (constants dropped by ~)`,
+  `target (constants included)`, or `batch estimate (50 of 2000)`, so the
+  same model's `lp__` from the two backends is not compared by mistake.
+- **`--set <label>.<name>=<value>`** changes a labelled kernel line of a
+  `.lapsampler` (`block(sigma, tau) as sc` takes `--set sc.step_size=0.1`;
+  a line without `as` is labelled by its parameters, or `rest`). A plain
+  `--set name=value` still changes the first kernel.
+- **`laplace new library <name>`** scaffolds a function library:
+  `laplace.toml`, a `.laplacelib` with one documented `pub` function, and a
+  test that covers it.
 - `v'` on a vector, `M[i]` and `M[i, a:b]` are errors that say why
   (kernels have no `row_vector` yet) and what to write instead; `^` on a
   vector suggests `.^`.
 
 ### Changed
 
+- **`laplace posterior --draws` is now `--csv`** (breaking). `--draws` is
+  a number in `laplace sample` and was a list of files here. The old
+  spelling is gone, not an alias.
 - **A `uses batches` kernel starts on a batch** (`sgld`, `sghmc`). The
   starting `lp` and `grad` were computed on the full data, which is slow
   or fails on data that only fits in batches, and made the first gradient
@@ -123,6 +162,8 @@ itself changes only documentation.
   does `size(a)` of an array a target's function takes: it can size a
   vector or another array, and a loop over it can be differentiated. In a
   batched target it is the batch's length.
+- Numbers read from JSON data are the nearest double. Some were one unit
+  in the last place beside it.
 - On JAX, assigning an array of another length to an `array[N]` field of a
   kernel's `state { }` is an error, as on the CPU.
 

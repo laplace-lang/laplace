@@ -1,6 +1,6 @@
 //! JAX step 5: a `.lapsampler`'s `target { }` on `--backend jax`.
 //!
-//! This side reads the data (CmdStan-style JSON, `--data`) and checks it
+//! This side reads the data (`--data`: CmdStan-style JSON, or arrays) and checks it
 //! against the declarations before anything is compiled: every variable
 //! present, of its declared shape, within its bounds. It then works out
 //! the parameters' layout on the unconstrained scale, which is Stan's (each
@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use laplace::arrays::{is_array_data, python_shape, Arrays, Values};
 use serde_json::{json, Value};
 
 use laplace_sampler_syntax::lapis::builtins::Registry;
@@ -322,15 +323,72 @@ fn kind(shape: &Shape) -> Value {
     }
 }
 
+/// Check an array's type and shape against `d`'s declaration; returns its
+/// shape.
+fn array_shape(
+    d: &TargetVar,
+    info: &laplace::arrays::ArrayInfo,
+    env: &HashMap<String, Num>,
+) -> anyhow::Result<Vec<usize>> {
+    // The declared type with its sizes worked out, its shape (`None`: an
+    // array's open length), and whether it holds ints.
+    type Declared = (String, Vec<Option<usize>>, bool);
+    fn declared(shape: &Shape, name: &str, env: &HashMap<String, Num>) -> anyhow::Result<Declared> {
+        let n = |e, what: &str| size(e, env, &format!("`{name}`'s {what}"));
+        Ok(match shape {
+            Shape::Int => ("int".into(), vec![], true),
+            Shape::Real => ("real".into(), vec![], false),
+            Shape::Vector(e) => {
+                let k = n(e, "size")?;
+                (format!("vector[{k}]"), vec![Some(k)], false)
+            }
+            Shape::Matrix(r, c) => {
+                let (r, c) = (n(r, "row count")?, n(c, "column count")?);
+                (format!("matrix[{r}, {c}]"), vec![Some(r), Some(c)], false)
+            }
+            Shape::Array(e, len) => {
+                let len = len.as_ref().map(|e| n(e, "length")).transpose()?;
+                let (text, mut dims, int) = declared(e, name, env)?;
+                dims.insert(0, len);
+                let len = len.map_or(String::new(), |k| k.to_string());
+                (format!("array[{len}] {text}"), dims, int)
+            }
+        })
+    }
+    let (text, dims, int) = declared(&d.shape, &d.name, env)?;
+    if let Some(problem) = laplace::stan_data::wrong_type(info.kind, &info.descr, int) {
+        anyhow::bail!(
+            "--data: `{}` is declared `{text}`, and its array {problem}",
+            d.name
+        );
+    }
+    let fits = info.shape.len() == dims.len()
+        && info
+            .shape
+            .iter()
+            .zip(&dims)
+            .all(|(have, want)| want.is_none_or(|w| w == *have));
+    anyhow::ensure!(
+        fits,
+        "--data: `{}` is declared `{text}`, and its array has shape {}",
+        d.name,
+        python_shape(&info.shape)
+    );
+    Ok(info.shape.clone())
+}
+
 /// What the child needs for the target, and the layout this side
 /// constrains with.
 pub struct Prepared {
     /// `cfg["lapis_target"]`.
     pub config: Value,
     pub layout: Layout,
+    /// A batched target's batch size and number of observations.
+    pub batch: Option<(u64, u64)>,
 }
 
-/// Read `data` (a CmdStan JSON file), check it against `spec`, work out
+/// Read `data` (a CmdStan JSON file, an `.npz`, or a directory of `.npy`
+/// files), check it against `spec`, work out
 /// the layout, and compile the functions into the cache.
 pub fn prepare(spec: &TargetSpec, data: Option<&Path>) -> anyhow::Result<Prepared> {
     prepare_with(spec, data, None)
@@ -349,7 +407,12 @@ pub fn prepare_with(
              data {{ }})"
         );
     }
+    let arrays = data
+        .filter(|p| is_array_data(p))
+        .map(Arrays::open)
+        .transpose()?;
     let json: Value = match data {
+        Some(_) if arrays.is_some() => json!({}),
         Some(p) => {
             let text = std::fs::read_to_string(p)
                 .map_err(|e| anyhow::anyhow!("--data {}: {e}", p.display()))?;
@@ -359,7 +422,7 @@ pub fn prepare_with(
         None => {
             if let Some(d) = spec.data.first() {
                 anyhow::bail!(
-                    "the target declares data (`{}`, ...): give it with --data file.json",
+                    "the target declares data (`{}`, ...): give it with --data (a .json or .npz file, or a directory of .npy files)",
                     d.name
                 );
             }
@@ -374,24 +437,55 @@ pub fn prepare_with(
     // Batched data: every variable's first axis, which must agree.
     let mut lengths: Vec<(&str, usize)> = vec![];
     for d in &spec.data {
-        let v = obj.get(&d.name).ok_or_else(|| {
-            anyhow::anyhow!(
-                "--data has no `{}` (declared in the target's data {{ }})",
-                d.name
-            )
-        })?;
         let check = DataCheck {
             name: &d.name,
             lower: bound(d.lower.as_ref(), &env, true)?,
             upper: bound(d.upper.as_ref(), &env, false)?,
         };
-        let value = check.value(&d.shape, v, &env, "")?;
+        let missing = || {
+            anyhow::anyhow!(
+                "--data has no `{}` (declared in the target's data {{ }})",
+                d.name
+            )
+        };
+        let (value, length) = match &arrays {
+            Some(a) => {
+                let info = a.info(&d.name)?.ok_or_else(missing)?;
+                let file = array_shape(d, &info, &env)?;
+                if matches!(d.shape, Shape::Int | Shape::Real) {
+                    let (_, v) = a.read(&d.name)?.ok_or_else(missing)?;
+                    let v = match v {
+                        Values::Int(v) => json!(v[0]),
+                        Values::Real(v) => real_json(v[0]),
+                    };
+                    (check.value(&d.shape, &v, &env, "")?, 0)
+                } else {
+                    // NumPy reads it in the child, and checks its bounds
+                    // there: the numbers never pass through here.
+                    let entry = json!({
+                        "kind": kind(&d.shape),
+                        "file": std::path::absolute(a.file_of(&d.name))?,
+                        "key": (!a.path().is_dir()).then_some(&d.name),
+                        "lower": check.lower,
+                        "upper": check.upper,
+                    });
+                    values.insert(d.name.clone(), entry);
+                    (Value::Null, file[0])
+                }
+            }
+            None => {
+                let v = obj.get(&d.name).ok_or_else(missing)?;
+                let value = check.value(&d.shape, v, &env, "")?;
+                let n = value.as_array().map_or(0, Vec::len);
+                (value, n)
+            }
+        };
         if spec
             .batch
             .as_ref()
             .is_some_and(|b| b.vars.contains(&d.name))
         {
-            lengths.push((&d.name, value.as_array().map_or(0, |a| a.len())));
+            lengths.push((&d.name, length));
         }
         match &d.shape {
             Shape::Int => {
@@ -402,10 +496,12 @@ pub fn prepare_with(
             }
             _ => {}
         }
-        values.insert(
-            d.name.clone(),
-            json!({"kind": kind(&d.shape), "value": value}),
-        );
+        if !value.is_null() {
+            values.insert(
+                d.name.clone(),
+                json!({"kind": kind(&d.shape), "value": value}),
+            );
+        }
     }
     let mut params = vec![];
     for p in &spec.parameters {
@@ -438,6 +534,7 @@ pub fn prepare_with(
             .collect()
     };
     let args = arg_refs(&spec.args);
+    let mut batched = None;
     let batch = match &spec.batch {
         None => Value::Null,
         Some(b) => {
@@ -459,6 +556,7 @@ pub fn prepare_with(
                 "the batch size {size} is larger than the data ({n_all} observations). help: \
                  --set batch_size=<at most {n_all}>, or batch({n_all}) for the whole data"
             );
+            batched = Some((size, n_all as u64));
             json!({
                 "size": size,
                 "data_size": n_all,
@@ -480,7 +578,11 @@ pub fn prepare_with(
         "names": layout.columns(),
         "batch": batch,
     });
-    Ok(Prepared { config, layout })
+    Ok(Prepared {
+        config,
+        layout,
+        batch: batched,
+    })
 }
 
 fn param_layout(p: &TargetVar, env: &HashMap<String, Num>) -> anyhow::Result<ParamLayout> {
@@ -671,5 +773,67 @@ mod tests {
             let e = with(data, size).err().expect(want).to_string();
             assert!(e.contains(want), "{want}: {e}");
         }
+    }
+
+    /// S12: data as arrays. Scalars are read here, the rest stays in its
+    /// file, its type and shape checked against the declaration.
+    #[test]
+    fn array_data_is_checked_and_left_in_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(
+            d.join("m.lapis"),
+            "functions {\n  real f(matrix X, array[] int k, real mu) { return mu; }\n}\n",
+        )
+        .unwrap();
+        let src = "sampler s {\n  target {\n    data { int N; matrix[N, 2] X; \
+                   array[] int<lower=0> k; }\n    parameters { real mu; }\n    \
+                   log_density = ./m.lapis::f(X, k, mu);\n  }\n  kernel { rest : mala(); }\n}\n";
+        let f = laplace_sampler_syntax::lapsampler::SamplerFile::from_source(
+            "s.lapsampler",
+            src.into(),
+            d,
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        let spec = f.target.as_ref().unwrap();
+        let data = d.join("data");
+        std::fs::create_dir(&data).unwrap();
+        let npy = |name: &str, descr: &str, shape: &str, bytes: Vec<u8>| {
+            let dict =
+                format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape}, }}\n");
+            let mut out = b"\x93NUMPY\x01\x00".to_vec();
+            out.extend((dict.len() as u16).to_le_bytes());
+            out.extend(dict.as_bytes());
+            out.extend(bytes);
+            std::fs::write(data.join(format!("{name}.npy")), out).unwrap();
+        };
+        npy("N", "<i8", "()", 3i64.to_le_bytes().to_vec());
+        npy("X", "<f4", "(3, 2)", vec![0; 24]);
+        npy("k", "<i2", "(4,)", vec![0; 8]);
+        let ok = prepare(spec, Some(&data)).unwrap().config;
+        assert_eq!(ok["data"]["N"], json!({"kind": "int", "value": 3}));
+        assert_eq!(
+            ok["data"]["k"],
+            json!({
+                "kind": ["array", "int"], "file": data.join("k.npy"), "key": null,
+                "lower": 0.0, "upper": null
+            })
+        );
+        let error = || prepare(spec, Some(&data)).err().unwrap().to_string();
+        npy("X", "<f4", "(2, 3)", vec![0; 24]);
+        assert_eq!(
+            error(),
+            "--data: `X` is declared `matrix[3, 2]`, and its array has shape (2, 3)"
+        );
+        npy("X", "<f4", "(3, 2)", vec![0; 24]);
+        npy("k", "<f8", "(1,)", vec![0; 8]);
+        assert!(
+            error()
+                .starts_with("--data: `k` is declared `array[] int`, and its array holds floats"),
+            "{}",
+            error()
+        );
+        std::fs::remove_file(data.join("k.npy")).unwrap();
+        assert!(error().contains("--data has no `k`"), "{}", error());
     }
 }

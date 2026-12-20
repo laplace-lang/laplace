@@ -5,7 +5,9 @@
 //! Stage 2 runs through BridgeStan, like stage 1, so `laplace sample` needs
 //! nothing it did not already need. Stage 2 has no parameters: one
 //! `param_constrain` call with generated quantities on runs its block once.
-//! Reading the draws and writing the result is the compiler library's
+//! The chains keep the variables the block reads in memory
+//! ([`crate::output`]), so it sees every draw whatever `--variables` and
+//! `--output-format` save. Writing the result is the compiler library's
 //! (`laplace::posterior::draws`), shared with `laplace posterior`, which
 //! runs stage 2 with CmdStan instead.
 
@@ -18,6 +20,7 @@ use bridgestan::Model;
 use laplace::posterior::draws::{self, ManifestFile, Provenance};
 
 use crate::model::HessianMode;
+use crate::output::{Options, Run};
 
 /// The manifest `laplace build` wrote for `model`, if `model` is a
 /// `.laplace` file with the block: `<dir>/build/<stem>.posterior.json`.
@@ -34,17 +37,34 @@ pub fn manifest_for(model: &Path) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// Run stage 2 over the chains in `csv_files` and write the result to
+fn read(p: &Path) -> anyhow::Result<String> {
+    std::fs::read_to_string(p).with_context(|| format!("cannot read {}", p.display()))
+}
+
+/// `options`, with the variables `model`'s block reads, so the chains keep
+/// them for [`run`] whatever is saved. Call it after the model is built.
+pub fn with_stage2(options: &Options, model: &Path) -> anyhow::Result<Options> {
+    let stage2 = match manifest_for(model) {
+        Some(path) => draws::csv_columns(&ManifestFile::parse(&path, &read(&path)?)?)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        None => vec![],
+    };
+    Ok(Options {
+        stage2,
+        ..options.clone()
+    })
+}
+
+/// Run stage 2 over a finished run's draws and write the result to
 /// `<output_dir>/<stem>-posterior.json`. Returns that path.
 pub fn run(
     manifest_path: &Path,
-    csv_files: &[PathBuf],
+    run: &Run,
     data: Option<&Path>,
     output_dir: &Path,
 ) -> anyhow::Result<PathBuf> {
-    let read = |p: &Path| {
-        std::fs::read_to_string(p).with_context(|| format!("cannot read {}", p.display()))
-    };
     let manifest = ManifestFile::parse(manifest_path, &read(manifest_path)?)?;
     let build_dir = manifest_path
         .parent()
@@ -53,12 +73,24 @@ pub fn run(
     let stage2_path = build_dir.join(&manifest.stage2);
     let stage2_source = read(&stage2_path)?;
 
-    let columns = draws::csv_columns(&manifest);
-    let chains = csv_files
+    // A block that reads no variable still needs the draws counted.
+    let chains: Vec<draws::ChainDraws> = run
+        .chains
         .iter()
-        .map(|p| Ok(draws::read_csv(p, &read(p)?, &columns)?))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let user_data = data.map(read).transpose()?;
+        .map(|c| {
+            c.stage2.clone().unwrap_or_else(|| draws::ChainDraws {
+                path: c.label.clone().into(),
+                columns: vec![],
+                rows: vec![vec![]; c.draws()],
+                seed: None,
+                only: None,
+            })
+        })
+        .collect();
+    let needed = draws::model_data_names(&manifest, &stage2_source);
+    let user_data = data
+        .map(|p| laplace::stan_data::read(p, &stage2_source, Some(&needed)))
+        .transpose()?;
     let prepared = draws::stage2_data(&manifest, &stage2_source, &chains, user_data.as_deref(), 1)?;
     for warning in &prepared.warnings {
         eprintln!("warning: {warning}");
@@ -83,7 +115,7 @@ pub fn run(
         source: manifest.source.clone(),
         stage2: stage2_path.display().to_string(),
         stage2_sha256: format!("{:x}", Sha256::digest(stage2_source.as_bytes())),
-        draw_files: csv_files.iter().map(|p| p.display().to_string()).collect(),
+        draw_files: run.files.iter().map(|p| p.display().to_string()).collect(),
         draws: prepared.draws,
         thin: 1,
         seed,

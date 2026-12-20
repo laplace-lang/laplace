@@ -297,3 +297,33 @@ def test_a_start_that_is_not_finite_names_the_batch():
     t = BatchedTarget(lambda q: jnp.sum(q), lambda q, idx: -jnp.inf * jnp.sum(q ** 2), 50, 10)
     with pytest.raises(ChainError, match="on a batch of 10 of 50 observations"):
         _start(t)
+
+
+def test_array_data_is_read_from_its_file(tmp_path):
+    """`--data` as `.npz` or `.npy` files: the same values as from JSON."""
+    from laplace_jax.target import DataError
+    cfg = _config(tmp_path)
+    cfg["data"]["m"]["value"] = [[1, 2], [3, 4]]
+    q = jnp.arange(9.0) / 10
+    want = build(cfg)[0](q)
+    m, g = np.array([[1, 2], [3, 4]], dtype=np.float32), np.array([4, 5, 6], dtype=np.int16)
+    np.save(tmp_path / "m.npy", np.asfortranarray(m))
+    np.savez_compressed(tmp_path / "d.npz", g=g)
+    cfg["data"]["m"] = {"kind": "matrix", "file": str(tmp_path / "m.npy"), "key": None,
+                        "lower": 1.0, "upper": None}
+    cfg["data"]["g"] = {"kind": ["array", "int"], "file": str(tmp_path / "d.npz"), "key": "g",
+                        "lower": None, "upper": 6.0}
+    fn, _ = build(cfg)
+    assert fn(q) == want
+    module = [m for k, m in sys.modules.items() if k.startswith("laplace_target_")][-1]
+    _, seen_m, seen_g, *_ = module.SEEN[-1]
+    assert seen_m.dtype == jnp.float64
+    # The length is static, as from JSON.
+    assert isinstance(seen_g.n, int) and seen_g.buf.dtype == jnp.int64
+    cfg["data"]["m"]["lower"] = 2.5
+    with pytest.raises(DataError, match=r"`m`\[1, 1\] is 1.0, below its lower bound 2.5"):
+        build(cfg)
+    cfg["data"]["m"]["lower"] = None
+    cfg["data"]["g"]["upper"] = 4.0
+    with pytest.raises(DataError, match=r"`g`\[2\] is 5, above its upper bound 4.0"):
+        build(cfg)

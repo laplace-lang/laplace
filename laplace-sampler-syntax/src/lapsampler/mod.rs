@@ -436,41 +436,53 @@ fn unadapted(k: &KExpr, inside: bool, out: &mut Vec<(String, Span)>) {
     }
 }
 
-/// Rough edge 59: `--set name=value` on a `.lapsampler` changes the
-/// **first** kernel written in the file (one kernel per file is the
-/// recommended shape; with several, the first one is the defined answer).
-/// `target_accept` goes to the `adapt()` around that kernel, when there is
-/// one. A value replaces the file's own, or is added. Returns a note naming
-/// the kernel when the file has more than one.
+/// Apply `--set` values. `key=value` changes the first kernel in the file
+/// (rough edge 59); `label.key=value` the first kernel of the line so
+/// labelled (S15), where a line's label is its `as` name, else its
+/// parameters joined with `_`, else `rest`: as in the CSV's
+/// `laplace_kernel_<label>`. `target_accept` goes to the `adapt()` around
+/// the kernel, when there is one. A value replaces the file's own, or is
+/// added. `Ok(Some(note))` when a plain `key=value`
+/// left other kernels unchanged.
 pub fn apply_sets(
     path: &str,
     ast: &mut SamplerAst,
     sets: &[String],
 ) -> Result<Option<LapError>, LapError> {
-    if sets.is_empty() {
+    let fail = |message: String| LapError::new(path, Span::default(), message);
+    if sets.is_empty() || ast.lines.is_empty() {
         return Ok(None);
     }
-    let mut parsed = vec![];
+    let labels: Vec<String> = ast.lines.iter().map(|l| l.target.label()).collect();
+    // By line; `None` is a plain `key=value`.
+    let mut plain = vec![];
+    let mut labelled: Vec<Vec<(String, ArgValue)>> = vec![vec![]; labels.len()];
     for s in sets {
         let Some((name, value)) = s.split_once('=') else {
-            return Err(LapError::new(
-                path,
-                Span::default(),
-                format!("--set expects name=value, got `{s}`"),
-            ));
+            return Err(fail(format!("--set expects name=value, got `{s}`")));
         };
+        let name = name.trim();
         let value = match value.trim() {
             "true" => ArgValue::Bool(true),
             "false" => ArgValue::Bool(false),
             v => ArgValue::Number(v.parse::<f64>().map_err(|_| {
-                LapError::new(
-                    path,
-                    Span::default(),
-                    format!("--set {name}: `{v}` is not a number, true or false"),
-                )
+                fail(format!(
+                    "--set {name}: `{v}` is not a number, true or false"
+                ))
             })?),
         };
-        parsed.push((name.trim().to_string(), value));
+        match name.split_once('.') {
+            None => plain.push((name.to_string(), value)),
+            Some((label, key)) => match labels.iter().position(|l| l == label) {
+                Some(i) => labelled[i].push((key.to_string(), value)),
+                None => {
+                    return Err(fail(format!(
+                        "--set {name}: no kernel line is labelled `{label}`; the labels are: {}",
+                        labels.join(", ")
+                    )))
+                }
+            },
+        }
     }
     let mut count = 0;
     for l in &ast.lines {
@@ -478,21 +490,45 @@ pub fn apply_sets(
         all_leaves(&l.kernel, &mut ls);
         count += ls.len();
     }
-    let Some(line) = ast.lines.first_mut() else {
-        return Ok(None);
-    };
-    let (shown, span) =
-        first_leaf(&mut line.kernel, &parsed, None).expect("a kernel line has a kernel");
-    Ok((count > 1).then(|| {
-        LapError::new(
-            path,
-            span,
-            format!(
-                "--set applies to the first kernel in the file, {shown}; the other kernels keep \
-                 their settings"
-            ),
-        )
-    }))
+    let mut note = None;
+    if !plain.is_empty() {
+        let (shown, span) =
+            first_leaf(&mut ast.lines[0].kernel, &plain, None).expect("a kernel line has a kernel");
+        note = (count > 1).then(|| {
+            LapError::new(
+                path,
+                span,
+                format!(
+                    "--set applies to the first kernel in the file, {shown}; the other kernels \
+                     keep their settings (--set <label>.<name>=<value> changes another line's; \
+                     the labels are: {})",
+                    labels.join(", ")
+                ),
+            )
+        });
+    }
+    for (line, sets) in ast.lines.iter_mut().zip(&labelled) {
+        if !sets.is_empty() {
+            first_leaf(&mut line.kernel, sets, None);
+        }
+    }
+    Ok(note)
+}
+
+/// The largest `max_depth` among the `nuts` kernels of `k`, if it has any.
+pub fn nuts_max_depth(k: &KExpr) -> Option<u64> {
+    match k {
+        KExpr::BuiltIn { name, args, .. } if name == "nuts" => Some(
+            args.iter()
+                .find(|a| a.name == "max_depth")
+                .and_then(number)
+                .map_or(10, |d| d as u64),
+        ),
+        KExpr::BuiltIn { .. } | KExpr::Path { .. } | KExpr::Library { .. } => None,
+        KExpr::Seq(ks, _) => ks.iter().filter_map(nuts_max_depth).max(),
+        KExpr::Mix(ks, _) => ks.iter().filter_map(|(_, k)| nuts_max_depth(k)).max(),
+        KExpr::Repeat(_, k, _) | KExpr::Adapt(k, _, _) | KExpr::On(_, k, _) => nuts_max_depth(k),
+    }
 }
 
 /// Every leaf kernel of `k`, in the order written.
@@ -845,22 +881,21 @@ impl SamplerFile {
         // Lines: rest at most once and last; labels unique; no repeats in a block.
         let mut labels: Vec<(String, Span)> = vec![];
         for (i, l) in ast.lines.iter().enumerate() {
-            let label = match &l.target {
+            match &l.target {
                 LineTarget::Rest => {
                     if i + 1 != ast.lines.len() {
                         c.err(l.span, "`rest` must be the last kernel line: it takes whatever the lines above left");
                     }
-                    "rest".to_string()
                 }
-                LineTarget::Block { params, label } => {
+                LineTarget::Block { params, .. } => {
                     for (j, p) in params.iter().enumerate() {
                         if params[..j].contains(p) {
                             c.err(l.span, format!("`{p}` is listed twice in this block"));
                         }
                     }
-                    label.clone().unwrap_or_else(|| params.join("_"))
                 }
-            };
+            }
+            let label = l.target.label();
             if let Some((_, sp)) = labels.iter().find(|(x, _)| *x == label) {
                 let sp = *sp;
                 c.err(

@@ -145,6 +145,59 @@ fn a_hessian_metric_needs_a_kernel_with_a_dense_metric() {
     }
 }
 
+/// S15: `--set label.key=value` changes the line so labelled, by its `as`
+/// name, its joined parameters, or `rest`.
+#[test]
+fn set_reaches_a_labelled_kernel() {
+    use laplace_sampler_syntax::lapsampler::{render, SamplerFile};
+    let src = "sampler s {\n  kernel {\n    block(beta) : mala();\n    \
+               block(sigma, tau) as sc : adapt(rwm(step_size = 1));\n    \
+               block(a, b) : nuts();\n    rest : seq(mala(), rwm());\n  }\n}\n";
+    let load = |sets: &[&str]| {
+        SamplerFile::from_source_with_sets(
+            "s.lapsampler",
+            src.to_string(),
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            &Project::current(),
+            &sets.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        )
+    };
+    let f = load(&[
+        "sc.step_size=0.1",
+        "sc.target_accept=0.3",
+        "a_b.max_depth=7",
+        "rest.step_size=2",
+    ])
+    .unwrap();
+    let shown: Vec<String> = f.ast.lines.iter().map(|l| render(&l.kernel)).collect();
+    assert_eq!(
+        shown,
+        [
+            "mala()",
+            "adapt(rwm(step_size = 0.1), target_accept = 0.3)",
+            "nuts(max_depth = 7)",
+            "seq(mala(step_size = 2), rwm())"
+        ]
+    );
+    // Nothing was applied to "the first kernel", so no note about it.
+    assert!(!f.warnings.iter().any(|w| w.to_string().contains("--set")));
+    assert_eq!(
+        crate::runner::Sampler::Composite(std::sync::Arc::new(f)).max_tree_depths(),
+        [
+            ("treedepth__".to_string(), 7),
+            ("treedepth_a_b__".to_string(), 7)
+        ]
+    );
+    let e = load(&["scale.step_size=0.1"]).unwrap_err()[0].to_string();
+    assert!(
+        e.contains(
+            "--set scale.step_size: no kernel line is labelled `scale`; the labels are: beta, \
+             sc, a_b, rest"
+        ),
+        "{e}"
+    );
+}
+
 /// Rough edge 59: --set changes the first kernel in the file; its
 /// `adapt()` takes target_accept.
 #[test]

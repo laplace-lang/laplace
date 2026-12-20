@@ -35,7 +35,10 @@ sweep).
   is left.
 - **Labels:** a block's label is `as <label>`, or its parameter names
   joined with `_`. Labels name the CSV's per-block columns
-  (`accept_stat_sc__`, `stepsize_sc__`, ...).
+  (`accept_stat_sc__`, `stepsize_sc__`, ...), and say which kernel
+  `--set` changes: `--set sc.step_size=0.1`, or `--set rest.step_size=0.1`
+  for the `rest` line. Without a label, `--set` changes the file's first
+  kernel.
 - **Constrained parameters are fine.** A simplex block is updated on its
   unconstrained coordinates, so `simplex[4]` has 3.
 

@@ -233,9 +233,10 @@ enum Command {
         manifest: PathBuf,
         /// Stage 1's CSV files, one per chain (CmdStan, cmdstanr,
         /// CmdStanPy or `laplace sample`), pooled in this order
-        #[arg(long, required = true, num_args = 1..)]
-        draws: Vec<PathBuf>,
-        /// The model's data, as for stage 1 (JSON)
+        #[arg(long, required = true, num_args = 1.., value_name = "FILE")]
+        csv: Vec<PathBuf>,
+        /// The model's data, as for stage 1: a JSON file, an .npz, or a
+        /// directory of .npy files
         #[arg(long)]
         data: Option<PathBuf>,
         /// Keep every k-th draw of each chain
@@ -406,12 +407,30 @@ fn with_author_paths(text: String) -> String {
     text
 }
 
+/// `laplace new library <name>`: scaffold a function library in `<name>/`,
+/// with laplace.toml, <name>.laplacelib (one documented `pub` function) and
+/// tests/<name>.laplacetest covering it.
+#[derive(Parser)]
+#[command(name = "laplace new library")]
+struct NewLibrary {
+    /// The package's name
+    name: String,
+}
+
 /// `self-update --check`'s exit status when a newer release exists.
 const EXIT_UPDATE_AVAILABLE: u8 = 10;
 
 fn run() -> Result<ExitCode, CliError> {
     let command = Cli::parse().command;
     if let Command::External(args) = command {
+        // `new kernel` and `new model` are laplace-sample's; a function
+        // library needs only the compiler.
+        if args[0] == "new" && args.get(1).is_some_and(|a| a == "library") {
+            let NewLibrary { name } = NewLibrary::parse_from(&args[1..]);
+            let files = init::new_library(&name, &env::current_dir()?)?;
+            println!("{}", init::new_library_summary(&name, &files));
+            return Ok(ExitCode::SUCCESS);
+        }
         return dispatch_to_sampler(args);
     }
     // `laplace doc pkg::kernel` for a kernel package (Phase 4.3): the
@@ -558,7 +577,7 @@ fn run_command(command: Command) -> Result<(), CliError> {
         }
         Command::Posterior {
             manifest,
-            draws,
+            csv,
             data,
             thin,
             output,
@@ -567,7 +586,7 @@ fn run_command(command: Command) -> Result<(), CliError> {
             seed,
         } => cmd_posterior(&PosteriorOptions {
             manifest: &manifest,
-            draws: &draws,
+            csv: &csv,
             data: data.as_deref(),
             thin: thin as usize,
             output: output.as_deref(),
@@ -1244,7 +1263,7 @@ fn cmd_build(
 
 struct PosteriorOptions<'a> {
     manifest: &'a Path,
-    draws: &'a [PathBuf],
+    csv: &'a [PathBuf],
     data: Option<&'a Path>,
     thin: usize,
     output: Option<&'a Path>,
@@ -1265,7 +1284,7 @@ fn cmd_posterior(options: &PosteriorOptions<'_>) -> Result<(), CliError> {
             .unwrap_or_default();
         return Err(CliError::Message(format!(
             "`laplace posterior` takes the manifest `laplace build` writes, not the model\n  \
-             help: laplace posterior build/{stem}.posterior.json --draws ..."
+             help: laplace posterior build/{stem}.posterior.json --csv ..."
         )));
     }
     let read = |path: &Path| {
@@ -1283,8 +1302,8 @@ fn cmd_posterior(options: &PosteriorOptions<'_>) -> Result<(), CliError> {
     let stage2_source = read(&stage2_path)?;
 
     let columns = draws::csv_columns(&manifest);
-    let mut chains = Vec::with_capacity(options.draws.len());
-    for path in options.draws {
+    let mut chains = Vec::with_capacity(options.csv.len());
+    for path in options.csv {
         chains.push(
             draws::read_csv(path, &read(path)?, &columns)
                 .map_err(|e| CliError::Message(e.to_string()))?,
@@ -1294,7 +1313,7 @@ fn cmd_posterior(options: &PosteriorOptions<'_>) -> Result<(), CliError> {
     if options.data.is_none() && !needed.is_empty() {
         return Err(CliError::Message(format!(
             "stage 2 reads the model's data ({}), like stage 1\n  help: pass the same data \
-             file: --data <file>.json",
+             file: --data <file>",
             needed
                 .iter()
                 .map(|n| format!("`{n}`"))
@@ -1302,7 +1321,11 @@ fn cmd_posterior(options: &PosteriorOptions<'_>) -> Result<(), CliError> {
                 .join(", ")
         )));
     }
-    let user_data = options.data.map(read).transpose()?;
+    let user_data = options
+        .data
+        .map(|path| laplace::stan_data::read(path, &stage2_source, Some(&needed)))
+        .transpose()
+        .map_err(|e| CliError::Message(e.to_string()))?;
     let data = draws::stage2_data(
         &manifest,
         &stage2_source,
@@ -1440,7 +1463,7 @@ fn cmd_posterior(options: &PosteriorOptions<'_>) -> Result<(), CliError> {
         stage2: stage2_path.display().to_string(),
         stage2_sha256: format!("{:x}", Sha256::digest(stage2_source.as_bytes())),
         draw_files: options
-            .draws
+            .csv
             .iter()
             .map(|p| p.display().to_string())
             .collect(),
@@ -1465,7 +1488,7 @@ fn cmd_posterior(options: &PosteriorOptions<'_>) -> Result<(), CliError> {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "model".to_string());
             let name = format!("{stem}-posterior.json");
-            match options.draws[0]
+            match options.csv[0]
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
             {

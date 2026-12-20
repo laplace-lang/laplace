@@ -274,6 +274,32 @@ pub struct FileSampler {
 }
 
 impl Sampler {
+    /// NUTS's tree-depth limits, by the CSV column that reports the depth:
+    /// the built-in, or each `.lapsampler` line that runs one.
+    pub fn max_tree_depths(&self) -> Vec<(String, u64)> {
+        let standard = || "treedepth__".to_string();
+        match self {
+            Sampler::BuiltIn(s) if s.kind == BuiltIn::Nuts => s
+                .u64("max_depth")
+                .map(|d| vec![(standard(), d)])
+                .unwrap_or_default(),
+            Sampler::BuiltIn(_) | Sampler::File(_) => vec![],
+            Sampler::Composite(f) => {
+                // One block covering the model reports in the standard
+                // column, several in their own (the standard one is NaN).
+                f.ast
+                    .lines
+                    .iter()
+                    .filter_map(|l| Some((l, crate::lapsampler::nuts_max_depth(&l.kernel)?)))
+                    .flat_map(|(l, depth)| {
+                        let own = format!("treedepth_{}__", l.target.label());
+                        [(standard(), depth), (own, depth)]
+                    })
+                    .collect()
+            }
+        }
+    }
+
     /// `--sampler` value: a path ending in `.lapis`, or a built-in name.
     pub fn from_arg(arg: &str, sets: &[String]) -> anyhow::Result<Self> {
         if arg.ends_with(".lapsampler") {

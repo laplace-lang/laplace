@@ -3536,7 +3536,7 @@ fn posterior_emit_data_only_writes_stage_2_data() {
     let out = p.run(&[
         "posterior",
         "build/model.posterior.json",
-        "--draws",
+        "--csv",
         "out/model-1.csv",
         "out/model-2.csv",
         "--data",
@@ -3553,11 +3553,38 @@ fn posterior_emit_data_only_writes_stage_2_data() {
     );
 }
 
+/// `--data` as a directory of `.npy` files (S12): the same stage 2 data.
+#[test]
+fn posterior_reads_array_data() {
+    let p = posterior_small();
+    fs::create_dir_all(p.dir.join("arrays")).unwrap();
+    let mut npy = b"\x93NUMPY\x01\x00".to_vec();
+    let dict = "{'descr': '<i4', 'fortran_order': False, 'shape': (), }\n";
+    npy.extend((dict.len() as u16).to_le_bytes());
+    npy.extend(dict.as_bytes());
+    npy.extend(2i32.to_le_bytes());
+    fs::write(p.dir.join("arrays/N.npy"), npy).unwrap();
+    let out = p.run(&[
+        "posterior",
+        "build/model.posterior.json",
+        "--csv",
+        "out/model-1.csv",
+        "--data",
+        "arrays",
+        "--emit-data-only",
+        "stage2.json",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(p
+        .read_project_file("stage2.json")
+        .starts_with("{\n\"N\": 2,\n\"laplace__draws\": 2,"));
+}
+
 #[test]
 fn posterior_explains_what_it_needs() {
     let p = posterior_small();
     // The model instead of the manifest.
-    let out = p.run(&["posterior", "model.laplace", "--draws", "out/model-1.csv"]);
+    let out = p.run(&["posterior", "model.laplace", "--csv", "out/model-1.csv"]);
     assert!(!out.status.success());
     assert!(
         stderr(&out).contains("help: laplace posterior build/model.posterior.json"),
@@ -3568,7 +3595,7 @@ fn posterior_explains_what_it_needs() {
     let out = p.run(&[
         "posterior",
         "build/model.posterior.json",
-        "--draws",
+        "--csv",
         "out/model-1.csv",
     ]);
     assert!(!out.status.success());
@@ -3584,7 +3611,7 @@ fn posterior_explains_what_it_needs() {
     let out = p.run(&[
         "posterior",
         "build/model.posterior.json",
-        "--draws",
+        "--csv",
         "out/model-1.csv",
         "--data",
         "data.json",
@@ -3637,7 +3664,7 @@ fn posterior_runs_stage_2_with_cmdstan() {
     let out = p.run(&[
         "posterior",
         "build/model.posterior.json",
-        "--draws",
+        "--csv",
         "out/model-1.csv",
         "out/model-2.csv",
         "--data",

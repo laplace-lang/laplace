@@ -235,6 +235,102 @@ fn sgld_and_sghmc_recover_a_linear_regression() {
     }
 }
 
+/// S12 and S14: the data as a directory of `.npy` files gives the JSON
+/// run's draws exactly, the `.npz` holds them, and each file says what its
+/// `lp__` is.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn data_and_draws_as_arrays() {
+    use laplace::arrays::{Arrays, Values};
+    let d = dir("arrays");
+    let (x, y) = data();
+    std::fs::create_dir(d.join("lr")).unwrap();
+    let npy = |name: &str, descr: &str, shape: String, bytes: Vec<u8>| {
+        let dict = format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape}, }}\n");
+        let mut out = b"\x93NUMPY\x01\x00".to_vec();
+        out.extend((dict.len() as u16).to_le_bytes());
+        out.extend(dict.as_bytes());
+        out.extend(bytes);
+        std::fs::write(d.join("lr").join(format!("{name}.npy")), out).unwrap();
+    };
+    npy("N", "<i8", "()".into(), N.to_le_bytes().to_vec());
+    npy("D", "<i8", "()".into(), D.to_le_bytes().to_vec());
+    let rows = (0..N).flat_map(|i| (0..D).map(move |j| (i, j)));
+    let x = rows.flat_map(|ij| x[ij].to_le_bytes()).collect();
+    npy("X", "<f8", format!("({N}, {D})"), x);
+    let y = y.iter().flat_map(|v| v.to_le_bytes()).collect();
+    npy("y", "<f8", format!("({N},)"), y);
+
+    let run = |sampler: &str, data: &str, out: &str, extra: &[&str]| {
+        let mut args = vec![
+            "sample",
+            "--backend",
+            "jax",
+            "--sampler",
+            sampler,
+            "--data",
+            data,
+            "--chains",
+            "2",
+            "--seed",
+            "4",
+            "--warmup",
+            "100",
+            "--draws",
+            "200",
+            "--output-dir",
+            out,
+        ];
+        args.extend(extra);
+        let (ok, stdout, err) = cli(&d, &args);
+        assert!(ok, "{err}");
+        assert!(err.contains("summary: max R-hat"), "{err}");
+        stdout
+    };
+    for (kernel, lp) in [
+        ("mala", "target (constants included)"),
+        ("sgld", "batch estimate (50 of 2000)"),
+    ] {
+        let sampler = format!("{kernel}.lapsampler");
+        run(&sampler, "lr.json", "json", &[]);
+        let files = run(&sampler, "lr", "npy", &[]);
+        for c in 1..=2 {
+            let read =
+                |o: &str| std::fs::read_to_string(d.join(o).join(format!("{kernel}-{c}.csv")));
+            let text = read("npy").unwrap();
+            assert_eq!(read("json").unwrap(), text);
+            assert!(text.contains(&format!("\n# lp__ = {lp}\n")), "{text}");
+        }
+        let npz = run(&sampler, "lr", "npz", &["--output-format", "npz"]);
+        assert_eq!(npz, format!("npz/{kernel}.npz\n"));
+        let a = Arrays::open(&d.join(npz.trim())).unwrap();
+        let (info, beta) = a.read("beta").unwrap().unwrap();
+        assert_eq!(info.shape, [2, 200, D]);
+        let Values::Real(beta) = beta else { panic!() };
+        let pooled = draws(&d, &files);
+        for (i, b) in beta.iter().enumerate() {
+            assert_eq!(*b, pooled[i % D][i / D]);
+        }
+    }
+
+    // A bound is checked where the array is read.
+    let text = std::fs::read_to_string(d.join("mala.lapsampler")).unwrap();
+    let bounded = text.replace("vector[N] y;", "vector<lower=0>[N] y;");
+    std::fs::write(d.join("bounded.lapsampler"), bounded).unwrap();
+    let args = [
+        "sample",
+        "--backend",
+        "jax",
+        "--sampler",
+        "bounded.lapsampler",
+        "--data",
+        "lr",
+    ];
+    let (ok, _, err) = cli(&d, &args);
+    assert!(!ok && err.contains("below its lower bound 0"), "{err}");
+    assert!(!err.contains("Traceback"), "{err}");
+}
+
 /// S10 and S11 together: a stack of matrices split into batches, whose
 /// functions size arrays by `size(A)` (the batch's length, not N), read by
 /// a kernel that starts on a batch, reads it in `init { }` and keeps an

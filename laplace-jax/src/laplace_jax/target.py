@@ -76,6 +76,39 @@ def _value(kind, v):
     raise ValueError(f"unknown data kind {kind!r}")
 
 
+class DataError(ValueError):
+    """`--data` does not fit the target's declarations."""
+
+
+def _array(name: str, d: dict):
+    """A data value laplace left in its NumPy file (it checked the type and
+    shape): an `.npz`'s `key`, or an `.npy`, memory-mapped. The bounds are
+    checked here."""
+    if d["key"] is None:
+        v = np.load(d["file"], mmap_mode="r", allow_pickle=False)
+    else:
+        with np.load(d["file"], allow_pickle=False) as z:
+            v = z[d["key"]]
+    for bound, word, bad in (
+        (d["lower"], "below its lower", np.less),
+        (d["upper"], "above its upper", np.greater),
+    ):
+        if bound is None or v.size == 0:
+            continue
+        at = np.argwhere(bad(v, bound))
+        if at.size:
+            i = tuple(int(k) for k in at[0])
+            where = ", ".join(str(k + 1) for k in i)
+            raise DataError(
+                f"--data: `{name}`[{where}] is {v[i]}, {word} bound {bound}"
+            )
+    kind = d["kind"]
+    if not isinstance(kind, list):
+        return _rt.real(v)
+    buf = jnp.asarray(v, dtype=int) if kind[1] == "int" else _rt.real(v)
+    return _rt.GrowArray(buf, int(v.shape[0]))  # full and fixed, as in `_value`
+
+
 def _load_module(path: str):
     p = Path(path)
     spec = importlib.util.spec_from_file_location(f"laplace_target_{p.parent.name}", p)
@@ -141,7 +174,10 @@ def build(cfg: dict):
     """`cfg` (laplace's `lapis_target`) -> `(logdensity_fn, names)`;
     the function is a `BatchedTarget` when `cfg` has a `batch`."""
     module = _load_module(cfg["module"])
-    data = {n: _value(d["kind"], d["value"]) for n, d in cfg["data"].items()}
+    data = {
+        n: _array(n, d) if "file" in d else _value(d["kind"], d["value"])
+        for n, d in cfg["data"].items()
+    }
     params = cfg["parameters"]
     sizes = [math.prod(p["shape"]) for p in params]
     starts = np.concatenate([[0], np.cumsum(sizes)]).astype(int).tolist()

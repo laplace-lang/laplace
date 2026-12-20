@@ -37,11 +37,12 @@ use bridgestan::{Model, StanLibrary};
 use laplace_sampler_syntax::lapis::builtins::Registry;
 use laplace_sampler_syntax::lapis::jax_emit;
 
-use crate::csv::{adaptation_lines, num, Header, KernelLine, Writer};
+use crate::csv::{lp_batch, num, Header, KernelLine, LP_PYTHON, LP_STAN, LP_TARGET};
 use crate::kernel::{InvMetric, Kernel, Tuning};
 use crate::lapis::kernel::InterpretedKernel;
+use crate::output::{self, Chain, ChainSink};
 use crate::runner::{gq_seed, Sampler};
-use crate::sample::{data_arg, names, resolve_run, SampleArgs, DEFAULT_CHAINS};
+use crate::sample::{names, resolve_run, stan_data, SampleArgs, DEFAULT_CHAINS};
 
 /// What `--backend jax` samples.
 #[derive(Clone, Copy, Debug)]
@@ -263,13 +264,13 @@ fn tuning_of(a: &Adapted, chain: usize) -> anyhow::Result<Tuning> {
     })
 }
 
-/// Run `--backend jax`; returns the CSV paths, in chain order.
+/// Run `--backend jax`.
 /// `precision`: "float64" or "float32" (the kernel must declare it).
 pub fn sample(
     args: &SampleArgs,
     target: JaxTarget<'_>,
     precision: &str,
-) -> anyhow::Result<Vec<PathBuf>> {
+) -> anyhow::Result<output::Run> {
     if let JaxTarget::Python(_) = target {
         anyhow::ensure!(
             args.data.is_none(),
@@ -423,8 +424,11 @@ pub fn sample(
     anyhow::ensure!(chains >= 1, "--chains must be at least 1");
     let seed = args.seed.unwrap_or_else(|| rand::random::<u32>() as u64);
     // The target: a Python function, or a compiled Stan model.
+    let mut output = args.output.clone();
+    let mut lp = LP_TARGET.to_string();
     let (stem, model_name, stan, target_cfg) = match target {
         JaxTarget::Python(t) => {
+            lp = LP_PYTHON.to_string();
             let stem = Path::new(t.rsplit_once(':').map_or(t, |(p, _)| p))
                 .file_stem()
                 .map_or("target".into(), |s| s.to_string_lossy().into_owned());
@@ -444,6 +448,9 @@ pub fn sample(
                 "--hessian does not apply to a target {{ }}: its Hessians are exact (autodiff)"
             );
             let prepared = crate::jax_target::prepare_with(t, args.data.as_deref(), batch_size)?;
+            if let (true, Some((size, of))) = (checked.uses_batches, prepared.batch) {
+                lp = lp_batch(size, of);
+            }
             let stem = Path::new(&args.sampler)
                 .file_stem()
                 .map_or("target".into(), |s| s.to_string_lossy().into_owned());
@@ -455,27 +462,34 @@ pub fn sample(
             )
         }
         JaxTarget::Stan => {
+            lp = LP_STAN.to_string();
             if let Some(d) = &args.data {
-                anyhow::ensure!(d.is_file(), "--data {} does not exist", d.display());
+                anyhow::ensure!(d.exists(), "--data {} does not exist", d.display());
             }
             let stan_file = crate::model::stan_file_for(&args.model)?;
+            output = crate::posterior::with_stage2(&output, &args.model)?;
             let prepared = crate::model::prepare_for(&stan_file, args.hessian.unwrap_or_default())?;
             eprintln!("{STAN_WARNING}");
             if prepared.cache_hit {
                 eprintln!("Using cached model build {}", prepared.library.display());
             }
             let lib = Arc::new(bridgestan::open_library(&prepared.library)?);
-            let model = Model::new(lib.clone(), data_arg(&args.data)?, seed as u32)?;
+            // The child takes the same argument: a path or JSON text.
+            let data = stan_data(
+                args.data
+                    .as_ref()
+                    .map(std::path::absolute)
+                    .transpose()?
+                    .as_deref(),
+                &stan_file,
+            )?;
+            let model = Model::new(lib.clone(), data.clone(), seed as u32)?;
             let model_name = model.name()?.to_string();
             let names = names(model.param_names(true, true));
             let rngs = (1..=chains)
                 .map(|c| bridgestan::Rng::new(lib.clone(), gq_seed(seed, c)))
                 .collect::<Result<Vec<_>, _>>()?;
-            let data = args
-                .data
-                .as_ref()
-                .map(|d| std::path::absolute(d).map(|p| p.to_string_lossy().into_owned()))
-                .transpose()?;
+            let data = data.map(|d| d.to_string_lossy().into_owned());
             let cfg = serde_json::json!({
                 "library": prepared.library,
                 "data": data,
@@ -512,6 +526,7 @@ pub fn sample(
         consume(
             out,
             args,
+            &output,
             spec,
             fs,
             checked,
@@ -522,6 +537,7 @@ pub fn sample(
                 stem: &stem,
                 model: &model_name,
                 builtin,
+                lp,
                 target: file_target.map(|t| {
                     let mut all = String::new();
                     // The files' text only: their paths depend on where
@@ -919,16 +935,19 @@ struct Names<'a> {
     stem: &'a str,
     model: &'a str,
     builtin: bool,
+    /// The `# lp__` line's value.
+    lp: String,
     /// The `# laplace_target` line's value, for a `target { }`.
     target: Option<String>,
 }
 
-/// Reads the child's frames and writes the CSVs. `Ok(None)`: it said
+/// Reads the child's frames and writes the draws. `Ok(None)`: it said
 /// nothing at all (it could not start).
 #[allow(clippy::too_many_arguments)]
 fn consume(
     out: &mut impl BufRead,
     args: &SampleArgs,
+    options: &output::Options,
     spec: &Sampler,
     fs: &crate::runner::FileSampler,
     checked: &laplace_sampler_syntax::lapis::check::Checked,
@@ -937,13 +956,11 @@ fn consume(
     seed: u64,
     names: Names<'_>,
     mut stan: Constrain,
-) -> anyhow::Result<Option<Vec<PathBuf>>> {
+) -> anyhow::Result<Option<output::Run>> {
     let stem = names.stem;
-    let paths: Vec<PathBuf> = (1..=chains)
-        .map(|c| args.output_dir.join(format!("{stem}-{c}.csv")))
-        .collect();
+    let suffixes: Vec<String> = (1..=chains).map(|c| c.to_string()).collect();
     let hess = checked.uses_hessian;
-    let mut writers: Vec<Writer<std::io::BufWriter<std::fs::File>>> = vec![];
+    let mut writers: Vec<ChainSink> = vec![];
     let mut step_sizes = vec![f64::NAN; chains as usize];
     let mut started = false;
     let mut adapted_seen = false;
@@ -994,7 +1011,7 @@ fn consume(
                 // for the provenance lines, and the --set values checked.
                 let k = InterpretedKernel::new(fs.file.clone(), h.dim, &fs.sets)?;
                 std::fs::create_dir_all(&args.output_dir)?;
-                for (i, p) in paths.iter().enumerate() {
+                for (i, suffix) in suffixes.iter().enumerate() {
                     let header = Header {
                         model: names.model.to_string(),
                         chain_id: i as u64 + 1,
@@ -1027,16 +1044,20 @@ fn consume(
                             h.jax_version, h.runtime_version, h.device, h.precision
                         )),
                         target: names.target.clone(),
+                        variables: None,
+                        lp: names.lp.clone(),
                     };
-                    let file = std::io::BufWriter::new(std::fs::File::create(p)?);
                     let block_cols = if hess {
                         vec!["n_hess__".to_string()]
                     } else {
                         vec![]
                     };
-                    writers.push(Writer::with_block_columns(
-                        file,
-                        &header,
+                    writers.push(ChainSink::create(
+                        options,
+                        &args.output_dir,
+                        stem,
+                        suffix,
+                        header,
                         &block_cols,
                         columns,
                     )?);
@@ -1064,15 +1085,15 @@ fn consume(
                     }
                     step_sizes[c] = t.step_size.unwrap_or(f64::NAN);
                     if spec.adapts() && run.warmup > 0 {
-                        w.comment_lines(&adaptation_lines(&t))?;
+                        w.tuning(t)?;
                     }
                     // E6, as the CPU backend writes it.
                     if let (Some(ls), true) = (&a.trajectory_length, run.warmup > 0) {
                         let l = if single { shortest_f32(ls[c]) } else { ls[c] };
-                        w.comment_lines(&[format!(
-                            "# laplace_trajectory_length = {l:?} ({})",
+                        w.note(format!(
+                            "laplace_trajectory_length = {l:?} ({})",
                             checked.kernel.name
-                        )])?;
+                        ))?;
                     }
                 }
             }
@@ -1140,10 +1161,18 @@ fn consume(
             Frame::Done(_) => break,
         }
     }
-    for w in writers {
-        w.finish()?;
-    }
-    Ok(Some(paths))
+    let chains = writers
+        .into_iter()
+        .map(ChainSink::finish)
+        .collect::<Result<Vec<Chain>, _>>()?;
+    Ok(Some(output::Run::finish(
+        options,
+        &args.output_dir,
+        stem,
+        &suffixes,
+        chains,
+        None,
+    )?))
 }
 
 #[cfg(test)]

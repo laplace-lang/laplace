@@ -50,14 +50,108 @@ fn rhat_of_split(s: &[Vec<f64>]) -> f64 {
     (var_plus / w).sqrt()
 }
 
-/// Biased autocovariance up to `max_lag` (direct sum, fine for the test
-/// sizes used here).
-fn autocov(x: &[f64], max_lag: usize) -> Vec<f64> {
-    let n = x.len();
-    let m = mean(x);
-    (0..=max_lag.min(n - 1))
-        .map(|t| (0..n - t).map(|i| (x[i] - m) * (x[i + t] - m)).sum::<f64>() / n as f64)
+/// Autocovariances (biased) averaged over chains, a lag at a time: Geyer's
+/// rule usually stops after a few dozen of them, and a direct sum over
+/// every lag is quadratic in the draws. A chain still correlated after
+/// [`DIRECT_LAGS`] gets the rest at once, by FFT.
+struct MeanAutocov {
+    /// Each chain minus its mean.
+    centred: Vec<Vec<f64>>,
+    /// By lag, once computed.
+    by_fft: Option<Vec<f64>>,
+}
+
+const DIRECT_LAGS: usize = 256;
+
+/// One chain's autocovariance at lag `t`.
+fn autocov_at(centred: &[f64], t: usize) -> f64 {
+    centred
+        .iter()
+        .zip(&centred[t..])
+        .map(|(a, b)| a * b)
+        .sum::<f64>()
+        / centred.len() as f64
+}
+
+impl MeanAutocov {
+    fn new(chains: &[Vec<f64>]) -> Self {
+        MeanAutocov {
+            centred: chains
+                .iter()
+                .map(|c| {
+                    let m = mean(c);
+                    c.iter().map(|x| x - m).collect()
+                })
+                .collect(),
+            by_fft: None,
+        }
+    }
+
+    fn at(&mut self, t: usize) -> f64 {
+        if t < DIRECT_LAGS {
+            let sum: f64 = self.centred.iter().map(|c| autocov_at(c, t)).sum();
+            return sum / self.centred.len() as f64;
+        }
+        let centred = &self.centred;
+        self.by_fft.get_or_insert_with(|| {
+            let mut total = vec![0.0; centred[0].len()];
+            for c in centred {
+                for (sum, a) in total.iter_mut().zip(autocov_fft(c)) {
+                    *sum += a / centred.len() as f64;
+                }
+            }
+            total
+        })[t]
+    }
+}
+
+/// Every lag's autocovariance: the power spectrum of the zero-padded
+/// chain, transformed back.
+fn autocov_fft(centred: &[f64]) -> Vec<f64> {
+    let n = centred.len();
+    let size = (2 * n).next_power_of_two();
+    let mut x: Vec<(f64, f64)> = centred.iter().map(|v| (*v, 0.0)).collect();
+    x.resize(size, (0.0, 0.0));
+    fft(&mut x);
+    for v in &mut x {
+        *v = (v.0 * v.0 + v.1 * v.1, 0.0);
+    }
+    // The spectrum is real and even, so forward and inverse agree.
+    fft(&mut x);
+    x[..n]
+        .iter()
+        .map(|v| v.0 / (size as f64 * n as f64))
         .collect()
+}
+
+/// In-place radix-2 FFT of `(re, im)` pairs; the length is a power of two.
+fn fft(x: &mut [(f64, f64)]) {
+    let n = x.len();
+    let bits = n.trailing_zeros();
+    for i in 0..n {
+        let j = i.reverse_bits() >> (usize::BITS - bits);
+        if i < j {
+            x.swap(i, j);
+        }
+    }
+    let mut half = 1;
+    while half < n {
+        let step: Vec<(f64, f64)> = (0..half)
+            .map(|k| {
+                let (sin, cos) = (-std::f64::consts::PI * k as f64 / half as f64).sin_cos();
+                (cos, sin)
+            })
+            .collect();
+        for pair in x.chunks_mut(2 * half) {
+            let (low, high) = pair.split_at_mut(half);
+            for ((a, b), w) in low.iter_mut().zip(high).zip(&step) {
+                let t = (b.0 * w.0 - b.1 * w.1, b.0 * w.1 + b.1 * w.0);
+                *b = (a.0 - t.0, a.1 - t.1);
+                *a = (a.0 + t.0, a.1 + t.1);
+            }
+        }
+        half *= 2;
+    }
 }
 
 /// Effective sample size of the pooled draws (basic split ESS).
@@ -81,8 +175,12 @@ fn ess_of_split(s: &[Vec<f64>]) -> f64 {
     let m = s.len() as f64;
     let n = s[0].len();
     let nf = n as f64;
-    let acov: Vec<Vec<f64>> = s.iter().map(|c| autocov(c, n - 1)).collect();
-    let chain_var: Vec<f64> = acov.iter().map(|a| a[0] * nf / (nf - 1.0)).collect();
+    let mut acov = MeanAutocov::new(s);
+    let chain_var: Vec<f64> = acov
+        .centred
+        .iter()
+        .map(|c| autocov_at(c, 0) * nf / (nf - 1.0))
+        .collect();
     let mean_var = chain_var.iter().sum::<f64>() / m;
     let means: Vec<f64> = s.iter().map(|c| mean(c)).collect();
     let mut var_plus = mean_var * (nf - 1.0) / nf;
@@ -92,10 +190,7 @@ fn ess_of_split(s: &[Vec<f64>]) -> f64 {
     if var_plus <= 0.0 || !var_plus.is_finite() {
         return f64::NAN;
     }
-    let rho = |t: usize| -> f64 {
-        let mean_acov = acov.iter().map(|a| a[t]).sum::<f64>() / m;
-        1.0 - (mean_var - mean_acov) / var_plus
-    };
+    let mut rho = |t: usize| -> f64 { 1.0 - (mean_var - acov.at(t)) / var_plus };
     // Geyer's initial positive sequence, then forced monotone by averaging
     // pairs; a line-for-line port of `posterior:::.ess` (posterior 1.7).
     let mut rho_t = vec![0.0; n];
@@ -227,6 +322,28 @@ fn median(x: &[f64]) -> f64 {
 /// (`posterior::ess_bulk`).
 pub fn ess_bulk(chains: &[Vec<f64>]) -> f64 {
     ess_of_split(&rank_normalize(&split(chains)))
+}
+
+/// Tail ESS: the smaller ESS of "below the 5% quantile" and "below the
+/// 95% quantile" (`posterior::ess_tail`). `NaN` when neither varies within
+/// the split chains, as for a 0/1 quantity.
+pub fn ess_tail(chains: &[Vec<f64>]) -> f64 {
+    let mut all: Vec<f64> = chains.iter().flatten().copied().collect();
+    all.sort_by(f64::total_cmp);
+    let at = |p: f64| {
+        // R's default quantile (type 7).
+        let h = p * (all.len() - 1) as f64;
+        let i = h.floor() as usize;
+        let next = all[(i + 1).min(all.len() - 1)];
+        let q = all[i] + (h - i as f64) * (next - all[i]);
+        let below: Vec<Vec<f64>> = chains
+            .iter()
+            .map(|c| c.iter().map(|x| f64::from(u8::from(*x <= q))).collect())
+            .collect();
+        ess(&below)
+    };
+    // f64::min ignores a NaN on one side.
+    at(0.05).min(at(0.95))
 }
 
 /// Rank-normalised split R-hat: the larger of the bulk R-hat and the R-hat
@@ -839,6 +956,37 @@ mod tests {
         );
         assert!(close(rhat(&y), 1.00230326658, 1e-6), "{}", rhat(&y));
         assert!(close(ess(&y), 79.97965192844, 1e-6), "{}", ess(&y));
+        assert!(
+            close(ess_tail(&x), 433.940549330738, 1e-9),
+            "{}",
+            ess_tail(&x)
+        );
+        assert!(
+            close(ess_tail(&y), 566.260251626212, 1e-9),
+            "{}",
+            ess_tail(&y)
+        );
+        // Correlated for longer than DIRECT_LAGS: the FFT branch.
+        let z = fixture(4000, |i, c| (0.0031 * i + c).sin() + 0.4 * (2.3 * i).cos());
+        assert!(close(ess(&z), 33.1615474964, 1e-9), "{}", ess(&z));
+        assert!(
+            close(ess_bulk(&z), 38.370075605899, 1e-6),
+            "{}",
+            ess_bulk(&z)
+        );
+        assert!(
+            close(ess_tail(&z), 3806.304541814694, 1e-9),
+            "{}",
+            ess_tail(&z)
+        );
+    }
+
+    #[test]
+    fn the_fft_gives_the_direct_sums() {
+        let x: Vec<f64> = (0..300).map(|i| (0.1 * i as f64).sin() + 0.01).collect();
+        for (t, a) in autocov_fft(&x).into_iter().enumerate() {
+            assert!((a - autocov_at(&x, t)).abs() < 1e-14, "lag {t}");
+        }
     }
 
     #[test]

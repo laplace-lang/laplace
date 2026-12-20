@@ -536,6 +536,7 @@ model {
             init: vec![],
             set: vec![],
             output_dir: tmp.path().to_path_buf(),
+            output: Default::default(),
             hessian: Some(hessian),
         };
         let header = |p: &std::path::Path| -> (Vec<String>, Vec<Vec<String>>) {
@@ -549,7 +550,7 @@ model {
             )
         };
         let k = super::fixture("hessian_probe.lapis");
-        let p = &sample(&args(&k, HessianMode::FiniteDiff)).unwrap()[0];
+        let p = &sample(&args(&k, HessianMode::FiniteDiff)).unwrap().files[0];
         let (h, rows) = header(p);
         assert_eq!(&h[7..10], ["n_grad__", "n_logp__", "n_hess__"]);
         let text = std::fs::read_to_string(p).unwrap();
@@ -560,7 +561,9 @@ model {
         // two calls per step; a thinned row carries the steps since the last
         assert_eq!(rows[0][9], "2");
         assert!(rows[1..].iter().all(|r| r[9] == "6"), "{rows:?}");
-        let p = &sample(&args("mala", HessianMode::FiniteDiff)).unwrap()[0];
+        let p = &sample(&args("mala", HessianMode::FiniteDiff))
+            .unwrap()
+            .files[0];
         assert!(!header(p).0.contains(&"n_hess__".to_string()));
         assert!(!std::fs::read_to_string(p)
             .unwrap()
