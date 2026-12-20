@@ -274,7 +274,13 @@ pub fn prepare_with(
         });
     }
     std::fs::create_dir_all(cache)?;
-    let staging = cache.join(format!(".build-{key}-{}", std::process::id()));
+    // Unique per call: two threads of one process may build the same model.
+    static BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let staging = cache.join(format!(
+        ".build-{key}-{}-{}",
+        std::process::id(),
+        BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging)?;
     let staged = staging.join(format!("{stem}.stan"));

@@ -67,6 +67,10 @@ itself changes only documentation.
   Cholesky factor, and the draws are the constrained values under Stan's
   names. They are for `parameters { }`; arrays of them, and Stan's other
   constrained types, are errors that say so.
+- **Three more densities in Lapis**, on the CPU and on JAX:
+  `dirichlet_lpdf(theta | alpha)`, `lkj_corr_cholesky_lpdf(L | eta)` and
+  `ordered_logistic_lpmf(k | eta, c)`, the usual ones for the constrained
+  parameters above. Values and gradients are Stan's.
 - **Data as NumPy arrays.** `--data` (of `laplace sample`, `laplace
   sampler check` and `laplace posterior`) takes an `.npz` or a directory
   of `.npy` files as well as JSON: one array per variable, in Stan's index
@@ -151,8 +155,8 @@ itself changes only documentation.
 - **One doc-comment syntax.** Lapis functions and kernels read the
   `.laplacelib` tags (`// @laplace`, `@brief`, `@param`, `@return`,
   `@example`, `@math`), and `laplace doc` shows them as it does for a
-  library. Plain `//` and `///` comments above a function still work as
-  its description; a kernel's header doc is the tag run after `@laplace`.
+  library. A `/** ... */` block works as it does there. Plain `//` and
+  `///` comments above a function still work as its description; a kernel's header doc is the tag run after `@laplace`.
 - **`import pkg@X.Y.Z` in a `.lapsampler` is an assertion**, as in a
   `.laplace` `library { }` block: the lock must pin exactly that version,
   or loading fails with the same message. An `@` version that is not exact

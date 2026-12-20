@@ -359,36 +359,9 @@ fn split_header_and_comment(text: &str) -> HeaderSplit {
     header_lines.reverse();
     let header_line_start = start_of(idx);
 
-    let mut comment_lines = Vec::new();
-    if idx > 0 && lines[idx - 1].trim().starts_with("//") {
-        while idx > 0 {
-            let t = lines[idx - 1].trim();
-            if !t.starts_with("//") {
-                break;
-            }
-            comment_lines.push(lines[idx - 1].to_string());
-            idx -= 1;
-        }
-        comment_lines.reverse();
-    } else if idx > 0 && ends_block_comment(lines[idx - 1].trim()) {
-        // A `/* ... */` (or `/** ... */`) block directly above the header:
-        // walk back to the line that opens it. Without an opener in reach
-        // it is not a block comment we understand; leave it alone.
-        let end = idx;
-        let mut open = None;
-        let mut at = idx;
-        while at > 0 {
-            at -= 1;
-            if lines[at].trim_start().starts_with("/*") {
-                open = Some(at);
-                break;
-            }
-        }
-        if let Some(open) = open {
-            comment_lines = lines[open..end].iter().map(|l| l.to_string()).collect();
-            idx = open;
-        }
-    }
+    let from = comment_start(&lines, idx);
+    let comment_lines = lines[from..idx].iter().map(|l| l.to_string()).collect();
+    idx = from;
 
     HeaderSplit {
         header_lines,
@@ -396,6 +369,54 @@ fn split_header_and_comment(text: &str) -> HeaderSplit {
         header_line_start,
         item_line_start: start_of(idx),
     }
+}
+
+/// Where the comment ending right above line `end` starts: the first line of
+/// the run of `//` lines, or of the one `/* ... */` (`/** ... */`) block,
+/// directly above it. `end` itself when there is none. Every dialect finds
+/// an item's comment this way (S4).
+pub fn comment_start(lines: &[&str], end: usize) -> usize {
+    let Some(last) = end.checked_sub(1).map(|i| lines[i].trim()) else {
+        return end;
+    };
+    if last.starts_with("//") {
+        return lines[..end]
+            .iter()
+            .rposition(|l| !l.trim().starts_with("//"))
+            .map_or(0, |i| i + 1);
+    }
+    if ends_block_comment(last) {
+        // Without an opener in reach it is not a block comment we
+        // understand; leave it alone.
+        return lines[..end]
+            .iter()
+            .rposition(|l| l.trim_start().starts_with("/*"))
+            .unwrap_or(end);
+    }
+    end
+}
+
+/// `lines` with every `/* ... */` block comment rewritten as `//` lines, so
+/// a reader of line comments reads both. An opening or closing line with no
+/// text on it is dropped; lines outside a block are kept as they are.
+pub fn as_line_comments(lines: &[&str]) -> Vec<String> {
+    let mut out = vec![];
+    let mut inside = false;
+    for line in lines {
+        let t = line.trim();
+        let opens = !inside && t.starts_with("/*");
+        if !inside && !opens {
+            out.push(line.to_string());
+            continue;
+        }
+        let closes = t.contains("*/");
+        let text = strip_comment_prefix(line);
+        if !(text.trim().is_empty() && (opens || closes)) {
+            out.push(format!("// {text}").trim_end().to_string());
+        }
+        inside = !closes;
+    }
+    out
 }
 
 /// [`split_header_and_comment`]'s result: the two line groups plus where

@@ -864,6 +864,76 @@ pub(super) fn push(entries: &mut Vec<(&'static str, Native)>) {
             let total = log_sum_exp(beta.as_slice());
             sum_categorical(&a[0], beta.len(), |k| beta[k] - total)
         }),
+        ("ordered_logistic_lpmf", |_, a| {
+            let c = vec_arg(&a[2])?;
+            if let Some(x) = c.iter().find(|x| !x.is_finite()) {
+                return Err(format!("the cutpoints must be finite, has {x}"));
+            }
+            if let Some(i) = (1..c.len()).find(|&i| c[i] <= c[i - 1]) {
+                return Err(format!(
+                    "the cutpoints must increase, has {} then {} at [{}]",
+                    c[i - 1],
+                    c[i],
+                    i + 1
+                ));
+            }
+            sum_pmf(&a[..2], 1, |k, p| {
+                let eta = p[0];
+                if !eta.is_finite() {
+                    return Err(format!("eta must be finite, got {eta}"));
+                }
+                if k[0] < 1 || k[0] as usize > c.len() + 1 {
+                    return Ok(f64::NEG_INFINITY);
+                }
+                let k = k[0] as usize;
+                // inv_logit(x) - inv_logit(y) =
+                //   inv_logit(x) inv_logit(-y) (1 - exp(y - x)),
+                // with x = inf in the first category, y = -inf in the last.
+                let below = (k > 1).then(|| c[k - 2]);
+                let above = (k <= c.len()).then(|| c[k - 1]);
+                let mut lp = 0.0;
+                if let Some(lo) = below {
+                    lp -= log1p_exp(lo - eta);
+                }
+                if let Some(hi) = above {
+                    lp -= log1p_exp(eta - hi);
+                }
+                if let (Some(lo), Some(hi)) = (below, above) {
+                    lp += (-(lo - hi).exp_m1()).ln();
+                }
+                Ok(lp)
+            })
+        }),
+        ("dirichlet_lpdf", |_, a| {
+            let (theta, alpha) = (vec_arg(&a[0])?, vec_arg(&a[1])?);
+            same_len("dirichlet", theta, alpha)?;
+            for x in alpha.iter() {
+                positive("alpha", *x)?;
+            }
+            simplex(theta)?;
+            let mut lp = libm::lgamma(alpha.sum());
+            for (t, x) in theta.iter().zip(alpha) {
+                lp += xlogy(x - 1.0, *t) - libm::lgamma(*x);
+            }
+            Ok(Value::Real(lp))
+        }),
+        ("lkj_corr_cholesky_lpdf", |_, a| {
+            let (l, eta) = (square_arg(&a[0])?, real_arg(&a[1])?);
+            positive("eta", eta)?;
+            positive_diagonal(l)?;
+            let n = l.nrows();
+            let mut lp = 0.0;
+            for k in 1..n {
+                // The normalizing constant (Lewandowski, Kurowicka and Joe,
+                // 2009) and the density, for row k + 1.
+                let rest = (n - 1 - k) as f64;
+                lp += libm::lgamma(eta + 0.5 * (n - 1) as f64)
+                    - libm::lgamma(eta + 0.5 * rest)
+                    - 0.5 * k as f64 * PI.ln()
+                    + (rest + 2.0 * eta - 2.0) * l[(k, k)].ln();
+            }
+            Ok(Value::Real(lp))
+        }),
         // ---- densities added for targets ------------------------------------------
         ("inv_gamma_lpdf", |_, a| {
             sum_each(a, |p| {
@@ -1523,7 +1593,7 @@ fn int_items(v: &Value) -> Result<Vec<i64>, String> {
 fn sum_pmf(
     a: &[Value],
     ints: usize,
-    f: fn(&[i64], &[f64]) -> Result<f64, String>,
+    f: impl Fn(&[i64], &[f64]) -> Result<f64, String>,
 ) -> Result<Value, String> {
     let int_args: Vec<(bool, Vec<i64>)> = a[..ints]
         .iter()
@@ -1717,6 +1787,18 @@ fn gp_dot_prod(a: &[Value]) -> Result<Value, String> {
     )))
 }
 
+fn positive_diagonal(l: &DMatrix<f64>) -> Result<(), String> {
+    match (0..l.nrows()).find(|&i| l[(i, i)].is_nan() || l[(i, i)] <= 0.0) {
+        Some(i) => Err(format!(
+            "the Cholesky factor needs a positive diagonal, has {} at [{}, {}]",
+            l[(i, i)],
+            i + 1,
+            i + 1
+        )),
+        None => Ok(()),
+    }
+}
+
 fn mvn_cholesky_lpdf(
     y: &DVector<f64>,
     mu: &DVector<f64>,
@@ -1724,14 +1806,7 @@ fn mvn_cholesky_lpdf(
 ) -> Result<Value, String> {
     same_len("multi_normal", y, mu)?;
     rhs_rows(l, y.len())?;
-    if let Some(i) = (0..l.nrows()).find(|&i| l[(i, i)].is_nan() || l[(i, i)] <= 0.0) {
-        return Err(format!(
-            "the Cholesky factor needs a positive diagonal, has {} at [{}, {}]",
-            l[(i, i)],
-            i + 1,
-            i + 1
-        ));
-    }
+    positive_diagonal(l)?;
     let r = l
         .solve_lower_triangular(&(y - mu))
         .ok_or("the Cholesky factor is singular")?;

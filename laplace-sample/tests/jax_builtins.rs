@@ -451,6 +451,44 @@ fn target_cases() -> Vec<(&'static str, Vec<Value>)> {
         ("neg_binomial_2_lpmf", vec![i(1), r(0.0), r(2.0)]),
         ("neg_binomial_2_log_lpmf", vec![i(4), r(1.1), r(2.0)]),
         (
+            "ordered_logistic_lpmf",
+            vec![ints(&[1, 2, 3, 4]), r(0.3), v(&[-1.0, 0.5, 2.0])],
+        ),
+        (
+            "ordered_logistic_lpmf",
+            vec![
+                ints(&[1, 2, 4, 4]),
+                v(&[800.0, -50.0, -800.0, 3.0]),
+                v(&[-1.0, 0.5, 2.0]),
+            ],
+        ),
+        (
+            "ordered_logistic_lpmf",
+            vec![i(2), v(&[0.1, 0.2]), v(&[0.0, 1e-9])],
+        ),
+        ("ordered_logistic_lpmf", vec![i(5), r(0.0), v(&[0.0, 1.0])]),
+        ("ordered_logistic_lpmf", vec![i(0), r(0.0), v(&[0.0, 1.0])]),
+        ("ordered_logistic_lpmf", vec![i(1), r(0.0), v(&[])]),
+        ("ordered_logistic_lpmf", vec![i(2), r(0.0), v(&[1.0, 1.0])]),
+        ("ordered_logistic_lpmf", vec![i(2), r(ninf), v(&[0.0, 1.0])]),
+        (
+            "dirichlet_lpdf",
+            vec![v(&[0.2, 0.5, 0.3]), v(&[0.5, 2.0, 3.5])],
+        ),
+        ("dirichlet_lpdf", vec![v(&[0.0, 1.0]), v(&[1.0, 2.0])]),
+        ("dirichlet_lpdf", vec![v(&[0.0, 1.0]), v(&[2.0, 2.0])]),
+        ("dirichlet_lpdf", vec![v(&[1.0]), v(&[2.0])]),
+        ("dirichlet_lpdf", vec![v(&[0.4, 0.5]), v(&[1.0, 2.0])]),
+        ("dirichlet_lpdf", vec![v(&[0.5, 0.5]), v(&[1.0, 0.0])]),
+        ("lkj_corr_cholesky_lpdf", vec![low.clone(), r(2.5)]),
+        ("lkj_corr_cholesky_lpdf", vec![low.clone(), i(1)]),
+        ("lkj_corr_cholesky_lpdf", vec![m(&[&[1.0]]), r(2.0)]),
+        ("lkj_corr_cholesky_lpdf", vec![low.clone(), r(0.0)]),
+        (
+            "lkj_corr_cholesky_lpdf",
+            vec![m(&[&[1.0, 0.0], &[1.0, 0.0]]), r(2.0)],
+        ),
+        (
             "neg_binomial_2_log_lpmf",
             vec![
                 ints(&[0, 1, 25]),

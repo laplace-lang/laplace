@@ -332,6 +332,17 @@ pub(super) fn push(entries: &mut Vec<Entry>) {
             "log theta[k], summed; -inf for k outside 1..size(theta)", NONE, categorical_lpmf_sig),
         ("categorical_logit_lpmf", &["real categorical_logit_lpmf(int|array[] int k | vector beta)"],
             "beta[k] - log_sum_exp(beta), summed; -inf for k outside 1..size(beta)", NONE, categorical_lpmf_sig),
+        ("ordered_logistic_lpmf", &["real ordered_logistic_lpmf(int|array[] int k | real|vector eta, vector c)"],
+            "log(inv_logit(eta - c[k - 1]) - inv_logit(eta - c[k])) for k in 1..size(c) + 1, with \
+             c[0] = -inf and c[size(c) + 1] = inf; summed. An error unless the cutpoints c increase",
+            NONE, ordered_logistic_sig),
+        ("dirichlet_lpdf", &["real dirichlet_lpdf(vector theta | vector alpha)"],
+            "Dirichlet log density of a simplex theta. An error unless theta sums to 1", NONE,
+            two_vectors_real_sig),
+        ("lkj_corr_cholesky_lpdf", &["real lkj_corr_cholesky_lpdf(matrix L | real eta)"],
+            "LKJ log density of the correlation matrix L * L', as a density on its Cholesky factor \
+             L (a cholesky_factor_corr parameter); reads L's diagonal only. eta = 1 is uniform over \
+             correlation matrices", NONE, lkj_corr_cholesky_sig),
         // ---- densities added for targets (JAX step 6) ------------------------------
         ("inv_gamma_lpdf", &["real inv_gamma_lpdf(real|vector y | real|vector alpha, real|vector beta)"],
             "inverse gamma (shape alpha, scale beta) log density, summed; -inf for y <= 0", NONE, dens3_sig),
@@ -1061,6 +1072,23 @@ fn points(t: &Ty) -> Option<&Ty> {
     match t {
         Ty::Array(e, _) if matches!(**e, Ty::Real | Ty::Vector(_)) => Some(e),
         _ => None,
+    }
+}
+
+fn ordered_logistic_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    match a {
+        [k, eta, Ty::Vector(_)] if int_or_ints(k) && scalar_or_vector(eta) => Ok(Ty::Real),
+        _ => Err(bad_args(
+            "f(int|array[] int k | real|vector eta, vector c)",
+            a,
+        )),
+    }
+}
+
+fn lkj_corr_cholesky_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    match a {
+        [Ty::Matrix(r, c), eta] if eta.is_scalar() => square(*r, *c).map(|_| Ty::Real),
+        _ => Err(bad_args("f(matrix L | real eta)", a)),
     }
 }
 

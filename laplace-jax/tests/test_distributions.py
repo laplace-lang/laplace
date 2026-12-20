@@ -44,6 +44,9 @@ INTERIOR = [
     (b.gumbel_lpdf, (1.5, 0.3, 0.7), (0, 1, 2)),
     (b.pareto_lpdf, (1.5, 0.3, 0.7), (0, 1, 2)),
     (b.skew_normal_lpdf, (-30.0, 0.0, 1.0, 5.0), (0, 1, 2, 3)),
+    (b.ordered_logistic_lpmf, (1, 0.3, [-1.0, 0.5]), (1,)),
+    (b.ordered_logistic_lpmf, (3, -900.0, [-1.0, 0.5]), (1,)),
+    (b.lkj_corr_cholesky_lpdf, ([[1.0, 0.0], [0.6, 0.8]], 2.0), (1,)),
 ]
 
 
@@ -75,6 +78,20 @@ def test_multivariate_gradients():
         float(b.multi_normal_lpdf(y, mu, s)), rel=1e-13)
 
 
+def test_gradients_of_the_constrained_densities():
+    """Cutpoints, a simplex with a zero under alpha = 1, a Cholesky factor."""
+    c = jnp.array([-1.0, 0.5, 2.0])
+    for k in range(1, 5):
+        g = jax.grad(b.ordered_logistic_lpmf, argnums=(1, 2))(k, 800.0, c)
+        assert all(bool(jnp.all(jnp.isfinite(x))) for x in g), k
+    total = sum(float(jnp.exp(b.ordered_logistic_lpmf(k, 0.3, c))) for k in range(1, 5))
+    assert total == pytest.approx(1.0, abs=1e-14)
+    g = jax.grad(b.dirichlet_lpdf, argnums=(0, 1))(jnp.array([0.0, 0.4, 0.6]), jnp.array([1.0, 2.0, 3.0]))
+    assert bool(jnp.all(jnp.isfinite(g[0])))
+    g = jax.grad(b.lkj_corr_cholesky_lpdf)(jnp.array([[1.0, 0.0], [0.6, 0.8]]), 1.0)
+    assert bool(jnp.all(jnp.isfinite(g)))
+
+
 def test_the_random_numbers_jit_and_vmap_with_the_result_types():
     k = jax.random.key(0)
     assert b.poisson_rng(k, 3.0).dtype == jnp.int64
@@ -101,5 +118,8 @@ def test_invalid_parameters_give_nan():
     assert jnp.isnan(b.gamma_rng(jax.random.key(0), 0.0, 1.0))
     assert jnp.isnan(b.uniform_lpdf(0.5, 1.0, 0.0))
     assert jnp.isnan(b.categorical_lpmf(1, jnp.array([0.2, 0.2])))
+    assert jnp.isnan(b.ordered_logistic_lpmf(1, 0.0, jnp.array([1.0, 1.0])))
+    assert jnp.isnan(b.dirichlet_lpdf(jnp.array([0.2, 0.2]), jnp.ones(2)))
+    assert jnp.isnan(b.lkj_corr_cholesky_lpdf(jnp.eye(2), 0.0))
     assert np.all(np.isnan(b.multi_normal_lpdf(jnp.zeros(2), jnp.zeros(2),
                                                jnp.array([[1.0, 2.0], [2.0, 1.0]]))))

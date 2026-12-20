@@ -336,6 +336,9 @@ Vectors and arrays must have the same length.
 | `poisson_lpmf(n \| lambda)`, `poisson_log_lpmf(n \| alpha)` | |
 | `neg_binomial_2_lpmf(n \| mu, phi)`, `neg_binomial_2_log_lpmf(n \| eta, phi)` | mean mu (or exp(eta)), precision phi; accurate for large phi |
 | `categorical_lpmf(k \| theta)`, `categorical_logit_lpmf(k \| beta)` | |
+| `ordered_logistic_lpmf(k \| eta, c)` | k in 1..size(c) + 1; the cutpoints c increase (an `ordered` parameter) |
+| `dirichlet_lpdf(theta \| alpha)` | theta a simplex |
+| `lkj_corr_cholesky_lpdf(L \| eta)` | L a `cholesky_factor_corr`; reads its diagonal only |
 
 ## Checks and constants
 
@@ -386,7 +389,6 @@ which lets the SoftAbs map be one vector expression, 32% faster), not a
 - **Integer `min`/`max`/`abs`**: they return `real` today, and changing
   that would change what existing kernels compute.
 - **More distributions** as needed: `frechet`, `wishart`,
-  `lkj_corr_cholesky` (with the `cholesky_factor_corr` parameter type),
   `neg_binomial`. Each is one row in each stdlib file, and one term in
   the Stan check (`laplace-sample/tests/jax_targets.rs`).
 - From the original list, all shipped: the Hessian and Hessian-vector

@@ -179,8 +179,7 @@ model {
         },
         // S13: the constrained types, size 1 and a later parameter too
         // (every type but `ordered` and `positive_ordered` has fewer free
-        // elements than values). The densities Lapis lacks are written
-        // out.
+        // elements than values).
         Case {
             name: "constrained",
             stan: "data { int<lower=1> K; vector<lower=0>[K] a; }
@@ -202,16 +201,9 @@ model {
 }
 ",
             functions: "functions {
-  real lkj(matrix L, real eta) {
-    real total = 0;
-    for (k in 2:rows(L)) {
-      total += (rows(L) - k + 2 * eta - 2) * log(L[k, k]);
-    }
-    return total;
-  }
   real constrained(vector a, vector s, vector unit, vector c, vector p, matrix L, matrix L1, real t) {
-    return dot_product(a - 1, log(s)) + normal_lpdf(c | 0, 2) + exponential_lpdf(p | 0.7)
-           + lkj(L, 2.5) + normal_lpdf(t | L[rows(L), 1] + c[1] + unit[1] + L1[1, 1], 1);
+    return dirichlet_lpdf(s | a) + normal_lpdf(c | 0, 2) + exponential_lpdf(p | 0.7)
+           + lkj_corr_cholesky_lpdf(L | 2.5) + normal_lpdf(t | L[rows(L), 1] + c[1] + unit[1] + L1[1, 1], 1);
   }
 }
 ",
@@ -906,6 +898,11 @@ const TERMS: &[&str] = &[
     "neg_binomial_2_log_lpmf(n | head(theta, 3), 1000 * exp(theta[4]))",
     "categorical_lpmf(c | softmax(head(theta, 3)))",
     "categorical_logit_lpmf(c | head(theta, 3))",
+    "ordered_logistic_lpmf(c | head(theta, 3), cumulative_sum(exp(tail(theta, 2))))",
+    "ordered_logistic_lpmf(2 | theta[1], cumulative_sum(exp(tail(theta, 3))))",
+    "dirichlet_lpdf(softmax(head(theta, 3)) | exp(tail(theta, 3)))",
+    "lkj_corr_cholesky_lpdf(cholesky_decompose(quad_form_diag(S, inv_sqrt(diagonal(S)))) | exp(theta[1]))",
+    "lkj_corr_cholesky_lpdf(cholesky_decompose(add_diag(S, exp(theta[1]))) | 1)",
     "inv_gamma_lpdf(y | exp(theta[1]), exp(theta[2]))",
     "weibull_lpdf(y | exp(theta[1]), exp(theta[2]))",
     "chi_square_lpdf(y | exp(theta[1]))",

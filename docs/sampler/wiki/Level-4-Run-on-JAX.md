@@ -86,20 +86,8 @@ laplace sample --sampler fit.lapsampler --backend jax --data data.json --chains 
 - **Constrained vectors and matrices**: `simplex[K]`, `ordered[K]` and
   `positive_ordered[K]` reach the function as a `vector`, and
   `cholesky_factor_corr[K]` as a `matrix`. The log Jacobians are added for
-  you. For example, up to a constant:
-
-  ```lapis
-  // s ~ dirichlet(a)
-  real dirichlet(vector s, vector a) { return dot_product(a - 1, log(s)); }
-  // L ~ lkj_corr_cholesky(eta)
-  real lkj(matrix L, real eta) {
-    real total = 0;
-    for (k in 2:rows(L)) {
-      total += (rows(L) - k + 2 * eta - 2) * log(L[k, k]);
-    }
-    return total;
-  }
-  ```
+  you. Their usual densities are built in: `dirichlet_lpdf(s | a)`,
+  `ordered_logistic_lpmf(y | eta, c)` and `lkj_corr_cholesky_lpdf(L | 2)`.
 - **`log_density = f(...)`** passes data and parameter names, nothing else.
   `f` is in a local file (`./file.lapkernel::f`, which also sees the shared
   functions of the files beside it) or a model package (`pkg::f`, below).
@@ -466,9 +454,7 @@ cheap on a GPU, effective draws are not.
   `population { }`, no `init { optimize }` with a target.
 - Parameter constraints: those listed above. A bound reads data only.
   `unit_vector`, `sum_to_zero_vector`, `corr_matrix`, `cov_matrix`,
-  `cholesky_factor_cov` and arrays of parameters come later. So do the
-  densities `lkj_corr_cholesky`, `dirichlet` and `ordered_logistic`; until
-  then write them out, as below.
+  `cholesky_factor_cov` and arrays of parameters come later.
 - NUTS does not run on the JAX backend yet; `rwm`, `mala` and `: jax`
   `.lapkernel` kernels (HMC, MCLMC, ...) do.
 - Stochastic-gradient kernels run only on a batched `target { }`, and

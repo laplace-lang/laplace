@@ -200,7 +200,9 @@ pub fn shared_functions(path: &str, source: &str) -> Vec<SharedFunction> {
     all.into_iter()
         .map(|f| {
             let file = f.origin.clone().unwrap_or_else(|| path.to_string());
-            let doc = text_of(&file).and_then(|t| doc_above(t, f.span.line));
+            let doc = text_of(&file)
+                .map(|t| crate::lapis::doc::function_text(t, f.span).1.join("\n"))
+                .filter(|d| !d.is_empty());
             SharedFunction {
                 signature: signature(&f),
                 name: f.name,
@@ -261,22 +263,6 @@ fn signature(f: &FunDef) -> String {
         .map(|(t, n)| format!("{} {n}", ty(t)))
         .collect();
     format!("{} {}({})", ty(&f.ret), f.name, params.join(", "))
-}
-
-/// The `//` comment lines directly above 1-based `line` (not `//@` ones).
-fn doc_above(text: &str, line: usize) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut doc = vec![];
-    let mut i = line.checked_sub(1)?;
-    while i > 0 {
-        match lines.get(i - 1)?.trim().strip_prefix("//") {
-            Some(c) if !c.starts_with('@') => doc.push(c.trim().to_string()),
-            _ => break,
-        }
-        i -= 1;
-    }
-    doc.reverse();
-    (!doc.is_empty()).then(|| doc.join("\n"))
 }
 
 /// Parse and check one `.lapsampler`: syntax, structure, run settings,

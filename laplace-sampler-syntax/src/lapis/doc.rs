@@ -7,6 +7,7 @@
 
 use super::ast::{Expr, ExprKind, Span, Stmt};
 use super::file::LapisFile;
+use laplace::parser::signatures::{as_line_comments, comment_start};
 
 /// One tuning value: its declaration (without the tag), its `@adapt` tag,
 /// and its `//@param` text.
@@ -268,7 +269,8 @@ pub struct FunctionDoc {
 }
 
 /// The signature of the function defined at `span` in `source` (its text
-/// up to the body's `{`), and the `//` comment lines right above it.
+/// up to the body's `{`), and the comment right above it, `//` lines or a
+/// `/** ... */` block.
 pub fn function_text(source: &str, span: Span) -> (String, Vec<String>) {
     let lines: Vec<&str> = source.lines().collect();
     let start: usize = source
@@ -285,18 +287,12 @@ pub fn function_text(source: &str, span: Span) -> (String, Vec<String>) {
         .strip_prefix("pub ")
         .map(str::to_string)
         .unwrap_or(signature);
-    let mut raw = vec![];
-    for line in lines[..span.line.saturating_sub(1).min(lines.len())]
+    let end = span.line.saturating_sub(1).min(lines.len());
+    let from = comment_start(&lines, end);
+    let raw: Vec<String> = as_line_comments(&lines[from..end])
         .iter()
-        .rev()
-    {
-        let t = line.trim();
-        if !t.starts_with("//") {
-            break;
-        }
-        raw.push(t.to_string());
-    }
-    raw.reverse();
+        .map(|l| l.trim().to_string())
+        .collect();
     (signature, doc_lines(&raw))
 }
 
@@ -404,6 +400,33 @@ mod function_tests {
             ]
         );
         assert_eq!(brief(&doc).as_deref(), Some("Logistic regression."));
+        // A `/** */` block is the same comment.
+        let block = "functions {\n  /**\n   * @laplace\n   * @brief Logistic regression.\n   * @param X Design matrix.\n   * @return The log density.\n   */\n  pub real logistic(matrix X) {\n    return 0;\n  }\n}\n";
+        let (sig, doc) = function_text(block, Span { line: 8, col: 3 });
+        assert_eq!(sig, "real logistic(matrix X)");
+        assert_eq!(
+            doc,
+            [
+                "Logistic regression.",
+                "",
+                "Parameters:",
+                "  X  Design matrix.",
+                "",
+                "Returns: The log density.",
+            ]
+        );
+        for one_line in ["/** @brief Short. */", "/* Short. */", "/*\n  Short.\n*/"] {
+            let src = format!("{one_line}\nreal f(real x) {{ return x; }}\n");
+            let line = one_line.lines().count() + 1;
+            let (_, doc) = function_text(&src, Span { line, col: 1 });
+            assert_eq!(doc, ["Short."], "{one_line}");
+        }
+        // Not a comment above the function: code with a trailing note.
+        let (_, doc) = function_text(
+            "real g(real x) { return x; } /* g */\nreal f(real x) { return x; }\n",
+            Span { line: 2, col: 1 },
+        );
+        assert!(doc.is_empty(), "{doc:?}");
         // Tags without the marker are read too.
         let (_, doc) = function_text(
             "// @brief Short.\nreal f(real x) { return x; }\n",

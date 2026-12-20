@@ -509,13 +509,16 @@ fn build_target_decl(p: Pair<Rule>) -> TargetDecl {
 }
 
 /// A kernel's documentation: `// @laplace`, then `// @brief text` and
-/// `// @param name text` (one space after `//` or none), before the
-/// `kernel` keyword.
+/// `// @param name text` (one space after `//` or none), or the same in a
+/// `/** */` block, before the `kernel` keyword.
 pub fn doc_comments(src: &str) -> Docs {
     // The header: comment lines before the `kernel` keyword.
-    let header: Vec<&str> = src
-        .lines()
-        .map(str::trim)
+    // A `/** */` block reads as the same lines written with `//`.
+    let lines: Vec<&str> = src.lines().collect();
+    let lines = laplace::parser::signatures::as_line_comments(&lines);
+    let header: Vec<&str> = lines
+        .iter()
+        .map(|l| l.trim())
         .take_while(|t| !t.starts_with("kernel"))
         .collect();
     let is_marker = |t: &str| t.strip_prefix("//").map(str::trim) == Some("@laplace");

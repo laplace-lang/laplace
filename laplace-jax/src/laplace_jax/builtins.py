@@ -613,6 +613,51 @@ def categorical_logit_lpmf(k, beta):
     return _sum_pmf(True, mask, lp)
 
 
+def ordered_logistic_lpmf(k, eta, c):
+    """log(inv_logit(eta - c[k-1]) - inv_logit(eta - c[k])), as a product of
+    terms that stay accurate in both tails: inv_logit(x) - inv_logit(y) =
+    inv_logit(x) inv_logit(-y) (1 - exp(y - x))."""
+    k, mask = _ints(k)
+    c = jnp.asarray(c, float)
+    n = c.shape[0]
+    gaps = c[1:] - c[:-1]
+    ok = jnp.all(jnp.isfinite(c)) & jnp.all(gaps > 0) & jnp.all(jnp.isfinite(eta))
+    if n == 0:  # one category
+        lp = jnp.zeros(jnp.broadcast_shapes(jnp.shape(k), jnp.shape(eta)))
+        return _sum_pmf(ok, mask, jnp.where(k == 1, lp, -jnp.inf))
+    i, inside = _category(k, n + 1)
+    # Per category: the cutpoint below and above, and log(1 - exp(-gap)).
+    below, above = c[jnp.clip(i - 1, 0, n - 1)], c[jnp.clip(i, 0, n - 1)]
+    middle = log1m_exp(-jnp.where(gaps > 0, gaps, 1.0))
+    gap = jnp.concatenate([jnp.zeros(1), middle, jnp.zeros(1)])[i]
+    lp = (gap - jnp.where(i > 0, log1p_exp(below - eta), 0.0)
+          - jnp.where(i < n, log1p_exp(eta - above), 0.0))
+    return _sum_pmf(ok, mask, jnp.where(inside, lp, -jnp.inf))
+
+
+def dirichlet_lpdf(theta, alpha):
+    ok = jnp.all((alpha > 0) & jnp.isfinite(alpha))
+    a = jnp.where(ok, alpha, 1.0)
+    lp = jss.gammaln(jnp.sum(a)) + jnp.sum(_xlogy(a - 1.0, theta) - jss.gammaln(a))
+    return _nan_unless(ok & _simplex_ok(theta), lp)
+
+
+def lkj_corr_cholesky_lpdf(l, eta):
+    """With its normalizing constant (Lewandowski, Kurowicka and Joe, 2009),
+    as Stan's. Reads the diagonal only."""
+    d = jnp.diagonal(l)
+    ok = jnp.all(d > 0) & (eta > 0) & jnp.isfinite(eta)
+    n = l.shape[0]
+    e = jnp.where(ok, eta, 1.0)
+    k = jnp.arange(1, n)
+    rest = n - 1 - k
+    lp = jnp.sum(
+        jss.gammaln(e + 0.5 * (n - 1)) - jss.gammaln(e + 0.5 * rest)
+        - 0.5 * k * jnp.log(jnp.pi)
+        + (rest + 2.0 * e - 2.0) * jnp.log(jnp.where(d > 0, d, 1.0))[1:])
+    return _nan_unless(ok, lp)
+
+
 # ---- densities added for targets (JAX step 6) ------------------------------------
 
 
