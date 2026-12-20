@@ -359,7 +359,13 @@ for c in cases:
                     g == w || (g.is_nan() && w.is_nan())
                 } else {
                     worst = worst.max((g - w).abs() / w.abs().max(1.0));
-                    (g - w).abs() <= 1e-12 * w.abs().max(1.0)
+                    // At a huge nu the two lgamma terms are about 6e6 and
+                    // cancel, so either backend is only within about 1e-9
+                    // of the exact value.
+                    let huge_nu = *name == "student_t_lpdf"
+                        && matches!(args.get(1), Some(Value::Real(nu)) if *nu >= 1e6);
+                    let tol = if huge_nu { 1e-8 } else { 1e-12 };
+                    (g - w).abs() <= tol * w.abs().max(1.0)
                 }
             }),
         };

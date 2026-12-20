@@ -1010,7 +1010,13 @@ impl SamplerFile {
             if optimize.is_some() {
                 c.err(
                     t.span,
-                    "`target { }` cannot be combined with `init { optimize }` in this release",
+                    if batched {
+                        "`init { optimize }` needs the full log density, and this target is read \
+                         in batches (`batch(n) { }`). help: remove it; the chains start at \
+                         random points (`--init <radius>` sets how far from 0)"
+                    } else {
+                        "`target { }` cannot be combined with `init { optimize }` in this release"
+                    },
                 );
             }
         }

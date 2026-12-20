@@ -1640,6 +1640,66 @@ fn operators_are_the_functions_they_abbreviate() {
     assert!(close_all(m(14).as_slice(), m(15).as_slice()));
 }
 
+/// S10: each batched product is the loop it stands for; two arrays of
+/// different length are an error.
+#[test]
+fn batched_products_are_the_loops_they_stand_for() {
+    let setup = "array[2] matrix[2, 3] A;
+             array[2] matrix[3, 2] B;
+             array[2] vector[3] x;
+             matrix[3, 2] W = rep_matrix(0.5, 3, 2);
+             W[2, 1] = -1;
+             for (i in 1:2) {
+               for (j in 1:3) {
+                 for (k in 1:2) {
+                   A[i, k, j] = i + 0.3 * j - k * j;
+                   B[i, j, k] = 2 * i - 0.7 * j * k;
+                 }
+                 x[i, j] = j - i;
+               }
+             }";
+    let (vars, _) = run(
+        &format!(
+            "kernel k {{
+           state {{ real e; int n; }}
+           step {{
+             {setup}
+             array[2] matrix[2, 2] AB = batch_multiply(A, B);
+             array[2] matrix[2, 2] AW = batch_multiply(A, W);
+             array[2] matrix[3, 3] WA = batch_multiply(W, A);
+             array[2] vector[2] Ax = batch_multiply(A, x);
+             array[2] matrix[3, 3] C = batch_crossprod(A, A);
+             array[2] matrix[3, 2] T = batch_transpose(A);
+             e = 0;
+             for (i in 1:2) {{
+               e += max(abs(AB[i] - A[i] * B[i])) + max(abs(AW[i] - A[i] * W))
+                    + max(abs(WA[i] - W * A[i])) + max(abs(Ax[i] - A[i] * x[i]))
+                    + max(abs(C[i] - A[i]' * A[i])) + max(abs(T[i] - A[i]'));
+             }}
+             n = size(AB);
+             move(q);
+           }}
+         }}"
+        ),
+        1,
+        1,
+    );
+    assert!(vars[0].as_real().unwrap() < 1e-12, "{:?}", vars[0]);
+    assert_eq!(vars[1], Value::Int(2));
+    let bad = format!(
+        "kernel k {{ step {{ {setup}
+             array[<= 2] matrix[3, 2] one;
+             append(one, W);
+             array[<= 2] matrix[2, 2] C = batch_multiply(A, one);
+             move(q); }} }}"
+    );
+    let e = run_err(&bad);
+    assert!(
+        e.contains("batch_multiply: the two arrays need the same length: 2 and 1"),
+        "{e}"
+    );
+}
+
 /// S6: `'` binds tighter than unary minus and after indexing; `? :` is
 /// the loosest and right-associative; `.^` binds like `^`.
 #[test]

@@ -711,7 +711,9 @@ The batch is drawn from the step's own key, apart from the kernel's random \
 numbers, which keep their order.
 - `lp` and `grad` in such a kernel are the estimates the last step passed \
 on (`move(x)` after `log_density_grad_batch(x)` passes them), on that \
-step's batch. At the first step they are exact.
+step's batch. A chain also starts on a batch: at the first step they are \
+the estimates at the starting point, on a batch of its own, and in \
+`init { }` every call reads that batch. Nothing evaluates the full data.
 - The full-data built-ins (`log_density`, `log_density_grad`, Hessians, \
 `leapfrog`) and `propose` are not available in a batch kernel: an accept \
 test on noisy densities is not a valid Metropolis-Hastings step.";

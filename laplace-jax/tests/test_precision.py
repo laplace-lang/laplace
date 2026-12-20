@@ -77,3 +77,15 @@ def test_a_float32_run_is_float32_throughout(float32):
     r = sample(_rwm(("float64", "float32")), ld64, random_inits(jax.random.key(0), 4, 2),
                seed=2, num_warmup=0, num_draws=5, adapt=False)
     assert r.draws.dtype == jnp.float64
+
+
+def test_checked_identities_allow_float32_rounding():
+    # A softmax sums to 1 only to rounding, which in float32 is more than
+    # Stan's 1e-8: it was refused as "not a simplex" (a density of -inf).
+    from laplace_jax import builtins as b
+    x = jnp.array([1.307243505790674, 0.991182915671565, -0.22532126354084125], jnp.float32)
+    for theta in (jax.nn.softmax(x), jax.nn.softmax(-x), jax.nn.softmax(3 * x)):
+        assert np.isfinite(float(b.categorical_lpmf(2, theta)))
+    assert not np.isfinite(float(b.categorical_lpmf(2, jnp.array([0.5, 0.4, 0.0], jnp.float32))))
+    m = jnp.array([[2.0, 1.0], [1.0 + 2e-7, 3.0]], jnp.float32)
+    assert np.isfinite(float(b.log_determinant_spd(m)))

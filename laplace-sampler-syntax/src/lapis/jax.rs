@@ -48,8 +48,9 @@ pub fn shape_args(name: &str) -> &'static [usize] {
 /// What a static size may be built from, for the `help:` of every
 /// static-shape error.
 pub const STATIC_HELP: &str = "build it from numbers, `dim`, int tuning values without \
-     @adapt, rows()/cols()/size() of a vector or matrix, and int locals that are never \
-     assigned after their declaration";
+     @adapt, rows()/cols()/size() of a vector or matrix, size() of an `array[N]` (in a \
+     target, of any array parameter), and int locals that are never assigned after their \
+     declaration";
 
 /// The functions `k` can reach: called from its tuning and state defaults,
 /// `init` or `step`, directly or through other functions. A function

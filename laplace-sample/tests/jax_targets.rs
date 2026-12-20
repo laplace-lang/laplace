@@ -88,6 +88,55 @@ model {
                 "X": [[1.0, 0.1], [1.0, -0.4], [1.0, 1.3], [1.0, 0.2], [1.0, 0.8], [1.0, -1.1]],
             }),
         },
+        // S10 (0.7): batched products over `array[N] matrix` data, against
+        // the loop Stan writes.
+        Case {
+            name: "stacks",
+            stan: "data { int<lower=1> N; array[N] matrix[2, 3] A; array[N] vector[2] y; }
+parameters { matrix[3, 2] W; vector[2] v; }
+model {
+  for (i in 1:N) {
+    y[i] ~ normal(A[i] * W * v, 1);
+    target += -0.1 * sum(crossprod(A[i] * W)) + 0.05 * dot_product(A[i]' * y[i], W[, 1]);
+  }
+  to_vector(W) ~ normal(0, 1);
+  v ~ normal(0, 1);
+}
+",
+            functions: "functions {
+  real pull(array[] matrix T, array[] vector y, matrix W) {
+    array[size(T)] vector[rows(W)] z = batch_multiply(T, y);
+    real total = 0;
+    for (i in 1:size(z)) {
+      total += 0.05 * dot_product(z[i], W[:, 1]);
+    }
+    return total;
+  }
+  real stacks_model(array[] matrix A, array[] vector y, matrix W, vector v) {
+    array[size(A)] matrix[2, 2] H = batch_multiply(A, W);
+    array[size(A)] matrix[2, 2] G = batch_crossprod(H, H);
+    array[size(A)] matrix[3, 2] T = batch_transpose(A);
+    real total = normal_lpdf(to_vector(W) | 0, 1) + normal_lpdf(v | 0, 1) + pull(T, y, W);
+    for (i in 1:size(A)) {
+      total += normal_lpdf(y[i] | H[i] * v, 1) - 0.1 * sum(G[i]);
+    }
+    return total;
+  }
+}
+",
+            target: "data { int<lower=1> N; array[N] matrix[2, 3] A; array[N] vector[2] y; }
+    parameters { matrix[3, 2] W; vector[2] v; }
+    log_density = ./stacks.lapis::stacks_model(A, y, W, v);",
+            data: json!({
+                "N": 3,
+                "A": [
+                    [[1.0, 0.2, -0.5], [0.3, -1.1, 0.8]],
+                    [[0.4, 0.9, 1.2], [-0.7, 0.1, 0.6]],
+                    [[-1.3, 0.5, 0.2], [0.8, 0.7, -0.4]],
+                ],
+                "y": [[0.3, -1.2], [0.9, 0.4], [-0.2, 1.1]],
+            }),
+        },
         // Lower bounds, a vectorized density.
         Case {
             name: "normal",

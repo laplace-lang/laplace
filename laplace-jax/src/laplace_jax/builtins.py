@@ -583,9 +583,15 @@ def neg_binomial_2_log_lpmf(n, eta, phi):
     return _sum_pmf(ok, mask, jnp.where(n < 0, -jnp.inf, lp))
 
 
+def _tolerance(x):
+    """How far a checked identity (a sum of 1, symmetry) may be off: Stan's
+    1e-8, or in float32, whose rounding is larger than that, 1e-5."""
+    return 1e-8 if jnp.result_type(x) == jnp.float64 else 1e-5
+
+
 def _simplex_ok(theta):
     return (jnp.all(jnp.isfinite(theta) & (theta >= 0))
-            & (jnp.abs(jnp.sum(theta) - 1.0) <= 1e-8))
+            & (jnp.abs(jnp.sum(theta) - 1.0) <= _tolerance(theta)))
 
 
 def _category(k, n):
@@ -1196,6 +1202,45 @@ def tcrossprod(m, b=None):
     return m @ (m if b is None else b).T
 
 
+# ---- stacks of matrices (S10) ---------------------------------------------------
+#
+# An `array[] matrix` is one buffer with the array's axis first, so each of
+# these is one batched product. Elements past the length are computed too and
+# never read. Two arrays may differ in capacity: the result has the first
+# one's. Two that differ in length are an error (`_rt.lengths_differ`).
+
+
+def _like(buf, cap):
+    """`buf` with a leading axis of `cap`: cut, or padded with zeros."""
+    k = buf.shape[0]
+    if k >= cap:
+        return buf[:cap]
+    return jnp.concatenate([buf, jnp.zeros((cap - k,) + buf.shape[1:], buf.dtype)])
+
+
+def batch_multiply(a, b):
+    """`A[i] * B[i]`, `A[i] * W`, `W * B[i]` or `A[i] * x[i]`."""
+    if not isinstance(a, _GrowArray):
+        return _GrowArray(a @ b.buf, b.n)
+    if not isinstance(b, _GrowArray):
+        return _GrowArray(a.buf @ b, a.n)
+    y = _like(b.buf, a.buf.shape[0])
+    if y.ndim == 2:  # an array of vectors
+        return _GrowArray((a.buf @ y[..., None])[..., 0], a.n)
+    return _GrowArray(a.buf @ y, a.n)
+
+
+def batch_crossprod(a, b):
+    """`A[i]' * B[i]`."""
+    y = _like(b.buf, a.buf.shape[0])
+    return _GrowArray(jnp.swapaxes(a.buf, -1, -2) @ y, a.n)
+
+
+def batch_transpose(a):
+    """`A[i]'`."""
+    return _GrowArray(jnp.swapaxes(a.buf, -1, -2), a.n)
+
+
 def multiply_lower_tri_self_transpose(m):
     lo = jnp.tril(m)
     return lo @ lo.T
@@ -1241,7 +1286,7 @@ def quad_form_diag(m, v):
 
 def _symmetric_ok(m):
     gap = jnp.abs(m - m.T)
-    return jnp.all(gap <= 1e-8 * jnp.maximum(jnp.maximum(jnp.abs(m), jnp.abs(m.T)), 1.0))
+    return jnp.all(gap <= _tolerance(m) * jnp.maximum(jnp.maximum(jnp.abs(m), jnp.abs(m.T)), 1.0))
 
 
 def quad_form_sym(a, v):

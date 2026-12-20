@@ -116,7 +116,11 @@ class GrowArray(NamedTuple):
     """A growable array, `array[<= N] T`: a buffer of `N` elements (every
     leaf of `buf` has a leading axis of length `N`, so the elements may be
     vectors, tuples or arrays themselves) and the current length `n`.
-    Elements past `n` are never read."""
+    Elements past `n` are never read.
+
+    Where the length is fixed for the run (a target's data, `array[N]`),
+    `n` is a Python int, so it can size things and bound a loop that is
+    differentiated."""
 
     buf: Any
     n: Any
@@ -384,7 +388,7 @@ def array_full(n: int, elem) -> GrowArray:
     keeps its own length)."""
     n = int(n)
     buf = _tree_map(lambda z: jnp.broadcast_to(jnp.asarray(z), (n,) + jnp.shape(z)), elem)
-    return GrowArray(buf, integer(n))
+    return GrowArray(buf, n)
 
 
 def where(c, a, b):
@@ -422,9 +426,15 @@ def array_append(a: GrowArray, x):
     return GrowArray(buf, jnp.where(ok, a.n + 1, a.n)), (~ok) | over
 
 
+def lengths_differ(a: GrowArray, b: GrowArray):
+    """S10: do two arrays taken element by element differ in length?"""
+    return jnp.asarray(a.n != b.n)
+
+
 def out_of_range(a: GrowArray, i):
     """Is the 1-based `i` outside `1..size(a)`?"""
-    return (i < 1) | (i > a.n)
+    # An array even when both are Python ints: `~` is used on it.
+    return jnp.asarray((i < 1) | (i > a.n))
 
 
 def array_get(a: GrowArray, i):
@@ -470,6 +480,8 @@ def array_assign(dst: GrowArray, src: GrowArray, exact=False):
         value, over = GrowArray(buf, jnp.minimum(integer(src.n), cd)), src.n > cd
     if exact:
         over = over | (integer(src.n) != cd)
+        # Anything else is an error, so the length is known.
+        value = GrowArray(value.buf, cd)
     return value, over
 
 
@@ -497,7 +509,7 @@ def array_slice(a: GrowArray, lo, hi):
     lo, hi = int(lo), _slice_end(a, hi)
     n = max(hi - lo + 1, 0)
     buf = _tree_map(lambda b: b[lo - 1:hi], a.buf)
-    return GrowArray(buf, integer(n))
+    return GrowArray(buf, n)
 
 
 def array_set_slice(a: GrowArray, lo, hi, src: GrowArray):

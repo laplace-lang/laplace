@@ -205,3 +205,95 @@ def test_a_data_arrays_length_is_static():
         return jax.lax.fori_loop(0, a.n, lambda i, s: s + v[a.buf[i] - 4], 0.0)
 
     np.testing.assert_array_equal(jax.grad(f)(jnp.array([1.0, 2.0, 3.0])), [1.0, 1.0, 1.0])
+
+
+def test_a_batched_arrays_length_is_static():
+    # The batch of an array is as long as the batch, as a Python int: the
+    # likelihood may loop over it and still be differentiated.
+    from laplace_jax.target import _value, take
+    y = _value(["array", "real"], [1.0, 2.0, 3.0])
+
+    @jax.jit
+    def grad(q, key):
+        idx = jax.random.randint(key, (2,), 0, 3)
+
+        def lp(q):
+            d = take(y, idx)
+            assert isinstance(d.n, int)
+            return jax.lax.fori_loop(0, d.n, lambda i, t: t + q * d.buf[i], 0.0)
+
+        return jax.grad(lp)(q)
+
+    assert np.isfinite(float(grad(1.0, jax.random.key(0))))
+
+
+# ---- S11: a batch kernel starts on a batch ------------------------------------
+
+
+def _batch_kernel():
+    """`kernel k : jax uses batches` as emitted, reduced to what `init` does:
+    `lp` and `grad` at the start, and one more estimate in `init { }`."""
+    import types
+
+    from laplace_jax import runtime as rt
+
+    def init(key, position, logdensity_fn, tuning):
+        lp, grad = rt.evaluate(logdensity_fn, position, True)
+        again, _ = rt.evaluate(logdensity_fn, position, True)
+        return rt.KernelState(position, lp, grad, {"again": again}, rt.integer(0)), rt.no_error()
+
+    return types.SimpleNamespace(
+        KERNEL="k", SOURCE="k.lapis", USES_BATCHES=True, TUNING=(), STEP_SIZE=None, METRIC=None,
+        METRIC_DENSE=False, STEP_OBJECTIVE=None, TARGET_ACCEPT=None, STATS=(),
+        tuning_defaults=lambda dim: {}, init=init,
+    )
+
+
+def _start(target, dim=1, chains=3):
+    from laplace_jax.run import Runner
+    r = Runner(_batch_kernel(), target, chains, dim, seed=4, num_warmup=0, num_draws=1)
+    return r.start(np.full((chains, dim), 0.3))[0]
+
+
+def test_a_batch_kernel_starts_on_a_batch(tmp_path):
+    t, _ = build(_batched(tmp_path, 2))
+
+    def full(q):
+        raise AssertionError("the full data was read")
+
+    t._full = full
+    state = _start(t)
+    # The estimate on a batch of 2 rows, one of the 36 possible, with the
+    # gradient of the same estimate; `init { }` reads the same batch.
+    rows = jnp.array([[i, j] for i in range(6) for j in range(6)])
+    q = jnp.array([0.3])
+    lps, gs = jax.vmap(lambda r: jax.value_and_grad(lambda q: t._estimate(q, r))(q))(rows)
+    for c in range(3):
+        k = int(jnp.argmin(jnp.abs(lps - state.lp[c])))
+        np.testing.assert_allclose(state.lp[c], lps[k], rtol=1e-12)
+        np.testing.assert_allclose(state.grad[c], gs[k], rtol=1e-12)
+    np.testing.assert_array_equal(state.fields["again"], state.lp)
+    assert len({float(v) for v in state.lp}) > 1  # each chain has its own
+
+
+def test_the_start_reads_n_observations_not_all():
+    from laplace_jax.target import BatchedTarget
+    seen = []
+
+    def estimate(q, idx):
+        seen.append(idx.shape)
+        return -jnp.sum(q ** 2) - jnp.sum(idx) * 0.0
+
+    # The full density overflows; the chain starts all the same.
+    t = BatchedTarget(lambda q: jnp.sum(q) * jnp.inf, estimate, 1_000_000, 10)
+    state = _start(t)
+    assert seen and set(seen) == {(10,)}
+    assert np.isfinite(np.asarray(state.lp)).all()
+
+
+def test_a_start_that_is_not_finite_names_the_batch():
+    from laplace_jax.run import ChainError
+    from laplace_jax.target import BatchedTarget
+    t = BatchedTarget(lambda q: jnp.sum(q), lambda q, idx: -jnp.inf * jnp.sum(q ** 2), 50, 10)
+    with pytest.raises(ChainError, match="on a batch of 10 of 50 observations"):
+        _start(t)

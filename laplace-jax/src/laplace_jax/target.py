@@ -23,7 +23,7 @@ A batched target (JAX step 9: `batch(n) { }` data, `log_prior` and
 `log_likelihood`) is a `BatchedTarget`: called on `q` it is the full log
 density, `prior + likelihood(all data)`; `on_batch(key)` is the estimate on
 one batch, `prior + (N / n) * likelihood(batch)`, which `uses batches`
-kernels step with (`laplace_jax.run`).
+kernels start on and step with (`laplace_jax.run`).
 """
 
 from __future__ import annotations
@@ -104,7 +104,9 @@ def take(value, idx):
     array, rows of a matrix."""
     if isinstance(value, _rt.GrowArray):
         buf = jax.tree_util.tree_map(lambda b: b[idx], value.buf)
-        return _rt.GrowArray(buf, _rt.integer(idx.shape[0]))
+        # As in `_value`: the length is a Python int, so loops over it have
+        # a static bound and can be differentiated.
+        return _rt.GrowArray(buf, int(idx.shape[0]))
     return value[idx]
 
 

@@ -235,6 +235,148 @@ fn sgld_and_sghmc_recover_a_linear_regression() {
     }
 }
 
+/// S10 and S11 together: a stack of matrices split into batches, whose
+/// functions size arrays by `size(A)` (the batch's length, not N), read by
+/// a kernel that starts on a batch, reads it in `init { }` and keeps an
+/// `array[N]` in its state.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn a_stack_of_matrices_runs_in_batches() {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("jax_sgmcmc_stacks");
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join("model.lapis"),
+        "functions {
+  real prior(vector b) { return normal_lpdf(b | 0, 1); }
+  real lik(array[] matrix A, array[] vector y, vector b) {
+    array[size(A)] matrix[rows(A[1]), 1] mu = batch_multiply(A, to_matrix(b));
+    real total = 0;
+    for (i in 1:size(A)) {
+      total += normal_lpdf(y[i] | mu[i][:, 1], 1);
+    }
+    return total;
+  }
+}
+",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("walk.lapis"),
+        "kernel walk : jax uses batches {
+  state {
+    real start;
+    array[2] vector[dim] hist;
+  }
+  init {
+    (real l, vector[dim] g) = log_density_grad_batch(q);
+    start = l - lp;
+    hist[1] = q;
+    hist[2] = q;
+  }
+  step {
+    for (i in 1:size(hist)) {
+      hist[i] = 0.5 * (hist[i] + q);
+    }
+    stat(\"start\", start);
+    vector[dim] x = q + 1e-4 * grad + 0.01 * std_normal_rng(dim) + 0 * hist[2];
+    (real l, vector[dim] g) = log_density_grad_batch(x);
+    move(x);
+  }
+}
+",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("s.lapsampler"),
+        "sampler s {
+  target {
+    data { int<lower=1> N; batch(5) { array[N] matrix[2, 3] A; array[N] vector[2] y; } }
+    parameters { vector[3] b; }
+    log_prior = ./model.lapis::prior(b);
+    log_likelihood = ./model.lapis::lik(A, y, b);
+  }
+  kernel { rest : ./walk.lapis(); }
+}
+",
+    )
+    .unwrap();
+    // y = A b exactly, b = (1, -1, 0.5).
+    let (n, b) = (40, [1.0, -1.0, 0.5]);
+    let a: Vec<Vec<Vec<f64>>> = (0..n)
+        .map(|i| {
+            (0..2)
+                .map(|r| {
+                    (0..3)
+                        .map(|c| ((i * 7 + r * 3 + c * 5) % 11) as f64 / 5.0 - 1.0)
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
+    let y: Vec<Vec<f64>> = a
+        .iter()
+        .map(|m| {
+            m.iter()
+                .map(|r| r.iter().zip(b).map(|(x, b)| x * b).sum())
+                .collect()
+        })
+        .collect();
+    std::fs::write(
+        d.join("d.json"),
+        json!({"N": n, "A": a, "y": y}).to_string(),
+    )
+    .unwrap();
+    let run = |chains: &str, out: &str| {
+        cli(
+            &d,
+            &[
+                "sample",
+                "--backend",
+                "jax",
+                "--sampler",
+                "s.lapsampler",
+                "--data",
+                "d.json",
+                "--chains",
+                chains,
+                "--seed",
+                "2",
+                "--warmup",
+                "20",
+                "--draws",
+                "4000",
+                "--output-dir",
+                out,
+            ],
+        )
+    };
+    let (ok, stdout, err) = run("2", "out");
+    assert!(ok, "{err}");
+    // It climbs to b from a random start.
+    let mut last = vec![];
+    for p in stdout.lines() {
+        let text = std::fs::read_to_string(d.join(p)).unwrap();
+        let mut lines = text.lines().filter(|l| !l.starts_with('#'));
+        let head: Vec<String> = lines.next().unwrap().split(',').map(String::from).collect();
+        let rows: Vec<Vec<f64>> = lines
+            .map(|l| l.split(',').map(|v| v.parse().unwrap()).collect())
+            .collect();
+        for (j, want) in b.iter().enumerate() {
+            let at = head
+                .iter()
+                .position(|h| *h == format!("b.{}", j + 1))
+                .unwrap();
+            let tail = &rows[rows.len() / 2..];
+            let m = tail.iter().map(|r| r[at]).sum::<f64>() / tail.len() as f64;
+            last.push((m, *want));
+        }
+    }
+    for (m, want) in &last {
+        assert!((m - want).abs() < 0.2, "{last:?}");
+    }
+}
+
 /// Rough edge 60: on a neural network the curvature changes sign along
 /// the chain's path, and the warmup's preconditioner used to average it
 /// to almost 0 -- weights of 1e154, with no error and a normal-looking

@@ -50,12 +50,28 @@ itself changes only documentation.
   `vector[N]`; `array[] T y;` still takes its length from the data.
 - **`crossprod(A, B)` = `A' * B` and `tcrossprod(A, B)` = `A * B'`**, a
   laplace extension (Stan's are unary), sizes checked.
+- **Batched matrix products** over a stack of matrices, `array[B]
+  matrix[M, K]`: `batch_multiply(A, B)` is `A[i] * B[i]` (either side may
+  be one `matrix` shared by all, or `B` an `array[] vector`),
+  `batch_crossprod(A, B)` is `A[i]' * B[i]`, and `batch_transpose(A)` is
+  `A[i]'`. On JAX each is one batched product. A laplace extension: Stan
+  writes the loop. Two arrays of different length are an error when it
+  runs, on both backends.
 - `v'` on a vector, `M[i]` and `M[i, a:b]` are errors that say why
   (kernels have no `row_vector` yet) and what to write instead; `^` on a
   vector suggests `.^`.
 
 ### Changed
 
+- **A `uses batches` kernel starts on a batch** (`sgld`, `sghmc`). The
+  starting `lp` and `grad` were computed on the full data, which is slow
+  or fails on data that only fits in batches, and made the first gradient
+  a different estimator from every later one. They are now the estimate
+  on one batch, which `log_density_grad_batch` in `init { }` reads too, so
+  nothing evaluates the full data. The same seed gives different draws
+  than in 0.6. A starting point whose estimate is not finite is an error
+  that names the batch. `init { optimize }` with a batched target says why
+  it cannot run.
 - **The `.lapkernel` language is now called Lapis, extension `.lapis`.**
   "Kernel" was a working name, and already too narrow: the same language
   writes a model package's functions. Every file laplace writes or
@@ -96,6 +112,19 @@ itself changes only documentation.
   be an array in this release (help: a vector or matrix), and a capacity,
   `array[<= N]`, is for a kernel's arrays (a target's data is `array[]` or
   `array[N]`).
+
+### Fixed
+
+- **float32 runs no longer refuse valid probabilities.** The checks that a
+  vector sums to 1 and that a matrix is symmetric used Stan's 1e-8, which
+  is below float32's rounding, so `categorical_lpmf(k | softmax(x))` could
+  be `-inf`. In float32 they now allow 1e-5.
+- **`size(a)` of an `array[N]` counts as fixed for the run on JAX**, and so
+  does `size(a)` of an array a target's function takes: it can size a
+  vector or another array, and a loop over it can be differentiated. In a
+  batched target it is the batch's length.
+- On JAX, assigning an array of another length to an `array[N]` field of a
+  kernel's `state { }` is an error, as on the CPU.
 
 ## [0.6.0] - 2026-12-19
 

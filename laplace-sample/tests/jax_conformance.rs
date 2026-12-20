@@ -65,6 +65,7 @@ const KERNELS: &[&str] = &[
     "tests/fixtures/mclmc",
     "tests/fixtures/ops07",
     "tests/fixtures/smmala_softabs",
+    "tests/fixtures/stacks",
 ];
 
 /// A random-scan step from the distribution built-ins (int and vector

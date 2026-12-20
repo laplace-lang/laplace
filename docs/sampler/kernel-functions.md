@@ -201,9 +201,8 @@ Each `set_` call copies the matrix: filling all K columns of a
 `matrix[dim, K]` costs O(dim·K²), which is negligible at the sizes a kernel
 works with.
 
-`*` already multiplies matrix × vector and matrix × matrix. There is no
-transpose operator (`'`) in a kernel; `crossprod`, `tcrossprod` and the
-`mdivide_` functions cover the usual uses.
+`*` already multiplies matrix × vector and matrix × matrix, and `A'` is the
+transpose.
 
 ## Linear algebra
 
@@ -218,6 +217,7 @@ transpose operator (`'`) in a kernel; `crossprod`, `tcrossprod` and the
 | `eigenvalues_sym(m)`, `eigenvectors_sym(m)` | eigen-decomposition of a symmetric m | ascending, as Stan; vectors as columns |
 | `eigendecompose_sym(m)` | `(eigenvectors, eigenvalues)` as one tuple | *experimental (extensions A1)*; Stan's order, the same values as the two above; an error unless symmetric |
 | `crossprod(m)`, `tcrossprod(m)` | m' m, m m' | |
+| `crossprod(A, B)`, `tcrossprod(A, B)` | A' B, A B' | a laplace extension (Stan's take one matrix) |
 | `multiply_lower_tri_self_transpose(L)` | L L' | reads the lower triangle only |
 | `quad_form(A, v)` | v' A v | |
 | `mdivide_left(A, b)` | A⁻¹ b | through LU; b a vector or matrix |
@@ -235,6 +235,24 @@ transpose operator (`'`) in a kernel; `crossprod`, `tcrossprod` and the
 | `chol2inv(L)` | (L L')⁻¹ | from the Cholesky factor |
 | `rows_dot_product(a, b)`, `rows_dot_self(m)` | per-row dot products, as a vector | |
 | `symmetrize_from_lower_tri(m)` | the symmetric matrix with m's lower triangle | |
+
+## Stacks of matrices
+
+A stack of B matrices is an `array[B] matrix[M, K]` (or `array[<= B]`).
+These work element by element along the array, and on JAX each is one
+batched product. They are laplace extensions: Stan writes the loop.
+
+| Function | Value | Notes |
+| --- | --- | --- |
+| `batch_multiply(A, B)` | A[i] B[i] | A, B `array[] matrix` |
+| `batch_multiply(A, W)`, `batch_multiply(W, B)` | A[i] W, W B[i] | the `matrix` W is shared by every element |
+| `batch_multiply(A, x)` | A[i] x[i] | x an `array[] vector`; the result too |
+| `batch_crossprod(A, B)` | A[i]' B[i] | |
+| `batch_transpose(A)` | A[i]' | |
+
+Two arrays must be equally long, which is checked when it runs; the result
+is as long as the first array. Matrix sizes are checked with the kernel
+where they are known.
 
 ## Gaussian-process covariances
 

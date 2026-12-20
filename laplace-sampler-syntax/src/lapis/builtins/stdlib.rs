@@ -201,6 +201,21 @@ pub(super) fn push(entries: &mut Vec<Entry>) {
         ("tcrossprod", &["matrix tcrossprod(matrix m)", "matrix tcrossprod(matrix A, matrix B)"],
             "m * m'; with two arguments A * B' (a laplace extension: Stan's is unary), without \
              forming the transpose", NONE, tcrossprod2_sig),
+        // ---- stacks of matrices (S10) ----------------------------------------
+        ("batch_multiply", &["array[] matrix batch_multiply(array[] matrix A, array[] matrix B)",
+                             "array[] matrix batch_multiply(array[] matrix A, matrix W)",
+                             "array[] matrix batch_multiply(matrix W, array[] matrix B)",
+                             "array[] vector batch_multiply(array[] matrix A, array[] vector x)"],
+            "a product per array element: A[i] * B[i], A[i] * W, W * B[i] or A[i] * x[i], \
+             with W shared by all of them. Two arrays must be equally long. The result is as \
+             long as the first array. On JAX this is one batched product (not in Stan, where it \
+             is a loop)", NONE, batch_multiply_sig),
+        ("batch_crossprod", &["array[] matrix batch_crossprod(array[] matrix A, array[] matrix B)"],
+            "A[i]' * B[i] for each element, without forming the transposes. The arrays must be \
+             equally long. On JAX this is one batched product (not in Stan, where it is a loop)",
+            NONE, batch_crossprod_sig),
+        ("batch_transpose", &["array[] matrix batch_transpose(array[] matrix A)"],
+            "A[i]' for each element (not in Stan, where it is a loop)", NONE, batch_transpose_sig),
         ("multiply_lower_tri_self_transpose", &["matrix multiply_lower_tri_self_transpose(matrix L)"],
             "L * L', reading only the lower triangle of L (as Stan)", NONE, tcrossprod_sig),
         ("quad_form", &["real quad_form(matrix A, vector v)"], "v' * A * v", NONE, quad_form_sig),
@@ -757,6 +772,74 @@ fn crossprod_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
             a,
         )),
     }
+}
+
+/// The element type of an `array[] T`; anything else is itself, shared by
+/// every element (S10).
+fn element(t: &Ty) -> (&Ty, bool) {
+    match t {
+        Ty::Array(e, _) => (e, true),
+        t => (t, false),
+    }
+}
+
+fn array_of(t: Ty) -> Ty {
+    Ty::Array(Box::new(t), None)
+}
+
+/// S10: `A[i] * B[i]`, one side possibly a matrix shared by all. The
+/// checker does not know an array's length, so that the two agree is
+/// checked when it runs.
+fn batch_multiply_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    if let [x, y] = a {
+        let ((ex, ax), (ey, ay)) = (element(x), element(y));
+        let (out, inner) = match (ex, ey) {
+            (Ty::Matrix(r, c), Ty::Matrix(r2, c2)) if ax || ay => (Ty::Matrix(*r, *c2), (*c, *r2)),
+            (Ty::Matrix(r, c), Ty::Vector(n)) if ax && ay => (Ty::Vector(*r), (*c, *n)),
+            _ => return Err(bad_args(BATCH_MULTIPLY, a)),
+        };
+        if !inner.0.agrees(inner.1) {
+            return Err(format!(
+                "each product is {ex} * {ey}, so the left side needs as many columns as the \
+                 right has rows: {} and {}",
+                inner.0, inner.1
+            ));
+        }
+        return Ok(array_of(out));
+    }
+    Err(bad_args(BATCH_MULTIPLY, a))
+}
+
+const BATCH_MULTIPLY: &str = "batch_multiply(array[] matrix A, array[] matrix B), one of them \
+                              possibly a plain matrix, or batch_multiply(array[] matrix A, \
+                              array[] vector x)";
+
+/// S10: `A[i]' * B[i]`.
+fn batch_crossprod_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    if let [Ty::Array(x, _), Ty::Array(y, _)] = a {
+        if let (Ty::Matrix(r, c), Ty::Matrix(r2, c2)) = (x.as_ref(), y.as_ref()) {
+            if !r.agrees(*r2) {
+                return Err(format!(
+                    "each product is A[i]' * B[i], so A's and B's matrices need as many rows: \
+                     {r} and {r2}"
+                ));
+            }
+            return Ok(array_of(Ty::Matrix(*c, *c2)));
+        }
+    }
+    Err(bad_args(
+        "batch_crossprod(array[] matrix A, array[] matrix B)",
+        a,
+    ))
+}
+
+fn batch_transpose_sig(a: &[Ty], _: Consts, _: Option<usize>) -> Result<Ty, String> {
+    if let [Ty::Array(x, _)] = a {
+        if let Ty::Matrix(r, c) = x.as_ref() {
+            return Ok(array_of(Ty::Matrix(*c, *r)));
+        }
+    }
+    Err(bad_args("batch_transpose(array[] matrix A)", a))
 }
 
 /// S9: `tcrossprod(m)` or `tcrossprod(A, B)` = `A * B'`.

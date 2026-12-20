@@ -179,6 +179,8 @@ struct Var {
     static_int: bool,
     /// S8: declared `array[N] T`, so it cannot grow.
     fixed_array: bool,
+    /// S10: that `N`, when it is known here.
+    array_len: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -1213,6 +1215,7 @@ impl<'r> Checker<'r> {
                 span,
                 static_int: false,
                 fixed_array: false,
+                array_len: None,
             },
         );
     }
@@ -1371,7 +1374,8 @@ impl<'r> Checker<'r> {
             },
             ExprKind::Binary(_, a, b) => self.is_static(a) && self.is_static(b),
             ExprKind::Unary(_, a) => self.is_static(a),
-            // A vector's or matrix's shape is fixed; an array's length is not.
+            // A vector's or matrix's shape is fixed; a growable array's
+            // length is not.
             ExprKind::Call { name, args, .. } if !self.funs.contains_key(name.as_str()) => {
                 match (name.as_str(), &args[..]) {
                     ("rows" | "cols" | "num_elements", [_]) => true,
@@ -1382,7 +1386,14 @@ impl<'r> Checker<'r> {
                             ..
                         }],
                     ) => match self.lookup(v) {
-                        Some(v) => matches!(v.ty, Ty::Vector(_) | Ty::Matrix(..)),
+                        Some(v) => {
+                            matches!(v.ty, Ty::Vector(_) | Ty::Matrix(..))
+                                || v.fixed_array
+                                // A target's functions cannot grow an
+                                // array: a parameter is the data's, or an
+                                // array[N].
+                                || (self.target_rules && v.what == "parameter")
+                        }
                         None => ["q", "grad", "metric"].contains(&v.as_str()),
                     },
                     _ => false,
@@ -1566,9 +1577,11 @@ impl<'r> Checker<'r> {
         if fixed {
             self.mark_static(&d.name);
         }
-        if let TypeExpr::Array(_, Some(ArraySize { fixed: true, .. })) = &d.ty {
+        if let TypeExpr::Array(_, Some(ArraySize { fixed: true, expr })) = &d.ty {
+            let n = self.const_int(expr);
             if let Some(v) = self.scopes.last_mut().unwrap().get_mut(&d.name) {
                 v.fixed_array = true;
+                v.array_len = n;
             }
         }
     }
@@ -2480,6 +2493,9 @@ impl<'r> Checker<'r> {
             );
         }
         self.chain_allowed(name, needs_chain, span);
+        if matches!(name, "batch_multiply" | "batch_crossprod") {
+            self.batch_lengths(name, args, span);
+        }
         match sig(&tys, &consts, self.dim) {
             Ok(t) => Some(t),
             Err(m) => {
@@ -2505,6 +2521,25 @@ impl<'r> Checker<'r> {
                  arrays change length, and JAX needs a fixed size. It works in a target, and \
                  on the CPU backend. help: loop over the indices",
             );
+        }
+    }
+
+    /// S10: two `array[N]` variables taken element by element, when both
+    /// lengths are known here (others are compared when it runs).
+    fn batch_lengths(&mut self, name: &str, args: &[Expr], span: Span) {
+        let len = |e: &Expr| match &e.kind {
+            ExprKind::Var(n) => self.lookup(n).and_then(|v| v.array_len),
+            _ => None,
+        };
+        if let [a, b] = args {
+            if let (Some(x), Some(y)) = (len(a), len(b)) {
+                if x != y {
+                    self.err(
+                        span,
+                        format!("{name}: the two arrays need the same length: {x} and {y}"),
+                    );
+                }
+            }
         }
     }
 
@@ -2925,6 +2960,29 @@ mod tests {
             "    real r = 1.0 * data_size / batch_size;\n    (real l, vector[dim] g) = log_density_grad_batch(q + r * grad);\n    move(q);",
         );
         assert!(run(&src, Some(3)).unwrap().uses_batches);
+    }
+
+    /// S11: `init { }` is on a batch too, so the batch context is there and
+    /// the full data is not.
+    #[test]
+    fn a_batch_kernels_init_is_on_a_batch() {
+        let src = |init: &str| {
+            format!(
+                "kernel k : jax uses batches {{\n  state {{ real s; }}\n  init {{\n{init}\n  }}\n  \
+                 step {{ move(q); }}\n}}\n"
+            )
+        };
+        run(
+            &src("    (real l, vector[dim] g) = log_density_grad_batch(q);\n    s = l * batch_size / data_size;"),
+            Some(3),
+        )
+        .unwrap();
+        let es = run(&src("    s = log_density(q);"), Some(3)).unwrap_err();
+        assert!(
+            es.iter()
+                .any(|e| e.contains("`log_density()` reads the full data")),
+            "{es:#?}"
+        );
     }
 
     #[test]
@@ -4073,6 +4131,60 @@ mod tests {
         }
     }
 
+    /// S10: the matrix sizes of a batched product are checked here (the
+    /// arrays' lengths when it runs).
+    #[test]
+    fn batched_products() {
+        let decls = "    array[3] matrix[2, 4] A;\n    array[3] matrix[4, 5] B;\n    \
+                     matrix[4, 2] W;\n    array[3] vector[4] x;\n";
+        for ok in [
+            "    array[3] matrix[2, 5] C = batch_multiply(A, B);",
+            "    array[3] matrix[2, 2] C = batch_multiply(A, W);",
+            "    array[3] matrix[4, 4] C = batch_multiply(W, A);",
+            "    array[3] vector[2] C = batch_multiply(A, x);",
+            "    array[3] matrix[4, 4] C = batch_crossprod(A, A);",
+            "    array[3] matrix[4, 2] C = batch_transpose(A);",
+            "    real e = batch_multiply(A, B)[1][2, 5];",
+        ] {
+            run(&kernel(&format!("{decls}{ok}\n    move(q);")), None)
+                .unwrap_or_else(|e| panic!("{ok}: {e:#?}"));
+        }
+        for (step, want) in [
+            (
+                "    array[3] matrix[2, 4] C = batch_multiply(A, A);",
+                "each product is matrix[2, 4] * matrix[2, 4], so the left side needs as many \
+                 columns as the right has rows: 4 and 2",
+            ),
+            (
+                "    array[3] matrix[4, 4] C = batch_multiply(A, B);",
+                "`C` is array[] matrix[4, 4], but this is array[] matrix[2, 5]",
+            ),
+            (
+                "    array[3] vector[2] C = batch_multiply(A, q);",
+                "expected batch_multiply(array[] matrix A, array[] matrix B)",
+            ),
+            (
+                "    matrix[4, 2] C = batch_multiply(W, W);",
+                "expected batch_multiply(array[] matrix A, array[] matrix B)",
+            ),
+            (
+                "    array[3] matrix[4, 5] C = batch_crossprod(A, B);",
+                "so A's and B's matrices need as many rows: 2 and 4",
+            ),
+            (
+                "    array[2] matrix[4, 5] D;\n    array[3] matrix[2, 5] C = batch_multiply(A, D);",
+                "batch_multiply: the two arrays need the same length: 3 and 2",
+            ),
+            (
+                "    matrix[2, 4] C = batch_transpose(W);",
+                "expected batch_transpose(array[] matrix A)",
+            ),
+        ] {
+            let e = step_error(&format!("{decls}{step}\n    move(q);"));
+            assert!(e.contains(want), "{step}: {e}");
+        }
+    }
+
     #[test]
     fn fixed_size_array_mistakes() {
         for (step, want) in [
@@ -4097,6 +4209,20 @@ mod tests {
             let e = step_error(&format!("{step}\n    move(q);"));
             assert!(e.contains(want), "{step}: {e}");
         }
+        // Its length is fixed for the run, a growable one's is not.
+        let sized = |decl: &str| {
+            format!(
+                "kernel k : jax {{\n  step {{\n    {decl} real a;\n    \
+                 vector[size(a)] v;\n    move(q + size(v));\n  }}\n}}\n"
+            )
+        };
+        run(&sized("array[3]"), Some(3)).unwrap();
+        let es = jax_errors(&sized("array[<= 3]"));
+        assert!(
+            es.iter()
+                .any(|e| e.contains("must be fixed for the whole run")),
+            "{es:#?}"
+        );
         // A fixed-size array is not a growable one without a capacity.
         let src = kernel("    array[3] real a;\n    move(q);");
         assert!(run(&src, Some(3)).unwrap().warnings.is_empty());

@@ -19,6 +19,61 @@ use super::{
 use crate::kernel::ChainRng;
 use laplace_sampler_syntax::lapis::types::Ty;
 
+/// S10: the type of an array's elements, or of a matrix shared by all.
+fn batch_elem(v: &Value) -> Ty {
+    match v {
+        Value::Array { elem, .. } => elem.clone(),
+        v => v.ty(),
+    }
+}
+
+/// S10: `f` on each pair of elements; a value that is not an array is
+/// shared by all of them. The result has the first array's length and
+/// capacity.
+fn batch_map(
+    a: &Value,
+    b: &Value,
+    elem: Ty,
+    f: impl Fn(&Value, &Value) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let (items, capacity) = match (a, b) {
+        (
+            Value::Array {
+                items: x, capacity, ..
+            },
+            Value::Array { items: y, .. },
+        ) => {
+            if x.len() != y.len() {
+                return Err(format!(
+                    "the two arrays need the same length: {} and {}",
+                    x.len(),
+                    y.len()
+                ));
+            }
+            (x.iter().zip(y).map(|(x, y)| f(x, y)).collect(), capacity)
+        }
+        (
+            Value::Array {
+                items: x, capacity, ..
+            },
+            w,
+        ) => (x.iter().map(|x| f(x, w)).collect(), capacity),
+        (
+            w,
+            Value::Array {
+                items: y, capacity, ..
+            },
+        ) => (y.iter().map(|y| f(w, y)).collect(), capacity),
+        _ => return Err("expected an array".into()),
+    };
+    let items: Result<Vec<Value>, String> = items;
+    Ok(Value::Array {
+        elem,
+        items: items?,
+        capacity: *capacity,
+    })
+}
+
 pub(super) fn push(entries: &mut Vec<(&'static str, Native)>) {
     let rows: &[(&'static str, CallFn)] = &[
         // ---- trigonometric and hyperbolic ------------------------------------
@@ -333,6 +388,67 @@ pub(super) fn push(entries: &mut Vec<(&'static str, Native)>) {
                 }
                 None => Ok(Value::Matrix(m * m.transpose())),
             }
+        }),
+        // ---- stacks of matrices (S10) ----------------------------------------
+        ("batch_multiply", |_, a| {
+            let elem = match (batch_elem(&a[0]), batch_elem(&a[1])) {
+                (Ty::Matrix(r, _), Ty::Matrix(_, c)) => Ty::Matrix(r, c),
+                (Ty::Matrix(r, _), _) => Ty::Vector(r),
+                _ => return Err("expected arrays of matrices".into()),
+            };
+            batch_map(&a[0], &a[1], elem, |x, y| {
+                let x = mat_arg(x)?;
+                let rows = match y {
+                    Value::Vector(v) => v.len(),
+                    y => mat_arg(y)?.nrows(),
+                };
+                if x.ncols() != rows {
+                    return Err(format!(
+                        "a {} x {} matrix times one with {rows} rows",
+                        x.nrows(),
+                        x.ncols()
+                    ));
+                }
+                Ok(match y {
+                    Value::Vector(v) => Value::Vector(x * v),
+                    y => Value::Matrix(x * mat_arg(y)?),
+                })
+            })
+        }),
+        ("batch_crossprod", |_, a| {
+            let elem = match (batch_elem(&a[0]), batch_elem(&a[1])) {
+                (Ty::Matrix(_, r), Ty::Matrix(_, c)) => Ty::Matrix(r, c),
+                _ => return Err("expected arrays of matrices".into()),
+            };
+            batch_map(&a[0], &a[1], elem, |x, y| {
+                let (x, y) = (mat_arg(x)?, mat_arg(y)?);
+                if x.nrows() != y.nrows() {
+                    return Err(format!(
+                        "the matrices need as many rows: {} and {}",
+                        x.nrows(),
+                        y.nrows()
+                    ));
+                }
+                Ok(Value::Matrix(x.tr_mul(y)))
+            })
+        }),
+        ("batch_transpose", |_, a| {
+            let Value::Array {
+                elem: Ty::Matrix(r, c),
+                items,
+                capacity,
+            } = &a[0]
+            else {
+                return Err("expected an array of matrices".into());
+            };
+            Ok(Value::Array {
+                elem: Ty::Matrix(*c, *r),
+                items: items
+                    .iter()
+                    .map(|m| Ok(Value::Matrix(mat_arg(m)?.transpose())))
+                    .collect::<Result<_, String>>()?,
+                capacity: *capacity,
+            })
         }),
         ("multiply_lower_tri_self_transpose", |_, a| {
             let l = mat_arg(&a[0])?.lower_triangle();

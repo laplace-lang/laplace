@@ -1152,6 +1152,24 @@ mod tests {
         }
     }
 
+    /// S11: optimizing reads the full density, which a batched target is
+    /// there to avoid; the message says so.
+    #[test]
+    fn a_batched_target_cannot_be_optimized_first() {
+        let d = dir("batched_optimize", BATCHED);
+        let src = format!(
+            "sampler s {{\n  target {{\n{BATCHED_BODY}\n  }}\n  init {{ optimize(method = lbfgs); }}\n  \
+             kernel {{ rest : sgld(); }}\n}}\n"
+        );
+        let errs = SamplerFile::from_source("s.lapsampler", src, &d).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.to_string().contains("needs the full log density")
+                    && e.to_string().contains("`--init <radius>`")),
+            "{errs:?}"
+        );
+    }
+
     /// A `uses batches` kernel needs a batched target; sgld and sghmc
     /// are found by name and take no `step_size`.
     #[test]

@@ -1,0 +1,27 @@
+//@laplace
+//@brief Test fixture: the batched matrix products (S10) in one step
+//
+// Not a valid MCMC kernel (its proposal is not symmetric): it exists so
+// that jax_conformance.rs replays each product on both backends.
+kernel stacks {
+  tuning {
+    real<lower=0> eps = 0.3;
+  }
+  step {
+    array[2] matrix[dim, 3] A;
+    array[<= 4] matrix[dim, 3] B;
+    array[2] vector[3] x;
+    for (i in 1:2) {
+      A[i] = to_matrix(std_normal_rng(dim * 3), dim, 3);
+      append(B, to_matrix(std_normal_rng(dim * 3), dim, 3));
+      x[i] = std_normal_rng(3);
+    }
+    array[2] matrix[3, 3] C = batch_crossprod(A, B);
+    array[<= 4] matrix[dim, 3] D = batch_multiply(B, C);
+    array[2] matrix[dim, 3] E = batch_multiply(A, C[1]);
+    array[2] matrix[3, 3] F = batch_multiply(C[2], batch_transpose(C));
+    array[2] vector[dim] y = batch_multiply(A, x);
+    vector[dim] d = D[2][:, 1] + E[1][:, 2] + F[2][1, 3] * y[1] + y[2];
+    propose(q + eps * d / (1 + dot_self(d)), 0);
+  }
+}

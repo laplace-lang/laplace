@@ -303,8 +303,9 @@ only the JAX backend has batched targets.
   two points can be compared on the same data. The next step draws a new
   one (uniformly, with replacement).
 - **`lp` and `grad` are the batch estimate** at `q`, from the step that
-  moved there (on its batch, not this step's; on the first step, the
-  full density at the initial point).
+  moved there (on its batch, not this step's). A chain also starts on a
+  batch: on the first step they are the estimate at the initial point, on
+  a batch of its own, which is the one every call in `init { }` reads.
 - **Nothing reads the full data.** `log_density`, `log_density_grad`,
   `leapfrog`, the Hessian built-ins and `propose` are refused: an accept
   test on noisy estimates is biased. End a step with `move`.
