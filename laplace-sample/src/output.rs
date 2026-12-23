@@ -67,7 +67,7 @@ fn group(columns: &[String]) -> Vec<Variable> {
     type Cell = (Option<Vec<usize>>, usize);
     let mut cells: HashMap<&str, Vec<Cell>> = HashMap::new();
     for (at, column) in columns.iter().enumerate() {
-        let (name, rest) = column.split_once('.').map_or((column.as_str(), ""), |x| x);
+        let (name, rest) = column.split_once('.').unwrap_or((column.as_str(), ""));
         let index = rest
             .split('.')
             .filter(|s| !s.is_empty())
