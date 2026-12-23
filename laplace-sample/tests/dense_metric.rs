@@ -16,19 +16,16 @@ use std::sync::Arc;
 
 use laplace_sample::adapt::Adapt;
 use laplace_sample::kernel::{InvMetric, Kernel, Tuning};
-use laplace_sample::lapkernel::kernel::{InterpretedKernel, LapKernelFile};
+use laplace_sample::lapis::kernel::{InterpretedKernel, LapisFile};
 use laplace_sample::runner::{chain_rng, run_chain, Init};
 use laplace_sample::state::ChainState;
 use laplace_sample::target::analytic::{DiagGaussian, Gaussian};
 use laplace_sample::target::Target;
 use nalgebra::DMatrix;
 
-fn fixture(name: &str) -> Arc<LapKernelFile> {
-    let p = format!(
-        "{}/tests/fixtures/{name}.lapkernel",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    Arc::new(LapKernelFile::load(std::path::Path::new(&p)).unwrap())
+fn fixture(name: &str) -> Arc<LapisFile> {
+    let p = format!("{}/tests/fixtures/{name}.lapis", env!("CARGO_MANIFEST_DIR"));
+    Arc::new(LapisFile::load(std::path::Path::new(&p)).unwrap())
 }
 
 /// Every saved state, plus every step's acceptance probability.
@@ -205,10 +202,7 @@ mod bridgestan {
     use laplace_sample::suite::{self, Counts};
 
     fn fixture_path(name: &str) -> String {
-        format!(
-            "{}/tests/fixtures/{name}.lapkernel",
-            env!("CARGO_MANIFEST_DIR")
-        )
+        format!("{}/tests/fixtures/{name}.lapis", env!("CARGO_MANIFEST_DIR"))
     }
 
     /// Minimum bulk ESS per second of sampling, the largest |z|, and the
@@ -339,9 +333,10 @@ mod bridgestan {
                 init: vec![],
                 set: vec![],
                 output_dir: tmp.path().to_path_buf(),
+                output: Default::default(),
                 hessian: None,
             };
-            std::fs::read_to_string(&sample(&args).unwrap()[0]).unwrap()
+            std::fs::read_to_string(&sample(&args).unwrap().files[0]).unwrap()
         };
         let dense = run(fixture_path("am_dense"));
         assert!(dense.lines().any(|l| l == "# metric = dense_e"));

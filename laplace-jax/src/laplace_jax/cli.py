@@ -136,12 +136,12 @@ def run(cfg: dict, frames: Frames) -> None:
         if model.dim == 0:
             raise TargetError(f"the Stan model `{model.name}` has no parameters")
         names = model.unc_names
-    elif "lapkernel_target" in cfg:
+    elif "lapis_target" in cfg:
         # A .lapsampler's target { } (JAX step 5): laplace checked the data
         # and compiled the functions; the draws go back unconstrained.
         from .target import build
 
-        fn, names = build(cfg["lapkernel_target"])
+        fn, names = build(cfg["lapis_target"])
     else:
         fn, names = load_target(cfg["target"])
     dim = len(names)
@@ -249,8 +249,9 @@ def main() -> int:
         return 0
     except Exception as e:  # noqa: BLE001 - reported to laplace-sample
         from .run import ChainError, PrecisionError
+        from .target import DataError
 
-        if isinstance(e, (ChainError, TargetError, PrecisionError)):
+        if isinstance(e, (ChainError, DataError, TargetError, PrecisionError)):
             message = str(e)
         else:
             traceback.print_exc()

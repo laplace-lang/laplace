@@ -1,6 +1,6 @@
 # laplace-jax
 
-The runtime for laplace's experimental JAX backend. A `.lapkernel` kernel
+The runtime for laplace's experimental JAX backend. A `.lapis` kernel
 marked `: jax` is compiled to a Python module; this package runs it, many
 chains at once, on a log density written in JAX, on CPU or GPU.
 
@@ -34,14 +34,14 @@ laplace sample --backend jax --target gauss.py:logdensity --sampler mala --chain
 
 writes `gauss-1.csv` ... `gauss-1024.csv`, CmdStan-style, like the CPU
 backend (`cmdstanr::as_cmdstan_fit()` reads them). `--sampler` is `rwm`,
-`mala`, or a `.lapkernel` marked `: jax`. laplace runs this package with
+`mala`, or a `.lapis` marked `: jax`. laplace runs this package with
 `$LAPLACE_PYTHON`, else `python3`.
 
 The main path is a `.lapsampler` whose `target { }` writes the model in
 laplace's own language, compiled to JAX together with the kernel:
 
 ```
-// model.lapkernel
+// model.lapis
 functions {
   real normal_model(vector y, real mu, real sigma) {
     return normal_lpdf(y | mu, sigma) + normal_lpdf(mu | 0, 10)
@@ -56,7 +56,7 @@ sampler fit {
   target {
     data       { int<lower=0> N; vector[N] y; }
     parameters { real mu; real<lower=0> sigma; }
-    log_density = ./model.lapkernel::normal_model(y, mu, sigma);
+    log_density = ./model.lapis::normal_model(y, mu, sigma);
   }
   kernel { rest : mala(); }
 }
@@ -80,7 +80,7 @@ It is there to test kernels, as is `laplace sampler test <kernel>
 ## Running a compiled kernel
 
 ```sh
-laplace-sample sampler emit-jax mala.lapkernel -o mala.py
+laplace-sample sampler emit-jax mala.lapis -o mala.py
 ```
 
 ```python

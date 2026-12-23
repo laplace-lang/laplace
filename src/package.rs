@@ -362,38 +362,146 @@ fn first_inconsistent_visibility(
 
 /// Where a kernel package keeps its kernels.
 pub const KERNELS_DIR: &str = "kernels";
-pub const LAPKERNEL_EXTENSION: &str = "lapkernel";
+/// The extension of a Lapis source file (kernels and model functions).
+pub const LAPIS_EXTENSION: &str = "lapis";
+/// The extension Lapis files had before 0.7 (the language was called
+/// "lapkernel"). Still read, with a warning, until 1.0 drops it.
+pub const LEGACY_LAPIS_EXTENSION: &str = "lapkernel";
 
-/// The kernels a kernel package provides: the stems of `kernels/*.lapkernel`,
+/// Is `ext` (without the dot) a Lapis file's extension, current or legacy?
+pub fn is_lapis_extension(ext: &str) -> bool {
+    ext == LAPIS_EXTENSION || ext == LEGACY_LAPIS_EXTENSION
+}
+
+/// Is `path` named like a Lapis file (`.lapis`, or the legacy `.lapkernel`)?
+pub fn is_lapis_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(is_lapis_extension)
+}
+
+/// Does `spec` (a command-line argument or a path in a `.lapsampler`) name a
+/// Lapis file?
+pub fn is_lapis_spec(spec: &str) -> bool {
+    is_lapis_path(Path::new(spec))
+}
+
+/// `dir/<stem>.lapis`, or `dir/<stem>.lapkernel` when only the legacy file
+/// exists. A package written before 0.7 keeps working; new files are
+/// `.lapis`.
+pub fn lapis_file(dir: &Path, stem: &str) -> PathBuf {
+    let current = dir.join(format!("{stem}.{LAPIS_EXTENSION}"));
+    let legacy = dir.join(format!("{stem}.{LEGACY_LAPIS_EXTENSION}"));
+    if !current.exists() && legacy.exists() {
+        legacy
+    } else {
+        current
+    }
+}
+
+/// The warning for a file still named `.lapkernel`, or `None`. Callers
+/// report it (the library never prints).
+pub fn legacy_extension_warning(path: &str) -> Option<String> {
+    legacy_extension_message(path).map(|m| format!("{path}: {m}"))
+}
+
+/// [`legacy_extension_warning`] without the leading path, for messages that
+/// carry their file separately (a checker diagnostic).
+pub fn legacy_extension_message(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    if p.extension().and_then(|e| e.to_str()) != Some(LEGACY_LAPIS_EXTENSION) {
+        return None;
+    }
+    let renamed = p.with_extension(LAPIS_EXTENSION);
+    let renamed = renamed.file_name().unwrap_or_default().to_string_lossy();
+    Some(format!(
+        "the .{LEGACY_LAPIS_EXTENSION} extension is renamed .{LAPIS_EXTENSION} (the language is \
+         now called Lapis); laplace 1.0 will no longer read .{LEGACY_LAPIS_EXTENSION} files. \
+         help: rename the file to {renamed}"
+    ))
+}
+
+/// The kernels a kernel package provides: the stems of `kernels/*.lapis`,
 /// sorted. Each is used as `package::stem` from a `.lapsampler`.
 pub fn kernel_names(package_dir: &Path) -> std::io::Result<Vec<String>> {
-    lapkernel_stems(&package_dir.join(KERNELS_DIR))
+    lapis_stems(&package_dir.join(KERNELS_DIR))
 }
 
 /// Where a model package keeps its model functions (JAX step 7).
 pub const MODELS_DIR: &str = "models";
 
-/// The `.lapkernel` files of a model package: the stems of
-/// `models/*.lapkernel`, sorted. A file's name is not part of any
+/// The `.lapis` files of a model package: the stems of
+/// `models/*.lapis`, sorted. A file's name is not part of any
 /// `package::name`: a target names the function.
 pub fn model_files(package_dir: &Path) -> std::io::Result<Vec<String>> {
-    lapkernel_stems(&package_dir.join(MODELS_DIR))
+    lapis_stems(&package_dir.join(MODELS_DIR))
 }
 
-fn lapkernel_stems(dir: &Path) -> std::io::Result<Vec<String>> {
+fn lapis_stems(dir: &Path) -> std::io::Result<Vec<String>> {
     if !dir.is_dir() {
         return Ok(vec![]);
     }
     let mut names: Vec<String> = fs::read_dir(dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| {
-            p.is_file() && p.extension().and_then(|x| x.to_str()) == Some(LAPKERNEL_EXTENSION)
-        })
+        .filter(|p| p.is_file() && is_lapis_path(p))
         .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
         .collect();
     names.sort();
+    // `mala.lapis` beside a leftover `mala.lapkernel` is one kernel:
+    // `lapis_file` reads the `.lapis` one.
+    names.dedup();
     Ok(names)
+}
+
+/// How many functions in a model package's `models/` files are marked
+/// `pub` (S3). Lexical, as the compiler never parses Lapis: a line that
+/// starts `pub <return type>`. Enough to refuse a package that would export
+/// nothing; laplace-sample checks the files themselves.
+pub fn lapis_public_function_count(package_dir: &Path) -> usize {
+    const TYPES: [&str; 7] = ["void", "int", "real", "vector", "matrix", "tuple", "array"];
+    let Ok(rd) = fs::read_dir(package_dir.join(MODELS_DIR)) else {
+        return 0;
+    };
+    rd.filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_lapis_path(p))
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .map(|src| {
+            src.lines()
+                .filter_map(|l| l.trim_start().strip_prefix("pub"))
+                .filter(|rest| {
+                    rest.starts_with(char::is_whitespace)
+                        && TYPES.iter().any(|t| {
+                            rest.trim_start().strip_prefix(t).is_some_and(|r| {
+                                r.starts_with(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            })
+                        })
+                })
+                .count()
+        })
+        .sum()
+}
+
+/// A kernel or model package's files still named `.lapkernel`, as paths
+/// relative to the package (`kernels/mala.lapkernel`), sorted.
+pub fn legacy_lapis_files(package_dir: &Path) -> Vec<String> {
+    let mut out = vec![];
+    for sub in [KERNELS_DIR, MODELS_DIR] {
+        let Ok(rd) = fs::read_dir(package_dir.join(sub)) else {
+            continue;
+        };
+        for p in rd.filter_map(|e| e.ok()).map(|e| e.path()) {
+            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some(LEGACY_LAPIS_EXTENSION)
+            {
+                if let Some(n) = p.file_name() {
+                    out.push(format!("{sub}/{}", n.to_string_lossy()));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 /// The shape a package's `kind` asks for, checked wherever the package
@@ -406,13 +514,9 @@ pub fn check_package_kind(package_dir: &Path, m: &PackageManifest) -> Result<(),
     }
 }
 
-/// What kernel and model packages share: no function sources, no
-/// `exports`, no dependencies (a `.lapkernel` imports nothing).
-fn check_lapkernel_package(
-    package_dir: &Path,
-    m: &PackageManifest,
-    what: &str,
-) -> Result<(), String> {
+/// What kernel and model packages share: no function sources and no
+/// `exports`.
+fn check_lapis_package(package_dir: &Path, m: &PackageManifest, what: &str) -> Result<(), String> {
     let sources = read_package_sources(package_dir).map_err(|e| e.to_string())?;
     if sources.files > 0 {
         return Err(format!(
@@ -425,15 +529,13 @@ fn check_lapkernel_package(
             "is a {what} package but lists `exports`, which only function libraries have"
         ));
     }
-    if !m.dependencies.is_empty() {
-        return Err(format!(
-            "is a {what} package with [dependencies]; a .lapkernel cannot import anything yet"
-        ));
-    }
+    // S2 (0.7): `[dependencies]` are what its `.lapis` files may import.
+    // That each is a kernel or model package is checked once the graph is
+    // resolved (`ResolveError::LapisPackageDependsOnFunctions`).
     Ok(())
 }
 
-/// The shape of a model package (`kind = "models"`): `models/*.lapkernel`,
+/// The shape of a model package (`kind = "models"`): `models/*.lapis`,
 /// and nothing a function library or a kernel package would have. That
 /// the files hold functions only is checked by `laplace-sample`, which can
 /// parse them.
@@ -441,20 +543,20 @@ pub fn check_model_package(package_dir: &Path, m: &PackageManifest) -> Result<()
     let io = |e: std::io::Error| format!("cannot be read: {e}");
     if model_files(package_dir).map_err(io)?.is_empty() {
         return Err(format!(
-            "is a model package with no {MODELS_DIR}/*.{LAPKERNEL_EXTENSION} files"
+            "is a model package with no {MODELS_DIR}/*.{LAPIS_EXTENSION} files"
         ));
     }
     if !kernel_names(package_dir).map_err(io)?.is_empty() {
         return Err(format!(
-            "is a model package but has {KERNELS_DIR}/*.{LAPKERNEL_EXTENSION} files; kernels \
+            "is a model package but has {KERNELS_DIR}/*.{LAPIS_EXTENSION} files; kernels \
              belong in a kernel package (`kind = \"kernels\"`)"
         ));
     }
-    check_lapkernel_package(package_dir, m, "model")
+    check_lapis_package(package_dir, m, "model")
 }
 
 /// The shape of a kernel package (`kind = "kernels"`), checked wherever the
-/// package manager copies one: `kernels/*.lapkernel` and nothing a function
+/// package manager copies one: `kernels/*.lapis` and nothing a function
 /// library would have. `Err` is the problem, worded to follow "`<name>`
 /// (<dir>) ...". The kernels themselves are checked by `laplace sampler
 /// check`, which can parse them; the compiler never does.
@@ -463,18 +565,18 @@ pub fn check_kernel_package(package_dir: &Path, m: &PackageManifest) -> Result<(
     let names = kernel_names(package_dir).map_err(io)?;
     if names.is_empty() {
         return Err(format!(
-            "is a kernel package with no {KERNELS_DIR}/*.{LAPKERNEL_EXTENSION} files"
+            "is a kernel package with no {KERNELS_DIR}/*.{LAPIS_EXTENSION} files"
         ));
     }
     if let Some(bad) = names.iter().find(|n| !manifest::is_valid_package_name(n)) {
         return Err(format!(
-            "has a kernel file named `{bad}.{LAPKERNEL_EXTENSION}`; kernel names are used as \
+            "has a kernel file named `{bad}.{LAPIS_EXTENSION}`; kernel names are used as \
              `{}::<name>`, so they follow the package-name rule: {}",
             m.name,
             manifest::PACKAGE_NAME_RULE
         ));
     }
-    check_lapkernel_package(package_dir, m, "kernel")
+    check_lapis_package(package_dir, m, "kernel")
 }
 
 /// Load `package_dir` into an [`InstalledPackage`] ready for codegen.
@@ -621,6 +723,46 @@ mod tests {
 
     fn manifest_toml(body: &str) -> String {
         body.to_string()
+    }
+
+    // ---- 0.7: `.lapkernel` renamed `.lapis` ----
+
+    #[test]
+    fn both_extensions_name_a_lapis_file_until_1_0() {
+        assert!(is_lapis_spec("./k/mala.lapis"));
+        assert!(is_lapis_spec("./k/mala.lapkernel"));
+        assert!(!is_lapis_spec("./k/mala.lapsampler"));
+        assert!(!is_lapis_spec("model.laplace"));
+        assert_eq!(legacy_extension_warning("a/mala.lapis"), None);
+        let w = legacy_extension_warning("a/mala.lapkernel").unwrap();
+        assert!(
+            w.starts_with("a/mala.lapkernel: the .lapkernel extension is renamed .lapis"),
+            "{w}"
+        );
+        assert!(w.ends_with("help: rename the file to mala.lapis"), "{w}");
+    }
+
+    #[test]
+    fn a_package_written_before_0_7_still_finds_its_kernels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernels = tmp.path().join(KERNELS_DIR);
+        fs::create_dir_all(&kernels).unwrap();
+        write(&kernels, "old.lapkernel", "kernel old { }\n");
+        write(&kernels, "new.lapis", "kernel new { }\n");
+        // Both, renamed half way: one kernel, read from the `.lapis` file.
+        write(&kernels, "both.lapis", "kernel both { }\n");
+        write(&kernels, "both.lapkernel", "kernel both { }\n");
+        assert_eq!(kernel_names(tmp.path()).unwrap(), ["both", "new", "old"]);
+        assert_eq!(lapis_file(&kernels, "old"), kernels.join("old.lapkernel"));
+        assert_eq!(lapis_file(&kernels, "both"), kernels.join("both.lapis"));
+        assert_eq!(
+            lapis_file(&kernels, "missing"),
+            kernels.join("missing.lapis")
+        );
+        assert_eq!(
+            legacy_lapis_files(tmp.path()),
+            ["kernels/both.lapkernel", "kernels/old.lapkernel"]
+        );
     }
 
     #[test]
@@ -848,17 +990,17 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let m = kernel_manifest();
         let err = check_kernel_package(tmp.path(), &m).unwrap_err();
-        assert!(err.contains("no kernels/*.lapkernel"), "{err}");
+        assert!(err.contains("no kernels/*.lapis"), "{err}");
 
         fs::create_dir(tmp.path().join("kernels")).unwrap();
         write(
             &tmp.path().join("kernels"),
-            "mala.lapkernel",
+            "mala.lapis",
             "kernel mala { step { move(q); } }\n",
         );
         write(
             &tmp.path().join("kernels"),
-            "pmala.lapkernel",
+            "pmala.lapis",
             "kernel pmala { step { move(q); } }\n",
         );
         write(&tmp.path().join("kernels"), "notes.txt", "not a kernel\n");
@@ -874,19 +1016,18 @@ mod tests {
         with_deps
             .dependencies
             .insert("x".into(), manifest::Dependency::Range("^1".into()));
-        assert!(check_kernel_package(tmp.path(), &with_deps)
-            .unwrap_err()
-            .contains("[dependencies]"));
+        // S2 (0.7): a kernel package may import kernel and model packages.
+        assert_eq!(check_kernel_package(tmp.path(), &with_deps), Ok(()));
 
         write(
             &tmp.path().join("kernels"),
-            "my-kernel.lapkernel",
+            "my-kernel.lapis",
             "kernel k { step { move(q); } }\n",
         );
         assert!(check_kernel_package(tmp.path(), &m)
             .unwrap_err()
-            .contains("my-kernel.lapkernel"));
-        fs::remove_file(tmp.path().join("kernels/my-kernel.lapkernel")).unwrap();
+            .contains("my-kernel.lapis"));
+        fs::remove_file(tmp.path().join("kernels/my-kernel.lapis")).unwrap();
 
         write(tmp.path(), "helpers.stan", "real f() { return 1; }\n");
         assert!(check_kernel_package(tmp.path(), &m)

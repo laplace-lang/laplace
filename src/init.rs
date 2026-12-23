@@ -39,6 +39,15 @@ pub enum InitError {
         expected: &'static str,
     },
 
+    #[error(
+        "`{name}` cannot be a package name: {}",
+        crate::manifest::PACKAGE_NAME_RULE
+    )]
+    BadName { name: String },
+
+    #[error("{0} already exists; not overwriting it")]
+    Exists(PathBuf),
+
     #[error(transparent)]
     Io(#[from] std::io::Error),
 
@@ -332,6 +341,85 @@ pub fn example_test(package: &str, scan: &SourceScan) -> String {
          \x20 expect_true(1);\n\
          }}\n"
     )
+}
+
+/// `laplace new library <name>`: a new function library in `dir/<name>/`,
+/// with one documented `pub` function and a test covering it. Returns the
+/// files created, relative to `dir`. `init` adopts an existing directory;
+/// this starts from nothing, as `laplace new kernel` and `new model` do.
+pub fn new_library(name: &str, dir: &Path) -> Result<Vec<PathBuf>, InitError> {
+    new_library_with(name, dir, &metadata::detect(dir))
+}
+
+/// What `laplace new library` prints.
+pub fn new_library_summary(name: &str, files: &[PathBuf]) -> String {
+    let created: String = files
+        .iter()
+        .map(|f| format!("  created {}\n", f.display()))
+        .collect();
+    format!("{created}test it with `laplace test`, run in {name}/")
+}
+
+/// [`new_library`] with the metadata already detected.
+pub fn new_library_with(
+    name: &str,
+    dir: &Path,
+    detected: &Detected,
+) -> Result<Vec<PathBuf>, InitError> {
+    if !crate::manifest::is_valid_package_name(name) {
+        return Err(InitError::BadName {
+            name: name.to_string(),
+        });
+    }
+    let root = dir.join(name);
+    if root.exists() {
+        return Err(InitError::Exists(root));
+    }
+    let mut doc = DocumentMut::new();
+    doc["name"] = toml_edit::value(name);
+    doc["version"] = toml_edit::value("0.1.0");
+    add_missing_metadata(&mut doc, detected);
+
+    let files = [
+        (PathBuf::from("laplace.toml"), doc.to_string()),
+        (
+            PathBuf::from(format!("{name}.laplacelib")),
+            "// Functions marked `pub` can be called by whoever imports this package;\n\
+             // the others are its private helpers.\n\
+             \n\
+             // @laplace\n\
+             // @brief x shifted and scaled to mean 0 and standard deviation 1.\n\
+             // @param x At least two values, not all equal.\n\
+             // @return (x - mean(x)) / sd(x)\n\
+             pub vector standardize(vector x) {\n\
+             \x20 return (x - mean(x)) / sd(x);\n\
+             }\n"
+            .to_string(),
+        ),
+        (
+            Path::new(crate::testing::TESTS_DIR).join(format!("{name}.laplacetest")),
+            format!(
+                "// Run with `laplace test` (needs CmdStan). Take expected values from an\n\
+                 // independent source (R, SciPy, a closed form) and say which one.\n\
+                 \n\
+                 // By hand: the mean of 1, 2, 3 is 2 and their standard deviation is 1.\n\
+                 test \"standardize: 1, 2, 3\" {{\n\
+                 \x20 vector[3] got = {name}::standardize([1, 2, 3]');\n\
+                 \x20 expect_near(got, [-1, 0, 1]', 1e-12);\n\
+                 }}\n"
+            ),
+        ),
+    ];
+    let mut created = vec![];
+    for (file, text) in files {
+        let path = root.join(&file);
+        fs::create_dir_all(path.parent().expect("inside the package"))?;
+        fs::write(&path, text)?;
+        created.push(Path::new(name).join(file));
+    }
+    ignore_build_dir(&root)?;
+    created.push(Path::new(name).join(".gitignore"));
+    Ok(created)
 }
 
 /// Why an `exports` entry no longer belongs there.
@@ -1083,5 +1171,36 @@ pub real fancy() {
         // An explicitly empty `authors` is still reported as a gap.
         assert!(summary.gaps.authors);
         assert_eq!(summary.gaps.license, None);
+    }
+
+    #[test]
+    fn a_new_library_parses_and_its_test_covers_its_function() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = new_library_with("stats", dir.path(), &Detected::default()).unwrap();
+        let shown: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+        assert_eq!(
+            shown,
+            [
+                "stats/laplace.toml",
+                "stats/stats.laplacelib",
+                "stats/tests/stats.laplacetest",
+                "stats/.gitignore"
+            ]
+        );
+        let root = dir.path().join("stats");
+        assert_eq!(
+            manifest::read_package_manifest(&root.join("laplace.toml"))
+                .unwrap()
+                .name,
+            "stats"
+        );
+        let scan = scan(&root).unwrap();
+        assert_eq!(scan.already_pub, ["standardize"]);
+        assert!(scan.pub_undocumented.is_empty());
+
+        let again = new_library_with("stats", dir.path(), &Detected::default());
+        assert!(matches!(again, Err(InitError::Exists(_))));
+        let bad = new_library_with("my__lib", dir.path(), &Detected::default());
+        assert!(matches!(bad, Err(InitError::BadName { .. })));
     }
 }

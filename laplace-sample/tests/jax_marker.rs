@@ -32,13 +32,13 @@ fn draws(path: &str) -> Vec<Vec<f64>> {
 
 #[test]
 fn a_marked_kernel_runs_exactly_like_the_unmarked_one() {
-    let shipped = concat!(env!("CARGO_MANIFEST_DIR"), "/kernels/mala.lapkernel");
+    let shipped = concat!(env!("CARGO_MANIFEST_DIR"), "/kernels/mala.lapis");
     // The shipped twin is marked (it runs on the JAX backend too).
     let src = std::fs::read_to_string(shipped).unwrap();
     assert!(src.contains("kernel mala : jax(float32) {"));
     let dir = env!("CARGO_TARGET_TMPDIR");
-    let plain = format!("{dir}/jax_marker_plain_mala.lapkernel");
-    let marked = format!("{dir}/jax_marker_marked_mala.lapkernel");
+    let plain = format!("{dir}/jax_marker_plain_mala.lapis");
+    let marked = format!("{dir}/jax_marker_marked_mala.lapis");
     std::fs::write(
         &plain,
         src.replace("kernel mala : jax(float32) {", "kernel mala {"),

@@ -1,11 +1,11 @@
 # Kernel function library
 
-Every function a `.lapkernel` can call without defining it. A kernel step
+Every function a `.lapis` can call without defining it. A kernel step
 runs in laplace-sample's interpreter, not as compiled Stan, so a kernel
 gets **this list, not Stan's whole library**. The source of truth is the
-registry in `laplace-sampler-syntax/src/lapkernel/builtins.rs` and
+registry in `laplace-sampler-syntax/src/lapis/builtins.rs` and
 `builtins/stdlib.rs` (names, type rules, docs) and
-`laplace-sample/src/lapkernel/natives.rs` and `natives/stdlib.rs` (what each
+`laplace-sample/src/lapis/natives.rs` and `natives/stdlib.rs` (what each
 one computes). A test checks that the two lists agree, and the deterministic
 functions are checked against SciPy to 1e-12. Editors show the same text on
 hover.
@@ -168,15 +168,14 @@ for an `int`.
 
 ## Matrices
 
-There are no arrays and no slices (`m[:, j]`) in a kernel. A set of K
-vectors is a `matrix[dim, K]`, one vector per column, and these functions
-move whole rows and columns in and out. Indexing is 1-based, and `m[i, j]`
-still reads or writes one element.
+A set of K vectors is a `matrix[dim, K]`, one vector per column. These
+functions move whole rows and columns in and out; slices do the same for
+columns (`y[:, j] = v;`). Indexing is 1-based.
 
 A function cannot change its argument, so `set_col` and `set_row` return a
 new matrix. Assign it back:
 
-```lapkernel
+```lapis
 matrix[dim, K] y;
 for (j in 1:K) {
   y = set_col(y, j, q + s .* std_normal_rng(dim));
@@ -201,9 +200,8 @@ Each `set_` call copies the matrix: filling all K columns of a
 `matrix[dim, K]` costs O(dim·K²), which is negligible at the sizes a kernel
 works with.
 
-`*` already multiplies matrix × vector and matrix × matrix. There is no
-transpose operator (`'`) in a kernel; `crossprod`, `tcrossprod` and the
-`mdivide_` functions cover the usual uses.
+`*` already multiplies matrix × vector and matrix × matrix, and `A'` is the
+transpose.
 
 ## Linear algebra
 
@@ -218,6 +216,7 @@ transpose operator (`'`) in a kernel; `crossprod`, `tcrossprod` and the
 | `eigenvalues_sym(m)`, `eigenvectors_sym(m)` | eigen-decomposition of a symmetric m | ascending, as Stan; vectors as columns |
 | `eigendecompose_sym(m)` | `(eigenvectors, eigenvalues)` as one tuple | *experimental (extensions A1)*; Stan's order, the same values as the two above; an error unless symmetric |
 | `crossprod(m)`, `tcrossprod(m)` | m' m, m m' | |
+| `crossprod(A, B)`, `tcrossprod(A, B)` | A' B, A B' | a laplace extension (Stan's take one matrix) |
 | `multiply_lower_tri_self_transpose(L)` | L L' | reads the lower triangle only |
 | `quad_form(A, v)` | v' A v | |
 | `mdivide_left(A, b)` | A⁻¹ b | through LU; b a vector or matrix |
@@ -235,6 +234,24 @@ transpose operator (`'`) in a kernel; `crossprod`, `tcrossprod` and the
 | `chol2inv(L)` | (L L')⁻¹ | from the Cholesky factor |
 | `rows_dot_product(a, b)`, `rows_dot_self(m)` | per-row dot products, as a vector | |
 | `symmetrize_from_lower_tri(m)` | the symmetric matrix with m's lower triangle | |
+
+## Stacks of matrices
+
+A stack of B matrices is an `array[B] matrix[M, K]` (or `array[<= B]`).
+These work element by element along the array, and on JAX each is one
+batched product. They are laplace extensions: Stan writes the loop.
+
+| Function | Value | Notes |
+| --- | --- | --- |
+| `batch_multiply(A, B)` | A[i] B[i] | A, B `array[] matrix` |
+| `batch_multiply(A, W)`, `batch_multiply(W, B)` | A[i] W, W B[i] | the `matrix` W is shared by every element |
+| `batch_multiply(A, x)` | A[i] x[i] | x an `array[] vector`; the result too |
+| `batch_crossprod(A, B)` | A[i]' B[i] | |
+| `batch_transpose(A)` | A[i]' | |
+
+Two arrays must be equally long, which is checked when it runs; the result
+is as long as the first array. Matrix sizes are checked with the kernel
+where they are known.
 
 ## Gaussian-process covariances
 
@@ -318,6 +335,9 @@ Vectors and arrays must have the same length.
 | `poisson_lpmf(n \| lambda)`, `poisson_log_lpmf(n \| alpha)` | |
 | `neg_binomial_2_lpmf(n \| mu, phi)`, `neg_binomial_2_log_lpmf(n \| eta, phi)` | mean mu (or exp(eta)), precision phi; accurate for large phi |
 | `categorical_lpmf(k \| theta)`, `categorical_logit_lpmf(k \| beta)` | |
+| `ordered_logistic_lpmf(k \| eta, c)` | k in 1..size(c) + 1; the cutpoints c increase (an `ordered` parameter) |
+| `dirichlet_lpdf(theta \| alpha)` | theta a simplex |
+| `lkj_corr_cholesky_lpdf(L \| eta)` | L a `cholesky_factor_corr`; reads its diagonal only |
 
 ## Checks and constants
 
@@ -351,24 +371,20 @@ which lets the SoftAbs map be one vector expression, 32% faster), not a
 `softabs_metric`.
 - **In one kernel** it is a function in the kernel's own `functions { }`
   block (`softabs` in
-  `laplace-sample/tests/fixtures/smmala_softabs.lapkernel`).
+  `laplace-sample/tests/fixtures/smmala_softabs.lapis`).
 - **In a kernel package** it belongs to the package, written once and
   shared by every kernel that needs it (*experimental*, extensions A5).
   Put a `functions { }` block outside the kernel, typically in a file
-  holding only shared functions, such as `kernels/common.lapkernel`. See
+  holding only shared functions, such as `kernels/common.lapis`. See
   Level 3, "Shared functions".
 
 ## Candidates, not yet added
 
-- **A transpose operator** (`m'`) and a `row_vector` type: a grammar change,
-  so not a library addition. `crossprod`, `tcrossprod` and `mdivide_` cover
-  most uses.
-- **Fixed-size arrays** (`array[K] vector[dim]`): a grammar change. Use the
-  columns of a matrix, or (*experimental*, A4) a growable `array[] T`.
+- **A `row_vector` type**: a grammar change, so not a library addition.
+  `row(m, i)` gives a row as a `vector`.
 - **Integer `min`/`max`/`abs`**: they return `real` today, and changing
   that would change what existing kernels compute.
 - **More distributions** as needed: `frechet`, `wishart`,
-  `lkj_corr_cholesky` (with the `cholesky_factor_corr` parameter type),
   `neg_binomial`. Each is one row in each stdlib file, and one term in
   the Stan check (`laplace-sample/tests/jax_targets.rs`).
 - From the original list, all shipped: the Hessian and Hessian-vector

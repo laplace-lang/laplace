@@ -34,7 +34,7 @@ pub struct StepInfo {
     pub treedepth: Option<u64>,
     pub n_leapfrog: Option<u64>,
     pub extra: Vec<(&'static str, f64)>,
-    /// `stat("name", v)` values a `.lapkernel` step reported (E3), in first-
+    /// `stat("name", v)` values a `.lapis` step reported (E3), in first-
     /// report order, one per name (the last value reported).
     pub stats: Vec<(String, f64)>,
     /// Per-block statistics of a composite step (Phase 3), in the order the
@@ -99,7 +99,7 @@ pub struct Tuning {
 }
 
 /// An inverse metric. The built-in Rust kernels take only [`InvMetric::Diag`];
-/// a `.lapkernel` takes whichever its `@adapt(metric)` declares (E1).
+/// a `.lapis` takes whichever its `@adapt(metric)` declares (E1).
 #[derive(Clone, Debug, PartialEq)]
 pub enum InvMetric {
     Diag(Vec<f64>),
@@ -114,7 +114,7 @@ impl InvMetric {
         match self {
             InvMetric::Diag(v) => Ok(v),
             InvMetric::Dense(_) => anyhow::bail!(
-                "{kernel} has a diagonal metric only; a dense metric needs a .lapkernel \
+                "{kernel} has a diagonal metric only; a dense metric needs a .lapis \
                  that tags a matrix[dim, dim] @adapt(metric)"
             ),
         }
@@ -126,7 +126,7 @@ impl InvMetric {
 /// kernel (the population context).
 pub enum Node<'a> {
     Adapt(&'a mut crate::adapt::Adapt),
-    Interpreted(&'a mut crate::lapkernel::kernel::InterpretedKernel),
+    Interpreted(&'a mut crate::lapis::kernel::InterpretedKernel),
 }
 
 /// Not `Send`: a kernel is built and used inside its own chain's thread
@@ -145,7 +145,7 @@ pub trait Kernel {
     fn source(&self) -> std::borrow::Cow<'static, str>;
 
     /// The version recorded in the provenance line: the laplace-sample
-    /// version for built-ins, `local` for a `.lapkernel` file.
+    /// version for built-ins, `local` for a `.lapis` file.
     fn version(&self) -> String {
         crate::VERSION.to_string()
     }
@@ -205,7 +205,7 @@ pub trait Kernel {
         Ok(())
     }
 
-    /// The trajectory length L (E6, a `.lapkernel`'s
+    /// The trajectory length L (E6, a `.lapis`'s
     /// `@adapt(trajectory_length)` value); `None` for a kernel without one.
     fn trajectory_length(&self) -> Option<f64> {
         None

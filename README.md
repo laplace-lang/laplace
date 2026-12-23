@@ -334,6 +334,12 @@ will require both, and refuses a `license` that isn't an SPDX expression.
 `laplace doc <pkg>` shows them (see
 [Looking up documentation](#looking-up-documentation)).
 
+### Starting a library with `laplace new library`
+
+`laplace new library stats` creates `stats/` with a `laplace.toml`, a
+`stats.laplacelib` holding one documented `pub` function, and a test that
+covers it. For a directory that already has Stan code, use `laplace init`.
+
 ### Scaffolding the manifest with `laplace init`
 
 Rather than hand-writing `laplace.toml`, run `laplace init` inside a
@@ -850,7 +856,8 @@ adding one dependency never silently bumps the rest of your graph.
 > nothing below changes `laplace build` or its output.
 
 The optional `laplace-sample` binary runs a built model through BridgeStan
-with another sampler, and writes CmdStan-style CSVs that cmdstanr reads:
+with another sampler, and writes CmdStan-style CSVs that cmdstanr reads (or
+one NumPy `.npz` with `--output-format npz`):
 
 ```sh
 laplace sample model.laplace --data data.json --sampler mala
@@ -862,7 +869,7 @@ There are three levels:
 
 - **Pick a sampler** (`--sampler mala`).
 - **Compose kernels over parameter blocks** in a `.lapsampler`.
-- **Write your own kernel** in a `.lapkernel`.
+- **Write your own kernel** in a `.lapis`.
 
 Composition is a tool for geometry NUTS handles poorly, not a way to go
 faster: on every well-behaved model measured, plain NUTS was more
@@ -875,21 +882,21 @@ efficient. See
 > Experimental in laplace 0.3.0, with the custom samplers they serve.
 
 A package can hold sampler kernels instead of functions. Its manifest says
-`kind = "kernels"`, and its kernels are `.lapkernel` files under `kernels/`:
+`kind = "kernels"`, and its kernels are `.lapis` files under `kernels/`:
 
 ```toml
 # langevin/laplace.toml
 name = "langevin"
 version = "0.1.0"
 kind = "kernels"
-laplace = ">=0.3"   # required for kernel packages, see below
+laplace = ">=0.7"   # required for kernel packages, see below
 ```
 
 ```text
 langevin/
   laplace.toml
-  kernels/mala.lapkernel     # used as langevin::mala
-  kernels/pmala.lapkernel    # used as langevin::pmala
+  kernels/mala.lapis     # used as langevin::mala
+  kernels/pmala.lapis    # used as langevin::pmala
 ```
 
 `laplace add`, `install`, `update` and `--path` treat it like any package:
@@ -897,16 +904,21 @@ it is locked with a checksum, and its lock entry says `kind = "kernels"`.
 Its kernels are used from a `.lapsampler` (`library { import langevin }`,
 then `langevin::mala`), run by the optional `laplace-sample` binary; a
 model cannot import a kernel package, and a function library cannot depend
-on one. A kernel package holds only `kernels/*.lapkernel`: no `.stan` or
-`.laplacelib` sources, no `exports`, no `[dependencies]`. A manifest
-without `kind` is a function library, exactly as before.
+on one. A kernel package holds only `kernels/*.lapis`: no `.stan` or
+`.laplacelib` sources and no `exports`. Its `[dependencies]` may name
+kernel and model packages, whose public functions its `.lapis` files call
+after `library { import pkg }` as `pkg::f(...)` (laplace 0.7); a Stan
+function library is refused. A manifest without `kind` is a function
+library, exactly as before.
 
-**Why `laplace = ">=0.3"` is required.** laplace 0.2 and older don't know
+**Why the `laplace` requirement.** laplace 0.7 is the first that reads
+`.lapis` files and `pub`, so `laplace new kernel` writes `>=0.7`. At least
+`>=0.3` is required of every kernel package: laplace 0.2 and older don't know
 `kind` and would quietly install a kernel package as an empty function
 library, and `laplace add`/`update` there would rewrite your lock without
 its `kind`. With the requirement, every command of an older compiler that
 touches the package (`install`, `add`, `update`, `doc`, and `build` of a
-model that imports it) stops with `requires laplace >=0.3 ... laplace
+model that imports it) stops with `requires laplace >=0.7 ... laplace
 self-update`, and the lock is never rewritten. Building a model that doesn't
 import the kernel package still works, and gives the same output. laplace
 refuses to lock a kernel package without the requirement.

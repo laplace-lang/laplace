@@ -53,6 +53,74 @@ fn test(pkg: &Path, extra: &[&str]) -> (bool, String, String) {
     cli(pkg, &args)
 }
 
+/// S2 (0.7): a model package imports another model package. Its tests
+/// take the dependency from the package's own laplace.lock, the JAX
+/// lowering calls it as `core__prior`, and coverage counts only the
+/// package's own functions.
+#[test]
+#[ignore = "needs Python with jax (LAPLACE_PYTHON)"]
+fn a_model_package_calls_the_model_package_it_imports() {
+    use laplace::manifest::PackageKind;
+    use laplace::resolve::lockfile::{write_lockfile, LockedPackage, Lockfile};
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = scaffold(tmp.path());
+    let core = tmp.path().join("core");
+    std::fs::create_dir_all(core.join("models")).unwrap();
+    std::fs::write(
+        core.join("laplace.toml"),
+        "name = \"core\"\nversion = \"0.1.0\"\nkind = \"models\"\nlaplace = \">=0.5\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        core.join("models/core.lapis"),
+        "functions {\n  pub real prior(real mu) { return normal_lpdf(mu | 0, 10); }\n}\n",
+    )
+    .unwrap();
+    write_lockfile(
+        &pkg.join("laplace.lock"),
+        &Lockfile {
+            root: vec!["core".into()],
+            packages: vec![LockedPackage {
+                kind: PackageKind::Models,
+                ..LockedPackage::leaf("core", "0.1.0", "sha256:0", "path+../core")
+            }],
+        },
+    )
+    .unwrap();
+    let model = pkg.join("models/normal.lapis");
+    let src = std::fs::read_to_string(&model).unwrap();
+    assert!(src.contains("+ normal_lpdf(mu | 0, 10)"), "{src}");
+    std::fs::write(
+        &model,
+        format!(
+            "library {{\n  import core\n}}\n\n{}",
+            src.replace("+ normal_lpdf(mu | 0, 10)", "+ core::prior(mu)")
+        ),
+    )
+    .unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_laplace-sample"));
+    let out = c
+        .current_dir(&pkg)
+        .args(["sampler", "test-models", ".", "--require-coverage"])
+        .env("HOME", tmp.path())
+        .env("LAPLACE_JAX_CACHE", tmp.path().join("cache"))
+        .env("PYTHONPATH", repo().join("laplace-jax/src"))
+        .envs(std::env::var("LAPLACE_PYTHON").map(|p| ("LAPLACE_PYTHON", p)))
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    // The same expected values as without the import: the same density.
+    assert!(stdout.contains("2 passed, 0 failed"), "{stdout}");
+    assert!(
+        stdout.contains("every function of `stats` is reached by a case (1)"),
+        "{stdout}"
+    );
+}
+
 #[test]
 #[ignore = "needs Python with jax (LAPLACE_PYTHON)"]
 fn a_new_model_package_passes_its_own_tests() {
@@ -86,7 +154,7 @@ fn every_kind_of_argument_reaches_the_function() {
     let tmp = tempfile::tempdir().unwrap();
     let pkg = scaffold(tmp.path());
     std::fs::write(
-        pkg.join("models/logistic.lapkernel"),
+        pkg.join("models/logistic.lapis"),
         "functions {\n  real logistic(matrix X, vector beta, array[] int y, int k) {\n    \
          return bernoulli_logit_lpmf(y | X * beta) + k * normal_lpdf(beta | 0, 1);\n  }\n}\n",
     )
@@ -125,7 +193,7 @@ fn wrong_values_and_broken_gradients_fail() {
     let tmp = tempfile::tempdir().unwrap();
     let pkg = scaffold(tmp.path());
     append(
-        &pkg.join("models/normal.lapkernel"),
+        &pkg.join("models/normal.lapis"),
         "functions {\n  real kinked(real a) { return -sqrt(square(a - 0.9)); }\n}\n",
     );
     append(
@@ -165,7 +233,7 @@ fn coverage_and_package_shape_are_enforced() {
     let tmp = tempfile::tempdir().unwrap();
     let pkg = scaffold(tmp.path());
     append(
-        &pkg.join("models/normal.lapkernel"),
+        &pkg.join("models/normal.lapis"),
         "functions {\n  real unused(real a) { return a; }\n}\n",
     );
     let (ok, out, err) = test(&pkg, &[]);
@@ -180,14 +248,14 @@ fn coverage_and_package_shape_are_enforced() {
 
     // A kernel has no place in a model package.
     std::fs::write(
-        pkg.join("models/walk.lapkernel"),
+        pkg.join("models/walk.lapis"),
         "kernel walk {\n  step {\n    move(q);\n  }\n}\n",
     )
     .unwrap();
     let (ok, out, err) = test(&pkg, &[]);
     assert!(!ok, "{out}{err}");
     assert!(
-        err.contains("models/walk.lapkernel: holds a kernel; a model package holds functions only"),
+        err.contains("models/walk.lapis: holds a kernel; a model package holds functions only"),
         "{err}"
     );
 }

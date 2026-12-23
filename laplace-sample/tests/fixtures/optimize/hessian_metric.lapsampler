@@ -2,7 +2,7 @@
 // there, kept; dense Adaptive Metropolis adapts only its step size.
 sampler hessian_metric {
   kernel {
-    rest : adapt(../am_dense.lapkernel)
+    rest : adapt(../am_dense.lapis)
   }
   init {
     optimize(starts = 4);

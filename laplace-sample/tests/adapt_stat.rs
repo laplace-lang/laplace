@@ -1,9 +1,9 @@
 //! Extensions Phase A3: generalized adaptation targets (E3) on real kernels.
 //!
 //! - A3.2: generalized HMC ends in `move()` and adapts through
-//!   `stat("accept", a)` (`tests/fixtures/ghmc.lapkernel`).
+//!   `stat("accept", a)` (`tests/fixtures/ghmc.lapis`).
 //! - A3.3: static HMC adapts toward an energy-error statistic that grows
-//!   with the step size (`tests/fixtures/hmc_energy.lapkernel`).
+//!   with the step size (`tests/fixtures/hmc_energy.lapis`).
 //!
 //! The adaptation checks use the analytic standard normal and run by
 //! default. The SBC checks need BridgeStan and are ignored:
@@ -18,10 +18,7 @@ use laplace_sample::target::analytic::DiagGaussian;
 use laplace_sample::target::Target;
 
 fn fixture(name: &str) -> String {
-    format!(
-        "{}/tests/fixtures/{name}.lapkernel",
-        env!("CARGO_MANIFEST_DIR")
-    )
+    format!("{}/tests/fixtures/{name}.lapis", env!("CARGO_MANIFEST_DIR"))
 }
 
 const SEEDS: [u64; 5] = [11, 22, 33, 44, 55];

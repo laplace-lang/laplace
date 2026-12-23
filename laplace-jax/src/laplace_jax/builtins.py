@@ -1,4 +1,4 @@
-"""The `.lapkernel` built-ins, in JAX, with the kernel language's semantics.
+"""The `.lapis` built-ins, in JAX, with the kernel language's semantics.
 
 Emitted kernels call them as `_b.<name>(...)`, with the same name and
 argument order as in the kernel source. What each one means is documented
@@ -20,7 +20,7 @@ result is NaN, or the index is clamped. Kernels that pass the checker and
 run correctly on the Rust backend never reach those cases.
 
 The list `__all__` is the set of built-ins the JAX backend supports. The
-compiler keeps the same list (`lapkernel::jax_emit::LOWERED`), and refuses
+compiler keeps the same list (`lapis::jax_emit::LOWERED`), and refuses
 a kernel that calls anything else; a test keeps the two in step.
 """
 
@@ -583,9 +583,15 @@ def neg_binomial_2_log_lpmf(n, eta, phi):
     return _sum_pmf(ok, mask, jnp.where(n < 0, -jnp.inf, lp))
 
 
+def _tolerance(x):
+    """How far a checked identity (a sum of 1, symmetry) may be off: Stan's
+    1e-8, or in float32, whose rounding is larger than that, 1e-5."""
+    return 1e-8 if jnp.result_type(x) == jnp.float64 else 1e-5
+
+
 def _simplex_ok(theta):
     return (jnp.all(jnp.isfinite(theta) & (theta >= 0))
-            & (jnp.abs(jnp.sum(theta) - 1.0) <= 1e-8))
+            & (jnp.abs(jnp.sum(theta) - 1.0) <= _tolerance(theta)))
 
 
 def _category(k, n):
@@ -605,6 +611,51 @@ def categorical_logit_lpmf(k, beta):
     i, inside = _category(k, beta.shape[0])
     lp = jnp.where(inside, beta[i] - jax.scipy.special.logsumexp(beta), -jnp.inf)
     return _sum_pmf(True, mask, lp)
+
+
+def ordered_logistic_lpmf(k, eta, c):
+    """log(inv_logit(eta - c[k-1]) - inv_logit(eta - c[k])), as a product of
+    terms that stay accurate in both tails: inv_logit(x) - inv_logit(y) =
+    inv_logit(x) inv_logit(-y) (1 - exp(y - x))."""
+    k, mask = _ints(k)
+    c = jnp.asarray(c, float)
+    n = c.shape[0]
+    gaps = c[1:] - c[:-1]
+    ok = jnp.all(jnp.isfinite(c)) & jnp.all(gaps > 0) & jnp.all(jnp.isfinite(eta))
+    if n == 0:  # one category
+        lp = jnp.zeros(jnp.broadcast_shapes(jnp.shape(k), jnp.shape(eta)))
+        return _sum_pmf(ok, mask, jnp.where(k == 1, lp, -jnp.inf))
+    i, inside = _category(k, n + 1)
+    # Per category: the cutpoint below and above, and log(1 - exp(-gap)).
+    below, above = c[jnp.clip(i - 1, 0, n - 1)], c[jnp.clip(i, 0, n - 1)]
+    middle = log1m_exp(-jnp.where(gaps > 0, gaps, 1.0))
+    gap = jnp.concatenate([jnp.zeros(1), middle, jnp.zeros(1)])[i]
+    lp = (gap - jnp.where(i > 0, log1p_exp(below - eta), 0.0)
+          - jnp.where(i < n, log1p_exp(eta - above), 0.0))
+    return _sum_pmf(ok, mask, jnp.where(inside, lp, -jnp.inf))
+
+
+def dirichlet_lpdf(theta, alpha):
+    ok = jnp.all((alpha > 0) & jnp.isfinite(alpha))
+    a = jnp.where(ok, alpha, 1.0)
+    lp = jss.gammaln(jnp.sum(a)) + jnp.sum(_xlogy(a - 1.0, theta) - jss.gammaln(a))
+    return _nan_unless(ok & _simplex_ok(theta), lp)
+
+
+def lkj_corr_cholesky_lpdf(l, eta):
+    """With its normalizing constant (Lewandowski, Kurowicka and Joe, 2009),
+    as Stan's. Reads the diagonal only."""
+    d = jnp.diagonal(l)
+    ok = jnp.all(d > 0) & (eta > 0) & jnp.isfinite(eta)
+    n = l.shape[0]
+    e = jnp.where(ok, eta, 1.0)
+    k = jnp.arange(1, n)
+    rest = n - 1 - k
+    lp = jnp.sum(
+        jss.gammaln(e + 0.5 * (n - 1)) - jss.gammaln(e + 0.5 * rest)
+        - 0.5 * k * jnp.log(jnp.pi)
+        + (rest + 2.0 * e - 2.0) * jnp.log(jnp.where(d > 0, d, 1.0))[1:])
+    return _nan_unless(ok, lp)
 
 
 # ---- densities added for targets (JAX step 6) ------------------------------------
@@ -1186,12 +1237,53 @@ def eigendecompose_sym(m):
     return _signed(v), w
 
 
-def crossprod(m):
-    return m.T @ m
+def crossprod(m, b=None):
+    """`m' * m`, or (S9) `A' * B`."""
+    return m.T @ (m if b is None else b)
 
 
-def tcrossprod(m):
-    return m @ m.T
+def tcrossprod(m, b=None):
+    """`m * m'`, or (S9) `A * B'`."""
+    return m @ (m if b is None else b).T
+
+
+# ---- stacks of matrices (S10) ---------------------------------------------------
+#
+# An `array[] matrix` is one buffer with the array's axis first, so each of
+# these is one batched product. Elements past the length are computed too and
+# never read. Two arrays may differ in capacity: the result has the first
+# one's. Two that differ in length are an error (`_rt.lengths_differ`).
+
+
+def _like(buf, cap):
+    """`buf` with a leading axis of `cap`: cut, or padded with zeros."""
+    k = buf.shape[0]
+    if k >= cap:
+        return buf[:cap]
+    return jnp.concatenate([buf, jnp.zeros((cap - k,) + buf.shape[1:], buf.dtype)])
+
+
+def batch_multiply(a, b):
+    """`A[i] * B[i]`, `A[i] * W`, `W * B[i]` or `A[i] * x[i]`."""
+    if not isinstance(a, _GrowArray):
+        return _GrowArray(a @ b.buf, b.n)
+    if not isinstance(b, _GrowArray):
+        return _GrowArray(a.buf @ b, a.n)
+    y = _like(b.buf, a.buf.shape[0])
+    if y.ndim == 2:  # an array of vectors
+        return _GrowArray((a.buf @ y[..., None])[..., 0], a.n)
+    return _GrowArray(a.buf @ y, a.n)
+
+
+def batch_crossprod(a, b):
+    """`A[i]' * B[i]`."""
+    y = _like(b.buf, a.buf.shape[0])
+    return _GrowArray(jnp.swapaxes(a.buf, -1, -2) @ y, a.n)
+
+
+def batch_transpose(a):
+    """`A[i]'`."""
+    return _GrowArray(jnp.swapaxes(a.buf, -1, -2), a.n)
 
 
 def multiply_lower_tri_self_transpose(m):
@@ -1239,7 +1331,7 @@ def quad_form_diag(m, v):
 
 def _symmetric_ok(m):
     gap = jnp.abs(m - m.T)
-    return jnp.all(gap <= 1e-8 * jnp.maximum(jnp.maximum(jnp.abs(m), jnp.abs(m.T)), 1.0))
+    return jnp.all(gap <= _tolerance(m) * jnp.maximum(jnp.maximum(jnp.abs(m), jnp.abs(m.T)), 1.0))
 
 
 def quad_form_sym(a, v):

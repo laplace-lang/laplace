@@ -1,4 +1,4 @@
-# How `laplace sampler test` runs the E6 MCLMC fixture (mclmc.lapkernel).
+# How `laplace sampler test` runs the E6 MCLMC fixture (mclmc.lapis).
 # Pass it with --config. Format: suite.rs.
 #
 # At the defaults (1000 + 1000) std_normal_10 passed and corr_gauss_10 and

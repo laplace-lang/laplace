@@ -41,8 +41,14 @@ class Result(NamedTuple):
     tuning: dict
 
 
-#: Folded into a step's key for its batch (`uses batches` kernels).
+#: Folded into a step's key, or a chain's init key, for its batch (`uses
+#: batches` kernels).
 BATCH_KEY = 0xBA7C
+
+
+#: A batch kernel's starting point has no finite estimate (S11). It comes
+#: before the kernel's own errors: they would only follow from it.
+BAD_START = -1
 
 
 class PrecisionError(ValueError):
@@ -116,7 +122,8 @@ class Runner:
             )
         self.kernel, self.logdensity_fn = kernel, logdensity_fn
         self.per_chain = bool(getattr(logdensity_fn, "laplace_per_chain", False))
-        # JAX step 9: a `uses batches` kernel steps on a batch estimate.
+        # JAX step 9: a `uses batches` kernel steps on a batch estimate, and
+        # (S11) starts on one: nothing evaluates the full data.
         self.batches = bool(getattr(kernel, "USES_BATCHES", False))
         if self.batches and not hasattr(logdensity_fn, "on_batch"):
             raise ValueError(
@@ -150,7 +157,15 @@ class Runner:
 
     def _init_one(self, key, position, chain):
         k_init, k_run = jax.random.split(key)
-        state, error = self.kernel.init(k_init, position, self._target(chain), self.tun)
+        target = self._target(chain)
+        if self.batches:
+            # S11: `init` is a step of its own, on one batch: `lp` and
+            # `grad` start as the estimate every later step has.
+            target = target.on_batch(jax.random.fold_in(k_init, BATCH_KEY))
+        state, error = self.kernel.init(k_init, position, target, self.tun)
+        if self.batches:
+            finite = jnp.isfinite(state.lp) & jnp.all(jnp.isfinite(state.grad))
+            error = jnp.where(finite, error, BAD_START)
         a_state = _adapt.start(self.adapter, self.tun, self.dim, self.stage)
         return (state, a_state, k_run, chain), error
 
@@ -188,8 +203,20 @@ class Runner:
         keys = jax.random.split(jax.random.key(self.seed), self.chains)
         carry, errors = self._init(keys, jnp.asarray(initial_positions, float),
                                    jnp.arange(self.chains))
+        self._raise_bad_start(errors)
         _raise_init_errors(self.kernel, errors)
         return carry
+
+    def _raise_bad_start(self, errors) -> None:
+        bad = jnp.flatnonzero(errors == BAD_START)
+        if bad.shape[0]:
+            fn = self.logdensity_fn
+            raise ChainError(
+                f"kernel `{self.kernel.KERNEL}` ({self.kernel.SOURCE}), chain {int(bad[0]) + 1}, "
+                "init: the log density or its gradient is not finite at the starting point, on "
+                f"a batch of {fn.batch_size} of {fn.data_size} observations. help: start "
+                "closer to 0 (--init <radius>), or check the target"
+            )
 
     def advance(self, carry, start: int, length: int, record: bool = True):
         """Iterations `start .. start + length` (warmup first, then draws,

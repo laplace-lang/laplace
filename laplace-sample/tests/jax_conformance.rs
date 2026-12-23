@@ -20,13 +20,13 @@ use std::process::Command;
 use std::sync::Arc;
 
 use laplace_sample::kernel::Kernel;
-use laplace_sample::lapkernel::kernel::{InterpretedKernel, LapKernelFile};
+use laplace_sample::lapis::kernel::{InterpretedKernel, LapisFile};
 use laplace_sample::runner::chain_rng;
 use laplace_sample::state::{ChainState, Evaluator};
 use laplace_sample::target::BridgeStanTarget;
-use laplace_sampler_syntax::lapkernel::builtins::Registry;
-use laplace_sampler_syntax::lapkernel::jax_emit;
-use laplace_sampler_syntax::lapkernel::types::Value;
+use laplace_sampler_syntax::lapis::builtins::Registry;
+use laplace_sampler_syntax::lapis::jax_emit;
+use laplace_sampler_syntax::lapis::types::Value;
 use serde_json::json;
 
 fn repo() -> PathBuf {
@@ -63,7 +63,9 @@ const KERNELS: &[&str] = &[
     "tests/fixtures/hmc_diag",
     "tests/fixtures/hmc_diag_jitter",
     "tests/fixtures/mclmc",
+    "tests/fixtures/ops07",
     "tests/fixtures/smmala_softabs",
+    "tests/fixtures/stacks",
 ];
 
 /// A random-scan step from the distribution built-ins (int and vector
@@ -129,16 +131,12 @@ struct Recorded {
 
 /// Run `steps` steps of the kernel in `src` on the CPU backend, recording.
 fn record(name: &str, src: &str, dir: &Path, target: &BridgeStanTarget) -> Recorded {
-    let path = dir.join(format!("{name}.lapkernel"));
+    let path = dir.join(format!("{name}.lapis"));
     std::fs::write(&path, marked(src)).unwrap();
-    let file = Arc::new(LapKernelFile::load(&path).unwrap());
+    let file = Arc::new(LapisFile::load(&path).unwrap());
     let checked = file.check(None).unwrap();
-    let py = jax_emit::emit(
-        &checked,
-        &Registry::standard(),
-        &format!("{name}.lapkernel"),
-    )
-    .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    let py = jax_emit::emit(&checked, &Registry::standard(), &format!("{name}.lapis"))
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
     let module = dir.join(format!("k_{name}.py"));
     std::fs::write(&module, py).unwrap();
 
@@ -245,7 +243,7 @@ fn compiled_steps_replay_the_interpreters_random_numbers_exactly() {
                 .unwrap()
                 .to_string_lossy()
                 .into_owned();
-            let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("{k}.lapkernel"));
+            let p = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("{k}.lapis"));
             (name, std::fs::read_to_string(p).unwrap())
         })
         .collect();

@@ -7,6 +7,181 @@ project uses [Semantic Versioning](https://semver.org/).
 This file tracks *compiler* releases (the `laplace` binary). A Stan library's
 own versions are its business, tagged with `laplace release`.
 
+## [0.7.0] - 2026-12-23
+
+The consistency release: the language changes 1.0 needs, so that 1.0
+itself changes only documentation.
+
+### Added
+
+- **Lapis files import packages**: `library { import feats }` at the top
+  of a `.lapis` file, then `feats::f(...)` in its functions, its kernel
+  or a target's functions. A file can import model and kernel packages,
+  and call their `pub` functions. A project file imports the project's
+  direct dependencies. A package file imports its own `[dependencies]`,
+  which a kernel or model package may now have (a Stan function library
+  among them is refused). Scope is per file, as in `.laplace`: a
+  dependency of a dependency is not in scope. `import feats@1.2.0`
+  asserts the locked version. Each imported package is loaded once, with
+  its functions named `feats__f`, the compiler's own mangling, on the CPU
+  and in the JAX lowering alike; the files are part of the run's
+  provenance. `laplace test` in a model package takes the dependencies
+  from the package's own `laplace.lock`, and its coverage counts only the
+  package's own functions. The editor finds the project above the file.
+- **Lapis has Stan's remaining operators**: `A'` (transpose of a
+  matrix), `c ? a : b`, `i %/% j` (integer division, truncating as int
+  `/` does), `x .^ y` (elementwise power, a real broadcasts), `A \ b`
+  (`mdivide_left`) and `B / A` for matrices (`mdivide_right`), with
+  Stan's precedence. `? :` evaluates only the branch taken on the CPU, as
+  Stan does; JAX evaluates both (as `select`), so a random draw in a
+  branch is an error there, and in a target the rule is to guard inputs
+  (`log(c ? x : 1)`), not outputs. Every one of these was an error before,
+  so no expression changes meaning.
+- **Slices**: `v[a:b]`, `v[a:]`, `v[:b]`, `M[a:b, c:d]`, `M[:, j]`,
+  `M[a:b, j]`, `M[a:b]` (rows) and `xs[a:b]` on arrays, read and assigned
+  (`v[2:3] = w;`, `M[:, j] += x;`, sizes checked). Bounds are inclusive
+  and 1-based; `b < a` is empty, as in Stan. Under `: jax` a slice's
+  bounds must be fixed for the run (`segment(v, i, n)` takes a fixed
+  length from a changing start).
+- **Fixed-size arrays, `array[N] T`**: exactly N elements from the
+  declaration on, filled by index; `append` is an error (`array[<= N]`
+  grows). Function signatures stay `array[] T` and take both. In a
+  `target { data { } }`, `array[N] T y;` is checked against the data like
+  `vector[N]`; `array[] T y;` still takes its length from the data.
+- **`crossprod(A, B)` = `A' * B` and `tcrossprod(A, B)` = `A * B'`**, a
+  laplace extension (Stan's are unary), sizes checked.
+- **Batched matrix products** over a stack of matrices, `array[B]
+  matrix[M, K]`: `batch_multiply(A, B)` is `A[i] * B[i]` (either side may
+  be one `matrix` shared by all, or `B` an `array[] vector`),
+  `batch_crossprod(A, B)` is `A[i]' * B[i]`, and `batch_transpose(A)` is
+  `A[i]'`. On JAX each is one batched product. A laplace extension: Stan
+  writes the loop. Two arrays of different length are an error when it
+  runs, on both backends.
+- **Constrained parameters in a `target { }`**: `simplex[K]`,
+  `ordered[K]`, `positive_ordered[K]` and `cholesky_factor_corr[K]`, and
+  `<offset=..., multiplier=...>` on `real`, `vector` and `matrix`, with
+  Stan's transforms and Jacobians. An offset or multiplier may read real
+  parameters declared before it, so `vector<offset=mu, multiplier=tau>[J]
+  theta;` is the non-centred hierarchical model (a bound still reads data
+  only). The function receives a plain vector, or a matrix for the
+  Cholesky factor, and the draws are the constrained values under Stan's
+  names. They are for `parameters { }`; arrays of them, and Stan's other
+  constrained types, are errors that say so.
+- **Three more densities in Lapis**, on the CPU and on JAX:
+  `dirichlet_lpdf(theta | alpha)`, `lkj_corr_cholesky_lpdf(L | eta)` and
+  `ordered_logistic_lpmf(k | eta, c)`, the usual ones for the constrained
+  parameters above. Values and gradients are Stan's.
+- **Data as NumPy arrays.** `--data` (of `laplace sample`, `laplace
+  sampler check` and `laplace posterior`) takes an `.npz` or a directory
+  of `.npy` files as well as JSON: one array per variable, in Stan's index
+  order (`array[J] vector[K]` is `(J, K)`). An `int` needs an integer
+  dtype. A missing array, a wrong dtype or a wrong shape is an error
+  naming the variable, its declared type and the array. On the JAX backend
+  NumPy loads them (a directory memory-mapped) and the numbers never pass
+  through text; for a Stan model they become JSON in memory, so there it
+  is a convenience, not a speed-up. The draws are those of the JSON run.
+- **Draws as one `.npz`: `laplace sample --output-format npz`** writes
+  `<model>.npz`, each variable an array of shape `(chains, draws, ...)`
+  and each sampler column one of `(chains, draws)`, with the CSV header's
+  contents and the adapted tuning in `_provenance.json`. The same run is
+  the same bytes. CSV stays the default, and is what cmdstanr and
+  `laplace posterior` read.
+- **`laplace sample --variables mu,sigma`** saves only those variables
+  (whole ones), plus `lp__` and the sampler's columns, in either format; an
+  unknown name is an error that lists the model's. A `posterior quantities`
+  block still runs on every variable. `laplace posterior` on a cut-down
+  file names what is missing.
+- **A summary after every `laplace sample` run**, on stderr: the largest
+  rank-normalised R-hat and the smallest bulk and tail ESS, with the
+  variables they belong to, divergences, and draws at NUTS's tree-depth
+  limit. R-hat above 1.01, ESS below 100 per chain and any divergence are
+  warnings. `--quiet` drops the line, not the warnings. A population run
+  compares its populations (nested R-hat, population ESS).
+- **The CSV header says what `lp__` is**: `stan (constants dropped by ~)`,
+  `target (constants included)`, or `batch estimate (50 of 2000)`, so the
+  same model's `lp__` from the two backends is not compared by mistake.
+- **`--set <label>.<name>=<value>`** changes a labelled kernel line of a
+  `.lapsampler` (`block(sigma, tau) as sc` takes `--set sc.step_size=0.1`;
+  a line without `as` is labelled by its parameters, or `rest`). A plain
+  `--set name=value` still changes the first kernel.
+- **`laplace new library <name>`** scaffolds a function library:
+  `laplace.toml`, a `.laplacelib` with one documented `pub` function, and a
+  test that covers it.
+- `v'` on a vector, `M[i]` and `M[i, a:b]` are errors that say why
+  (kernels have no `row_vector` yet) and what to write instead; `^` on a
+  vector suggests `.^`.
+
+### Changed
+
+- **`laplace posterior --draws` is now `--csv`** (breaking). `--draws` is
+  a number in `laplace sample` and was a list of files here. The old
+  spelling is gone, not an alias.
+- **A `uses batches` kernel starts on a batch** (`sgld`, `sghmc`). The
+  starting `lp` and `grad` were computed on the full data, which is slow
+  or fails on data that only fits in batches, and made the first gradient
+  a different estimator from every later one. They are now the estimate
+  on one batch, which `log_density_grad_batch` in `init { }` reads too, so
+  nothing evaluates the full data. The same seed gives different draws
+  than in 0.6. A starting point whose estimate is not finite is an error
+  that names the batch. `init { optimize }` with a batched target says why
+  it cannot run.
+- **The `.lapkernel` language is now called Lapis, extension `.lapis`.**
+  "Kernel" was a working name, and already too narrow: the same language
+  writes a model package's functions. Every file laplace writes or
+  scaffolds (`laplace new kernel`, `laplace new model`) is `.lapis`, and
+  the shipped kernels are `rwm.lapis`, `mala.lapis`, `sgld.lapis`, ...
+  The `kernel` keyword, the `kernels`/`models` package kinds and the
+  `kernels/` and `models/` directories keep their names: they say what a
+  file holds, not its language.
+- **`.lapkernel` files are still read, until 1.0,** with a warning naming
+  the file to rename: as `--sampler`, on a `.lapsampler` kernel line, as a
+  `target { }` function file, as a file beside a kernel whose shared
+  functions it reads, and inside a kernel or model package (also from
+  `laplace release`). A package with both `mala.lapis` and a leftover
+  `mala.lapkernel` uses the `.lapis` file. laplace 1.0 reads `.lapis` only.
+- **A model package exports its `pub` functions only** (breaking). As in
+  a `.laplacelib`, functions in `models/*.lapis` are private unless written
+  `pub real f(...)`; `log_density = pkg::f(...)` naming a private one is an
+  error that lists the public ones, and `laplace doc pkg` lists only those.
+  Private helpers still run inside the package. `laplace release` refuses a
+  model package with no `pub` function, and raises a kernel or model
+  package's `laplace` requirement to `>=0.7` (older compilers neither find
+  `.lapis` files nor parse `pub`). `laplace new model` writes `pub`.
+  `laplace new kernel` and `laplace new model` write that requirement.
+  `pub kernel` and `pub` on a kernel's own function are errors saying why;
+  in project-local files `pub` is accepted and changes nothing.
+- **Lapis names start with a letter and do not contain `__`**, as in
+  `.laplace` and `.laplacelib`: `__` is reserved for names laplace
+  generates. Every declared name is checked, with a suggested rename.
+- **One doc-comment syntax.** Lapis functions and kernels read the
+  `.laplacelib` tags (`// @laplace`, `@brief`, `@param`, `@return`,
+  `@example`, `@math`), and `laplace doc` shows them as it does for a
+  library. A `/** ... */` block works as it does there. Plain `//` and
+  `///` comments above a function still work as its description; a kernel's header doc is the tag run after `@laplace`.
+- **`import pkg@X.Y.Z` in a `.lapsampler` is an assertion**, as in a
+  `.laplace` `library { }` block: the lock must pin exactly that version,
+  or loading fails with the same message. An `@` version that is not exact
+  semver is an error.
+- **Clearer messages for arrays in a `target { }`**: a parameter cannot
+  be an array in this release (help: a vector or matrix), and a capacity,
+  `array[<= N]`, is for a kernel's arrays (a target's data is `array[]` or
+  `array[N]`).
+
+### Fixed
+
+- **float32 runs no longer refuse valid probabilities.** The checks that a
+  vector sums to 1 and that a matrix is symmetric used Stan's 1e-8, which
+  is below float32's rounding, so `categorical_lpmf(k | softmax(x))` could
+  be `-inf`. In float32 they now allow 1e-5.
+- **`size(a)` of an `array[N]` counts as fixed for the run on JAX**, and so
+  does `size(a)` of an array a target's function takes: it can size a
+  vector or another array, and a loop over it can be differentiated. In a
+  batched target it is the batch's length.
+- Numbers read from JSON data are the nearest double. Some were one unit
+  in the last place beside it.
+- On JAX, assigning an array of another length to an `array[N]` field of a
+  kernel's `state { }` is an error, as on the CPU.
+
 ## [0.6.0] - 2026-12-19
 
 `posterior quantities` (experimental): a last block that runs once over
@@ -703,7 +878,10 @@ published as a release; 0.2.0 is the first.
   and statement macros (`@macro`/`@expand`).
 - `laplace build --validate` (type-check with `stanc`) and `laplace init`.
 
-[Unreleased]: https://github.com/laplace-lang/laplace/compare/v0.4.0...main
+[Unreleased]: https://github.com/laplace-lang/laplace/compare/v0.7.0...main
+[0.7.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.7.0
+[0.6.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.6.0
+[0.5.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.5.0
 [0.4.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.4.0
 [0.3.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.3.0
 [0.2.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.2.0

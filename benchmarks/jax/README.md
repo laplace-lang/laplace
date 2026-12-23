@@ -13,7 +13,7 @@ measured, not guessed.
 | `schools` | eight schools, non-centred: tiny | 10 |
 
 Each model is written twice, as the same log density: `models/<m>.stan`
-(the CPU backend, through BridgeStan) and `models/<m>.lapkernel` with
+(the CPU backend, through BridgeStan) and `models/<m>.lapis` with
 `models/<m>.lapsampler` (the JAX backend's `target { }`).
 
 ```sh

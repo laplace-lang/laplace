@@ -1,4 +1,4 @@
-"""A model package's tests (JAX step 7): evaluate lapkernel functions.
+"""A model package's tests (JAX step 7): evaluate Lapis functions.
 
 laplace (`laplace test` in a model package, through `laplace sampler
 test-models`) reads the package's `tests/*.test.toml`, checks each tested

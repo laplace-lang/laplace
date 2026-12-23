@@ -1,5 +1,5 @@
 # How `laplace sampler test` runs the built-in rwm, and the shipped
-# kernels/rwm.lapkernel twin (found by convention). Format: suite.rs.
+# kernels/rwm.lapis twin (found by convention). Format: suite.rs.
 kernel = "rwm"
 adapt = true
 

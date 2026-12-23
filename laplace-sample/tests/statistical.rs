@@ -424,10 +424,10 @@ fn mala_acceptance_after_warmup_is_on_target() {
     assert!((mean - 0.574).abs() < 0.15, "mean acceptance {mean}");
 }
 
-// ---- Phase 2.5: .lapkernel twins on real BridgeStan builds ------------------------
+// ---- Phase 2.5: .lapis twins on real BridgeStan builds ------------------------
 
-fn lapkernel(name: &str) -> String {
-    format!("{}/kernels/{name}.lapkernel", env!("CARGO_MANIFEST_DIR"))
+fn lapis(name: &str) -> String {
+    format!("{}/kernels/{name}.lapis", env!("CARGO_MANIFEST_DIR"))
 }
 
 /// Every saved (position, lp, acceptance, step size, metric) of `sampler`.
@@ -474,7 +474,7 @@ fn twin_check(target: &'static str, kernel: &str, rust_sets: &[&str], lap_sets: 
     use laplace_sample::runner::Sampler;
     let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     let rust = Sampler::from_arg(kernel, &s(rust_sets)).unwrap();
-    let lap = Sampler::from_arg(&lapkernel(kernel), &s(lap_sets)).unwrap();
+    let lap = Sampler::from_arg(&lapis(kernel), &s(lap_sets)).unwrap();
     let r = reference(target);
     let mut worst: f64 = 0.0;
     for chain in 1..=4 {
@@ -533,7 +533,7 @@ fn twins_mala_default_adaptation() {
 /// Phase 2.5, report only: interpreter time per step against BridgeStan
 /// gradient time, on the gp library model (validation/models/gp.stan).
 /// MALA costs one gradient per step either way, so
-/// (lapkernel step time - Rust step time) is the interpreter's own cost.
+/// (Lapis step time - Rust step time) is the interpreter's own cost.
 #[test]
 #[ignore]
 fn interpreter_overhead_on_the_gp_model() {
@@ -569,7 +569,7 @@ fn interpreter_overhead_on_the_gp_model() {
         (t0.elapsed().as_secs_f64() / steps as f64, grads)
     };
     let rust = Sampler::from_arg("mala", &fixed(&["step_size=0.3", "adapt=false"])).unwrap();
-    let lap = Sampler::from_arg(&lapkernel("mala"), &fixed(&["eps=0.3", "adapt=false"])).unwrap();
+    let lap = Sampler::from_arg(&lapis("mala"), &fixed(&["eps=0.3", "adapt=false"])).unwrap();
     // Warm up caches and the CPU, then measure each twice and keep the faster.
     time(&rust);
     let (r1, g) = time(&rust);
@@ -580,7 +580,7 @@ fn interpreter_overhead_on_the_gp_model() {
     let (r, l) = (r1.min(r2), l1.min(l2));
     let grad = r * steps as f64 / g as f64;
     println!(
-        "RESULT overhead gp: rust mala {:.1} us/step, lapkernel mala {:.1} us/step, interpreter {:.1} us/step = {:.1}% of a gradient ({:.1} us, {} grads)",
+        "RESULT overhead gp: rust mala {:.1} us/step, Lapis mala {:.1} us/step, interpreter {:.1} us/step = {:.1}% of a gradient ({:.1} us, {} grads)",
         r * 1e6,
         l * 1e6,
         (l - r) * 1e6,
@@ -874,7 +874,7 @@ fn hybrid_nuts_mala_on_eight_schools() {
 }
 
 /// Extra check (Phase 3 review): a constrained parameter (simplex[4], 3
-/// unconstrained coordinates) inside a block, run by a .lapkernel.
+/// unconstrained coordinates) inside a block, run by a .lapis.
 #[test]
 #[ignore]
 fn hybrid_with_a_simplex_block() {

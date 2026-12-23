@@ -8,8 +8,8 @@ use rand::{RngExt, SeedableRng};
 use crate::adapt::Adapt;
 use crate::kernel::{ChainRng, Kernel, StepInfo, Tuning};
 use crate::kernels::{hmc::Hmc, mala::Mala, nuts::Nuts, rwm::Rwm};
-use crate::lapkernel::check::AdaptKind;
-use crate::lapkernel::kernel::{InterpretedKernel, LapKernelFile};
+use crate::lapis::check::AdaptKind;
+use crate::lapis::kernel::{InterpretedKernel, LapisFile};
 use crate::lapsampler::SamplerRuntime;
 use crate::state::{ChainState, Evaluator};
 use crate::target::Target;
@@ -240,7 +240,7 @@ impl BuildKernel for SamplerSpec {
     }
 }
 
-/// What `--sampler` names: a built-in, or a `.lapkernel` file (Level 3,
+/// What `--sampler` names: a built-in, or a `.lapis` file (Level 3,
 /// run at Level 1 with the same automatic warmup adaptation).
 #[derive(Clone, Debug)]
 pub enum Sampler {
@@ -260,10 +260,10 @@ pub struct ChainKernel {
     pub block_dims: Vec<usize>,
 }
 
-/// A `.lapkernel` file plus its `--set` values.
+/// A `.lapis` file plus its `--set` values.
 #[derive(Clone, Debug)]
 pub struct FileSampler {
-    pub file: Arc<LapKernelFile>,
+    pub file: Arc<LapisFile>,
     /// Scalar tuning values from `--set name=value`, in order.
     pub sets: Vec<(String, f64)>,
     /// `--set adapt=false` turns warmup adaptation off.
@@ -274,33 +274,67 @@ pub struct FileSampler {
 }
 
 impl Sampler {
-    /// `--sampler` value: a path ending in `.lapkernel`, or a built-in name.
+    /// NUTS's tree-depth limits, by the CSV column that reports the depth:
+    /// the built-in, or each `.lapsampler` line that runs one.
+    pub fn max_tree_depths(&self) -> Vec<(String, u64)> {
+        let standard = || "treedepth__".to_string();
+        match self {
+            Sampler::BuiltIn(s) if s.kind == BuiltIn::Nuts => s
+                .u64("max_depth")
+                .map(|d| vec![(standard(), d)])
+                .unwrap_or_default(),
+            Sampler::BuiltIn(_) | Sampler::File(_) => vec![],
+            Sampler::Composite(f) => {
+                // One block covering the model reports in the standard
+                // column, several in their own (the standard one is NaN).
+                f.ast
+                    .lines
+                    .iter()
+                    .filter_map(|l| Some((l, crate::lapsampler::nuts_max_depth(&l.kernel)?)))
+                    .flat_map(|(l, depth)| {
+                        let own = format!("treedepth_{}__", l.target.label());
+                        [(standard(), depth), (own, depth)]
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// `--sampler` value: a path ending in `.lapis`, or a built-in name.
     pub fn from_arg(arg: &str, sets: &[String]) -> anyhow::Result<Self> {
         if arg.ends_with(".lapsampler") {
             // Rough edge 59: --set changes the first kernel in the file.
             let f = crate::lapsampler::SamplerFile::load_with_sets(std::path::Path::new(arg), sets)
                 .map_err(crate::lapsampler::errors)?;
-            // A file's other warnings belong to `sampler check`; this one is
-            // about the command line, so say it here.
+            // A file's other warnings belong to `sampler check`; these are
+            // about the command line, or (0.7) about a file that 1.0 will no
+            // longer read, which nobody should first learn from `check`.
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
-                for w in f
-                    .warnings
-                    .iter()
-                    .filter(|w| w.to_string().contains("--set applies"))
-                {
-                    eprintln!("note: {w}");
+                for w in &f.warnings {
+                    let text = w.to_string();
+                    if text.contains("--set applies") {
+                        eprintln!("note: {w}");
+                    } else if text.contains("extension is renamed .lapis") {
+                        eprintln!("warning: {w}");
+                    }
                 }
             });
             return Ok(Sampler::Composite(Arc::new(f)));
         }
-        if !arg.ends_with(".lapkernel") {
+        if !laplace::package::is_lapis_spec(arg) {
             return Ok(Sampler::BuiltIn(SamplerSpec::new(
                 BuiltIn::parse(arg)?,
                 sets,
             )?));
         }
-        let file = Arc::new(LapKernelFile::load(std::path::Path::new(arg))?);
+        let file = Arc::new(LapisFile::load(std::path::Path::new(arg))?);
+        static SAID_LEGACY: std::sync::Once = std::sync::Once::new();
+        SAID_LEGACY.call_once(|| {
+            for w in file.legacy_extension_warnings() {
+                eprintln!("warning: {w}");
+            }
+        });
         anyhow::ensure!(
             !file.uses_population(),
             "{arg} is a population kernel (`uses population`): run it from a .lapsampler with \
@@ -370,11 +404,11 @@ impl Sampler {
         }
     }
 
-    /// Whether the metric is dense (E1): a `.lapkernel`, or a `.lapsampler`
+    /// Whether the metric is dense (E1): a `.lapis`, or a `.lapsampler`
     /// kernel, that tags a `matrix[dim, dim]` @adapt(metric). Decides the
     /// CSV's `# metric = dense_e`.
     pub fn dense_metric(&self) -> bool {
-        let dense = |f: &LapKernelFile| f.check(None).map(|c| c.metric_dense).unwrap_or(false);
+        let dense = |f: &LapisFile| f.check(None).map(|c| c.metric_dense).unwrap_or(false);
         match self {
             Sampler::BuiltIn(_) => false,
             Sampler::File(f) => dense(&f.file),
@@ -386,7 +420,7 @@ impl Sampler {
     /// first written, without repeats and without `accept` (which is
     /// `accept_stat__`): one CSV column each (rough edge 56).
     pub fn stat_names(&self) -> Vec<String> {
-        let of = |f: &LapKernelFile| f.check(None).map(|c| c.stats).unwrap_or_default();
+        let of = |f: &LapisFile| f.check(None).map(|c| c.stats).unwrap_or_default();
         let all: Vec<String> = match self {
             Sampler::BuiltIn(_) => vec![],
             Sampler::File(f) => of(&f.file),
@@ -549,7 +583,7 @@ impl Sampler {
         }
     }
 
-    /// Level 1: the kernel on the whole model. A `.lapkernel` with
+    /// Level 1: the kernel on the whole model. A `.lapis` with
     /// `@adapt` tags runs inside `adapt()`, exactly like the built-ins.
     pub fn build(
         &self,
@@ -686,7 +720,7 @@ mod tests {
     fn a_kernel_with_nothing_to_adapt_says_adapt_false() {
         // Rough edge 56: `# laplace_settings` said `adapt:true` anyway.
         let dir = tempfile::tempdir().unwrap();
-        let plain = dir.path().join("plain.lapkernel");
+        let plain = dir.path().join("plain.lapis");
         std::fs::write(
             &plain,
             "kernel plain {\n  tuning {\n    real<lower=0> eps = 0.5;\n  }\n  step {\n    \
@@ -695,7 +729,7 @@ mod tests {
         .unwrap();
         let s = Sampler::from_arg(plain.to_str().unwrap(), &[]).unwrap();
         assert_eq!(s.settings_text(), "adapt:false");
-        let tagged = dir.path().join("tagged.lapkernel");
+        let tagged = dir.path().join("tagged.lapis");
         std::fs::write(
             &tagged,
             "kernel tagged {\n  tuning {\n    real<lower=0> eps = 0.5 @adapt(step_size, \

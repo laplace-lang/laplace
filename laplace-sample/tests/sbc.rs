@@ -1,5 +1,5 @@
 //! Phase 5.2 check: simulation-based calibration passes the built-in NUTS
-//! and fails the deliberately broken MALA (tests/fixtures/broken_mala.lapkernel,
+//! and fails the deliberately broken MALA (tests/fixtures/broken_mala.lapis,
 //! the shipped MALA with its Metropolis-Hastings correction dropped).
 //! Needs BridgeStan and a C++ toolchain, so `--ignored`:
 //!
@@ -26,7 +26,7 @@ fn sbc_passes_the_built_in_nuts() {
 fn sbc_passes_the_shipped_mala_kernel() {
     assert!(sbc(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/kernels/mala.lapkernel"
+        "/kernels/mala.lapis"
     )));
 }
 
@@ -35,6 +35,6 @@ fn sbc_passes_the_shipped_mala_kernel() {
 fn sbc_fails_mala_without_its_correction() {
     assert!(!sbc(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/broken_mala.lapkernel"
+        "/tests/fixtures/broken_mala.lapis"
     )));
 }

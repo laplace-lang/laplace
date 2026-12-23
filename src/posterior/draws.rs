@@ -41,14 +41,11 @@ pub enum DrawsError {
     #[error("{path}: {message}")]
     Csv { path: String, message: String },
 
-    #[error(
-        "{path} has no column for `{name}` ({block}), which `posterior quantities` uses\n  help: \
-         {help}"
-    )]
-    MissingVariable {
+    #[error("{path} has no column for {names}, which `posterior quantities` uses\n  help: {help}")]
+    MissingVariables {
         path: String,
-        name: String,
-        block: String,
+        /// Every missing one: `` `mu` (parameters), `s` (...) ``.
+        names: String,
         help: String,
     },
 
@@ -124,6 +121,9 @@ pub struct ChainDraws {
     pub rows: Vec<Vec<String>>,
     /// The `seed` the header records, if any.
     pub seed: Option<u64>,
+    /// `laplace sample --variables`: the variables the file was cut down
+    /// to, as its header records them.
+    pub only: Option<String>,
 }
 
 /// Whether `column` is one of `variable`'s: `mu`, or `mu.1.2`.
@@ -201,6 +201,7 @@ pub fn read_csv(path: &Path, text: &str, variables: &[&str]) -> Result<ChainDraw
         columns: keep.iter().map(|&i| header[i].clone()).collect(),
         rows,
         seed: number("seed"),
+        only: settings.get("laplace_variables").cloned(),
     })
 }
 
@@ -391,6 +392,44 @@ fn nested(out: &mut String, shape: &[usize], cells: &mut impl Iterator<Item = St
     }
 }
 
+/// Every variable stage 2 needs must have columns; name all that do not.
+fn missing_variables(manifest: &ManifestFile, chain: &ChainDraws) -> Result<(), DrawsError> {
+    let missing: Vec<&ManifestVariable> = manifest
+        .variables
+        .iter()
+        .filter(|v| !chain.columns.iter().any(|c| belongs_to(c, &v.column)))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let help = if let Some(only) = &chain.only {
+        format!(
+            "the file was saved with `--variables {only}`; sample again with these variables \
+             too, or without --variables (`laplace sample` runs the block itself, on all the \
+             draws)"
+        )
+    } else if missing.iter().any(|v| v.block == "generated quantities") {
+        "run stage 1 with its generated quantities (a fit from `$sample()` has them; \
+         `$generate_quantities()` adds them)"
+            .to_string()
+    } else if missing.iter().all(|v| v.dims.is_empty()) {
+        "give the CSV files stage 1 wrote, unchanged".to_string()
+    } else {
+        "give the CSV files stage 1 wrote, unchanged; a variable of size 0 has no columns, \
+         which `laplace posterior` cannot read yet"
+            .to_string()
+    };
+    Err(DrawsError::MissingVariables {
+        path: chain.path.display().to_string(),
+        names: missing
+            .iter()
+            .map(|v| format!("`{}` ({})", v.column, v.block))
+            .collect::<Vec<_>>()
+            .join(", "),
+        help,
+    })
+}
+
 /// Build stage 2's data from the draws.
 ///
 /// `thin` keeps every `thin`-th saved draw of each chain, starting with
@@ -441,6 +480,8 @@ pub fn stage2_data(
     }
     entries.push(format!("\"{DRAWS}\": {draws}"));
 
+    missing_variables(manifest, first)?;
+
     let mut layouts = Vec::with_capacity(manifest.variables.len());
     for variable in &manifest.variables {
         let found =
@@ -448,24 +489,7 @@ pub fn stage2_data(
                 path: first.path.display().to_string(),
                 message,
             })?;
-        let Some(found) = found else {
-            return Err(DrawsError::MissingVariable {
-                path: first.path.display().to_string(),
-                name: variable.column.clone(),
-                block: variable.block.clone(),
-                help: match variable.block.as_str() {
-                    "generated quantities" => "run stage 1 with its generated quantities (a \
-                         fit from `$sample()` has them; `$generate_quantities()` adds them)"
-                        .to_string(),
-                    _ if variable.dims.is_empty() => {
-                        "give the CSV files stage 1 wrote, unchanged".to_string()
-                    }
-                    _ => "give the CSV files stage 1 wrote, unchanged; a variable of size 0 has \
-                          no columns, which `laplace posterior` cannot read yet"
-                        .to_string(),
-                },
-            });
-        };
+        let found = found.expect("checked by missing_variables");
         if found.shape.len() != variable.dims.len() {
             return Err(DrawsError::Rank {
                 path: first.path.display().to_string(),
@@ -814,6 +838,28 @@ lp__,accept_stat__,mu,beta.1,beta.2
         let text = err.to_string();
         assert!(text.contains("a.csv has no column for `y_rep`"), "{text}");
         assert!(text.contains("generated quantities"), "{text}");
+    }
+
+    /// A file `laplace sample --variables` cut down: every missing
+    /// variable is named, and the help says where they went.
+    #[test]
+    fn a_filtered_file_names_every_missing_variable() {
+        let m = manifest(
+            vec![
+                variable("mu", "parameters", "real", &[]),
+                variable("tau", "parameters", "real", &[]),
+                variable("b", "transformed parameters", "vector", &["K"]),
+            ],
+            &[],
+        );
+        let text = "# laplace_variables = mu\nlp__,mu\n0,1\n";
+        let c = csv("a.csv", text, &["mu", "tau", "b"]);
+        let text = stage2_data(&m, "", &[c], None, 1).unwrap_err().to_string();
+        assert!(
+            text.contains("no column for `tau` (parameters), `b` (transformed parameters)"),
+            "{text}"
+        );
+        assert!(text.contains("saved with `--variables mu`"), "{text}");
     }
 
     #[test]

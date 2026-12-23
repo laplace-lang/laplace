@@ -1038,7 +1038,7 @@ test "a one-liner" { expect_true(stats::twice(0) == 0); }
         )
         .unwrap();
         fs::create_dir_all(tmp.path().join("kernels")).unwrap();
-        fs::write(tmp.path().join("kernels/rw.lapkernel"), "kernel rw { }\n").unwrap();
+        fs::write(tmp.path().join("kernels/rw.lapis"), "kernel rw { }\n").unwrap();
         let err = prepare(tmp.path(), None, tmp.path())
             .unwrap_err()
             .to_string();

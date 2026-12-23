@@ -24,16 +24,16 @@ naming both versions and the install command for the matching one.
 
 | Level | You write | Example | Guide |
 | --- | --- | --- | --- |
-| 1. Pick a sampler | nothing | `--sampler mala`, `--sampler ./kernels/k.lapkernel` | [Level 1](../docs/sampler/wiki/Level-1-Pick-a-sampler.md) |
+| 1. Pick a sampler | nothing | `--sampler mala`, `--sampler ./kernels/k.lapis` | [Level 1](../docs/sampler/wiki/Level-1-Pick-a-sampler.md) |
 | 2. Compose kernels | a `.lapsampler` | `block(beta) : nuts()`, `rest : adapt(mala())` | [Level 2](../docs/sampler/wiki/Level-2-Compose-kernels.md) |
-| 3. Write kernels | a `.lapkernel` | one `step { ... }` ending in `propose()` or `move()` | [Level 3](../docs/sampler/wiki/Level-3-Write-kernels.md) |
+| 3. Write kernels | a `.lapis` | one `step { ... }` ending in `propose()` or `move()` | [Level 3](../docs/sampler/wiki/Level-3-Write-kernels.md) |
 
 Kernels can be packaged and shared like function libraries (`kind =
 "kernels"`, see the main README's "Kernel packages"), tested on a reference
 suite (`laplace sampler test`), and checked by simulation-based calibration
 (`laplace sampler test --sbc N`).
 
-**Dense metric (experimental, sampler extensions A1).** A `.lapkernel` may tag
+**Dense metric (experimental, sampler extensions A1).** A `.lapis` may tag
 a `matrix[dim, dim]` with `@adapt(metric)`; warmup then adapts the full
 covariance (CmdStan's `metric=dense_e`) instead of per-coordinate variances,
 and `leapfrog` accepts the matrix. See
@@ -67,9 +67,9 @@ such an ensemble. See
 
 **Shared functions (experimental, sampler extensions A5).** A
 `functions { }` block outside the kernel is shared with every kernel in
-the same package, which is the `.lapkernel` files of one directory, so a
+the same package, which is the `.lapis` files of one directory, so a
 helper is written once. A file may hold only shared functions
-(`kernels/common.lapkernel`). Shared functions are private to the package,
+(`kernels/common.lapis`). Shared functions are private to the package,
 and a name collision is an error. See
 [Level 3, "Shared functions"](../docs/sampler/wiki/Level-3-Write-kernels.md#shared-functions-experimental).
 
@@ -79,11 +79,11 @@ stops the run with an error naming the kernel, the field and the iteration.
 The growable array `array[] T`, with `append(a, x)` and `size(a)`, holds
 what such a kernel learns (an archive of past points), and `is_warmup` and
 `iteration` say where the chain is. The reference kernel is single-chain
-DE-MC-Z (`tests/fixtures/demcz.lapkernel`). `is_warmup` and `iteration` are
+DE-MC-Z (`tests/fixtures/demcz.lapis`). `is_warmup` and `iteration` are
 now reserved names. See
 [Level 3, "Warmup-only state"](../docs/sampler/wiki/Level-3-Write-kernels.md#warmup-only-state-experimental).
 
-**Hessian (experimental, sampler extensions A2).** A `.lapkernel` can call
+**Hessian (experimental, sampler extensions A2).** A `.lapis` can call
 `log_density_hessian(x)` and `hessian_vector(x, v)`. They are for *small,
 strongly curved* models, not a general improvement over MALA:
 - a finite-difference Hessian costs about `2 * dim` gradients;
@@ -114,7 +114,7 @@ measured, the hybrids lost to plain NUTS, both per gradient and per second:
 | --- | --- | --- | --- |
 | Eight schools (non-centred) | `block(theta_tilde): nuts()`, `block(mu, tau): adapt(mala())` | 0.31 | 0.29 |
 | Correlated Gaussian, split in two blocks | `block(a): nuts()`, `block(b): adapt(mala())` | 0.60 | 0.54 |
-| Simplex model | `block(theta): adapt(mala.lapkernel)`, `rest: nuts()` | 0.24 | 0.14 |
+| Simplex model | `block(theta): adapt(mala.lapis)`, `rest: nuts()` | 0.24 | 0.14 |
 | Survival (Weibull-type, real data) | `block(eta0, beta): adapt(langevin::mala)`, `rest: adapt(langevin::barker)` | 0.24 | 0.22 |
 
 The reason is geometry. A block update moves one block with the others held
@@ -194,10 +194,10 @@ autodiff forward pass to drop constant terms.
 
 ```sh
 laplace sampler test mala                       # a built-in
-laplace sampler test kernels/k.lapkernel        # a local kernel
+laplace sampler test kernels/k.lapis        # a local kernel
 laplace sampler test langevin::mala             # an installed kernel package's
 laplace sampler test hybrid.lapsampler          # a composed sampler
-laplace sampler test kernels/k.lapkernel --sbc 200
+laplace sampler test kernels/k.lapis --sbc 200
 ```
 
 **The reference suite.** Three targets must pass:
@@ -238,7 +238,7 @@ and a bimodal mixture.
 built-in hierarchical normal model and checks that the ranks of the true
 values among the sampler's draws are uniform, with simultaneous ECDF
 bands. NUTS passes. A MALA with its Metropolis-Hastings correction dropped
-fails on every quantity (`tests/fixtures/broken_mala.lapkernel`). For a population sampler, each replicate is one population, and the
+fails on every quantity (`tests/fixtures/broken_mala.lapis`). For a population sampler, each replicate is one population, and the
 ranked draws rotate over its members.
 
 **The release gate.** `laplace release` on a kernel package runs every
@@ -249,21 +249,21 @@ and says so.
 package gives each one a test sampler:
 - `tests/<kernel>.lapsampler` sits beside `tests/<kernel>.test.toml` and
   runs the kernel in a population, e.g.
-  `kernel { rest : adapt(../kernels/<kernel>.lapkernel) }` and
+  `kernel { rest : adapt(../kernels/<kernel>.lapis) }` and
   `population { size = 20; }`.
-- `laplace sampler test kernels/<kernel>.lapkernel` runs it, and so does
+- `laplace sampler test kernels/<kernel>.lapis` runs it, and so does
   the release gate. Rows are judged by nested R-hat and population ESS.
 - A missing test sampler, or one that does not run that kernel, is an
   error that says what to write.
 
 ## Speed: interpreted kernels and the Rust `Kernel` trait
 
-A `.lapkernel` runs in a tree-walking interpreter. Measured overhead:
+A `.lapis` runs in a tree-walking interpreter. Measured overhead:
 
 - **GP library model:** 5.1 µs per MALA step, 3.5% of one gradient
   (147.8 µs). The interpreter is invisible.
 - **Densities costing about 1 µs** (the suite's Gaussians, eight
-  schools): the overhead dominates. The interpreted `mala.lapkernel`
+  schools): the overhead dominates. The interpreted `mala.lapis`
   makes bit-identical draws to the built-in Rust `mala` at about 1/6 of
   its ESS per second.
 - **Per-coordinate loops:** the Barker kernel runs at about 47 µs per
@@ -277,13 +277,13 @@ in `laplace-sample/src/kernel.rs` as the built-ins in
   hot; or
 - the step loops over coordinates in the kernel language.
 
-Otherwise the `.lapkernel` is the better choice: readable, recorded in the
+Otherwise the `.lapis` is the better choice: readable, recorded in the
 CSV header by its hash, and shareable as a package. The interpreter will
 not be optimised before v1 (Q19).
 
 ## Editor support
 
-`laplace_sample::editor` checks `.lapkernel` and `.lapsampler` text and
+`laplace_sample::editor` checks `.lapis` and `.lapsampler` text and
 returns positioned diagnostics, with no BridgeStan or compiled model; see
 `docs/sampler/lsp-integration.md`.
 

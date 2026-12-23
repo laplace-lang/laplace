@@ -1,8 +1,10 @@
 # Level 3: write kernels
 
-> **Experimental in laplace 0.3.0.** Draft wiki page.
+> **Experimental.** Written for laplace 0.7.
 
-A `.lapkernel` file is one MCMC transition in a small Stan-like language.
+A `.lapis` file is one MCMC transition, written in **Lapis**, laplace's
+small Stan-like language. (Before laplace 0.7 the extension was
+`.lapkernel`. Those files still run, with a warning, until laplace 1.0.)
 laplace-sample interprets it, and BridgeStan supplies the model's log
 density and gradient. Every kernel you run is readable source, and its hash
 is recorded in the CSV of every run that used it.
@@ -11,9 +13,9 @@ is recorded in the CSV of every run that used it.
 laplace new kernel pmala                 # a new kernel package pmala/ with kernel pmala
 laplace new kernel mala --package langevin   # a package langevin/ whose first kernel is mala
 laplace new kernel gibbs --kind direct   # inside a package: add a kernel ending in move()
-laplace sampler check kernels/pmala.lapkernel
-laplace sample model.laplace --sampler kernels/pmala.lapkernel
-laplace sampler test kernels/pmala.lapkernel
+laplace sampler check kernels/pmala.lapis
+laplace sample model.laplace --sampler kernels/pmala.lapis
+laplace sampler test kernels/pmala.lapis
 ```
 
 ## A complete kernel
@@ -50,8 +52,9 @@ kernel mala {
 | `step { }` | One transition. It must end in exactly one of `propose(q_new, c)` or `move(q_new)`. It may report statistics with `stat("name", v)`. |
 
 - **Types:** `int`, `real`, `vector[n]`, `matrix[r, c]`, `tuple(...)`, with
-  optional `<lower=..., upper=...>` bounds. *Experimental:* the growable
-  array `array[] T` (see "Warmup-only state" below).
+  optional `<lower=..., upper=...>` bounds, and the fixed-size array
+  `array[N] T`: exactly N elements, filled by index. *Experimental:* the
+  growable array `array[] T` (see "Warmup-only state" below).
 - **Statements:** declarations, assignments (`=`, `+=`, ...), `if`/`else`,
   `for (i in 1:n)`, `while`, `break`, `continue`, `return`, and tuple
   destructuring `(real a, vector[dim] b) = f(...);`. As in Stan, `break`
@@ -59,13 +62,17 @@ kernel mala {
   outside a loop (a function body does not count as inside its caller's
   loop). `while (1) { ... if (done) break; }` is the idiom for "repeat
   until".
-- **Operators:** `+ - * / % ^`, the elementwise `.*` and `./`,
-  comparisons, `&&`, `||` and `!`. Indexing is 1-based, as in Stan:
-  `v[i]` and `m[i, j]`, one element at a time. There are no slices. Keep a
-  fixed number K of vectors as the columns of a `matrix[dim, K]` and move
-  them with `col(m, j)` and `m = set_col(m, j, v)` (also `row`, `set_row`,
-  `rows`, `cols`, `rep_matrix`). A collection that grows is an
-  `array[] vector[dim]` (*experimental*).
+- **Operators:** Stan's, with Stan's precedence: `+ - * / % ^`, integer
+  division `%/%`, the elementwise `.*`, `./` and `.^`, the transpose `A'`
+  of a matrix, `A \ b` and `B / A` to solve with a matrix, comparisons,
+  `&&`, `||`, `!` and `c ? a : b`.
+- **Indexing** is 1-based, as in Stan: `v[i]`, `m[i, j]`. **Slices** read
+  and write: `v[a:b]`, `v[a:]`, `m[:, j]`, `m[a:b, c:d]` and `xs[a:b]` on
+  an array. For a row write `row(m, i)`: `m[i, :]` is an error, since
+  there is no `row_vector` type. A collection that grows is an `array[] vector[dim]`
+  (*experimental*).
+- **Names** start with a letter and may not contain `__`, which laplace
+  keeps for the names it generates.
 
 ### Ending a step
 
@@ -98,7 +105,7 @@ kernel mala {
 | `exp`, `log`, `sqrt`, `log1p_exp`, `inv_logit`, `log_sum_exp`, `fmax`, `norm2`, `softmax`, ... | math, linear algebra, about 25 random-number generators and 25 densities: about 180 functions in all, Stan's names and meanings, elementwise on vectors where that makes sense, numerically safe forms only. Full list: [`docs/sampler/kernel-functions.md`](../kernel-functions.md) |
 
 `laplace sampler doc <kernel>` and the registry in
-`laplace-sample/src/lapkernel/builtins.rs` are the full reference. Each
+`laplace-sample/src/lapis/builtins.rs` are the full reference. Each
 built-in documents how many random numbers it draws, and in what order.
 
 Evaluations are cached by position, so evaluating the point you then
@@ -177,25 +184,29 @@ does.
 
 ## Doc comments
 
-Lines starting `//@` before `kernel` are the kernel's documentation, shown
-by `laplace doc pkg::kernel` and `laplace sampler list`:
+The comment before `kernel` is the kernel's documentation, shown by
+`laplace doc pkg::kernel` and `laplace sampler list`:
 
-- `//@laplace` marks the block as laplace documentation;
-- `//@brief <one line>` gives the summary;
-- `//@param <tuning value> <text>` describes one tuning value.
+- `@laplace` marks the block as laplace documentation;
+- `@brief <one line>` gives the summary;
+- `@param <tuning value> <text>` describes one tuning value.
+
+`//@brief`, `// @brief` and a `/** ... */` block all work, as in a
+`.laplacelib`. A function's comment may also use `@return`, `@example` and
+`@math`; one without any tag is its description.
 
 `laplace doc` also shows each tuning value as declared, with its `@adapt`
 tag, and whether the step ends in `propose()` or `move()`.
 
 ## Testing and sharing
 
-- **`laplace sampler check k.lapkernel`:** parses and type-checks the
+- **`laplace sampler check k.lapis`:** parses and type-checks the
   kernel. Editors get the same diagnostics through the
   `laplace_sample::editor` API.
-- **`laplace sampler test k.lapkernel`:** runs the reference suite. It
+- **`laplace sampler test k.lapis`:** runs the reference suite. It
   reads draw counts from `tests/k.test.toml`; give a kernel that "did not
   converge" more draws there.
-- **`laplace sampler test k.lapkernel --sbc 200`:** simulation-based
+- **`laplace sampler test k.lapis --sbc 200`:** simulation-based
   calibration.
 - **Kernel packages:** `kind = "kernels"`, with kernels under `kernels/`,
   added to projects with `laplace add`. `laplace release` runs every
@@ -212,7 +223,7 @@ Examples are a U-turn test, the SoftAbs map and an energy function. A
 the package, and a file may hold nothing else:
 
 ```stan
-// kernels/common.lapkernel: no kernel, only shared functions
+// kernels/common.lapis: no kernel, only shared functions
 functions {
   // l * coth(alpha * l), with its limit 1/alpha at l = 0.
   vector softabs(vector l, real alpha) {
@@ -222,7 +233,7 @@ functions {
 ```
 
 ```stan
-// kernels/smmala.lapkernel and kernels/rmhmc.lapkernel both call it
+// kernels/smmala.lapis and kernels/rmhmc.lapis both call it
 kernel smmala {
   ...
   step {
@@ -232,11 +243,12 @@ kernel smmala {
 }
 ```
 
-- **The package** is the `.lapkernel` files in one directory: an
+- **The package** is the `.lapis` files in one directory: an
   installed package's `kernels/`, or the directory a local kernel file is
   in.
-- **Private to the package.** A kernel in another package cannot call it,
-  and there is no export.
+- **Private to the package** unless written `pub vector softabs(...)`. A
+  file outside the package calls a `pub` function after importing the
+  package (see "Imports" below).
 - **One function per name.** Two package files defining the same name is
   an error. So is a kernel defining its own function with a shared
   function's name: rename one; there is no shadowing.
@@ -252,13 +264,37 @@ kernel smmala {
 - A package file that does not parse shares nothing. If a kernel then
   fails to check, the message names that file.
 
+### Imports
+
+A `.lapis` file can use the `pub` functions of another kernel or model
+package:
+
+```lapis
+library { import feats }
+
+kernel k {
+  step {
+    vector[dim] z = feats::whiten(q);
+    ...
+  }
+}
+```
+
+- **What can be imported:** in a project, the packages added with `laplace
+  add`; in a package, those in its own `[dependencies]`. A dependency of a
+  dependency is not in scope, and a Stan function library cannot be
+  imported: its functions are Stan, not Lapis.
+- **Per file.** Each file that writes `feats::` imports it.
+- `import feats@1.2.0` is an error unless the lock pins exactly that
+  version.
+
 ## Preparing a kernel for the JAX backend (experimental)
 
 The JAX backend compiles kernels to JAX, for GPUs and for running many
 chains at once ([Level 4](Level-4-Run-on-JAX.md)). A kernel runs there
 once it is marked for it:
 
-```lapkernel
+```lapis
 kernel mala : jax {
   ...
 }
@@ -278,6 +314,9 @@ kernel and to every function it calls, directly or through other functions
   and `int` locals that are never assigned after their declaration. A loop
   variable, `size()` of a growable array, or a function's `int` parameter
   can change, so none of them can size anything.
+- **A slice's bounds are fixed too.** `segment(v, i, n)` takes a piece of
+  fixed length from a start that changes.
+- **`c ? a : b` computes both sides**, so neither may draw a random number.
 - **Every growable array has a capacity**, at every nesting level
   (`array[<= N] T`, see "Warmup-only state"). Unmarked kernels only get a
   warning.
@@ -303,8 +342,9 @@ only the JAX backend has batched targets.
   two points can be compared on the same data. The next step draws a new
   one (uniformly, with replacement).
 - **`lp` and `grad` are the batch estimate** at `q`, from the step that
-  moved there (on its batch, not this step's; on the first step, the
-  full density at the initial point).
+  moved there (on its batch, not this step's). A chain also starts on a
+  batch: on the first step they are the estimate at the initial point, on
+  a batch of its own, which is the one every call in `init { }` reads.
 - **Nothing reads the full data.** `log_density`, `log_density_grad`,
   `leapfrog`, the Hessian built-ins and `propose` are refused: an accept
   test on noisy estimates is biased. End a step with `move`.
@@ -328,7 +368,7 @@ it in Rust instead:
 
 - implement the `Kernel` trait in `laplace-sample/src/kernel.rs`, as the
   built-ins in `laplace-sample/src/kernels/` do;
-- keep the `.lapkernel` as its readable specification;
+- keep the `.lapis` as its readable specification;
 - check that the two produce the same draws (`tests/equivalence.rs`).
 
 ## Dense metric (experimental)
@@ -421,7 +461,7 @@ What makes a statistic work:
   means a larger (or smaller) statistic. On a Gaussian, HMC's
   *endpoint* energy error is not monotone: near a half period it nearly
   cancels. The worst error along the trajectory is monotone
-  (`tests/fixtures/hmc_energy.lapkernel` takes one leapfrog step at a
+  (`tests/fixtures/hmc_energy.lapis` takes one leapfrog step at a
   time to track it).
 - **The value of this step, unsmoothed.** Dual averaging needs the error
   to respond to the step size it just used. A running average kept in
@@ -434,7 +474,7 @@ What makes a statistic work:
   50-iteration terminal buffer, the noisier error is not averaged out.
 
 Example: generalized HMC with persistent momentum, ending in `move()`
-(`laplace-sample/tests/fixtures/ghmc.lapkernel`):
+(`laplace-sample/tests/fixtures/ghmc.lapis`):
 
 ```stan
 stat("accept", a);
@@ -473,7 +513,7 @@ real<lower=0> L = sqrt(dim) @adapt(trajectory_length, from = "ess");
   `# laplace_trajectory_length = 2.71 (adapt/mclmc)`, one line per kernel
   in the tree that has one. A CSV without one has no such line.
 
-Reference: `laplace-sample/tests/fixtures/mclmc.lapkernel`, MCLMC written
+Reference: `laplace-sample/tests/fixtures/mclmc.lapis`, MCLMC written
 to match BlackJAX's kernel step for step.
 
 **MCLMC is approximate.** It is unadjusted: there is no accept/reject
@@ -563,10 +603,10 @@ step {
     past it stops the run with an error naming the kernel, the array and
     the capacity. Nested arrays take one at each level:
     `array[<= 10] array[<= 3] real`. Function signatures stay `array[] T`.
-  - The planned JAX backend needs fixed-size buffers, so it will require a
-    capacity on every array. `laplace sampler check` and the editor already
-    **warn** about an array declared without one; on this backend it still
-    works.
+  - The JAX backend needs fixed-size buffers, so a `: jax` kernel must give
+    every array a capacity. For other kernels `laplace sampler check` and
+    the editor **warn** about an array without one; on the CPU backend it
+    still works.
   - A state array moves through each step without being copied, and
     `a[i]` and `size(a)` read it in place, so an archive of thousands of
     points costs nothing extra per step.
@@ -577,7 +617,7 @@ step {
   `mix(...)` it counts only the steps this kernel was chosen for.
 - **The reference kernel** is single-chain DE-MC-Z (ter Braak & Vrugt
   2008, without the snooker update),
-  `laplace-sample/tests/fixtures/demcz.lapkernel`. It differences two
+  `laplace-sample/tests/fixtures/demcz.lapis`. It differences two
   archive points, archives every warmup point, and freezes after warmup,
   when its proposal becomes one fixed symmetric mixture, so `propose(...,
   0)` is exact. It passes the must-pass suite and SBC.
@@ -646,7 +686,7 @@ not to speed up ones that work.
   before using them.
 
 Example: simplified manifold MALA with the SoftAbs metric
-(`laplace-sample/tests/fixtures/smmala_softabs.lapkernel`):
+(`laplace-sample/tests/fixtures/smmala_softabs.lapis`):
 - the proposal is `q' ~ N(q + eps²/2 G⁻¹ g, eps² G⁻¹)`, with
   `G = SoftAbs(-H)` computed from `eigendecompose_sym`;
 - Metropolis–Hastings uses the reverse density at `G(q')`.
@@ -662,7 +702,7 @@ are kernel code, not built-ins
 
 *New in the sampler extensions, Phase C2 (E7); the names may change.*
 
-```lapkernel
+```lapis
 kernel demc uses population {
   tuning {
     real<lower=0> scale = 1 @adapt(step_size, target_accept = 0.25);
@@ -681,7 +721,7 @@ kernel demc uses population {
 
 `uses population` makes a kernel read the other members of its population.
 It runs only from a `.lapsampler` with `population { }` (Level 2,
-"Populations"). `--sampler demc.lapkernel` alone is refused, and the
+"Populations"). `--sampler demc.lapis` alone is refused, and the
 message says how to run it.
 
 | Name | Type | What |

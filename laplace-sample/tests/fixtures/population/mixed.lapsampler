@@ -2,7 +2,7 @@
 // shared archive and per-member adaptation (tests/targets/corr_gauss_split).
 sampler mixed {
   kernel {
-    block(a) : adapt(./demcz.lapkernel)
+    block(a) : adapt(./demcz.lapis)
     block(b) : adapt(mala())
   }
   population {

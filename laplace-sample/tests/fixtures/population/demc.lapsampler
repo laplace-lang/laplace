@@ -1,7 +1,7 @@
 // Extensions C2: one population block, shared adaptation.
 sampler demc {
   kernel {
-    rest : adapt(./demc.lapkernel)
+    rest : adapt(./demc.lapis)
   }
   population { size = 20; }
   warmup { iterations = 300; }

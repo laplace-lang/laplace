@@ -2,7 +2,7 @@
 //! Phase 3.5).
 //!
 //! [`SamplerFile::load`] parses a file and checks everything that does not
-//! need the model: kernel names and settings, local `.lapkernel` files
+//! need the model: kernel names and settings, local `.lapis` files
 //! (parsed and checked), library kernels (`import` + `pkg::kernel`, resolved
 //! through the project's laplace.lock, Phase 4.2), the adapt contracts,
 //! structure. laplace-sample's `SamplerRuntime::instantiate` then checks the
@@ -19,10 +19,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::builtin_kernels::{BuiltIn, SamplerSpec};
-use crate::lapkernel::ast::Span;
-use crate::lapkernel::check::AdaptKind;
-use crate::lapkernel::file::LapKernelFile;
-use crate::lapkernel::LapError;
+use crate::lapis::ast::Span;
+use crate::lapis::check::AdaptKind;
+use crate::lapis::file::LapisFile;
+use crate::lapis::imports::{pin_problem, ImportScope};
+use crate::lapis::LapError;
 use crate::libraries::{resolve_import, KernelPackage, Project};
 use parse::{Arg, ArgValue, InitBlock, KExpr, LineTarget, PopulationBlock, SamplerAst, WordValue};
 
@@ -397,13 +398,13 @@ fn check_population(c: &mut Ctx, p: &PopulationBlock) -> Option<PopulationSettin
     Some(out)
 }
 
-/// Every `.lapkernel` leaf of a kernel expression, with its span.
+/// Every `.lapis` leaf of a kernel expression, with its span.
 fn leaves(k: &KExpr, out: &mut Vec<(String, Span)>) {
     match k {
         KExpr::Path { span, .. } | KExpr::Library { span, .. } => {
             out.push((kernel_key(k).unwrap(), *span))
         }
-        // JAX step 9: sgld and sghmc are .lapkernel sources under their names.
+        // JAX step 9: sgld and sghmc are .lapis sources under their names.
         KExpr::BuiltIn { name, span, .. } => {
             if crate::builtin_kernels::shipped_kernel(name).is_some() {
                 out.push((name.clone(), *span));
@@ -435,41 +436,53 @@ fn unadapted(k: &KExpr, inside: bool, out: &mut Vec<(String, Span)>) {
     }
 }
 
-/// Rough edge 59: `--set name=value` on a `.lapsampler` changes the
-/// **first** kernel written in the file (one kernel per file is the
-/// recommended shape; with several, the first one is the defined answer).
-/// `target_accept` goes to the `adapt()` around that kernel, when there is
-/// one. A value replaces the file's own, or is added. Returns a note naming
-/// the kernel when the file has more than one.
+/// Apply `--set` values. `key=value` changes the first kernel in the file
+/// (rough edge 59); `label.key=value` the first kernel of the line so
+/// labelled (S15), where a line's label is its `as` name, else its
+/// parameters joined with `_`, else `rest`: as in the CSV's
+/// `laplace_kernel_<label>`. `target_accept` goes to the `adapt()` around
+/// the kernel, when there is one. A value replaces the file's own, or is
+/// added. `Ok(Some(note))` when a plain `key=value`
+/// left other kernels unchanged.
 pub fn apply_sets(
     path: &str,
     ast: &mut SamplerAst,
     sets: &[String],
 ) -> Result<Option<LapError>, LapError> {
-    if sets.is_empty() {
+    let fail = |message: String| LapError::new(path, Span::default(), message);
+    if sets.is_empty() || ast.lines.is_empty() {
         return Ok(None);
     }
-    let mut parsed = vec![];
+    let labels: Vec<String> = ast.lines.iter().map(|l| l.target.label()).collect();
+    // By line; `None` is a plain `key=value`.
+    let mut plain = vec![];
+    let mut labelled: Vec<Vec<(String, ArgValue)>> = vec![vec![]; labels.len()];
     for s in sets {
         let Some((name, value)) = s.split_once('=') else {
-            return Err(LapError::new(
-                path,
-                Span::default(),
-                format!("--set expects name=value, got `{s}`"),
-            ));
+            return Err(fail(format!("--set expects name=value, got `{s}`")));
         };
+        let name = name.trim();
         let value = match value.trim() {
             "true" => ArgValue::Bool(true),
             "false" => ArgValue::Bool(false),
             v => ArgValue::Number(v.parse::<f64>().map_err(|_| {
-                LapError::new(
-                    path,
-                    Span::default(),
-                    format!("--set {name}: `{v}` is not a number, true or false"),
-                )
+                fail(format!(
+                    "--set {name}: `{v}` is not a number, true or false"
+                ))
             })?),
         };
-        parsed.push((name.trim().to_string(), value));
+        match name.split_once('.') {
+            None => plain.push((name.to_string(), value)),
+            Some((label, key)) => match labels.iter().position(|l| l == label) {
+                Some(i) => labelled[i].push((key.to_string(), value)),
+                None => {
+                    return Err(fail(format!(
+                        "--set {name}: no kernel line is labelled `{label}`; the labels are: {}",
+                        labels.join(", ")
+                    )))
+                }
+            },
+        }
     }
     let mut count = 0;
     for l in &ast.lines {
@@ -477,21 +490,45 @@ pub fn apply_sets(
         all_leaves(&l.kernel, &mut ls);
         count += ls.len();
     }
-    let Some(line) = ast.lines.first_mut() else {
-        return Ok(None);
-    };
-    let (shown, span) =
-        first_leaf(&mut line.kernel, &parsed, None).expect("a kernel line has a kernel");
-    Ok((count > 1).then(|| {
-        LapError::new(
-            path,
-            span,
-            format!(
-                "--set applies to the first kernel in the file, {shown}; the other kernels keep \
-                 their settings"
-            ),
-        )
-    }))
+    let mut note = None;
+    if !plain.is_empty() {
+        let (shown, span) =
+            first_leaf(&mut ast.lines[0].kernel, &plain, None).expect("a kernel line has a kernel");
+        note = (count > 1).then(|| {
+            LapError::new(
+                path,
+                span,
+                format!(
+                    "--set applies to the first kernel in the file, {shown}; the other kernels \
+                     keep their settings (--set <label>.<name>=<value> changes another line's; \
+                     the labels are: {})",
+                    labels.join(", ")
+                ),
+            )
+        });
+    }
+    for (line, sets) in ast.lines.iter_mut().zip(&labelled) {
+        if !sets.is_empty() {
+            first_leaf(&mut line.kernel, sets, None);
+        }
+    }
+    Ok(note)
+}
+
+/// The largest `max_depth` among the `nuts` kernels of `k`, if it has any.
+pub fn nuts_max_depth(k: &KExpr) -> Option<u64> {
+    match k {
+        KExpr::BuiltIn { name, args, .. } if name == "nuts" => Some(
+            args.iter()
+                .find(|a| a.name == "max_depth")
+                .and_then(number)
+                .map_or(10, |d| d as u64),
+        ),
+        KExpr::BuiltIn { .. } | KExpr::Path { .. } | KExpr::Library { .. } => None,
+        KExpr::Seq(ks, _) => ks.iter().filter_map(nuts_max_depth).max(),
+        KExpr::Mix(ks, _) => ks.iter().filter_map(|(_, k)| nuts_max_depth(k)).max(),
+        KExpr::Repeat(_, k, _) | KExpr::Adapt(k, _, _) | KExpr::On(_, k, _) => nuts_max_depth(k),
+    }
 }
 
 /// Every leaf kernel of `k`, in the order written.
@@ -554,9 +591,9 @@ pub struct SamplerFile {
     pub sets: Vec<String>,
     pub source: String,
     pub ast: SamplerAst,
-    /// `.lapkernel` files by key: the path written in the sampler for a
+    /// `.lapis` files by key: the path written in the sampler for a
     /// local file, `package::kernel` for a library kernel.
-    pub kernels: Vec<(String, Arc<LapKernelFile>)>,
+    pub kernels: Vec<(String, Arc<LapisFile>)>,
     /// The kernel packages this file imports, as locked and installed.
     pub libraries: Vec<KernelPackage>,
     /// The file checks, but something looks wrong (C2: an archive nobody
@@ -583,9 +620,11 @@ struct Scope<'a> {
     imported: Vec<String>,
     /// The imports that resolved.
     libraries: &'a [KernelPackage],
+    /// S2: where a local kernel's own `library { }` resolves.
+    project: &'a Project,
 }
 
-/// The key a `.lapkernel` leaf is stored under.
+/// The key a `.lapis` leaf is stored under.
 pub fn kernel_key(k: &KExpr) -> Option<String> {
     match k {
         KExpr::Path { path, .. } => Some(path.clone()),
@@ -680,7 +719,7 @@ impl SamplerFile {
         Self::from_source_in(&shown, source, &dir, project)
     }
 
-    /// Parse and check `source`; relative `.lapkernel` paths resolve
+    /// Parse and check `source`; relative `.lapis` paths resolve
     /// against `dir` (the sampler file's directory), imports in the current
     /// directory's project.
     pub fn from_source(path: &str, source: String, dir: &Path) -> Result<Self, Vec<LapError>> {
@@ -789,7 +828,8 @@ impl SamplerFile {
             .as_ref()
             .map(|p| (p, check_population(&mut c, p)));
 
-        // Imports: kernel packages from laplace.lock, never a version here.
+        // Imports: kernel packages from laplace.lock. `import pkg@X` asserts
+        // the lock pins X, exactly as in a `.laplace` (S5).
         let mut libraries: Vec<KernelPackage> = vec![];
         let mut imported: Vec<String> = vec![];
         for imp in &ast.imports {
@@ -798,25 +838,32 @@ impl SamplerFile {
                 continue;
             }
             imported.push(imp.name.clone());
-            if let Some(v) = &imp.version {
-                c.err(
-                    imp.span,
-                    format!(
-                        "`import {name}@{v}`: versions come only from laplace.toml and laplace.lock; write \
-                         `import {name}` and choose the version with `laplace add {name}@{v}` (or --tag)",
-                        name = imp.name
-                    ),
-                );
+            if let Some(m) = imp
+                .version
+                .as_deref()
+                .filter(|v| semver::Version::parse(v).is_err())
+                .and_then(|v| pin_problem(&imp.name, v, ""))
+            {
+                c.err(imp.span, m);
                 continue;
             }
             match resolve_import(project, &imp.name) {
-                Ok(lib) => libraries.push(lib),
+                Ok(lib) => {
+                    if let Some(m) = imp
+                        .version
+                        .as_deref()
+                        .and_then(|v| pin_problem(&imp.name, v, &lib.version))
+                    {
+                        c.err(imp.span, m);
+                    }
+                    libraries.push(lib)
+                }
                 Err(e) => c.err(imp.span, e),
             }
         }
         // target { } (JAX step 5).
         let target = ast.target.as_ref().and_then(|t| {
-            match target::check(path, t, dir, &imported, &libraries) {
+            match target::check(path, t, dir, &imported, &libraries, project) {
                 Ok(spec) => Some(spec),
                 Err(es) => {
                     c.errors.extend(es);
@@ -828,27 +875,27 @@ impl SamplerFile {
             dir,
             imported,
             libraries: &libraries,
+            project,
         };
 
         // Lines: rest at most once and last; labels unique; no repeats in a block.
         let mut labels: Vec<(String, Span)> = vec![];
         for (i, l) in ast.lines.iter().enumerate() {
-            let label = match &l.target {
+            match &l.target {
                 LineTarget::Rest => {
                     if i + 1 != ast.lines.len() {
                         c.err(l.span, "`rest` must be the last kernel line: it takes whatever the lines above left");
                     }
-                    "rest".to_string()
                 }
-                LineTarget::Block { params, label } => {
+                LineTarget::Block { params, .. } => {
                     for (j, p) in params.iter().enumerate() {
                         if params[..j].contains(p) {
                             c.err(l.span, format!("`{p}` is listed twice in this block"));
                         }
                     }
-                    label.clone().unwrap_or_else(|| params.join("_"))
                 }
-            };
+            }
+            let label = l.target.label();
             if let Some((_, sp)) = labels.iter().find(|(x, _)| *x == label) {
                 let sp = *sp;
                 c.err(
@@ -864,6 +911,14 @@ impl SamplerFile {
 
         // C2 (E7): population kernels and `population { }` go together.
         let mut warnings: Vec<LapError> = set_note.into_iter().collect();
+        // 0.7: a local kernel file (or a file beside it that it reads) still
+        // named `.lapkernel`. Not an installed package's: that is its
+        // author's to rename, and `laplace release` tells them.
+        for (key, f) in &kernels {
+            if laplace::package::is_lapis_spec(key) {
+                warnings.extend(f.legacy_extension_warnings());
+            }
+        }
         // Rough edge 51: `--sampler rwm` learns its step size, `rwm()` in a
         // sampler file does not -- say so. Not for a `target { }`, which
         // runs only on JAX, where the built-ins do adapt.
@@ -990,7 +1045,13 @@ impl SamplerFile {
             if optimize.is_some() {
                 c.err(
                     t.span,
-                    "`target { }` cannot be combined with `init { optimize }` in this release",
+                    if batched {
+                        "`init { optimize }` needs the full log density, and this target is read \
+                         in batches (`batch(n) { }`). help: remove it; the chains start at \
+                         random points (`--init <radius>` sets how far from 0)"
+                    } else {
+                        "`target { }` cannot be combined with `init { optimize }` in this release"
+                    },
                 );
             }
         }
@@ -1016,7 +1077,7 @@ impl SamplerFile {
                         init.span,
                         format!(
                             "`metric = {word};` sets a dense metric, but no kernel here has one: it \
-                             needs a kernel on the whole model (`rest : ...`) whose .lapkernel \
+                             needs a kernel on the whole model (`rest : ...`) whose .lapis \
                              declares a `matrix[dim, dim]` @adapt(metric); the built-in kernels \
                              have none\n  help: remove `metric = {word};` to keep only the start \
                              at the optimum"
@@ -1056,7 +1117,7 @@ impl SamplerFile {
         for (i, l) in self.ast.lines.iter().enumerate() {
             let mut ls = vec![];
             leaves(&l.kernel, &mut ls);
-            let files: Vec<&Arc<LapKernelFile>> = ls
+            let files: Vec<&Arc<LapisFile>> = ls
                 .iter()
                 .filter_map(|(key, _)| self.kernels.iter().find(|(k, _)| k == key).map(|(_, f)| f))
                 .filter(|f| f.uses_population())
@@ -1122,7 +1183,7 @@ pub fn errors(es: Vec<LapError>) -> anyhow::Error {
 }
 
 /// Can `adapt(k)` drive `k`? `Ok(())` or the reason. Model-free.
-fn adaptable(k: &KExpr, kernels: &[(String, Arc<LapKernelFile>)]) -> Result<(), String> {
+fn adaptable(k: &KExpr, kernels: &[(String, Arc<LapisFile>)]) -> Result<(), String> {
     match k {
         KExpr::BuiltIn { name, .. } => match name.as_str() {
             "nuts" => {
@@ -1159,17 +1220,17 @@ fn check_kexpr(
     c: &mut Ctx,
     k: &KExpr,
     scope: &Scope,
-    kernels: &mut Vec<(String, Arc<LapKernelFile>)>,
+    kernels: &mut Vec<(String, Arc<LapisFile>)>,
     under_mix: bool,
 ) {
     match k {
         KExpr::BuiltIn { name, args, span } => match BuiltIn::parse(name) {
             Err(_) if crate::builtin_kernels::shipped_kernel(name).is_some() => {
                 // JAX step 9: a JAX-only kernel, by name; its arguments are
-                // its tuning values, as for any .lapkernel. Rough edge 55:
+                // its tuning values, as for any .lapis. Rough edge 55:
                 // the population kernels demc and demcz too.
                 let src = crate::builtin_kernels::shipped_kernel(name).unwrap();
-                let loaded = LapKernelFile::from_source(&format!("{name}.lapkernel"), src.to_string());
+                let loaded = LapisFile::from_source(&format!("{name}.lapis"), src.to_string());
                 load_kernel(c, name, loaded, args, *span, kernels);
             }
             // Rough edge 51: `seq()` with nothing inside falls through the
@@ -1191,7 +1252,7 @@ fn check_kexpr(
                 *span,
                 format!(
                     "unknown kernel `{name}`: the built-in kernels are nuts, rwm, mala and hmc, demc and demcz for a population (and sgld and sghmc on the JAX backend); a local kernel is a \
-                     path such as ./kernels/{name}.lapkernel; a library kernel is <package>::{name}"
+                     path such as ./kernels/{name}.lapis; a library kernel is <package>::{name}"
                 ),
             ),
             Ok(b) => {
@@ -1234,12 +1295,13 @@ fn check_kexpr(
             }
         },
         KExpr::Path { path, args, span } => {
-            if !path.ends_with(".lapkernel") {
-                c.err(*span, format!("`{path}`: a local kernel is a .lapkernel file"));
+            if !laplace::package::is_lapis_spec(path) {
+                c.err(*span, format!("`{path}`: a local kernel is a .lapis file"));
                 return;
             }
             let full = scope.dir.join(path);
-            load_kernel(c, path, LapKernelFile::load(&full), args, *span, kernels);
+            let imports = ImportScope::project(scope.project);
+            load_kernel(c, path, LapisFile::load_in(&full, Some(&imports)), args, *span, kernels);
         }
         KExpr::Library {
             package,
@@ -1302,16 +1364,16 @@ fn check_kexpr(
     }
 }
 
-/// Record a `.lapkernel` leaf under `key` (once) and check the tuning
+/// Record a `.lapis` leaf under `key` (once) and check the tuning
 /// values given to it. A file that does not load or check is reported at
 /// the leaf, with the kernel's own errors indented below it.
 fn load_kernel(
     c: &mut Ctx,
     key: &str,
-    loaded: anyhow::Result<LapKernelFile>,
+    loaded: anyhow::Result<LapisFile>,
     args: &[Arg],
     span: Span,
-    kernels: &mut Vec<(String, Arc<LapKernelFile>)>,
+    kernels: &mut Vec<(String, Arc<LapisFile>)>,
 ) {
     let file = if let Some((_, f)) = kernels.iter().find(|(p, _)| p == key) {
         Some(f.clone())
@@ -1353,9 +1415,9 @@ fn load_kernel(
             } else if let Some(v) = number(a) {
                 // A literal bound is checked here, before anything runs;
                 // one that reads `dim` waits for the run.
-                use crate::lapkernel::ast::ExprKind;
+                use crate::lapis::ast::ExprKind;
                 let literal =
-                    |e: &Option<crate::lapkernel::ast::Expr>| match e.as_ref().map(|e| &e.kind) {
+                    |e: &Option<crate::lapis::ast::Expr>| match e.as_ref().map(|e| &e.kind) {
                         Some(ExprKind::Int(i)) => Some(*i as f64),
                         Some(ExprKind::Real(r)) => Some(*r),
                         _ => None,

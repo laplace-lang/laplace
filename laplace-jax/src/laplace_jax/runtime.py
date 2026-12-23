@@ -3,7 +3,7 @@
 An emitted module's `step` runs the kernel's own statements, which end in
 `propose(...)` or `move(...)`. Those record a `Terminal`; `finish` then does
 what the Rust runtime does after the interpreter returns (laplace-sample,
-`lapkernel/kernel.rs`): evaluate the target at the new point unless the
+`lapis/kernel.rs`): evaluate the target at the new point unless the
 kernel already did, run the Metropolis-Hastings test for `propose`, and
 build the next `KernelState`.
 
@@ -116,7 +116,11 @@ class GrowArray(NamedTuple):
     """A growable array, `array[<= N] T`: a buffer of `N` elements (every
     leaf of `buf` has a leading axis of length `N`, so the elements may be
     vectors, tuples or arrays themselves) and the current length `n`.
-    Elements past `n` are never read."""
+    Elements past `n` are never read.
+
+    Where the length is fixed for the run (a target's data, `array[N]`),
+    `n` is a Python int, so it can size things and bound a loop that is
+    differentiated."""
 
     buf: Any
     n: Any
@@ -379,11 +383,25 @@ def array_empty(cap: int, elem) -> GrowArray:
     return GrowArray(buf, integer(0))
 
 
-def _conform(template, x):
+def array_full(n: int, elem) -> GrowArray:
+    """S8: `array[N] T`, `N` copies of `elem` (an element that is an array
+    keeps its own length)."""
+    n = int(n)
+    buf = _tree_map(lambda z: jnp.broadcast_to(jnp.asarray(z), (n,) + jnp.shape(z)), elem)
+    return GrowArray(buf, n)
+
+
+def where(c, a, b):
+    """S6: `c ? a : b`. Both branches are evaluated (as `select`)."""
+    return _tree_map(lambda x, y: jnp.where(c, x, y), a, b)
+
+
+def _conform(template, x, exact=False):
     """`x` in the shape of `template`: an array element that is an array
-    itself takes the template's capacity. `(value, overflowed)`."""
+    itself takes the template's capacity. `(value, overflowed)`; with
+    `exact` (S8, `array[N]`), a different length is an overflow too."""
     if isinstance(template, GrowArray):
-        return array_assign(template, x)
+        return array_assign(template, x, exact)
     if isinstance(template, tuple) and not hasattr(template, "_fields"):
         parts = [_conform(t, v) for t, v in zip(template, x)]
         over = jnp.asarray(False)
@@ -408,9 +426,15 @@ def array_append(a: GrowArray, x):
     return GrowArray(buf, jnp.where(ok, a.n + 1, a.n)), (~ok) | over
 
 
+def lengths_differ(a: GrowArray, b: GrowArray):
+    """S10: do two arrays taken element by element differ in length?"""
+    return jnp.asarray(a.n != b.n)
+
+
 def out_of_range(a: GrowArray, i):
     """Is the 1-based `i` outside `1..size(a)`?"""
-    return (i < 1) | (i > a.n)
+    # An array even when both are Python ints: `~` is used on it.
+    return jnp.asarray((i < 1) | (i > a.n))
 
 
 def array_get(a: GrowArray, i):
@@ -431,11 +455,11 @@ def multi_get(v, idx: GrowArray):
     return v[jnp.clip(idx.buf - 1, 0, v.shape[0] - 1)]
 
 
-def array_set(a: GrowArray, i, x):
+def array_set(a: GrowArray, i, x, exact=False):
     """`a[i] = x`: `(a', overflowed)` (an element array too long for its
-    capacity). An index out of range changes nothing: check
-    `out_of_range`."""
-    x, over = _conform(_first(a.buf), x)
+    capacity, or with `exact` of another length). An index out of range
+    changes nothing: check `out_of_range`."""
+    x, over = _conform(_first(a.buf), x, exact)
     inside = ~out_of_range(a, i)
     buf = _tree_map(
         lambda b, v: jnp.where(inside, b.at[jnp.clip(i - 1, 0, b.shape[0] - 1)].set(v), b),
@@ -444,16 +468,60 @@ def array_set(a: GrowArray, i, x):
     return GrowArray(buf, a.n), over
 
 
-def array_assign(dst: GrowArray, src: GrowArray):
-    """`dst = src`, keeping `dst`'s capacity: `(value, overflowed)`."""
+def array_assign(dst: GrowArray, src: GrowArray, exact=False):
+    """`dst = src`, keeping `dst`'s capacity: `(value, overflowed)`. With
+    `exact` (S8, `dst` is `array[N]`), any length but N is an overflow."""
     cd, cs = capacity(dst), capacity(src)
     if cs <= cd:
         buf = _tree_map(lambda d, s_: jnp.zeros_like(d).at[:cs].set(s_), dst.buf, src.buf)
-        return GrowArray(buf, integer(src.n)), jnp.asarray(False)
-    buf = _tree_map(lambda d, s_: s_[:cd].astype(d.dtype), dst.buf, src.buf)
-    return GrowArray(buf, jnp.minimum(integer(src.n), cd)), src.n > cd
+        value, over = GrowArray(buf, integer(src.n)), jnp.asarray(False)
+    else:
+        buf = _tree_map(lambda d, s_: s_[:cd].astype(d.dtype), dst.buf, src.buf)
+        value, over = GrowArray(buf, jnp.minimum(integer(src.n), cd)), src.n > cd
+    if exact:
+        over = over | (integer(src.n) != cd)
+        # Anything else is an error, so the length is known.
+        value = GrowArray(value.buf, cd)
+    return value, over
 
 
-def array_fit(cap: int, src: GrowArray):
+def array_fit(cap: int, src: GrowArray, exact=False):
     """A declaration's initial value: `src` in an array of capacity `cap`."""
-    return array_assign(array_empty(cap, _first(src.buf)), src)
+    return array_assign(array_empty(cap, _first(src.buf)), src, exact)
+
+
+def _slice_end(a: GrowArray, hi):
+    """A range's end: `hi`, or for an open end (`a[lo:]`, only on a
+    target's data, which is full) the capacity."""
+    return capacity(a) if hi is None else int(hi)
+
+
+def slice_out_of_range(a: GrowArray, lo, hi):
+    """S7: is the 1-based, inclusive `lo:hi` outside `1..size(a)`? An empty
+    range (`hi < lo`) never is, as in Stan."""
+    end = a.n if hi is None else hi
+    return (end >= lo) & ((lo < 1) | (end > a.n))
+
+
+def array_slice(a: GrowArray, lo, hi):
+    """S7: `a[lo:hi]`, a new array of `hi - lo + 1` elements (`lo` and `hi`
+    are fixed for the run). Check `slice_out_of_range` first."""
+    lo, hi = int(lo), _slice_end(a, hi)
+    n = max(hi - lo + 1, 0)
+    buf = _tree_map(lambda b: b[lo - 1:hi], a.buf)
+    return GrowArray(buf, n)
+
+
+def array_set_slice(a: GrowArray, lo, hi, src: GrowArray):
+    """S7: `a[lo:hi] = src`: `(a', wrong_length)`. `src` must have exactly
+    `hi - lo + 1` elements."""
+    lo, hi = int(lo), _slice_end(a, hi)
+    n = max(hi - lo + 1, 0)
+    k = min(capacity(src), n)
+
+    def put(d, s_):
+        part = jnp.zeros((n,) + d.shape[1:], d.dtype).at[:k].set(s_[:k].astype(d.dtype))
+        return d.at[lo - 1:hi].set(part)
+
+    buf = _tree_map(put, a.buf, src.buf)
+    return GrowArray(buf, a.n), integer(src.n) != n

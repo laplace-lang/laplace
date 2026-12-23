@@ -259,20 +259,20 @@ impl SamplerSpec {
     }
 }
 
-/// JAX step 9: kernels that exist only as `.lapkernel` sources, for the JAX
+/// JAX step 9: kernels that exist only as `.lapis` sources, for the JAX
 /// backend, named like built-ins in a `.lapsampler` (`rest : sgld();`).
 /// Both are `uses batches` kernels, so they need a batched `target { }`.
 pub const JAX_KERNELS: [(&str, &str); 2] = [
-    ("sgld", include_str!("../kernels/sgld.lapkernel")),
-    ("sghmc", include_str!("../kernels/sghmc.lapkernel")),
+    ("sgld", include_str!("../kernels/sgld.lapis")),
+    ("sghmc", include_str!("../kernels/sghmc.lapis")),
 ];
 
 /// Rough edge 55: population kernels shipped by name, so a
 /// `population { }` sampler needs no copied kernel. CPU backend only, as
 /// population mode is.
 pub const POPULATION_KERNELS: [(&str, &str); 2] = [
-    ("demc", include_str!("../kernels/demc.lapkernel")),
-    ("demcz", include_str!("../kernels/demcz.lapkernel")),
+    ("demc", include_str!("../kernels/demc.lapis")),
+    ("demcz", include_str!("../kernels/demcz.lapis")),
 ];
 
 /// The source of a population kernel shipped by name, if there is one.
@@ -284,7 +284,7 @@ pub fn population_kernel(name: &str) -> Option<&'static str> {
 }
 
 /// The source of any kernel that is built in by name but written as a
-/// `.lapkernel`: the JAX-only and the population kernels.
+/// `.lapis`: the JAX-only and the population kernels.
 pub fn shipped_kernel(name: &str) -> Option<&'static str> {
     jax_kernel(name).or_else(|| population_kernel(name))
 }

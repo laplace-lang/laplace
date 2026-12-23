@@ -306,11 +306,11 @@ impl PackageManifest {
 ///
 /// - `functions` (the default): `.stan` / `.laplacelib` sources, used from a
 ///   model's `library { }` block. Every package before kernel packages.
-/// - `kernels`: `.lapkernel` files under `kernels/`, used from a
+/// - `kernels`: `.lapis` files under `kernels/`, used from a
 ///   `.lapsampler`'s `library { }` block by `laplace-sample` (Phase 4). The
 ///   compiler installs, locks and checksums them like any package, and never
 ///   compiles them.
-/// - `models` (JAX step 7): functions-only `.lapkernel` files under
+/// - `models` (JAX step 7): functions-only `.lapis` files under
 ///   `models/`, the log densities a `.lapsampler`'s `target { }` names as
 ///   `package::function`. Handled like `kernels`: installed, locked and
 ///   checksummed, never compiled by this crate.
@@ -390,7 +390,17 @@ pub fn raised_requirement(
     })
 }
 
-/// The requirement `laplace new kernel` writes.
+/// The first compiler that reads Lapis (`.lapis`) files and `pub`
+/// functions. Before it, kernel and model package files were `.lapkernel`
+/// and every model function was public: an older compiler finds no kernels
+/// in a `.lapis` package and cannot parse `pub`.
+pub const LAPIS_SINCE: semver::Version = semver::Version::new(0, 7, 0);
+
+/// The requirement `laplace new kernel` and `laplace new model` write, and
+/// `laplace release` adds, for [`LAPIS_SINCE`].
+pub const LAPIS_REQUIREMENT: &str = ">=0.7";
+
+/// The least requirement a kernel package may have.
 pub const KERNEL_PACKAGES_REQUIREMENT: &str = ">=0.3";
 
 /// The first compiler that understands model packages (`kind = "models"`).
@@ -399,7 +409,7 @@ pub const KERNEL_PACKAGES_REQUIREMENT: &str = ">=0.3";
 /// compiler gate, with "self-update", before either.
 pub const MODEL_PACKAGES_SINCE: semver::Version = semver::Version::new(0, 5, 0);
 
-/// The requirement `laplace new model` writes.
+/// The least requirement a model package may have.
 pub const MODEL_PACKAGES_REQUIREMENT: &str = ">=0.5";
 
 /// Does `req` admit only versions at or above [`KERNEL_PACKAGES_SINCE`]?

@@ -1,6 +1,6 @@
 # Level 2: compose kernels
 
-> **Experimental in laplace 0.3.0.** Draft wiki page.
+> **Experimental.** Written for laplace 0.7.
 
 A `.lapsampler` file says which kernel updates which parameters:
 
@@ -35,7 +35,10 @@ sweep).
   is left.
 - **Labels:** a block's label is `as <label>`, or its parameter names
   joined with `_`. Labels name the CSV's per-block columns
-  (`accept_stat_sc__`, `stepsize_sc__`, ...).
+  (`accept_stat_sc__`, `stepsize_sc__`, ...), and say which kernel
+  `--set` changes: `--set sc.step_size=0.1`, or `--set rest.step_size=0.1`
+  for the `rest` line. Without a label, `--set` changes the file's first
+  kernel.
 - **Constrained parameters are fine.** A simplex block is updated on its
   unconstrained coordinates, so `simplex[4]` has 3.
 
@@ -44,7 +47,9 @@ sweep).
 | Expression | Meaning |
 | --- | --- |
 | `nuts(...)`, `mala(...)`, `hmc(...)`, `rwm(...)` | a built-in, with settings: nuts `step_size, target_accept, max_depth`; mala/rwm `step_size`; hmc `step_size, steps, jitter` |
-| `./kernels/k.lapkernel(eps = 0.1)` | a local kernel (Level 3), with tuning values; the path is relative to the `.lapsampler` |
+| `demc()`, `demcz()` | built-in population kernels, for a file with `population { }` (below) |
+| `sgld(...)`, `sghmc(...)` | built-in stochastic-gradient kernels, only on the JAX backend ([Level 4](Level-4-Run-on-JAX.md)) |
+| `./kernels/k.lapis(eps = 0.1)` | a local kernel (Level 3), with tuning values; the path is relative to the `.lapsampler` |
 | `langevin::mala(eps = 0.1)` | a kernel from an imported kernel package |
 | `adapt(k, target_accept = 0.6)` | adapt `k`'s tagged step size and metric during warmup, then freeze them |
 | `seq(k1, k2, ...)` | run each in turn |
@@ -59,8 +64,9 @@ under `adapt()` or `mix()`.
 
 - `import langevin` brings an installed kernel package into scope (`laplace
   add langevin --path ...`, or `--git ... --tag ...`).
-- Versions come only from `laplace.toml` and `laplace.lock`, never from
-  the `.lapsampler`.
+- Versions come only from `laplace.toml` and `laplace.lock`.
+  `import langevin@1.2.0` does not pick a version: it is an error unless
+  the lock pins exactly that one.
 - The lock is the one in the current directory, as for every `laplace`
   command.
 
@@ -154,7 +160,7 @@ init {
 - **How H is computed:** by the model's `--hessian` mode, finite
   differences unless you pass `--hessian autodiff`.
 - **What it needs:** a kernel on the whole model with a `matrix[dim, dim]`
-  `@adapt(metric)`, such as `rest : adapt(./am_dense.lapkernel)`. Every
+  `@adapt(metric)`, such as `rest : adapt(./am_dense.lapis)`. Every
   such kernel in the tree gets the metric. With none, it is an error.
 - **Warmup afterwards:**
   - `metric = hessian` **keeps the metric for the whole run**. An adapted
@@ -189,9 +195,9 @@ init {
 Design: [`population-design.md`](../population-design.md).*
 
 ```text
-sampler demc {
+sampler demcz {
   kernel {
-    block(f) : adapt(./demc.lapkernel)     // a kernel that `uses population`
+    block(f) : adapt(demcz())          // a kernel that `uses population`
     rest     : nuts()                      // ordinary blocks are fine too
   }
   population {
@@ -311,8 +317,10 @@ instead of a gradient, so it pays off where gradients are the problem:
 | DE-MC-Z (ter Braak and Vrugt 2008) | the difference of two archive entries | as DE-MC; `shared_archive { }` | the archive holds many past states, so N can be small; the best of the three on the ODE model |
 | stretch move (Goodman and Weare 2010) | the line through one other member | `a = 2`, not adapted | no tuning at all; mixed more slowly per iteration than DE-MC on the suite |
 
-The three are test fixtures (`laplace-sample/tests/fixtures/population/`)
-that pass the must-pass suite and SBC. Copy one as a starting point.
+DE-MC and DE-MC-Z are built in: `adapt(demc())`, and `adapt(demcz())` with
+a `shared_archive { }`. All three are also Lapis files in
+`laplace-sample/tests/fixtures/population/`, which pass the must-pass suite
+and SBC. Copy one as a starting point.
 
 ### Reading nested R-hat
 

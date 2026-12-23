@@ -295,7 +295,7 @@ fn output_names_headers_and_refusals() {
     assert!((x - 0.5).abs() <= 0.1 && x != 0.5, "{x}");
 
     // A population kernel alone is refused, with the way to run it.
-    let k = dir("tests/fixtures/population/demc.lapkernel");
+    let k = dir("tests/fixtures/population/demc.lapis");
     let o = Command::new(env!("CARGO_BIN_EXE_laplace-sample"))
         .arg("sample")
         .arg(dir("tests/targets/std_normal_10.stan"))

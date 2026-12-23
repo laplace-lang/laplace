@@ -18,9 +18,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use laplace_sample::lapkernel::natives::{Ctx, Native, Natives};
+use laplace_sample::lapis::natives::{Ctx, Native, Natives};
 use laplace_sample::runner::chain_rng;
-use laplace_sampler_syntax::lapkernel::types::{Size, Ty, Value};
+use laplace_sampler_syntax::lapis::types::{Size, Ty, Value};
 use nalgebra::{DMatrix, DVector};
 use serde_json::{json, Value as Json};
 
@@ -126,7 +126,7 @@ fn values(x: &Value) -> Vec<f64> {
     }
 }
 
-fn native(name: &str) -> laplace_sample::lapkernel::natives::CallFn {
+fn native(name: &str) -> laplace_sample::lapis::natives::CallFn {
     match Natives::standard().get(name) {
         Some(Native::Function(f)) => f,
         _ => panic!("{name} is not a native function"),
@@ -359,7 +359,13 @@ for c in cases:
                     g == w || (g.is_nan() && w.is_nan())
                 } else {
                     worst = worst.max((g - w).abs() / w.abs().max(1.0));
-                    (g - w).abs() <= 1e-12 * w.abs().max(1.0)
+                    // At a huge nu the two lgamma terms are about 6e6 and
+                    // cancel, so either backend is only within about 1e-9
+                    // of the exact value.
+                    let huge_nu = *name == "student_t_lpdf"
+                        && matches!(args.get(1), Some(Value::Real(nu)) if *nu >= 1e6);
+                    let tol = if huge_nu { 1e-8 } else { 1e-12 };
+                    (g - w).abs() <= tol * w.abs().max(1.0)
                 }
             }),
         };
@@ -444,6 +450,44 @@ fn target_cases() -> Vec<(&'static str, Vec<Value>)> {
         ("neg_binomial_2_lpmf", vec![i(-1), r(3.0), r(2.0)]),
         ("neg_binomial_2_lpmf", vec![i(1), r(0.0), r(2.0)]),
         ("neg_binomial_2_log_lpmf", vec![i(4), r(1.1), r(2.0)]),
+        (
+            "ordered_logistic_lpmf",
+            vec![ints(&[1, 2, 3, 4]), r(0.3), v(&[-1.0, 0.5, 2.0])],
+        ),
+        (
+            "ordered_logistic_lpmf",
+            vec![
+                ints(&[1, 2, 4, 4]),
+                v(&[800.0, -50.0, -800.0, 3.0]),
+                v(&[-1.0, 0.5, 2.0]),
+            ],
+        ),
+        (
+            "ordered_logistic_lpmf",
+            vec![i(2), v(&[0.1, 0.2]), v(&[0.0, 1e-9])],
+        ),
+        ("ordered_logistic_lpmf", vec![i(5), r(0.0), v(&[0.0, 1.0])]),
+        ("ordered_logistic_lpmf", vec![i(0), r(0.0), v(&[0.0, 1.0])]),
+        ("ordered_logistic_lpmf", vec![i(1), r(0.0), v(&[])]),
+        ("ordered_logistic_lpmf", vec![i(2), r(0.0), v(&[1.0, 1.0])]),
+        ("ordered_logistic_lpmf", vec![i(2), r(ninf), v(&[0.0, 1.0])]),
+        (
+            "dirichlet_lpdf",
+            vec![v(&[0.2, 0.5, 0.3]), v(&[0.5, 2.0, 3.5])],
+        ),
+        ("dirichlet_lpdf", vec![v(&[0.0, 1.0]), v(&[1.0, 2.0])]),
+        ("dirichlet_lpdf", vec![v(&[0.0, 1.0]), v(&[2.0, 2.0])]),
+        ("dirichlet_lpdf", vec![v(&[1.0]), v(&[2.0])]),
+        ("dirichlet_lpdf", vec![v(&[0.4, 0.5]), v(&[1.0, 2.0])]),
+        ("dirichlet_lpdf", vec![v(&[0.5, 0.5]), v(&[1.0, 0.0])]),
+        ("lkj_corr_cholesky_lpdf", vec![low.clone(), r(2.5)]),
+        ("lkj_corr_cholesky_lpdf", vec![low.clone(), i(1)]),
+        ("lkj_corr_cholesky_lpdf", vec![m(&[&[1.0]]), r(2.0)]),
+        ("lkj_corr_cholesky_lpdf", vec![low.clone(), r(0.0)]),
+        (
+            "lkj_corr_cholesky_lpdf",
+            vec![m(&[&[1.0, 0.0], &[1.0, 0.0]]), r(2.0)],
+        ),
         (
             "neg_binomial_2_log_lpmf",
             vec![

@@ -2,7 +2,7 @@
 // (laplace sampler test; draw counts in demc_suite.test.toml).
 sampler demc_suite {
   kernel {
-    rest : adapt(./demc.lapkernel)
+    rest : adapt(./demc.lapis)
   }
   population { size = 20; }
 }

@@ -9,8 +9,10 @@ use clap::{Parser, Subcommand};
 
 use laplace_sample::authoring;
 use laplace_sample::model::HessianMode;
+use laplace_sample::output::Run;
 use laplace_sample::runner::Sampler;
 use laplace_sample::sample::{check_sampler, display, sample, SampleArgs};
+use laplace_sample::summary::{Context, Summary};
 
 #[derive(Parser)]
 #[command(
@@ -26,17 +28,20 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Sample a .laplace or .stan model and write one CmdStan-style CSV per
-    /// chain (readable with cmdstanr::as_cmdstan_fit()). Prints the CSV
-    /// paths, one per line.
+    /// chain (readable with cmdstanr::as_cmdstan_fit()), or one .npz with
+    /// --output-format npz. Prints the files' paths, one per line, and a
+    /// summary (R-hat, ESS, divergences) on stderr.
     Sample {
         /// The model: a .laplace file (compiled with `laplace build` first)
         /// or a .stan file. Not with --target
         model: Option<PathBuf>,
-        /// Data as a JSON file (cmdstanr::write_stan_json format)
+        /// The data: a JSON file (cmdstanr::write_stan_json format), an
+        /// .npz, or a directory of .npy files, with one array per variable
+        /// in Stan's index order (`array[J] vector[K]` has shape (J, K))
         #[arg(long)]
         data: Option<PathBuf>,
         /// A built-in sampler (nuts, rwm, mala, hmc; on the JAX backend also
-        /// sgld, sghmc), a .lapkernel file, or a .lapsampler file composing
+        /// sgld, sghmc), a .lapis file, or a .lapsampler file composing
         /// kernels over parameter blocks
         #[arg(long, default_value = "nuts")]
         sampler: String,
@@ -68,15 +73,30 @@ enum Command {
         init: Vec<String>,
         /// Sampler setting as key=value, repeatable. nuts: step_size,
         /// target_accept, max_depth. rwm, mala: step_size, target_accept,
-        /// adapt. hmc: the same plus steps, jitter. A .lapkernel file: its
+        /// adapt. hmc: the same plus steps, jitter. A .lapis file: its
         /// int and real tuning values, adapt, and target_accept if it has
         /// an @adapt(step_size) value (default: the tag's). A .lapsampler:
-        /// the first kernel in the file.
+        /// the first kernel in the file, or with <label>.<key>=<value> the
+        /// kernel of the line so labelled (`block(a, b) as sc` is sc, a
+        /// line without `as` its parameters joined with _, or rest).
         #[arg(long = "set", value_name = "KEY=VALUE")]
         set: Vec<String>,
-        /// Directory for the CSV files (`<model>-<chain>.csv`)
+        /// Directory for the draws (`<model>-<chain>.csv`, or `<model>.npz`)
         #[arg(long, default_value = ".")]
         output_dir: PathBuf,
+        /// csv: one CmdStan-style file per chain. npz: one NumPy file per
+        /// run, each variable an array of shape (chains, draws, ...), with
+        /// the CSV header's contents in _provenance.json
+        #[arg(long, default_value = "csv", value_parser = ["csv", "npz"])]
+        output_format: String,
+        /// Save only these variables (whole ones: mu,beta), and always
+        /// lp__ and the sampler's columns. A `posterior quantities` block
+        /// still sees every variable (default: all)
+        #[arg(long, value_delimiter = ',', value_name = "NAMES")]
+        variables: Option<Vec<String>>,
+        /// Do not print the summary line; warnings are still printed
+        #[arg(long)]
+        quiet: bool,
         /// How a kernel's log_density_hessian / hessian_vector are computed:
         /// finite-diff (finite differences of the gradient; no rebuild,
         /// every model) or autodiff (rebuilds the model with nested
@@ -89,7 +109,7 @@ enum Command {
         /// (experimental: every chain at once in JAX, on a GPU if JAX has
         /// one; needs the Python package laplace-jax, run with
         /// $LAPLACE_PYTHON, else python3). The kernel must be rwm, mala, sgld,
-        /// sghmc, a .lapkernel marked `: jax`, or a .lapsampler with one kernel line
+        /// sghmc, a .lapis marked `: jax`, or a .lapsampler with one kernel line
         /// (`rest : <kernel>`). A .lapsampler's `target { }` runs only here
         #[arg(long, default_value = "cpu", value_parser = ["cpu", "jax"])]
         backend: String,
@@ -122,8 +142,16 @@ enum Command {
 
 #[derive(Subcommand)]
 enum NewWhat {
+    /// A function library (`.laplacelib`): a new package `<name>/` with
+    /// laplace.toml, <name>.laplacelib (one documented `pub` function) and
+    /// tests/<name>.laplacetest covering it. `laplace init` adopts a
+    /// directory that already has sources.
+    Library {
+        /// The package's name
+        name: String,
+    },
     /// A kernel. Outside a kernel package: a new package `<name>/` with
-    /// laplace.toml, kernels/<name>.lapkernel, tests/<name>.test.toml and
+    /// laplace.toml, kernels/<name>.lapis, tests/<name>.test.toml and
     /// README.md. Inside one: only the kernel and its test file.
     Kernel {
         /// The kernel's name
@@ -139,7 +167,7 @@ enum NewWhat {
     },
     /// A model: a log density for a .lapsampler's target { }, run on the
     /// JAX backend. Outside a model package: a new package `<name>/` with
-    /// laplace.toml (`kind = "models"`), models/<name>.lapkernel,
+    /// laplace.toml (`kind = "models"`), models/<name>.lapis,
     /// tests/<name>.test.toml and README.md. Inside one: only the model
     /// and its tests.
     Model {
@@ -155,13 +183,13 @@ enum NewWhat {
 #[derive(Subcommand)]
 enum SamplerAction {
     /// Check a .lapsampler: syntax, every kernel resolves (built-ins,
-    /// local .lapkernel files and library kernels, which are checked too),
+    /// local .lapis files and library kernels, which are checked too),
     /// settings, the adapt() contracts. With --model, also that every model
     /// parameter is in exactly one block. A .lapsampler with a `target { }`
-    /// needs no model: the target is checked instead. Given a .lapkernel,
+    /// needs no model: the target is checked instead. Given a .lapis,
     /// check that one kernel.
     Check {
-        /// A .lapsampler or .lapkernel file
+        /// A .lapsampler or .lapis file
         file: PathBuf,
         /// The model whose parameters the blocks must cover (.laplace or
         /// .stan); compiled with BridgeStan, cached
@@ -177,7 +205,7 @@ enum SamplerAction {
     /// and model packages).
     Doc {
         /// `<package>::<kernel>`, `<package>::<function>`, `<package>`, a
-        /// built-in kernel, or a .lapkernel file
+        /// built-in kernel, or a .lapis file
         spec: String,
     },
     /// Experimental: compile a kernel marked `: jax` to the Python module
@@ -185,7 +213,7 @@ enum SamplerAction {
     /// reading what JAX will run; `laplace sample --backend jax` does this
     /// itself.
     EmitJax {
-        /// The .lapkernel file
+        /// The .lapis file
         kernel: PathBuf,
         /// Write the module to this file instead of printing it
         #[arg(short, long)]
@@ -217,7 +245,7 @@ enum SamplerAction {
     /// exits non-zero when a must-pass target does not pass.
     Test {
         /// A built-in (nuts, rwm, mala, hmc), `<package>::<kernel>`, a
-        /// .lapkernel or a .lapsampler
+        /// .lapis or a .lapsampler
         sampler: String,
         /// Draw counts and settings (default: the kernel's
         /// tests/<name>.test.toml, or <name>.test.toml beside a
@@ -250,7 +278,7 @@ enum SamplerAction {
         /// a .lapsampler's `hessian = ...;`
         #[arg(long, value_parser = ["finite-diff", "autodiff"])]
         hessian: Option<String>,
-        /// `jax`: run the kernel's JAX twin (rwm, mala, or a .lapkernel
+        /// `jax`: run the kernel's JAX twin (rwm, mala, or a .lapis
         /// marked `: jax`) through laplace-jax, every chain at once, the
         /// models through BridgeStan. For conformance testing: it should
         /// pass exactly where the CPU backend does
@@ -281,7 +309,7 @@ fn main() -> ExitCode {
         Command::Sampler {
             action: SamplerAction::Check { file, model, data },
         } => {
-            if file.extension().and_then(|e| e.to_str()) == Some("lapkernel") {
+            if laplace::package::is_lapis_path(&file) {
                 report(authoring::check_kernel(&file))
             } else {
                 report(check_sampler(&file, model.as_deref(), data.as_deref()))
@@ -373,6 +401,18 @@ fn main() -> ExitCode {
                 ),
             }
         }
+        // The compiler runs this one itself; it is here for `new --help`
+        // and for `laplace-sample` called directly.
+        Command::New {
+            what: NewWhat::Library { name },
+        } => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            report(
+                laplace::init::new_library(&name, &cwd)
+                    .map(|files| laplace::init::new_library_summary(&name, &files))
+                    .map_err(Into::into),
+            )
+        }
         Command::New {
             what:
                 NewWhat::Kernel {
@@ -400,7 +440,7 @@ fn main() -> ExitCode {
                         shown.join("\n"),
                         files
                             .iter()
-                            .find(|f| f.extension().and_then(|e| e.to_str()) == Some("lapkernel"))
+                            .find(|f| laplace::package::is_lapis_path(f))
                             .map(|f| f.strip_prefix(&cwd).unwrap_or(f).display().to_string())
                             .unwrap_or_default()
                     )
@@ -440,6 +480,9 @@ test it with `laplace test` in the package directory",
             init,
             set,
             output_dir,
+            output_format,
+            variables,
+            quiet,
             hessian,
             backend,
             target,
@@ -490,6 +533,15 @@ test it with `laplace test` in the package directory",
                 init,
                 set,
                 output_dir,
+                output: laplace_sample::output::Options {
+                    format: if output_format == "npz" {
+                        laplace_sample::output::Format::Npz
+                    } else {
+                        laplace_sample::output::Format::Csv
+                    },
+                    variables: variables.map(|v| v.iter().map(|s| s.trim().to_string()).collect()),
+                    stage2: vec![],
+                },
                 hessian: hessian.map(|h| HessianMode::parse(&h).expect("clap checked it")),
             };
             if backend == "jax" {
@@ -505,21 +557,21 @@ test it with `laplace test` in the package directory",
                     t,
                     precision.as_deref().unwrap_or("float64"),
                 ) {
-                    Ok(paths) => finish_sample(&args, &paths),
+                    Ok(run) => finish_sample(&args, &run, quiet),
                     Err(e) => {
                         eprintln!("error: {e:#}");
                         ExitCode::FAILURE
                     }
                 };
             }
-            // Fail on a bad --sampler (or a .lapkernel / .lapsampler that
+            // Fail on a bad --sampler (or a .lapis / .lapsampler that
             // does not parse or check) before compiling anything.
             if let Err(e) = Sampler::from_arg(&args.sampler, &args.set) {
                 eprintln!("error: {e}");
                 return ExitCode::FAILURE;
             }
             match sample(&args) {
-                Ok(paths) => finish_sample(&args, &paths),
+                Ok(run) => finish_sample(&args, &run, quiet),
                 Err(e) => {
                     eprintln!("error: {e:#}");
                     ExitCode::FAILURE
@@ -529,42 +581,53 @@ test it with `laplace test` in the package directory",
     }
 }
 
-/// Print the CSV paths, then read them back for what a normal-looking
-/// file can hide (rough edges 57 and 60): absurd values fail the command,
-/// chains that never moved are a warning.
-fn finish_sample(args: &SampleArgs, paths: &[PathBuf]) -> ExitCode {
-    for p in paths {
+/// Print the files' paths, then look at the draws for what a normal-looking
+/// file can hide: absurd values fail the command (rough edge 60), chains
+/// that never moved are a warning (rough edge 57). Then the summary (S14).
+fn finish_sample(args: &SampleArgs, run: &Run, quiet: bool) -> ExitCode {
+    for p in &run.files {
         println!("{}", display(p));
     }
-    let population = Sampler::from_arg(&args.sampler, &args.set)
-        .map(|s| s.population().is_some())
-        .unwrap_or(false);
-    match laplace_sample::health::check(paths, population) {
+    match laplace_sample::health::check(&run.chains, run.populations.is_some()) {
         Ok(warnings) => {
             for w in warnings {
                 eprintln!("warning: {w}");
             }
-            posterior_quantities(args, paths)
         }
         Err(e) => {
             eprintln!("error: {e:#}");
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
         }
     }
+    let sampler = Sampler::from_arg(&args.sampler, &args.set).ok();
+    let summary = Summary::of(
+        run,
+        &Context {
+            ensemble: sampler.as_ref().is_some_and(|s| s.optimize().is_some()),
+            max_depth: sampler.map_or(vec![], |s| s.max_tree_depths()),
+        },
+    );
+    if !quiet {
+        eprintln!("{}", summary.line());
+    }
+    for w in summary.warnings() {
+        eprintln!("warning: {w}");
+    }
+    posterior_quantities(args, run)
 }
 
 /// A model with a `posterior quantities` block: run stage 2 over the
-/// chains just written. The result's path goes to stderr, so stdout stays
-/// the list of CSV files.
-fn posterior_quantities(args: &SampleArgs, paths: &[PathBuf]) -> ExitCode {
+/// chains just sampled. The result's path goes to stderr, so stdout stays
+/// the list of draw files.
+fn posterior_quantities(args: &SampleArgs, run: &Run) -> ExitCode {
     let Some(manifest) = laplace_sample::posterior::manifest_for(&args.model) else {
         return ExitCode::SUCCESS;
     };
     eprintln!(
-        "Running the posterior quantities block over {} draw files",
-        paths.len()
+        "Running the posterior quantities block over {} chains",
+        run.chains.len()
     );
-    match laplace_sample::posterior::run(&manifest, paths, args.data.as_deref(), &args.output_dir) {
+    match laplace_sample::posterior::run(&manifest, run, args.data.as_deref(), &args.output_dir) {
         Ok(path) => {
             eprintln!("wrote {}", display(&path));
             ExitCode::SUCCESS
@@ -572,7 +635,7 @@ fn posterior_quantities(args: &SampleArgs, paths: &[PathBuf]) -> ExitCode {
         Err(e) => {
             eprintln!(
                 "error: posterior quantities: {e:#}\n  note: the draws are written; once fixed, \
-                 run the block alone with `laplace posterior {} --draws <csv files>{}`",
+                 run the block alone with `laplace posterior {} --csv <csv files>{}`",
                 manifest.display(),
                 if args.data.is_some() {
                     " --data <file>"
@@ -600,11 +663,9 @@ fn sampler_test(
     use laplace_sample::suite;
     // A5: a file of shared functions has nothing to test on its own; its
     // kernels are tested (and test it). The release gate runs this on
-    // every kernels/*.lapkernel, so it is a success, not an error.
-    if spec.ends_with(".lapkernel") {
-        if let Ok(f) =
-            laplace_sample::lapkernel::kernel::LapKernelFile::load(std::path::Path::new(spec))
-        {
+    // every kernels/*.lapis, so it is a success, not an error.
+    if laplace::package::is_lapis_spec(spec) {
+        if let Ok(f) = laplace_sample::lapis::kernel::LapisFile::load(std::path::Path::new(spec)) {
             if f.uses_batches() {
                 eprintln!(
                     "error: {spec}: kernel `{}` uses batches, and the reference suite's models are \

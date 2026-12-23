@@ -9,11 +9,12 @@ use std::sync::{Arc, Mutex};
 use bridgestan::{Model, StanLibrary};
 
 use crate::csv::{
-    adaptation_lines, block_columns, block_values, composite_values, sampler_values,
-    single_block_values, stat_columns, stat_values, Header, Writer,
+    block_columns, block_values, composite_values, sampler_values, single_block_values,
+    stat_columns, stat_values, Header, LP_STAN,
 };
 use crate::lapsampler::SamplerRuntime;
 use crate::model;
+use crate::output::{self, ChainSink};
 use crate::runner::{chain_rng, gq_seed, run_chain, Init, Sampler};
 use crate::target::{BridgeStanTarget, Target};
 
@@ -38,6 +39,8 @@ pub struct SampleArgs {
     pub init: Vec<String>,
     pub set: Vec<String>,
     pub output_dir: PathBuf,
+    /// `--output-format`, `--variables`.
+    pub output: output::Options,
     /// `--hessian`: how the model's Hessian is computed (E2). `None`: the
     /// `.lapsampler`'s `hessian = ...;`, else finite differences (Q29).
     pub hessian: Option<model::HessianMode>,
@@ -126,8 +129,8 @@ pub fn resolve_chains(
     Ok(n)
 }
 
-/// Run the sampler; returns the CSV paths, in chain order.
-pub fn sample(args: &SampleArgs) -> anyhow::Result<Vec<PathBuf>> {
+/// Run the sampler.
+pub fn sample(args: &SampleArgs) -> anyhow::Result<output::Run> {
     let spec = Sampler::from_arg(&args.sampler, &args.set)?;
     if let Sampler::Composite(f) = &spec {
         anyhow::ensure!(
@@ -152,21 +155,31 @@ pub fn sample(args: &SampleArgs) -> anyhow::Result<Vec<PathBuf>> {
     let init = parse_init(&args.init, chains)?;
     let seed = args.seed.unwrap_or_else(|| rand::random::<u32>() as u64);
     if let Some(d) = &args.data {
-        anyhow::ensure!(d.is_file(), "--data {} does not exist", d.display());
+        anyhow::ensure!(d.exists(), "--data {} does not exist", d.display());
     }
 
     let stan = model::stan_file_for(&args.model)?;
+    let data = stan_data(args.data.as_deref(), &stan)?;
     let hessian = spec.resolve_hessian(args.hessian)?;
     let prepared = model::prepare_for(&stan, hessian)?;
     // The chains see the resolved mode.
     let args = &SampleArgs {
         hessian: Some(hessian),
+        output: crate::posterior::with_stage2(&args.output, &args.model)?,
         ..args.clone()
     };
     if prepared.cache_hit {
         eprintln!("Using cached model build {}", prepared.library.display());
     }
     let lib = Arc::new(bridgestan::open_library(&prepared.library)?);
+    if args.output.variables.is_some() {
+        // An unknown name, before any chain runs.
+        let model = Model::new(lib.clone(), data.clone(), seed as u32)?;
+        output::select(
+            &names(model.param_names(true, true)),
+            args.output.variables.as_deref(),
+        )?;
+    }
     std::fs::create_dir_all(&args.output_dir)?;
 
     // C2: `--chains K` independent populations of `size` members.
@@ -179,6 +192,7 @@ pub fn sample(args: &SampleArgs) -> anyhow::Result<Vec<PathBuf>> {
             run,
             &init,
             seed,
+            data,
             &lib,
             &prepared.stem,
             chains,
@@ -188,7 +202,7 @@ pub fn sample(args: &SampleArgs) -> anyhow::Result<Vec<PathBuf>> {
 
     let parallel = args.parallel_chains.unwrap_or(chains).clamp(1, chains) as usize;
     let next = AtomicUsize::new(0);
-    let results: Mutex<Vec<Option<anyhow::Result<PathBuf>>>> =
+    let results: Mutex<Vec<Option<anyhow::Result<output::Chain>>>> =
         Mutex::new((0..chains).map(|_| None).collect());
     std::thread::scope(|s| {
         for _ in 0..parallel {
@@ -204,6 +218,7 @@ pub fn sample(args: &SampleArgs) -> anyhow::Result<Vec<PathBuf>> {
                     run,
                     &init,
                     seed,
+                    &data,
                     i as u64 + 1,
                     &lib,
                     &prepared.stem,
@@ -212,10 +227,10 @@ pub fn sample(args: &SampleArgs) -> anyhow::Result<Vec<PathBuf>> {
             });
         }
     });
-    let mut paths = vec![];
+    let mut done = vec![];
     for (i, r) in results.into_inner().unwrap().into_iter().enumerate() {
         match r.expect("every chain ran") {
-            Ok(p) => paths.push(p),
+            Ok(c) => done.push(c),
             Err(e) => {
                 let e = anyhow::anyhow!(model_paths(&format!("{e:#}"), &stan));
                 return Err(e.context(format!("chain {}", i + 1)));
@@ -225,7 +240,15 @@ pub fn sample(args: &SampleArgs) -> anyhow::Result<Vec<PathBuf>> {
     if optimize.is_some() {
         eprintln!("{}", crate::optimize::ENSEMBLE_NOTE);
     }
-    Ok(paths)
+    let suffixes: Vec<String> = (1..=chains).map(|c| c.to_string()).collect();
+    output::Run::finish(
+        &args.output,
+        &args.output_dir,
+        &prepared.stem,
+        &suffixes,
+        done,
+        None,
+    )
 }
 
 /// A Stan exception names the copy of the model compiled in the cache
@@ -254,6 +277,19 @@ fn model_paths(msg: &str, stan: &std::path::Path) -> String {
     out
 }
 
+/// `--data` as BridgeStan takes it: a JSON file's path, or the JSON text
+/// of an `.npz` or a directory of `.npy` files (S12).
+pub(crate) fn stan_data(data: Option<&Path>, stan: &Path) -> anyhow::Result<Option<CString>> {
+    let Some(path) = data else { return Ok(None) };
+    if !laplace::arrays::is_array_data(path) {
+        return data_arg(&Some(path.to_path_buf()));
+    }
+    let source = std::fs::read_to_string(stan)
+        .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", stan.display()))?;
+    let json = laplace::stan_data::read(path, &source, None)?;
+    Ok(Some(CString::new(json)?))
+}
+
 pub(crate) fn data_arg(data: &Option<PathBuf>) -> anyhow::Result<Option<CString>> {
     data.as_ref()
         .map(|p| Ok(CString::new(p.to_string_lossy().as_bytes())?))
@@ -273,13 +309,14 @@ fn run_one_chain(
     run: Run,
     init: &InitSpec,
     seed: u64,
+    data: &Option<CString>,
     chain_id: u64,
     lib: &Arc<StanLibrary>,
     stem: &str,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<output::Chain> {
     // Transformed-data RNG: the run's seed, the same for every chain (as in
     // CmdStan), so every chain sees the same data.
-    let model = Model::new(lib.clone(), data_arg(&args.data)?, seed as u32)?;
+    let model = Model::new(lib.clone(), data.clone(), seed as u32)?;
     let init = match init {
         InitSpec::Radius(r) => Init::Radius(*r),
         InitSpec::Files(files) => {
@@ -359,11 +396,15 @@ fn run_one_chain(
         init: init_lines,
         backend: None,
         target: None,
+        variables: None,
+        lp: LP_STAN.to_string(),
     };
-    let path = args.output_dir.join(format!("{stem}-{chain_id}.csv"));
     let output = std::cell::RefCell::new(ChainOutput::create(
-        &path,
-        &header,
+        &args.output,
+        &args.output_dir,
+        stem,
+        &chain_id.to_string(),
+        header,
         layout,
         hess,
         spec.adapts(),
@@ -392,7 +433,7 @@ fn run_one_chain(
                 .draw(&target.model, state, info, tuning, &mut gq_rng)
         },
     )?;
-    output.into_inner().finish()?;
+    let chain = output.into_inner().finish()?;
     let sampling = warmup_done.get().map_or(0.0, |t| t.elapsed().as_secs_f64());
     let warmup_secs = started.elapsed().as_secs_f64() - sampling;
     // Density-only evaluations (rwm, propose()/move()) are listed apart:
@@ -418,7 +459,7 @@ fn run_one_chain(
          {warmup_secs:.2} s warmup, {sampling:.2} s sampling",
         run.warmup, run.draws, summary.warmup_grads, summary.draw_grads,
     );
-    Ok(path)
+    Ok(chain)
 }
 
 /// For messages: a path relative to the current directory when possible.
@@ -482,8 +523,7 @@ pub fn check_sampler(
             let stan = model::stan_file_for(m)?;
             let prepared = model::prepare(&stan)?;
             let lib = Arc::new(bridgestan::open_library(&prepared.library)?);
-            let data = data.map(Path::to_path_buf);
-            let model = Model::new(lib, data_arg(&data)?, 1)?;
+            let model = Model::new(lib, stan_data(data, &stan)?, 1)?;
             let params = model_params(&model)?;
             let blocks = f.blocks(&params).map_err(crate::lapsampler::errors)?;
             for b in &blocks {
@@ -535,10 +575,10 @@ pub(crate) enum Layout {
     Blocks(Vec<String>),
 }
 
-/// One chain's CSV (or one population member's, C2): the header, the
+/// One chain's draws (or one population member's, C2): the header, the
 /// adaptation block at the end of warmup, and one row per kept draw.
 pub(crate) struct ChainOutput {
-    w: Writer<std::io::BufWriter<std::fs::File>>,
+    w: ChainSink,
     layout: Layout,
     out: Vec<f64>,
     hess: bool,
@@ -556,8 +596,11 @@ impl ChainOutput {
     // rename them.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create(
-        path: &Path,
-        header: &Header,
+        options: &output::Options,
+        dir: &Path,
+        stem: &str,
+        suffix: &str,
+        header: Header,
         layout: Layout,
         hess: bool,
         adapted: bool,
@@ -565,7 +608,6 @@ impl ChainOutput {
         stats: Vec<String>,
         param_names: &[String],
     ) -> anyhow::Result<Self> {
-        let file = std::io::BufWriter::new(std::fs::File::create(path)?);
         // E2: `n_hess__` right after the standard columns, only for a
         // sampler that can evaluate a Hessian (every other CSV keeps its
         // columns).
@@ -581,7 +623,7 @@ impl ChainOutput {
         // diagnostics and before the model's quantities.
         block_cols.extend(stat_columns(&stats));
         Ok(Self {
-            w: Writer::with_block_columns(file, header, &block_cols, param_names)?,
+            w: ChainSink::create(options, dir, stem, suffix, header, &block_cols, param_names)?,
             layout,
             out: vec![0.0; param_names.len()],
             hess,
@@ -607,17 +649,15 @@ impl ChainOutput {
             _ => None,
         };
         if let (Some(t), true) = (t, self.run.warmup > 0) {
-            self.w.comment_lines(&adaptation_lines(&t))?;
+            self.w.tuning(t)?;
         }
         // E6: an adapted trajectory length, one line per kernel that has
         // one (none: nothing written).
-        let lengths: Vec<String> = k
-            .lengths()
-            .into_iter()
-            .map(|(path, l)| format!("# laplace_trajectory_length = {l:?} ({path})"))
-            .collect();
-        if !lengths.is_empty() && self.run.warmup > 0 {
-            self.w.comment_lines(&lengths)?;
+        if self.run.warmup > 0 {
+            for (path, l) in k.lengths() {
+                self.w
+                    .note(format!("laplace_trajectory_length = {l:?} ({path})"))?;
+            }
         }
         Ok(())
     }
@@ -653,9 +693,8 @@ impl ChainOutput {
         Ok(())
     }
 
-    pub(crate) fn finish(self) -> anyhow::Result<()> {
-        self.w.finish()?;
-        Ok(())
+    pub(crate) fn finish(self) -> anyhow::Result<output::Chain> {
+        Ok(self.w.finish()?)
     }
 }
 

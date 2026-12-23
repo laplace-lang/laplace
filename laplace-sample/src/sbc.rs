@@ -213,7 +213,7 @@ fn replicate_population(
         // replicate gets its own seed.
         seed: s.seed.wrapping_add(1_000_003 * (1 + r as u64)),
         lib,
-        data: Some(data.clone()),
+        data: crate::sample::data_arg(&Some(data.clone()))?,
         parallel: Some(1),
         hessian: s.hessian,
         populations: 1,

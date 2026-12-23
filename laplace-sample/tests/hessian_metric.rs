@@ -17,7 +17,7 @@ use std::sync::Arc;
 use bridgestan::Model;
 use laplace_sample::adapt::Adapt;
 use laplace_sample::kernel::{InvMetric, Kernel};
-use laplace_sample::lapkernel::kernel::{InterpretedKernel, LapKernelFile};
+use laplace_sample::lapis::kernel::{InterpretedKernel, LapisFile};
 use laplace_sample::runner::{chain_rng, run_chain, Init, Sampler};
 use laplace_sample::suite::{self, Counts};
 use laplace_sample::target::analytic::Gaussian;
@@ -115,8 +115,8 @@ fn measure_hessian_metric_warmup() {
         for seed in [101, 202, 303] {
             let mut line = format!("warmup {warmup:5} seed {seed}:");
             for (label, s) in [
-                ("am_diag", "fixtures/am_diag.lapkernel"),
-                ("am_dense", "fixtures/am_dense.lapkernel"),
+                ("am_diag", "fixtures/am_diag.lapis"),
+                ("am_dense", "fixtures/am_dense.lapis"),
                 (
                     "hessian_adapt",
                     "fixtures/optimize/hessian_metric_adapt.lapsampler",
@@ -143,9 +143,8 @@ fn measure_hessian_metric_warmup() {
 fn after_warmup(adapt_metric: bool) -> (f64, DMatrix<f64>, DMatrix<f64>) {
     let p = vec![vec![2.0, -0.9], vec![-0.9, 0.5]];
     let t = Gaussian { precision: p };
-    let file = Arc::new(
-        LapKernelFile::load(std::path::Path::new(&path("fixtures/am_dense.lapkernel"))).unwrap(),
-    );
+    let file =
+        Arc::new(LapisFile::load(std::path::Path::new(&path("fixtures/am_dense.lapis"))).unwrap());
     let mut k = Adapt::new(
         Box::new(InterpretedKernel::new(file, 2, &[]).unwrap()),
         None,
@@ -213,9 +212,8 @@ fn degenerate_and_ill_conditioned_hessians_warn() {
         .warnings
         .is_empty());
     // A degenerate chain keeps the kernel's default metric, and says so.
-    let file = Arc::new(
-        LapKernelFile::load(std::path::Path::new(&path("fixtures/am_dense.lapkernel"))).unwrap(),
-    );
+    let file =
+        Arc::new(LapisFile::load(std::path::Path::new(&path("fixtures/am_dense.lapis"))).unwrap());
     let mut k = Adapt::new(
         Box::new(InterpretedKernel::new(file, 2, &[]).unwrap()),
         None,

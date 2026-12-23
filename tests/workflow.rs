@@ -2655,7 +2655,7 @@ const MALA_KERNEL: &str = "kernel mala {\n  tuning { real<lower=0> eps = 0.5; }\
 fn kernel_package(env: &Env, dir: &str, manifest: &str) -> PathBuf {
     let pkg = env.dir(dir);
     write(&pkg.join("laplace.toml"), manifest);
-    write(&pkg.join("kernels").join("mala.lapkernel"), MALA_KERNEL);
+    write(&pkg.join("kernels").join("mala.lapis"), MALA_KERNEL);
     pkg
 }
 
@@ -2694,7 +2694,7 @@ fn a_kernel_package_installs_from_a_path_and_from_git() {
         .unwrap()
         .unwrap()
         .path();
-    assert_eq!(read(&synced.join("kernels/mala.lapkernel")), MALA_KERNEL);
+    assert_eq!(read(&synced.join("kernels/mala.lapis")), MALA_KERNEL);
 
     // From git, tagged.
     let (work, bare) = git_repo(
@@ -2702,7 +2702,7 @@ fn a_kernel_package_installs_from_a_path_and_from_git() {
         "langevin-git",
         &[
             ("laplace.toml", KERNEL_MANIFEST),
-            ("kernels/mala.lapkernel", MALA_KERNEL),
+            ("kernels/mala.lapis", MALA_KERNEL),
         ],
     );
     git(&work, &["tag", "0.1.0"]);
@@ -2726,13 +2726,13 @@ fn a_kernel_package_installs_from_a_path_and_from_git() {
     assert!(entry.contains("checksum = \"sha256:"), "{entry}");
     assert!(entry.contains("source = \"git+"), "{entry}");
     let cached = env.cache().join("langevin").join("0.1.0");
-    assert_eq!(read(&cached.join("kernels/mala.lapkernel")), MALA_KERNEL);
+    assert_eq!(read(&cached.join("kernels/mala.lapis")), MALA_KERNEL);
 
     // `install` restores it from the lock alone, verifying the checksum.
     fs::remove_dir_all(&cached).unwrap();
     let out = env.run_in(&git_project, &["install"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(read(&cached.join("kernels/mala.lapkernel")), MALA_KERNEL);
+    assert_eq!(read(&cached.join("kernels/mala.lapis")), MALA_KERNEL);
     // ...and `update` leaves an unchanged lock byte for byte.
     let out = env.run_in(&git_project, &["update", "langevin"]);
     assert!(out.status.success(), "{}", stderr(&out));
@@ -2809,7 +2809,7 @@ fn a_kernel_package_with_function_sources_or_no_kernels_is_refused() {
     let out = env.run_in(&project, &["add", "langevin", "--path", "../langevin"]);
     assert!(!out.status.success());
     assert!(
-        stderr(&out).contains("no kernels/*.lapkernel"),
+        stderr(&out).contains("no kernels/*.lapis"),
         "{}",
         stderr(&out)
     );
@@ -2852,9 +2852,9 @@ fn kernel_release_env(code: Option<i32>) -> (Env, PathBuf, PathBuf) {
         "langevin",
         &[
             ("laplace.toml", KERNEL_MANIFEST),
-            ("kernels/mala.lapkernel", MALA_KERNEL),
+            ("kernels/mala.lapis", MALA_KERNEL),
             (
-                "kernels/barker.lapkernel",
+                "kernels/barker.lapis",
                 &MALA_KERNEL.replace("mala", "barker"),
             ),
         ],
@@ -2892,11 +2892,11 @@ fn releasing_a_kernel_package_runs_every_kernel_through_the_must_pass_tier() {
     assert_eq!(lines.len(), 2, "{calls}");
     assert!(
         lines[0].starts_with("sampler test ")
-            && lines[0].ends_with("kernels/barker.lapkernel --tier must-pass"),
+            && lines[0].ends_with("kernels/barker.lapis --tier must-pass"),
         "{calls}"
     );
     assert!(
-        lines[1].ends_with("kernels/mala.lapkernel --tier must-pass"),
+        lines[1].ends_with("kernels/mala.lapis --tier must-pass"),
         "{calls}"
     );
     assert!(
@@ -2947,7 +2947,7 @@ fn a_package_with_a_passing_and_a_failing_population_kernel_is_not_released() {
                propose(col(others, 1), 0);\n  }\n}\n";
     let sampler = |k: &str| {
         format!(
-            "sampler {k}_test {{\n  kernel {{ rest : ../kernels/{k}.lapkernel }}\n  \
+            "sampler {k}_test {{\n  kernel {{ rest : ../kernels/{k}.lapis }}\n  \
              population {{ size = 8; }}\n}}\n"
         )
     };
@@ -2959,8 +2959,8 @@ fn a_package_with_a_passing_and_a_failing_population_kernel_is_not_released() {
                 "laplace.toml",
                 &KERNEL_MANIFEST.replace("langevin", "ensembles"),
             ),
-            ("kernels/good.lapkernel", &pop.replace("NAME", "good")),
-            ("kernels/broken.lapkernel", &pop.replace("NAME", "broken")),
+            ("kernels/good.lapis", &pop.replace("NAME", "good")),
+            ("kernels/broken.lapis", &pop.replace("NAME", "broken")),
             ("tests/good.lapsampler", &sampler("good")),
             ("tests/broken.lapsampler", &sampler("broken")),
         ],
@@ -2990,17 +2990,17 @@ fn a_package_with_a_passing_and_a_failing_population_kernel_is_not_released() {
     // Both kernels ran through the must-pass tier, by their kernel files.
     let calls = read(&log);
     assert!(
-        calls.contains("kernels/broken.lapkernel --tier must-pass"),
+        calls.contains("kernels/broken.lapis --tier must-pass"),
         "{calls}"
     );
     assert!(
-        calls.contains("kernels/good.lapkernel --tier must-pass"),
+        calls.contains("kernels/good.lapis --tier must-pass"),
         "{calls}"
     );
     let err = stderr(&out);
     assert!(err.contains("not released:"), "{err}");
     assert!(
-        err.contains("broken.lapkernel") && !err.contains("good.lapkernel"),
+        err.contains("broken.lapis") && !err.contains("good.lapis"),
         "{err}"
     );
     assert!(err.contains("tests/NAME.lapsampler"), "{err}");
@@ -3041,14 +3041,105 @@ fn a_function_library_release_runs_no_sampler_tests() {
 
 const MODEL_MANIFEST: &str =
     "name = \"gp\"\nversion = \"0.1.0\"\nkind = \"models\"\nlaplace = \">=0.5\"\n";
-const MODEL_FILE: &str = "functions {\n  real normal_model(vector y, real mu) {\n    \
+const MODEL_FILE: &str = "functions {\n  pub real normal_model(vector y, real mu) {\n    \
      return normal_lpdf(y | mu, 1);\n  }\n}\n";
 
 fn model_package(env: &Env, dir: &str, manifest: &str) -> PathBuf {
     let pkg = env.dir(dir);
     write(&pkg.join("laplace.toml"), manifest);
-    write(&pkg.join("models").join("normal.lapkernel"), MODEL_FILE);
+    write(&pkg.join("models").join("normal.lapis"), MODEL_FILE);
     pkg
+}
+
+/// 0.7: a model package is Lapis (`.lapis`, `pub`), which a 0.6 compiler
+/// cannot read, so its release excludes those; and it must export
+/// something.
+#[test]
+fn release_of_a_lapis_package_requires_0_7_and_a_pub_function() {
+    // A laplace-sample that passes the package's tests: only the release
+    // logic is under test here.
+    let (env, work, _log) = sampler_package_env("gp", &model_files(), 0);
+    let out = env.run_in(&work, &["release", "patch", "--dry-run"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains(
+            "and laplace = \">=0.5, >=0.7\" in laplace.toml (it needs laplace >=0.7 for its \
+             .lapis files"
+        ),
+        "{}",
+        stdout(&out)
+    );
+
+    let (work, _bare) = git_repo(
+        &env,
+        "gp2",
+        &[
+            ("laplace.toml", &MODEL_MANIFEST.replace("\"gp\"", "\"gp2\"")),
+            (
+                "models/normal.lapis",
+                &MODEL_FILE.replace("pub real", "real"),
+            ),
+        ],
+    );
+    let out = env.run_in(&work, &["release", "patch", "--dry-run"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("no function in models/ is marked `pub`"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// S2 (0.7): a model package may depend on model and kernel packages
+/// (its `.lapis` files import them), never on a Stan function library.
+#[test]
+fn a_model_package_depends_on_model_packages_only() {
+    let env = setup();
+    model_package(&env, "core", &MODEL_MANIFEST.replace("\"gp\"", "\"core\""));
+    model_package(
+        &env,
+        "gp",
+        &format!("{MODEL_MANIFEST}\n[dependencies]\ncore = {{ path = \"../core\" }}\n"),
+    );
+    let project = env.dir("project");
+    let out = env.run_in(&project, &["add", "gp", "--path", "../gp"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let lock = read(&project.join("laplace.lock"));
+    assert!(
+        lock_entry(&lock, "gp").contains("dependencies = [\"core\"]"),
+        "{lock}"
+    );
+    assert!(
+        lock_entry(&lock, "core").contains("kind = \"models\""),
+        "{lock}"
+    );
+
+    let lib = env.dir("stats");
+    write(
+        &lib.join("laplace.toml"),
+        "name = \"stats\"\nversion = \"1.0.0\"\n",
+    );
+    write(
+        &lib.join("stats.laplacelib"),
+        "pub real twice(real x) {\n  return 2 * x;\n}\n",
+    );
+    model_package(
+        &env,
+        "gp2",
+        &format!(
+            "{}\n[dependencies]\nstats = {{ path = \"../stats\" }}\n",
+            MODEL_MANIFEST.replace("\"gp\"", "\"gp2\"")
+        ),
+    );
+    let out = env.run_in(&project, &["add", "gp2", "--path", "../gp2"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains(
+            "`gp2` is a model package and depends on `stats`, which is a function library"
+        ),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -3095,11 +3186,11 @@ fn a_model_package_installs_and_stays_out_of_stan_code() {
     );
 
     // A kernel in a model package's place is refused when it is copied.
-    write(&pkg.join("kernels").join("mala.lapkernel"), MALA_KERNEL);
+    write(&pkg.join("kernels").join("mala.lapis"), MALA_KERNEL);
     let out = env.run_in(&project, &["install"]);
     assert!(!out.status.success());
     assert!(
-        stderr(&out).contains("is a model package but has kernels/*.lapkernel files"),
+        stderr(&out).contains("is a model package but has kernels/*.lapis files"),
         "{}",
         stderr(&out)
     );
@@ -3152,7 +3243,7 @@ fn sampler_package_env(name: &str, files: &[(&str, &str)], code: i32) -> (Env, P
 fn model_files() -> Vec<(&'static str, &'static str)> {
     vec![
         ("laplace.toml", MODEL_MANIFEST),
-        ("models/normal.lapkernel", MODEL_FILE),
+        ("models/normal.lapis", MODEL_FILE),
     ]
 }
 
@@ -3224,8 +3315,8 @@ fn laplace_test_in_a_kernel_package_runs_the_must_pass_tier() {
     let barker = MALA_KERNEL.replace("mala", "barker");
     let files = [
         ("laplace.toml", KERNEL_MANIFEST),
-        ("kernels/mala.lapkernel", MALA_KERNEL),
-        ("kernels/barker.lapkernel", barker.as_str()),
+        ("kernels/mala.lapis", MALA_KERNEL),
+        ("kernels/barker.lapis", barker.as_str()),
     ];
     let (env, work, log) = sampler_package_env("langevin", &files, 0);
     let out = env.run_in(&work, &["test", "--filter", "mal"]);
@@ -3235,7 +3326,7 @@ fn laplace_test_in_a_kernel_package_runs_the_must_pass_tier() {
     assert!(
         calls
             .trim_end()
-            .ends_with("kernels/mala.lapkernel --tier must-pass"),
+            .ends_with("kernels/mala.lapis --tier must-pass"),
         "{calls}"
     );
 
@@ -3244,7 +3335,7 @@ fn laplace_test_in_a_kernel_package_runs_the_must_pass_tier() {
     assert!(!out.status.success());
     let err = stderr(&out);
     assert!(
-        err.contains("barker.lapkernel") && err.contains("mala.lapkernel"),
+        err.contains("barker.lapis") && err.contains("mala.lapis"),
         "{err}"
     );
     assert!(

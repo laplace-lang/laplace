@@ -1,5 +1,5 @@
 # How `laplace sampler test` runs the A2 reference kernel
-# (smmala_softabs.lapkernel). Pass it with --config. Format: suite.rs.
+# (smmala_softabs.lapis). Pass it with --config. Format: suite.rs.
 #
 # Eight schools mixes slowly: at 1000 draws R-hat about 1.15 and bulk ESS
 # about 20; at 10000 thinned 1:10, R-hat 1.015 and ESS 464 (alpha 100).

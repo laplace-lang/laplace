@@ -8,7 +8,7 @@ use crate::target::Target;
 /// satisfy it.
 ///
 /// `grad` is `None` after a kernel that needs no gradient (`rwm`, a
-/// `.lapkernel` that never reads `grad`) moved the chain: nothing paid for
+/// `.lapis` that never reads `grad`) moved the chain: nothing paid for
 /// it. A kernel that needs it calls [`ChainState::grad`], which evaluates it
 /// then, once, counted as a gradient evaluation (cost accounting, Phase 4).
 #[derive(Clone, Debug, PartialEq)]

@@ -9,7 +9,7 @@ LAPLACE_JAX_GPU_PYTHON.
 
 Every configuration runs the same model: the CPU backend the `.stan` file
 through BridgeStan, the JAX backend the `.lapsampler`'s `target { }` (the
-same log density, written as a lapkernel function; JAX step 6 checks the
+same log density, written as a Lapis function; JAX step 6 checks the
 two agree). Wall time is the whole command, as a user sees it: start-up,
 JIT compilation, warmup, sampling and writing the CSVs (the Stan model's
 C++ build is done once beforehand and cached, so it is not counted).

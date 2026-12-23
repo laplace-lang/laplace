@@ -35,6 +35,191 @@ struct Case {
 
 fn cases() -> Vec<Case> {
     vec![
+        // S6-S9 (0.7): the new operators, slices and `array[N]` data,
+        // against the same Stan (which has all of them but the
+        // two-argument crossprod and tcrossprod, written out there).
+        Case {
+            name: "operators",
+            stan: "data { int<lower=2> N; array[N] real y; matrix[N, 2] X; }
+parameters { vector[2] beta; real<lower=0> sigma; }
+model {
+  int h = N %/% 2;
+  vector[N] yv = to_vector(y);
+  vector[N] mu = X * beta;
+  vector[2] b_ls = (X' * X) \\ (X' * yv);
+  array[h] real head = y[1:h];
+  matrix[2, 2] G = (X' * X) / add_diag(X' * X, 1);
+  target += normal_lpdf(to_vector(head) | mu[1:h], sigma);
+  target += normal_lpdf(yv[h + 1:] | mu[h + 1:], 2 * sigma);
+  target += normal_lpdf(beta | b_ls, 1) - 0.5 * sum(beta .^ 2) - 0.01 * (G[1, 1] + G[2, 2]);
+  target += sigma > 1 ? -sigma : -1;
+  target += exponential_lpdf(sigma | 1);
+}
+",
+            functions: "functions {
+  real ops_model(array[] real y, matrix X, vector beta, real sigma) {
+    int n = rows(X);
+    int h = n %/% 2;
+    vector[n] yv;
+    for (i in 1:n) {
+      yv[i] = y[i];
+    }
+    array[h] real head = y[1:h];
+    vector[h] hv;
+    for (i in 1:h) {
+      hv[i] = head[i];
+    }
+    vector[n] mu = X * beta;
+    vector[2] b_ls = (X' * X) \\ (X' * yv);
+    matrix[2, 2] G = crossprod(X, X) / add_diag(tcrossprod(X', X'), 1);
+    real total = normal_lpdf(hv | mu[1:h], sigma) + normal_lpdf(yv[h + 1:] | mu[h + 1:], 2 * sigma);
+    total += normal_lpdf(beta | b_ls, 1) - 0.5 * sum(beta .^ 2) - 0.01 * (G[1, 1] + G[2, 2]);
+    total += sigma > 1 ? -sigma : -1;
+    return total + exponential_lpdf(sigma | 1);
+  }
+}
+",
+            target: "data { int<lower=2> N; array[N] real y; matrix[N, 2] X; }
+    parameters { vector[2] beta; real<lower=0> sigma; }
+    log_density = ./operators.lapis::ops_model(y, X, beta, sigma);",
+            data: json!({
+                "N": 6,
+                "y": [0.3, -1.2, 2.5, 0.9, 1.4, -0.2],
+                "X": [[1.0, 0.1], [1.0, -0.4], [1.0, 1.3], [1.0, 0.2], [1.0, 0.8], [1.0, -1.1]],
+            }),
+        },
+        // S10 (0.7): batched products over `array[N] matrix` data, against
+        // the loop Stan writes.
+        Case {
+            name: "stacks",
+            stan: "data { int<lower=1> N; array[N] matrix[2, 3] A; array[N] vector[2] y; }
+parameters { matrix[3, 2] W; vector[2] v; }
+model {
+  for (i in 1:N) {
+    y[i] ~ normal(A[i] * W * v, 1);
+    target += -0.1 * sum(crossprod(A[i] * W)) + 0.05 * dot_product(A[i]' * y[i], W[, 1]);
+  }
+  to_vector(W) ~ normal(0, 1);
+  v ~ normal(0, 1);
+}
+",
+            functions: "functions {
+  real pull(array[] matrix T, array[] vector y, matrix W) {
+    array[size(T)] vector[rows(W)] z = batch_multiply(T, y);
+    real total = 0;
+    for (i in 1:size(z)) {
+      total += 0.05 * dot_product(z[i], W[:, 1]);
+    }
+    return total;
+  }
+  real stacks_model(array[] matrix A, array[] vector y, matrix W, vector v) {
+    array[size(A)] matrix[2, 2] H = batch_multiply(A, W);
+    array[size(A)] matrix[2, 2] G = batch_crossprod(H, H);
+    array[size(A)] matrix[3, 2] T = batch_transpose(A);
+    real total = normal_lpdf(to_vector(W) | 0, 1) + normal_lpdf(v | 0, 1) + pull(T, y, W);
+    for (i in 1:size(A)) {
+      total += normal_lpdf(y[i] | H[i] * v, 1) - 0.1 * sum(G[i]);
+    }
+    return total;
+  }
+}
+",
+            target: "data { int<lower=1> N; array[N] matrix[2, 3] A; array[N] vector[2] y; }
+    parameters { matrix[3, 2] W; vector[2] v; }
+    log_density = ./stacks.lapis::stacks_model(A, y, W, v);",
+            data: json!({
+                "N": 3,
+                "A": [
+                    [[1.0, 0.2, -0.5], [0.3, -1.1, 0.8]],
+                    [[0.4, 0.9, 1.2], [-0.7, 0.1, 0.6]],
+                    [[-1.3, 0.5, 0.2], [0.8, 0.7, -0.4]],
+                ],
+                "y": [[0.3, -1.2], [0.9, 0.4], [-0.2, 1.1]],
+            }),
+        },
+        // S13 (0.7): offset and multiplier, from parameters, data and
+        // expressions of both.
+        Case {
+            name: "noncentered",
+            stan: "data { int<lower=0> J; vector[J] y; vector<lower=0>[J] sigma; real m0; }
+parameters {
+  real<offset=m0> mu;
+  real<lower=0> tau;
+  vector<offset=mu, multiplier=tau>[J] theta;
+  matrix<multiplier=tau / 2 + 1>[2, 3] W;
+  real<offset=-mu * 2, multiplier=3> z;
+}
+model {
+  y ~ normal(theta, sigma);
+  theta ~ normal(mu, tau);
+  mu ~ normal(0, 5);
+  tau ~ normal(0, 5);
+  to_vector(W) ~ normal(1, tau);
+  z ~ normal(W[2, 1], 2);
+}
+",
+            functions: "functions {
+  real schools(vector y, vector sigma, real mu, real tau, vector theta, matrix W, real z) {
+    return normal_lpdf(y | theta, sigma) + normal_lpdf(theta | mu, tau) + normal_lpdf(mu | 0, 5)
+           + normal_lpdf(tau | 0, 5) + normal_lpdf(to_vector(W) | 1, tau)
+           + normal_lpdf(z | W[2, 1], 2);
+  }
+}
+",
+            target: "data { int<lower=0> J; vector[J] y; vector<lower=0>[J] sigma; real m0; }
+    parameters {
+      real<offset=m0> mu;
+      real<lower=0> tau;
+      vector<offset=mu, multiplier=tau>[J] theta;
+      matrix<multiplier=tau / 2 + 1>[2, 3] W;
+      real<offset=-mu * 2, multiplier=3> z;
+    }
+    log_density = ./noncentered.lapis::schools(y, sigma, mu, tau, theta, W, z);",
+            data: json!({"J": 3, "y": [28, 8, -3], "sigma": [15, 10, 16], "m0": 1.5}),
+        },
+        // S13: the constrained types, size 1 and a later parameter too
+        // (every type but `ordered` and `positive_ordered` has fewer free
+        // elements than values).
+        Case {
+            name: "constrained",
+            stan: "data { int<lower=1> K; vector<lower=0>[K] a; }
+parameters {
+  simplex[K] s;
+  simplex[1] unit;
+  ordered[K] c;
+  positive_ordered[2] p;
+  cholesky_factor_corr[K] L;
+  cholesky_factor_corr[1] L1;
+  real<lower=0> t;
+}
+model {
+  s ~ dirichlet(a);
+  c ~ normal(0, 2);
+  p ~ exponential(0.7);
+  L ~ lkj_corr_cholesky(2.5);
+  t ~ normal(L[K, 1] + c[1] + unit[1] + L1[1, 1], 1);
+}
+",
+            functions: "functions {
+  real constrained(vector a, vector s, vector unit, vector c, vector p, matrix L, matrix L1, real t) {
+    return dirichlet_lpdf(s | a) + normal_lpdf(c | 0, 2) + exponential_lpdf(p | 0.7)
+           + lkj_corr_cholesky_lpdf(L | 2.5) + normal_lpdf(t | L[rows(L), 1] + c[1] + unit[1] + L1[1, 1], 1);
+  }
+}
+",
+            target: "data { int<lower=1> K; vector<lower=0>[K] a; }
+    parameters {
+      simplex[K] s;
+      simplex[1] unit;
+      ordered[K] c;
+      positive_ordered[2] p;
+      cholesky_factor_corr[K] L;
+      cholesky_factor_corr[1] L1;
+      real<lower=0> t;
+    }
+    log_density = ./constrained.lapis::constrained(a, s, unit, c, p, L, L1, t);",
+            data: json!({"K": 4, "a": [0.8, 2.0, 3.5, 1.2]}),
+        },
         // Lower bounds, a vectorized density.
         Case {
             name: "normal",
@@ -55,7 +240,7 @@ model {
 ",
             target: "data { int<lower=0> N; vector[N] y; }
     parameters { real mu; real<lower=0> sigma; }
-    log_density = ./normal.lapkernel::normal_model(y, mu, sigma);",
+    log_density = ./normal.lapis::normal_model(y, mu, sigma);",
             data: json!({"N": 4, "y": [0.3, -1.2, 2.5, 0.9]}),
         },
         // Every kind of bound, bounds from the data, vector parameters.
@@ -90,7 +275,7 @@ model {
       real<lower=lo, upper=hi> c;
       vector<lower=-2, upper=lo>[2] w;
     }
-    log_density = ./bounds.lapkernel::bounded(lo, hi, a, b, v, c, w);",
+    log_density = ./bounds.lapis::bounded(lo, hi, a, b, v, c, w);",
             data: json!({"lo": 0.25, "hi": 4.0}),
         },
         // A matrix parameter (its layout), sizes from the data, an int
@@ -133,7 +318,7 @@ model {
       array[] int<lower=1, upper=J> g;
     }
     parameters { matrix[J, 2] B; vector<lower=0>[J] tau; real<lower=0, upper=1> rho; }
-    log_density = ./grouped.lapkernel::grouped(X, y, g, B, tau, rho);",
+    log_density = ./grouped.lapis::grouped(X, y, g, B, tau, rho);",
             data: json!({
                 "K": 5, "J": 3,
                 "X": [[1.0, 0.5], [0.2, -1.0], [1.5, 0.3], [-0.7, 0.8], [0.4, 0.4]],
@@ -190,7 +375,7 @@ fn targets_agree_with_the_same_model_in_stan() {
     let mut stan_side = vec![];
     for c in cases() {
         std::fs::write(dir.join(format!("{}.stan", c.name)), c.stan).unwrap();
-        std::fs::write(dir.join(format!("{}.lapkernel", c.name)), c.functions).unwrap();
+        std::fs::write(dir.join(format!("{}.lapis", c.name)), c.functions).unwrap();
         let data = dir.join(format!("{}.json", c.name));
         std::fs::write(&data, c.data.to_string()).unwrap();
         let sampler = dir.join(format!("{}.lapsampler", c.name));
@@ -231,11 +416,14 @@ fn targets_agree_with_the_same_model_in_stan() {
             .map(String::from)
             .collect();
         assert_eq!(layout.columns(), stan_names, "{}: column names", c.name);
+        let free = model.param_unc_names();
+        let free: Vec<String> = free.split(',').map(String::from).collect();
+        assert_eq!(layout.free_names(), free, "{}: free names", c.name);
 
         let pts = points(dim, 12);
         let mut lps = vec![];
         let mut grads = vec![];
-        let mut out = vec![0.0; dim];
+        let mut out = vec![0.0; stan_names.len()];
         let mut mine = vec![];
         for x in &pts {
             let mut g = vec![0.0; dim];
@@ -252,6 +440,7 @@ fn targets_agree_with_the_same_model_in_stan() {
                 )
                 .unwrap();
             layout.constrain(x, &mut mine);
+            assert_eq!(mine.len(), out.len());
             for (a, b) in mine.iter().zip(&out) {
                 assert!(
                     close(*a, *b, 1e-13),
@@ -322,7 +511,7 @@ fn sampler(target: &str, kernel: &str) -> String {
     )
 }
 
-const DENSITY: &str = "log_density = ./model.lapkernel::normal_model(y, mu, sigma);";
+const DENSITY: &str = "log_density = ./model.lapis::normal_model(y, mu, sigma);";
 
 /// 40 observations, mean about 3.2, sd about 1.8.
 fn normal_data() -> serde_json::Value {
@@ -336,7 +525,7 @@ fn target_dir(name: &str) -> PathBuf {
     let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("jax_target_{name}"));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    std::fs::write(d.join("model.lapkernel"), NORMAL_FUNCTIONS).unwrap();
+    std::fs::write(d.join("model.lapis"), NORMAL_FUNCTIONS).unwrap();
     std::fs::write(d.join("fit.lapsampler"), sampler(DENSITY, "rest : mala();")).unwrap();
     std::fs::write(d.join("d.json"), normal_data().to_string()).unwrap();
     std::fs::write(
@@ -378,7 +567,7 @@ fn a_target_and_its_data_are_checked_first() {
     write(
         "drawing.lapsampler",
         &sampler(
-            "log_density = ./model.lapkernel::drawing(y, mu, sigma);",
+            "log_density = ./model.lapis::drawing(y, mu, sigma);",
             "rest : mala();",
         ),
     );
@@ -416,7 +605,7 @@ fn a_target_and_its_data_are_checked_first() {
             "not both",
         ),
         (jax(&["--target", "gauss.py:logdensity"]), "not both"),
-        (jax(&[]), "give it with --data file.json"),
+        (jax(&[]), "give it with --data (a .json or .npz file"),
         (jax(&["--data", "no_y.json"]), "--data has no `y`"),
         (
             jax(&["--data", "short.json"]),
@@ -479,6 +668,98 @@ fn a_target_and_its_data_are_checked_first() {
     }
 }
 
+/// S13 end to end: a Dirichlet's and an LKJ's known moments, and the
+/// constraints in every saved draw.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn constrained_parameters_sample() {
+    let d = target_dir("constrained");
+    std::fs::write(
+        d.join("c.lapis"),
+        "functions {
+  real f(vector a, vector s, matrix L, real mu, real z) {
+    return dot_product(a - 1, log(s)) + 2 * log(L[2, 2]) + normal_lpdf(mu | 3, 1)
+           + normal_lpdf(z | mu, 0.01);
+  }
+}
+",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("c.lapsampler"),
+        "sampler c {
+  target {
+    data { vector[3] a; }
+    parameters {
+      simplex[3] s;
+      cholesky_factor_corr[2] L;
+      real mu;
+      real<offset=mu, multiplier=0.01> z;
+    }
+    log_density = ./c.lapis::f(a, s, L, mu, z);
+  }
+  kernel { rest : mala(); }
+}
+",
+    )
+    .unwrap();
+    std::fs::write(d.join("a.json"), r#"{"a": [2, 3, 5]}"#).unwrap();
+    let (ok, stdout, err) = cli(
+        &d,
+        &[
+            "sample",
+            "--sampler",
+            "c.lapsampler",
+            "--backend",
+            "jax",
+            "--data",
+            "a.json",
+            "--chains",
+            "4",
+            "--draws",
+            "4000",
+            "--seed",
+            "8",
+        ],
+    );
+    assert!(ok, "{err}");
+    let mut sums = vec![];
+    let mut n = 0.0;
+    for p in stdout.lines() {
+        let (head, rows, _) = csv_columns(&d.join(p));
+        let at = head.iter().position(|h| h == "s.1").unwrap();
+        assert_eq!(
+            head[at..],
+            ["s.1", "s.2", "s.3", "L.1.1", "L.2.1", "L.1.2", "L.2.2", "mu", "z"]
+        );
+        sums.resize(6, 0.0);
+        for r in rows {
+            let v = &r[at..];
+            assert!((v[0] + v[1] + v[2] - 1.0).abs() < 1e-12);
+            assert_eq!((v[3], v[5]), (1.0, 0.0));
+            assert!((v[4] * v[4] + v[6] * v[6] - 1.0).abs() < 1e-12);
+            // Correlation r ~ LKJ(2): r^2 has mean 1/5.
+            for (s, x) in sums
+                .iter_mut()
+                .zip([v[0], v[1], v[2], v[4] * v[4], v[7], v[8]])
+            {
+                *s += x;
+            }
+            n += 1.0;
+        }
+    }
+    for (s, (want, tol)) in sums.iter().zip([
+        (0.2, 0.01),
+        (0.3, 0.01),
+        (0.5, 0.01),
+        (0.2, 0.02),
+        (3.0, 0.08),
+        (3.0, 0.08),
+    ]) {
+        assert!((s / n - want).abs() < tol, "{} vs {want}", s / n);
+    }
+}
+
 fn csv_columns(path: &std::path::Path) -> (Vec<String>, Vec<Vec<f64>>, String) {
     let text = std::fs::read_to_string(path).unwrap();
     let mut lines = text.lines().filter(|l| !l.starts_with('#'));
@@ -496,12 +777,12 @@ fn csv_columns(path: &std::path::Path) -> (Vec<String>, Vec<Vec<f64>>, String) {
 
 /// A target samples: Stan's columns, constrained draws, the posterior's
 /// mean, and a provenance line for the functions. With the built-in mala
-/// and with a `.lapkernel` inside `adapt(...)`.
+/// and with a `.lapis` inside `adapt(...)`.
 #[test]
 #[ignore = "needs LAPLACE_PYTHON with jax"]
 fn a_target_samples_on_the_jax_backend() {
     let d = target_dir("sample");
-    let mala = repo().join("laplace-sample/kernels/mala.lapkernel");
+    let mala = repo().join("laplace-sample/kernels/mala.lapis");
     std::fs::write(
         d.join("own.lapsampler"),
         sampler(
@@ -541,7 +822,7 @@ fn a_target_samples_on_the_jax_backend() {
             assert_eq!(&head[head.len() - 2..], ["mu", "sigma"], "{file}");
             assert!(text.starts_with("# model = fit\n"), "{text}");
             assert!(
-                text.contains("\n# laplace_target = normal_model (./model.lapkernel, sha256: "),
+                text.contains("\n# laplace_target = normal_model (./model.lapis, sha256: "),
                 "{text}"
             );
             assert_eq!(rows.len(), 1000);
@@ -602,7 +883,7 @@ fn a_lapsampler_kernel_runs_on_a_python_target() {
 // ---- JAX step 6: the target built-ins against Stan's own --------------------------
 
 /// Each term is one expression, written the same in Stan and in a
-/// lapkernel target; `k` in the data picks it. The matrix-valued built-ins
+/// Lapis target; `k` in the data picks it. The matrix-valued built-ins
 /// are summed against fixed weights (`.* W`), so a transposed or permuted
 /// result is caught.
 const TERMS: &[&str] = &[
@@ -617,6 +898,11 @@ const TERMS: &[&str] = &[
     "neg_binomial_2_log_lpmf(n | head(theta, 3), 1000 * exp(theta[4]))",
     "categorical_lpmf(c | softmax(head(theta, 3)))",
     "categorical_logit_lpmf(c | head(theta, 3))",
+    "ordered_logistic_lpmf(c | head(theta, 3), cumulative_sum(exp(tail(theta, 2))))",
+    "ordered_logistic_lpmf(2 | theta[1], cumulative_sum(exp(tail(theta, 3))))",
+    "dirichlet_lpdf(softmax(head(theta, 3)) | exp(tail(theta, 3)))",
+    "lkj_corr_cholesky_lpdf(cholesky_decompose(quad_form_diag(S, inv_sqrt(diagonal(S)))) | exp(theta[1]))",
+    "lkj_corr_cholesky_lpdf(cholesky_decompose(add_diag(S, exp(theta[1]))) | 1)",
     "inv_gamma_lpdf(y | exp(theta[1]), exp(theta[2]))",
     "weibull_lpdf(y | exp(theta[1]), exp(theta[2]))",
     "chi_square_lpdf(y | exp(theta[1]))",
@@ -697,7 +983,7 @@ model {
       matrix[4, 4] W44; matrix[3, 3] W33; matrix[4, 2] W42; matrix[3, 2] W32; matrix[2, 3] W23;
     }
     parameters { vector[4] theta; }
-    log_density = ./builtins.lapkernel::terms(k, theta, n, T, b, c, y, x, x2, p, p2, S, L, B,
+    log_density = ./builtins.lapis::terms(k, theta, n, T, b, c, y, x, x2, p, p2, S, L, B,
                                               W44, W33, W42, W32, W23);"
         .to_string();
     (stan, lap, target)
@@ -721,7 +1007,7 @@ fn builtin_data(k: usize) -> serde_json::Value {
     })
 }
 
-/// Every built-in added for targets (JAX step 6), through a lapkernel
+/// Every built-in added for targets (JAX step 6), through a Lapis
 /// target on the JAX backend, against the same expression in Stan:
 /// values (with constants: `target +=` keeps them) and gradients.
 /// The Stan side's values and gradients per term, and the JAX side's
@@ -734,7 +1020,7 @@ fn builtin_runs(precision: &str) -> (Vec<(Vec<f64>, Vec<Vec<f64>>)>, Vec<serde_j
     std::fs::create_dir_all(&dir).unwrap();
     let (stan, lap, target) = builtin_files();
     std::fs::write(dir.join("builtins.stan"), stan).unwrap();
-    std::fs::write(dir.join("builtins.lapkernel"), lap).unwrap();
+    std::fs::write(dir.join("builtins.lapis"), lap).unwrap();
     let sampler = dir.join("builtins.lapsampler");
     std::fs::write(
         &sampler,

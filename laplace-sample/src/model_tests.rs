@@ -37,13 +37,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use laplace::manifest::{self, PackageKind};
-use laplace::package::{self, LAPKERNEL_EXTENSION, MODELS_DIR};
-use laplace_sampler_syntax::lapkernel::ast::{FunDef, Span, TypeExpr};
-use laplace_sampler_syntax::lapkernel::builtins::Registry;
-use laplace_sampler_syntax::lapkernel::check::{check_target, Checked};
-use laplace_sampler_syntax::lapkernel::file::package_functions;
-use laplace_sampler_syntax::lapkernel::jax::reachable_from;
-use laplace_sampler_syntax::lapkernel::types::{Size, Ty};
+use laplace::package::{self, MODELS_DIR};
+use laplace_sampler_syntax::lapis::ast::{FunDef, Span, TypeExpr};
+use laplace_sampler_syntax::lapis::builtins::Registry;
+use laplace_sampler_syntax::lapis::check::{check_target, Checked};
+use laplace_sampler_syntax::lapis::file::{package_functions, with_imports};
+use laplace_sampler_syntax::lapis::imports::{ImportScope, Imports};
+use laplace_sampler_syntax::lapis::jax::reachable_from;
+use laplace_sampler_syntax::lapis::types::{Size, Ty};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -197,9 +198,13 @@ fn read_package(dir: &Path, errors: &mut Vec<String>) -> anyhow::Result<Package>
     let label = |f: &str| format!("{MODELS_DIR}/{f}");
     // Each file parses and holds functions only.
     for stem in package::model_files(dir)? {
-        let f = format!("{stem}.{LAPKERNEL_EXTENSION}");
-        let src = std::fs::read_to_string(models.join(&f))?;
-        match crate::lapkernel::parse::parse(&label(&f), &src) {
+        let path = package::lapis_file(&models, &stem);
+        let f = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let src = std::fs::read_to_string(&path)?;
+        match crate::lapis::parse::parse(&label(&f), &src) {
             Err(e) => errors.push(e.to_string()),
             Ok(k) if k.has_kernel => errors.push(format!(
                 "{}: holds a kernel; a model package holds functions only (kernels go in a \
@@ -209,7 +214,18 @@ fn read_package(dir: &Path, errors: &mut Vec<String>) -> anyhow::Result<Package>
             Ok(_) => {}
         }
     }
-    let (functions, _sources, _skipped) = package_functions(&models, None, &label);
+    // S2: what the package imports comes from its own laplace.lock (`laplace
+    // add` run in the package folder), as for a function library's tests.
+    let scope = ImportScope {
+        project_dir: dir.to_path_buf(),
+        cache_root: laplace::resolve::default_cache_root(),
+        owner: None,
+    };
+    let mut acc = Imports::default();
+    let own = package_functions(&models, None, &label, Some(&scope), &mut acc);
+    let all = with_imports(vec![], own, acc);
+    errors.extend(all.errors.iter().map(|e| e.to_string()));
+    let functions = all.functions;
     Ok(Package {
         name: m.name,
         version: m.version,
@@ -380,7 +396,14 @@ pub fn run(dir: &Path, options: Options<'_>) -> anyhow::Result<Outcome> {
             covered.extend(reachable_from(&k.kernel, name));
         }
     }
-    let all: BTreeSet<String> = pkg.functions.iter().map(|f| f.name.clone()).collect();
+    // The package's own functions: an imported one (`dep__f`, S2) is its
+    // own package's to test.
+    let all: BTreeSet<String> = pkg
+        .functions
+        .iter()
+        .filter(|f| !f.name.contains("__"))
+        .map(|f| f.name.clone())
+        .collect();
     let uncovered: Vec<&String> = all.difference(&covered).collect();
 
     // Run.

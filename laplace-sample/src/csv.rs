@@ -63,6 +63,27 @@ pub struct Header {
     /// `.lapsampler`'s `target { }` (JAX step 5), the hash over its
     /// functions' files. `None`: no line.
     pub target: Option<String>,
+    /// `# laplace_variables = mu,sigma`: the file holds only these
+    /// (`--variables`). `None`: every variable, no line.
+    pub variables: Option<String>,
+    /// `# lp__ = ...`: what the `lp__` column is ([`LP_STAN`],
+    /// [`LP_TARGET`], [`lp_batch`]). The same model's `lp__` differs by a
+    /// constant between a Stan model and a `target { }`, and nothing else
+    /// in the file says so.
+    pub lp: String,
+}
+
+/// A Stan model's `lp__`: `~` drops the terms that do not depend on the
+/// parameters.
+pub const LP_STAN: &str = "stan (constants dropped by ~)";
+/// A `target { }`'s: Lapis's `_lpdf` and `_lpmf` keep them.
+pub const LP_TARGET: &str = "target (constants included)";
+/// A `--target file.py:function`'s.
+pub const LP_PYTHON: &str = "target (as the Python function returns it)";
+
+/// A `uses batches` kernel's: noisy, from the step's own batch.
+pub fn lp_batch(size: u64, of: u64) -> String {
+    format!("batch estimate ({size} of {of})")
 }
 
 /// One block's kernel in the provenance header.
@@ -144,6 +165,10 @@ impl Header {
         if let Some(t) = &self.target {
             out.push(format!("# laplace_target = {t}"));
         }
+        if let Some(v) = &self.variables {
+            out.push(format!("# laplace_variables = {v}"));
+        }
+        out.push(format!("# lp__ = {}", self.lp));
         out
     }
 }
@@ -444,6 +469,8 @@ mod tests {
             init: vec![],
             backend: None,
             target: None,
+            variables: None,
+            lp: LP_STAN.into(),
         }
     }
 
@@ -461,12 +488,38 @@ mod tests {
         let l = h.lines();
         assert!(l.iter().any(|x| x == "# metric = dense_e"));
         assert!(!l.iter().any(|x| x == "# metric = diag_e"));
-        assert_eq!(l.last().unwrap(), "# laplace_hessian = finite_difference");
+        assert!(l
+            .iter()
+            .any(|x| x == "# laplace_hessian = finite_difference"));
         let h = Header {
             hessian: Some(crate::model::HessianMode::Autodiff),
             ..header()
         };
-        assert_eq!(h.lines().last().unwrap(), "# laplace_hessian = autodiff");
+        assert!(h
+            .lines()
+            .iter()
+            .any(|x| x == "# laplace_hessian = autodiff"));
+    }
+
+    /// S12, S14: the variables a cut-down file holds, and what `lp__` is.
+    #[test]
+    fn header_says_what_lp_is_and_which_variables_were_kept() {
+        let l = header().lines();
+        assert_eq!(l.last().unwrap(), "# lp__ = stan (constants dropped by ~)");
+        assert!(!l.iter().any(|x| x.starts_with("# laplace_variables")));
+        let h = Header {
+            variables: Some("mu,sigma".into()),
+            lp: lp_batch(64, 2000),
+            ..header()
+        };
+        let l = h.lines();
+        assert_eq!(
+            l[l.len() - 2..],
+            [
+                "# laplace_variables = mu,sigma",
+                "# lp__ = batch estimate (64 of 2000)"
+            ]
+        );
     }
 
     #[test]

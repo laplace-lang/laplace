@@ -15,6 +15,19 @@ pub struct ImportStatement {
     pub version: Option<String>,
 }
 
+/// Does `import pkg@pinned` agree with the version the lock pins? Shared
+/// by every dialect with a `library { }` block (`.laplace`, `.lapsampler`,
+/// `.lapis`): the pin is an assertion, never a way to choose a version.
+pub fn pin_matches(pinned: &str, locked: &str) -> bool {
+    match (
+        semver::Version::parse(pinned),
+        semver::Version::parse(locked),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => pinned == locked,
+    }
+}
+
 /// A parsed `library { }` block: its imports, and the byte range it occupies
 /// in the source (including the `library` keyword and both braces).
 #[derive(Debug, Clone, PartialEq, Eq)]

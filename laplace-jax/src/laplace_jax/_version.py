@@ -1,6 +1,6 @@
 """The runtime's version, and the check an emitted kernel module makes."""
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 
 def _major_minor(v: str) -> tuple[int, int]:

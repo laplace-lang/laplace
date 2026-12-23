@@ -1,21 +1,21 @@
 //! Library-author commands (Phase 4.3-4.5): `laplace sampler doc`,
 //! `laplace sampler list`, `laplace new kernel`, and `laplace sampler
-//! check` on a single `.lapkernel`.
+//! check` on a single `.lapis`.
 
 use std::path::{Path, PathBuf};
 
 use laplace::manifest::{self, PackageKind};
 use laplace::metadata::{self, Detected};
-use laplace::package::{KERNELS_DIR, LAPKERNEL_EXTENSION, MODELS_DIR};
+use laplace::package::{KERNELS_DIR, LAPIS_EXTENSION, MODELS_DIR};
 
-use crate::lapkernel::doc::kernel_doc;
-use crate::lapkernel::kernel::LapKernelFile;
+use crate::lapis::doc::kernel_doc;
+use crate::lapis::kernel::LapisFile;
 use crate::libraries::Project;
 use crate::runner::BuiltIn;
 use laplace_sampler_syntax::symbols::load_package_kernel;
 
 /// `pkg::kernel` (an installed kernel package of the current project), a
-/// `.lapkernel` path, or a built-in.
+/// `.lapis` path, or a built-in.
 pub use laplace_sampler_syntax::symbols::doc;
 
 /// Built-in kernels, then every kernel package of the current project with
@@ -27,7 +27,7 @@ pub fn list(project: &Project) -> String {
         out += "\n";
     }
     // Rough edge 68: the kernels built in by name but written as
-    // `.lapkernel` were missing here.
+    // `.lapis` were missing here.
     for entry in laplace_sampler_syntax::symbols::jax_kernel_entries() {
         let where_ = if laplace_sampler_syntax::builtin_kernels::jax_kernel(&entry.name).is_some() {
             "JAX backend, needs a target with batch(n)"
@@ -105,9 +105,9 @@ pub fn list(project: &Project) -> String {
     out
 }
 
-/// `laplace sampler check kernels/x.lapkernel`: parse and check one kernel.
+/// `laplace sampler check kernels/x.lapis`: parse and check one kernel.
 pub fn check_kernel(path: &Path) -> anyhow::Result<String> {
-    let f = LapKernelFile::load(path)?;
+    let f = LapisFile::load(path)?;
     let c = f.check(None)?;
     let shared: Vec<&str> = f.parsed.shared.iter().map(|f| f.name.as_str()).collect();
     if !f.has_kernel() {
@@ -124,9 +124,9 @@ pub fn check_kernel(path: &Path) -> anyhow::Result<String> {
         .filter_map(|t| {
             t.adapt.map(|a| {
                 let what = match a {
-                    crate::lapkernel::check::AdaptKind::StepSize => "step size",
-                    crate::lapkernel::check::AdaptKind::Metric => "metric",
-                    crate::lapkernel::check::AdaptKind::TrajectoryLength => "trajectory length",
+                    crate::lapis::check::AdaptKind::StepSize => "step size",
+                    crate::lapis::check::AdaptKind::Metric => "metric",
+                    crate::lapis::check::AdaptKind::TrajectoryLength => "trajectory length",
                 };
                 format!("{} ({what})", t.name)
             })
@@ -165,11 +165,11 @@ pub fn check_kernel(path: &Path) -> anyhow::Result<String> {
 /// `sampler emit-jax`: the kernel as a Python module for laplace-jax,
 /// printed, or written to `out` (then the message says where).
 pub fn emit_jax(path: &Path, out: Option<&Path>) -> anyhow::Result<String> {
-    let f = LapKernelFile::load(path)?;
+    let f = LapisFile::load(path)?;
     let c = f.check(None)?;
     let label = path.display().to_string();
-    let reg = laplace_sampler_syntax::lapkernel::builtins::Registry::standard();
-    let py = laplace_sampler_syntax::lapkernel::jax_emit::emit(&c, &reg, &label).map_err(|es| {
+    let reg = laplace_sampler_syntax::lapis::builtins::Registry::standard();
+    let py = laplace_sampler_syntax::lapis::jax_emit::emit(&c, &reg, &label).map_err(|es| {
         anyhow::anyhow!(
             "{}",
             es.iter()
@@ -344,7 +344,8 @@ fn package_manifest(pkg_name: &str, detected: &Detected, kind: PackageKind) -> S
     if let Some(repository) = &detected.repository {
         text.push_str(&format!("repository = {}\n", quote(repository)));
     }
-    let (_, requirement) = kind.since().expect("a kernel or model package");
+    // The scaffolded sources are Lapis, which older compilers cannot read.
+    let requirement = manifest::LAPIS_REQUIREMENT;
     let what = if kind == PackageKind::Models {
         "Model"
     } else {
@@ -363,10 +364,18 @@ fn package_manifest(pkg_name: &str, detected: &Detected, kind: PackageKind) -> S
 fn model_skeleton(name: &str) -> String {
     format!(
         "functions {{
-  /// The log density of `{name}`: a normal model for y with an unknown mean
-  /// and scale. Replace it with your own; `laplace test` checks it against
-  /// tests/{name}.test.toml.
-  real {name}(vector y, real mu, real sigma) {{
+  // Replace this model with your own; `laplace test` checks it against
+  // tests/{name}.test.toml. `pub` exports it: a target names it as
+  // `log_density = <package>::{name}(...)`. Functions without `pub` are
+  // private helpers of the package.
+
+  // @laplace
+  // @brief The log density of a normal model for y with an unknown mean and scale.
+  // @param y The observations.
+  // @param mu The mean.
+  // @param sigma The scale, positive.
+  // @return The log density, constants included.
+  pub real {name}(vector y, real mu, real sigma) {{
     return normal_lpdf(y | mu, sigma) + normal_lpdf(mu | 0, 10) + exponential_lpdf(sigma | 1);
   }}
 }}
@@ -431,7 +440,7 @@ function. `laplace test` runs `tests/*.test.toml` on the JAX backend.
 }
 
 /// `laplace new model <name> [--package <pkg>]`: as [`new_kernel`], for a
-/// model package (`kind = "models"`): `models/<name>.lapkernel` holding a
+/// model package (`kind = "models"`): `models/<name>.lapis` holding a
 /// function `<name>`, and `tests/<name>.test.toml`.
 pub fn new_model(name: &str, dir: &Path, package: Option<&str>) -> anyhow::Result<Vec<PathBuf>> {
     anyhow::ensure!(
@@ -490,7 +499,7 @@ pub fn new_model(name: &str, dir: &Path, package: Option<&str>) -> anyhow::Resul
     write_new(
         &package_dir
             .join(MODELS_DIR)
-            .join(format!("{name}.{LAPKERNEL_EXTENSION}")),
+            .join(format!("{name}.{LAPIS_EXTENSION}")),
         &model_skeleton(name),
         &mut created,
     )?;
@@ -562,7 +571,7 @@ pub fn new_kernel(
     write_new(
         &package_dir
             .join(KERNELS_DIR)
-            .join(format!("{name}.{LAPKERNEL_EXTENSION}")),
+            .join(format!("{name}.{LAPIS_EXTENSION}")),
         &kernel_skeleton(name, kind),
         &mut created,
     )?;
@@ -651,7 +660,7 @@ mod tests {
             rel,
             vec![
                 "pmala/README.md",
-                "pmala/kernels/pmala.lapkernel",
+                "pmala/kernels/pmala.lapis",
                 "pmala/laplace.toml",
                 "pmala/tests/pmala.test.toml"
             ]
@@ -666,7 +675,7 @@ mod tests {
             "the package shape the package manager requires"
         );
         // 4.4's check: `laplace sampler check` passes unchanged.
-        let ok = check_kernel(&pkg.join("kernels/pmala.lapkernel")).unwrap();
+        let ok = check_kernel(&pkg.join("kernels/pmala.lapis")).unwrap();
         assert!(ok.starts_with("ok:"), "{ok}");
         assert!(ok.contains("adapted: eps (step size), m (metric)"), "{ok}");
         // The test file is valid TOML.
@@ -681,20 +690,17 @@ mod tests {
             .iter()
             .map(|p| p.strip_prefix(&pkg).unwrap().display().to_string())
             .collect();
-        assert_eq!(
-            rel,
-            vec!["kernels/gibbs.lapkernel", "tests/gibbs.test.toml"]
-        );
-        let src = std::fs::read_to_string(pkg.join("kernels/gibbs.lapkernel")).unwrap();
+        assert_eq!(rel, vec!["kernels/gibbs.lapis", "tests/gibbs.test.toml"]);
+        let src = std::fs::read_to_string(pkg.join("kernels/gibbs.lapis")).unwrap();
         assert!(src.contains("move(q);"));
-        assert!(check_kernel(&pkg.join("kernels/gibbs.lapkernel"))
+        assert!(check_kernel(&pkg.join("kernels/gibbs.lapis"))
             .unwrap()
             .starts_with("ok:"));
         assert!(laplace::package::check_kernel_package(&pkg, &m).is_ok());
 
         // --package (Q18): a package named apart from its first kernel.
         let files = new_kernel("mala", KernelKind::Proposal, tmp.path(), Some("langevin")).unwrap();
-        assert!(files.contains(&tmp.path().join("langevin/kernels/mala.lapkernel")));
+        assert!(files.contains(&tmp.path().join("langevin/kernels/mala.lapis")));
         let lm =
             manifest::read_package_manifest(&tmp.path().join("langevin/laplace.toml")).unwrap();
         assert_eq!(lm.name, "langevin");
@@ -743,7 +749,7 @@ mod tests {
              authors = ['A. \"Quoted\" Person']\nlicense = \"MIT\"\n\
              repository = \"https://github.com/someone/langevin\"\nkind = \"kernels\"\n\
              # Kernel packages need a compiler that knows them (older ones refuse it).\n\
-             laplace = \">=0.3\"\n"
+             laplace = \">=0.7\"\n"
         );
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("laplace.toml");
@@ -762,5 +768,29 @@ mod tests {
         );
         assert!(!text.contains("license ="), "{text}");
         assert!(!text.contains("repository"), "{text}");
+    }
+
+    /// S3/S4: a new model exports its function (`pub`) and documents it
+    /// with the same tags as a `.laplacelib`.
+    #[test]
+    fn a_new_model_is_public_and_documented() {
+        let tmp = tempfile::tempdir().unwrap();
+        new_model("normal", tmp.path(), Some("stats")).unwrap();
+        let pkg = tmp.path().join("stats");
+        let src = std::fs::read_to_string(pkg.join("models/normal.lapis")).unwrap();
+        let k = crate::lapis::parse::parse("normal.lapis", &src).unwrap();
+        assert_eq!(k.shared.len(), 1);
+        assert!(k.shared[0].public);
+        assert_eq!(laplace::package::lapis_public_function_count(&pkg), 1);
+        let (sig, doc) = crate::lapis::doc::function_text(&src, k.shared[0].span);
+        assert_eq!(sig, "real normal(vector y, real mu, real sigma)");
+        assert_eq!(
+            doc[0],
+            "The log density of a normal model for y with an unknown mean and scale."
+        );
+        assert!(
+            doc.contains(&"  sigma  The scale, positive.".to_string()),
+            "{doc:?}"
+        );
     }
 }

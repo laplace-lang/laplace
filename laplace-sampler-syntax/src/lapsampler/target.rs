@@ -4,24 +4,28 @@
 //! target {
 //!   data       { int<lower=0> N; vector[N] y; }
 //!   parameters { real mu; real<lower=0> sigma; }
-//!   log_density = ./model.lapkernel::normal_model(y, mu, sigma);
+//!   log_density = ./model.lapis::normal_model(y, mu, sigma);
 //! }
 //! ```
 //!
-//! The declarations are lapkernel declarations (the same parser). What a
+//! The declarations are Lapis declarations (the same parser). What a
 //! target may declare, in version 1:
 //!
 //! - **data**: `int`, `real`, `vector[n]`, `matrix[r, c]`, and `array[] T`
 //!   of those (one level; its length is the data's). Bounds are checked
 //!   against the data.
 //! - **parameters**: `real`, `vector[n]`, `matrix[r, c]`, each with
-//!   `<lower=a>`, `<upper=b>` or both: Stan's transforms, so the
-//!   unconstrained scale is Stan's.
+//!   `<lower=a>`, `<upper=b>` or both, or with `<offset=m, multiplier=s>`;
+//!   and (S13) `simplex[K]`, `ordered[K]`, `positive_ordered[K]` and
+//!   `cholesky_factor_corr[K]`. Stan's transforms, so the unconstrained
+//!   scale is Stan's. The function receives the plain type (a vector; a
+//!   matrix for the Cholesky factor).
 //! - **sizes** are int expressions of earlier int data and numbers (`+ - *
 //!   /`, `/` rounding toward zero as in Stan); **bounds** are expressions of
-//!   earlier int or real data and numbers.
+//!   earlier int or real data and numbers; an `offset` or `multiplier` may
+//!   also use real parameters declared before it (`multiplier=tau`).
 //!
-//! `log_density` names a function in a local `.lapkernel` file (with the
+//! `log_density` names a function in a local `.lapis` file (with the
 //! shared functions of its directory, as for kernels) or in an imported
 //! package: a model package's `models/` files, or a kernel package's
 //! `kernels/` shared functions. It passes the function data and parameter
@@ -31,13 +35,16 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::lapkernel::ast::{BinOp, Decl, Expr, ExprKind, FunDef, Span, TypeExpr, UnOp};
-use crate::lapkernel::builtins::Registry;
-use crate::lapkernel::check::{check_target, Checked};
-use crate::lapkernel::file::package_functions;
-use crate::lapkernel::types::{Size, Ty};
-use crate::lapkernel::LapError;
-use crate::libraries::KernelPackage;
+use crate::lapis::ast::{
+    BinOp, Constraint, Expr, ExprKind, FunDef, Span, TargetDecl, TypeExpr, UnOp,
+};
+use crate::lapis::builtins::Registry;
+use crate::lapis::check::{check_target, Checked};
+use crate::lapis::file::{package_functions, with_imports};
+use crate::lapis::imports::{resolve_file, ImportScope, Imports};
+use crate::lapis::types::{Size, Ty};
+use crate::lapis::LapError;
+use crate::libraries::{KernelPackage, Project};
 
 use super::parse::{Density, DensitySource, TargetBlock};
 
@@ -50,19 +57,20 @@ pub enum Shape {
     Vector(Expr),
     /// `matrix[r, c]`.
     Matrix(Expr, Expr),
-    /// `array[] T` (data only): as many elements as the data has.
-    Array(Box<Shape>),
+    /// `array[] T` (data only): as many elements as the data has; S8,
+    /// `array[N] T`: exactly `N`, checked against the data.
+    Array(Box<Shape>, Option<Expr>),
 }
 
 impl Shape {
-    /// The type its value has in a lapkernel function.
+    /// The type its value has in a Lapis function.
     pub fn ty(&self) -> Ty {
         match self {
             Shape::Int => Ty::Int,
             Shape::Real => Ty::Real,
             Shape::Vector(_) => Ty::Vector(Size::Unknown),
             Shape::Matrix(..) => Ty::Matrix(Size::Unknown, Size::Unknown),
-            Shape::Array(e) => Ty::Array(Box::new(e.ty()), None),
+            Shape::Array(e, _) => Ty::Array(Box::new(e.ty()), None),
         }
     }
 }
@@ -74,6 +82,8 @@ pub struct TargetVar {
     pub shape: Shape,
     pub lower: Option<Expr>,
     pub upper: Option<Expr>,
+    /// S13 (parameters only).
+    pub constraint: Constraint,
     pub span: Span,
 }
 
@@ -90,7 +100,7 @@ pub struct TargetSpec {
     pub batch: Option<BatchSpec>,
     /// Its functions, checked (`kernel.functions`: every function in scope).
     pub checked: Checked,
-    /// Where the functions come from, for provenance: `./model.lapkernel`
+    /// Where the functions come from, for provenance: `./model.lapis`
     /// as written, or `package <name> <version>`.
     pub label: String,
     /// The files the functions come from, `(name, source)`: hashed into
@@ -179,9 +189,16 @@ impl Ctx<'_> {
     }
 }
 
-/// The type of a size or bound expression over `scalars` (earlier data:
-/// name -> int or real), or an error at the first thing it may not use.
-fn scalar_expr(c: &mut Ctx, e: &Expr, scalars: &HashMap<String, Ty>, what: &str) -> Option<Ty> {
+/// The type of a size or bound expression over `scalars` (what `allowed`
+/// describes: name -> int or real), or an error at the first thing it may
+/// not use.
+fn scalar_expr(
+    c: &mut Ctx,
+    e: &Expr,
+    scalars: &HashMap<String, Ty>,
+    what: &str,
+    allowed: &str,
+) -> Option<Ty> {
     match &e.kind {
         ExprKind::Int(_) => Some(Ty::Int),
         ExprKind::Real(_) => Some(Ty::Real),
@@ -191,18 +208,17 @@ fn scalar_expr(c: &mut Ctx, e: &Expr, scalars: &HashMap<String, Ty>, what: &str)
                 c.err(
                     e.span,
                     format!(
-                        "`{n}` in {what}: it may use only numbers and int or real data declared \
-                         before it"
+                        "`{n}` in {what}: it may use only numbers and {allowed} declared before it"
                     ),
                 );
                 None
             }
         },
-        ExprKind::Unary(UnOp::Neg, a) => scalar_expr(c, a, scalars, what),
+        ExprKind::Unary(UnOp::Neg, a) => scalar_expr(c, a, scalars, what, allowed),
         ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, a, b) => {
             let (a, b) = (
-                scalar_expr(c, a, scalars, what),
-                scalar_expr(c, b, scalars, what),
+                scalar_expr(c, a, scalars, what, allowed),
+                scalar_expr(c, b, scalars, what, allowed),
             );
             match (a?, b?) {
                 (Ty::Int, Ty::Int) => Some(Ty::Int),
@@ -212,28 +228,33 @@ fn scalar_expr(c: &mut Ctx, e: &Expr, scalars: &HashMap<String, Ty>, what: &str)
         _ => {
             c.err(
                 e.span,
-                format!("{what} may use only numbers, data names, `+`, `-`, `*` and `/`"),
+                format!("{what} may use only numbers, names, `+`, `-`, `*` and `/`"),
             );
             None
         }
     }
 }
 
+const DATA: &str = "int or real data";
+
 fn int_size(c: &mut Ctx, e: &Expr, scalars: &HashMap<String, Ty>, what: &str) {
-    if let Some(t) = scalar_expr(c, e, scalars, what) {
+    if let Some(t) = scalar_expr(c, e, scalars, what, DATA) {
         if t != Ty::Int {
             c.err(e.span, format!("{what} must be an int, this is a {t}"));
         }
     }
 }
 
-/// One declaration, data (`data = true`) or a parameter.
+/// One declaration, data (`data = true`) or a parameter. `reals`: the real
+/// parameters before it.
 fn declaration(
     c: &mut Ctx,
-    d: &Decl,
+    d: &TargetDecl,
     data: bool,
     scalars: &HashMap<String, Ty>,
+    reals: &[String],
 ) -> Option<TargetVar> {
+    let (d, constraint) = (&d.decl, &d.constraint);
     let block = if data { "data" } else { "parameters" };
     if d.init.is_some() {
         c.err(
@@ -276,13 +297,26 @@ fn declaration(
                 size(c, k, "a matrix's column count");
                 Shape::Matrix((**r).clone(), (**k).clone())
             }
-            TypeExpr::Array(_, Some(cap)) if top => {
+            TypeExpr::Array(_, Some(cap)) if top && data && !cap.fixed => {
                 c.err(
-                    cap.span,
+                    cap.expr.span,
                     format!(
-                        "`{}`: an array in a target takes its length from the data; write \
-                         `array[] ...` without a capacity",
+                        "`{}`: an array in a target takes its length from the data \
+                         (`array[] ...`) or declares it (`array[N] ...`); a capacity, \
+                         `array[<= N]`, is for a kernel's arrays that grow",
                         d.name
+                    ),
+                );
+                return None;
+            }
+            // S16: an array parameter is not "in a target's data".
+            TypeExpr::Array(..) if top && !data => {
+                c.err(
+                    d.span,
+                    format!(
+                        "`{}` is an array: a target's parameters cannot be arrays in this \
+                         release. help: declare a vector (`vector[N] {}`) or a matrix",
+                        d.name, d.name
                     ),
                 );
                 return None;
@@ -296,7 +330,8 @@ fn declaration(
                         if data {
                             "int, real, vector, matrix, or array[] of those"
                         } else {
-                            "real, vector or matrix"
+                            "real, vector, matrix, simplex, ordered, positive_ordered or \
+                             cholesky_factor_corr"
                         }
                     ),
                 );
@@ -305,22 +340,49 @@ fn declaration(
         })
     };
     let shape = match &d.ty {
-        TypeExpr::Array(inner, None) if data => {
+        TypeExpr::Array(inner, size) if data && size.as_ref().is_none_or(|s| s.fixed) => {
+            let len = size.as_ref().map(|s| {
+                int_size(c, &s.expr, scalars, "an array's length");
+                (*s.expr).clone()
+            });
             let inner = shape_of(c, inner, false)?;
-            Shape::Array(Box::new(inner))
+            Shape::Array(Box::new(inner), len)
         }
         t => shape_of(c, t, true)?,
     };
     for (b, which) in [(&d.bounds.lower, "lower"), (&d.bounds.upper, "upper")] {
         if let Some(e) = b {
-            scalar_expr(c, e, scalars, &format!("a {which} bound"));
+            scalar_expr(c, e, scalars, &format!("a {which} bound"), DATA);
         }
+    }
+    // S13.
+    let refused = match constraint {
+        Constraint::None => None,
+        Constraint::Affine { offset, multiplier } => {
+            let mut scalars = scalars.clone();
+            scalars.extend(reals.iter().map(|n| (n.clone(), Ty::Real)));
+            for (e, what) in [(offset, "an offset"), (multiplier, "a multiplier")] {
+                if let (Some(e), false) = (e, data) {
+                    let allowed = "int or real data and real parameters";
+                    scalar_expr(c, e, &scalars, what, allowed);
+                }
+            }
+            Some("`offset` and `multiplier` change how a parameter is sampled")
+        }
+        Constraint::CholeskyFactorCorr => {
+            Some("`cholesky_factor_corr` is for parameters. help: declare `matrix[K, K]`")
+        }
+        _ => Some("a constrained type is for parameters. help: declare `vector[K]`"),
+    };
+    if let (Some(why), true) = (refused, data) {
+        c.err(d.span, format!("`{}` is data: {why}", d.name));
     }
     Some(TargetVar {
         name: d.name.clone(),
         shape,
         lower: d.bounds.lower.clone(),
         upper: d.bounds.upper.clone(),
+        constraint: constraint.clone(),
         span: d.span,
     })
 }
@@ -335,6 +397,7 @@ pub fn check(
     dir: &Path,
     imported: &[String],
     libraries: &[KernelPackage],
+    project: &Project,
 ) -> Result<TargetSpec, Vec<LapError>> {
     let mut c = Ctx {
         file,
@@ -353,21 +416,26 @@ pub fn check(
     let mut scalars: HashMap<String, Ty> = HashMap::new();
     let mut names: HashMap<String, Span> = HashMap::new();
     let (mut data, mut parameters) = (vec![], vec![]);
+    let mut reals: Vec<String> = vec![];
     for (list, is_data) in [(&t.data, true), (&t.parameters, false)] {
-        for d in list {
+        for t in list {
+            let d = &t.decl;
             if let Some(sp) = names.get(&d.name) {
                 let sp = *sp;
                 c.err(d.span, format!("`{}` is already declared at {sp}", d.name));
                 continue;
             }
             names.insert(d.name.clone(), d.span);
-            if let Some(v) = declaration(&mut c, d, is_data, &scalars) {
+            if let Some(v) = declaration(&mut c, t, is_data, &scalars, &reals) {
                 if is_data {
                     if matches!(v.shape, Shape::Int | Shape::Real) {
                         scalars.insert(v.name.clone(), v.shape.ty());
                     }
                     data.push(v);
                 } else {
+                    if v.shape == Shape::Real {
+                        reals.push(v.name.clone());
+                    }
                     parameters.push(v);
                 }
             }
@@ -525,10 +593,47 @@ pub fn check(
     // The functions.
     let den = roles[0].1;
     let Some((functions, sources, label)) =
-        density_functions(&mut c, den, dir, imported, libraries)
+        density_functions(&mut c, den, dir, imported, libraries, project)
     else {
         return Err(c.errors);
     };
+    // S3: a package exports exactly its `pub` functions. Everything in it
+    // still reaches everything else in it; only the name a target gives
+    // must be public.
+    for (_, den) in &roles {
+        let DensitySource::Library(pkg) = &den.source else {
+            continue;
+        };
+        let mut public: Vec<&str> = functions
+            .iter()
+            .filter(|f| f.public)
+            .map(|f| f.name.as_str())
+            .collect();
+        public.sort();
+        public.dedup();
+        let listed = if public.is_empty() {
+            format!("`{pkg}` exports no functions (none is marked `pub`)")
+        } else {
+            format!("its public functions are: {}", public.join(", "))
+        };
+        match functions.iter().find(|f| f.name == den.name) {
+            Some(f) if f.public => {}
+            Some(_) => c.err(
+                den.span,
+                format!(
+                    "`{pkg}::{}` is private to package `{pkg}` (it is not marked `pub`); {listed}",
+                    den.name
+                ),
+            ),
+            None => c.err(
+                den.span,
+                format!("`{pkg}` has no function `{}`; {listed}", den.name),
+            ),
+        }
+    }
+    if !c.errors.is_empty() {
+        return Err(c.errors);
+    }
     let mut checked = None;
     for ((_, den), args) in roles.iter().zip(&all_args) {
         match check_target(
@@ -588,13 +693,14 @@ fn density_functions(
     dir: &Path,
     imported: &[String],
     libraries: &[KernelPackage],
+    project: &Project,
 ) -> Option<(Vec<FunDef>, Vec<(String, String)>, String)> {
     match &den.source {
         DensitySource::None => {
             c.err(
                 den.span,
                 format!(
-                    "say where `{}` is defined: `./file.lapkernel::{0}(...)` for a local \
+                    "say where `{}` is defined: `./file.lapis::{0}(...)` for a local \
                      file, or `package::{0}(...)` for an imported package",
                     den.name
                 ),
@@ -615,26 +721,44 @@ fn density_functions(
                     return None;
                 }
             };
+            if let Some(m) = laplace::package::legacy_extension_message(&shown) {
+                c.warnings
+                    .push(LapError::new(&shown, Span { line: 1, col: 1 }, m));
+            }
             // Parsed here, checked by check_target: an error in the
             // file is reported at its own line.
-            match crate::lapkernel::parse::parse(&shown, &src) {
+            match crate::lapis::parse::parse(&shown, &src) {
                 Err(e) => {
                     c.errors.push(e);
                     None
                 }
-                Ok(k) => {
+                Ok(mut k) => {
                     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
                     let own = path.file_name().map(|n| n.to_string_lossy().to_string());
                     let label = |n: &str| match parent {
                         Some(p) => p.join(n).display().to_string(),
                         None => n.to_string(),
                     };
-                    let (mut funs, package_sources, _skipped) =
-                        package_functions(parent.unwrap_or(Path::new(".")), own.as_deref(), &label);
-                    funs.extend(k.shared.iter().cloned());
+                    // S2: a project file imports the project's dependencies.
+                    let scope = ImportScope::project(project);
+                    let mut acc = Imports::default();
+                    let errors = resolve_file(&shown, &mut k, Some(&scope), &mut acc);
+                    let package = package_functions(
+                        parent.unwrap_or(Path::new(".")),
+                        own.as_deref(),
+                        &label,
+                        Some(&scope),
+                        &mut acc,
+                    );
+                    let all = with_imports(k.shared, package, acc);
+                    c.errors.extend(errors);
+                    c.errors.extend(all.errors);
+                    if !c.errors.is_empty() {
+                        return None;
+                    }
                     let mut sources = vec![(shown.clone(), src)];
-                    sources.extend(package_sources);
-                    Some((funs, sources, p.clone()))
+                    sources.extend(all.sources);
+                    Some((all.functions, sources, p.clone()))
                 }
             }
         }
@@ -650,13 +774,23 @@ fn density_functions(
             };
             let name = lib.name.clone();
             let sub = lib.functions_dir();
-            let (funs, sources, _skipped) =
-                package_functions(&lib.dir.join(sub), None, &move |f: &str| {
-                    format!("{name}/{sub}/{f}")
-                });
+            // S2: the package's files import its own dependencies.
+            let mut acc = Imports::default();
+            let package = package_functions(
+                &lib.dir.join(sub),
+                None,
+                &move |f: &str| format!("{name}/{sub}/{f}"),
+                Some(&lib.imports),
+                &mut acc,
+            );
+            let all = with_imports(vec![], package, acc);
+            if !all.errors.is_empty() {
+                c.errors.extend(all.errors);
+                return None;
+            }
             Some((
-                funs,
-                sources,
+                all.functions,
+                all.sources,
                 format!("package {} {}", lib.name, lib.version),
             ))
         }
@@ -666,15 +800,16 @@ fn density_functions(
 #[cfg(test)]
 mod tests {
     use super::super::SamplerFile;
-    use crate::lapkernel::builtins::Registry;
-    use crate::lapkernel::jax_emit::emit_target;
+    use super::{Constraint, Shape};
+    use crate::lapis::builtins::Registry;
+    use crate::lapis::jax_emit::emit_target;
 
-    /// A directory with `model.lapkernel` holding `functions`.
+    /// A directory with `model.lapis` holding `functions`.
     fn dir(name: &str, functions: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("laplace_target_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("model.lapkernel"), functions).unwrap();
+        std::fs::write(d.join("model.lapis"), functions).unwrap();
         d
     }
 
@@ -698,7 +833,7 @@ mod tests {
 
     const BODY: &str = "    data { int<lower=0> N; vector[N] y; }
     parameters { real mu; real<lower=0> sigma; }
-    log_density = ./model.lapkernel::m(y, mu, sigma);";
+    log_density = ./model.lapis::m(y, mu, sigma);";
 
     #[test]
     fn a_target_parses_and_checks() {
@@ -737,7 +872,7 @@ mod tests {
             &d,
             "    data { int N; vector[N] y; real<lower=N> x; matrix[N, z] M; }
     parameters { real mu; real<lower=0> sigma; vector[M] v; }
-    log_density = ./model.lapkernel::m(y, mu, sigma);",
+    log_density = ./model.lapis::m(y, mu, sigma);",
         )
         .unwrap_err();
         assert!(
@@ -750,7 +885,7 @@ mod tests {
             "{errs:?}"
         );
         // A syntax error inside `data { }` points into the .lapsampler.
-        let errs = load(&d, "    data { int N vector[N] y; }\n    parameters { real mu; }\n    log_density = ./model.lapkernel::m(y, mu, mu);").unwrap_err();
+        let errs = load(&d, "    data { int N vector[N] y; }\n    parameters { real mu; }\n    log_density = ./model.lapis::m(y, mu, mu);").unwrap_err();
         assert!(
             errs[0].starts_with("s.lapsampler:3:18: syntax error"),
             "{errs:?}"
@@ -762,25 +897,25 @@ mod tests {
         let d = dir("call", MODEL);
         for (density, want) in [
             (
-                "./model.lapkernel::m(mu, y, sigma)",
+                "./model.lapis::m(mu, y, sigma)",
                 "`mu` is a real, but `m` takes a vector as `y`",
             ),
             (
-                "./model.lapkernel::m(y, mu)",
+                "./model.lapis::m(y, mu)",
                 "`m` takes 3 arguments, 2 are passed",
             ),
             (
-                "./model.lapkernel::nope(y, mu, sigma)",
+                "./model.lapis::nope(y, mu, sigma)",
                 "there is no function `nope`; the functions are: helper, m, unused",
             ),
             (
-                "./missing.lapkernel::m(y, mu, sigma)",
-                "missing.lapkernel does not exist",
+                "./missing.lapis::m(y, mu, sigma)",
+                "missing.lapis does not exist",
             ),
             ("gp::m(y, mu, sigma)", "`gp` is not imported"),
-            ("./model.lapkernel::m(y, mu, tau)", "`tau` is not declared"),
+            ("./model.lapis::m(y, mu, tau)", "`tau` is not declared"),
         ] {
-            let body = BODY.replace("./model.lapkernel::m(y, mu, sigma)", density);
+            let body = BODY.replace("./model.lapis::m(y, mu, sigma)", density);
             let errs = load(&d, &body).unwrap_err();
             assert!(errs.iter().any(|e| e.contains(want)), "{density}: {errs:?}");
         }
@@ -803,12 +938,12 @@ mod tests {
         );
         let errs = load(&d, BODY).unwrap_err();
         for want in [
-            "model.lapkernel:4:5: `while` in a target: `m` is a log density",
-            "model.lapkernel:5:34: `break` in a target",
-            "model.lapkernel:5:46: `normal_rng()` draws random numbers",
-            "model.lapkernel:6:16: `lp` (the sampler's context) in a target",
-            "model.lapkernel:6:33: `q` (the sampler's context) in a target",
-            "model.lapkernel:6:38: `log_density()` (the sampler's context) in a target",
+            "model.lapis:4:5: `while` in a target: `m` is a log density",
+            "model.lapis:5:34: `break` in a target",
+            "model.lapis:5:46: `normal_rng()` draws random numbers",
+            "model.lapis:6:16: `lp` (the sampler's context) in a target",
+            "model.lapis:6:33: `q` (the sampler's context) in a target",
+            "model.lapis:6:38: `log_density()` (the sampler's context) in a target",
         ] {
             assert!(errs.iter().any(|e| e.contains(want)), "{want}: {errs:?}");
         }
@@ -824,8 +959,8 @@ mod tests {
              real l(vector y, real mu) { return normal_lpdf(y | mu, 1); }\n}\n",
         );
         let src = "sampler s {\n  target {\n    data { int<lower=1> N; batch(10) { vector[N] y; } }\n    \
-                   parameters { real mu; }\n    log_prior = ./model.lapkernel::p(mu);\n    \
-                   log_likelihood = ./model.lapkernel::p(mu);\n  }\n  kernel { rest : sgld(); }\n}\n";
+                   parameters { real mu; }\n    log_prior = ./model.lapis::p(mu);\n    \
+                   log_likelihood = ./model.lapis::p(mu);\n  }\n  kernel { rest : sgld(); }\n}\n";
         let errs: Vec<String> = SamplerFile::from_source("s.lapsampler", src.to_string(), &d)
             .unwrap_err()
             .iter()
@@ -839,20 +974,117 @@ mod tests {
         assert!(!errs.iter().any(|e| e.contains("uses batches")), "{errs:?}");
     }
 
-    /// Stan's constrained types name themselves, not "expected a type".
+    /// S13: the constrained types and offset/multiplier, and what they
+    /// become in the function.
+    #[test]
+    fn constrained_parameters_parse_and_check() {
+        let d = dir(
+            "s13",
+            "functions {
+  real m(vector y, real mu, real tau, vector th, vector s, vector c, vector p, matrix L) {
+    return normal_lpdf(y | mu, tau) + sum(th) + sum(s) + sum(c) + sum(p) + L[2, 1];
+  }
+}
+",
+        );
+        let body = |params: &str| {
+            format!(
+                "    data {{ int N; int K; vector[N] y; }}\n    parameters {{ {params} }}\n    \
+                 log_density = ./model.lapis::m(y, mu, tau, th, s, c, p, L);"
+            )
+        };
+        let rest = "simplex[K] s; ordered[K - 1] c; positive_ordered[2] p; \
+                    cholesky_factor_corr[K] L;";
+        let f = load(
+            &d,
+            &body(&format!(
+                "real mu; real<lower=0> tau; vector<offset=mu, multiplier=2 * tau>[N] th; {rest}"
+            )),
+        )
+        .unwrap();
+        let p = &f.target.as_ref().unwrap().parameters;
+        assert!(matches!(
+            &p[2].constraint,
+            Constraint::Affine {
+                offset: Some(_),
+                multiplier: Some(_)
+            }
+        ));
+        assert_eq!(
+            p[3..].iter().map(|v| &v.constraint).collect::<Vec<_>>(),
+            [
+                &Constraint::Simplex,
+                &Constraint::Ordered,
+                &Constraint::PositiveOrdered,
+                &Constraint::CholeskyFactorCorr
+            ]
+        );
+        assert!(matches!(p[6].shape, Shape::Matrix(..)));
+
+        for (params, want) in [
+            // Only what is declared before it, and only scalars.
+            (
+                "vector<offset=mu>[N] th; real mu; real<lower=0> tau;",
+                "`mu` in an offset: it may use only numbers and int or real data and real \
+                 parameters declared before it",
+            ),
+            (
+                "real mu; real<lower=0> tau; vector<multiplier=y>[N] th;",
+                "`y` in a multiplier",
+            ),
+            // A bound still reads data only.
+            (
+                "real mu; real<lower=mu> tau; vector[N] th;",
+                "`mu` in a lower bound: it may use only numbers and int or real data declared",
+            ),
+        ] {
+            let errs = load(&d, &body(&format!("{params} {rest}"))).unwrap_err();
+            assert!(errs.iter().any(|e| e.contains(want)), "{params}: {errs:?}");
+        }
+        for (data, params, want) in [
+            (
+                "simplex[3] y;",
+                "real mu;",
+                "`y` is data: a constrained type is for parameters. help: declare `vector[K]`",
+            ),
+            (
+                "real<offset=1> y;",
+                "real mu;",
+                "`y` is data: `offset` and `multiplier`",
+            ),
+            (
+                "array[2] simplex[3] y;",
+                "real mu;",
+                "`simplex` is for a target's parameters",
+            ),
+            ("int K;", "array[K] ordered[3] mu;", "an array of `ordered`"),
+        ] {
+            let errs = load(
+                &d,
+                &format!(
+                    "    data {{ {data} }}\n    parameters {{ {params} }}\n    \
+                     log_density = ./model.lapis::m(mu);"
+                ),
+            )
+            .unwrap_err();
+            assert!(errs.iter().any(|e| e.contains(want)), "{params}: {errs:?}");
+        }
+    }
+
+    /// Stan's other constrained types name themselves, not "expected a type".
     #[test]
     fn a_stan_only_type_is_named() {
         let d = dir("simplex", MODEL);
         let errs = load(
             &d,
             "    data { int<lower=0> N; vector[N] y; }
-    parameters { simplex[3] mu; real<lower=0> sigma; }
-    log_density = ./model.lapkernel::m(y, mu, sigma);",
+    parameters { unit_vector[3] mu; real<lower=0> sigma; }
+    log_density = ./model.lapis::m(y, mu, sigma);",
         )
         .unwrap_err();
         assert!(
             errs.iter().any(|e| e.contains(
-                "s.lapsampler:4:18: `simplex` is a Stan type that a target does not have"
+                "s.lapsampler:4:18: `unit_vector` is a Stan type that a target does not have"
             )),
             "{errs:?}"
         );
@@ -874,12 +1106,12 @@ mod tests {
         );
         let body = "    data { int<lower=1> N; int<lower=1> J; array[] int<lower=1, upper=J> g; vector[N] y; }
     parameters { vector[J] a; real<lower=0> sigma; }
-    log_density = ./model.lapkernel::m(g, y, a, sigma);";
+    log_density = ./model.lapis::m(g, y, a, sigma);";
         let f = load(&d, body).unwrap();
         let module = &f.target.as_ref().unwrap().checked;
-        let py = crate::lapkernel::jax_emit::emit_target_entries(
+        let py = crate::lapis::jax_emit::emit_target_entries(
             module,
-            &crate::lapkernel::builtins::Registry::standard(),
+            &crate::lapis::builtins::Registry::standard(),
             "t",
             &[("TARGET", "m")],
         )
@@ -902,9 +1134,9 @@ mod tests {
         );
         let errs = load(&assign, body).unwrap_err();
         assert!(
-            errs.iter()
-                .any(|e| e
-                    .contains("model.lapkernel:4:7: an index must be an int, this is array[] int")),
+            errs.iter().any(
+                |e| e.contains("model.lapis:4:7: an index must be an int, this is array[] int")
+            ),
             "{errs:?}"
         );
     }
@@ -932,7 +1164,7 @@ mod tests {
             .collect();
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(
-            w[0].contains("model.lapkernel:4:5: a loop in a target"),
+            w[0].contains("model.lapis:4:5: a loop in a target"),
             "{w:?}"
         );
     }
@@ -941,19 +1173,27 @@ mod tests {
     fn structure_errors() {
         let d = dir("structure", MODEL);
         for (body, want) in [
-            ("    data { int N; }\n    log_density = ./model.lapkernel::m(N);", "declares no parameters"),
+            ("    data { int N; }\n    log_density = ./model.lapis::m(N);", "declares no parameters"),
             ("    parameters { real mu; }", "has no `log_density"),
-            ("    parameters { int k; }\n    log_density = ./model.lapkernel::helper(k);", "parameter `k` is an int"),
-            ("    data { real x = 1; }\n    parameters { real mu; }\n    log_density = ./model.lapkernel::helper(mu);", "has a value here"),
-            ("    data { array[<= 3] int g; }\n    parameters { real mu; }\n    log_density = ./model.lapkernel::helper(mu);", "takes its length from the data"),
-            ("    parameters { real mu; real mu; }\n    log_density = ./model.lapkernel::helper(mu);", "`mu` is already declared"),
-            ("    parameters { real mu; }\n    parameters { real nu; }\n    log_density = ./model.lapkernel::helper(mu);", "`parameters` is given twice"),
+            ("    parameters { int k; }\n    log_density = ./model.lapis::helper(k);", "parameter `k` is an int"),
+            ("    data { real x = 1; }\n    parameters { real mu; }\n    log_density = ./model.lapis::helper(mu);", "has a value here"),
+            ("    data { array[<= 3] int g; }\n    parameters { real mu; }\n    log_density = ./model.lapis::helper(mu);", "takes its length from the data"),
+            // S1: target declarations follow the Lapis name rule.
+            ("    data { int n__obs; }\n    parameters { real mu; }\n    log_density = ./model.lapis::helper(mu);", "`n__obs`: `__` is reserved for names laplace generates"),
+            // S16: an array parameter is not "in a target's data".
+            ("    parameters { real mu; array[2] real z; }\n    log_density = ./model.lapis::helper(mu);", "`z` is an array: a target's parameters cannot be arrays in this release"),
+            ("    parameters { real mu; real mu; }\n    log_density = ./model.lapis::helper(mu);", "`mu` is already declared"),
+            ("    parameters { real mu; }\n    parameters { real nu; }\n    log_density = ./model.lapis::helper(mu);", "`parameters` is given twice"),
         ] {
             let errs = load(&d, body).unwrap_err();
             assert!(errs.iter().any(|e| e.contains(want)), "{body}: {errs:?}");
         }
         // A parameter the density never sees: a warning.
-        let f = load(&d, "    parameters { real mu; real nu; }\n    log_density = ./model.lapkernel::helper(mu);").unwrap();
+        let f = load(
+            &d,
+            "    parameters { real mu; real nu; }\n    log_density = ./model.lapis::helper(mu);",
+        )
+        .unwrap();
         assert!(f
             .warnings
             .iter()
@@ -973,8 +1213,8 @@ mod tests {
       real mybatch_scale;
     }
     parameters { vector[D] beta; }
-    log_prior = ./model.lapkernel::prior(beta);
-    log_likelihood = ./model.lapkernel::lik(X, y, beta);";
+    log_prior = ./model.lapis::prior(beta);
+    log_likelihood = ./model.lapis::lik(X, y, beta);";
 
     /// JAX step 9: `batch(n) { }` data, `log_prior` and `log_likelihood`;
     /// the batched declarations stay in `data`, in order, and a name like
@@ -998,7 +1238,7 @@ mod tests {
         assert_eq!(b.likelihood, "lik");
         assert_eq!(b.likelihood_args, ["X", "y", "beta"]);
         // Both functions are emitted, once each.
-        let py = crate::lapkernel::jax_emit::emit_target_entries(
+        let py = crate::lapis::jax_emit::emit_target_entries(
             &t.checked,
             &Registry::standard(),
             &t.label,
@@ -1015,46 +1255,65 @@ mod tests {
         let data = "    data { int<lower=1> N; int<lower=1> D; batch(100) { matrix[N, D] X; vector[N] y; } }\n    parameters { vector[D] beta; }\n";
         for (body, want) in [
             (
-                format!("{data}    log_density = ./model.lapkernel::prior(beta);"),
+                format!("{data}    log_density = ./model.lapis::prior(beta);"),
                 "names `log_prior = ...;` (no batched",
             ),
             (
-                format!("{data}    log_prior = ./model.lapkernel::prior(beta);"),
+                format!("{data}    log_prior = ./model.lapis::prior(beta);"),
                 "needs `log_likelihood = ...;` too",
             ),
             (
-                "    data { int<lower=1> N; vector[N] y; }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapkernel::prior(beta);\n    log_likelihood = ./model.lapkernel::prior(beta);".to_string(),
+                "    data { int<lower=1> N; vector[N] y; }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapis::prior(beta);\n    log_likelihood = ./model.lapis::prior(beta);".to_string(),
                 "are for a target with batched data",
             ),
             (
-                format!("{data}    log_prior = ./model.lapkernel::lik(X, y, beta);\n    log_likelihood = ./model.lapkernel::lik(X, y, beta);"),
+                format!("{data}    log_prior = ./model.lapis::lik(X, y, beta);\n    log_likelihood = ./model.lapis::lik(X, y, beta);"),
                 "`X` is batched data: the prior",
             ),
             (
-                format!("{data}    log_prior = ./model.lapkernel::prior(beta);\n    log_likelihood = ./model.lapkernel::prior(beta);"),
+                format!("{data}    log_prior = ./model.lapis::prior(beta);\n    log_likelihood = ./model.lapis::prior(beta);"),
                 "takes none of the batched data (X, y)",
             ),
             (
-                "    data { int N; batch(10) { int k; vector[N] y; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapkernel::prior(beta);\n    log_likelihood = ./model.lapkernel::lik(y, y, beta);".to_string(),
+                "    data { int N; batch(10) { int k; vector[N] y; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapis::prior(beta);\n    log_likelihood = ./model.lapis::lik(y, y, beta);".to_string(),
                 "`k` in batch(n) { } is a single number",
             ),
             (
-                // Rough edge 61.
-                "    data { int N; batch(10) { array[N] int k; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapkernel::prior(beta);\n    log_likelihood = ./model.lapkernel::prior(beta);".to_string(),
-                "write `array[] int y`, without a length",
+                // Rough edge 61, after S8: a size that is not an int.
+                "    data { int N; batch(10) { array[real] int k; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapis::prior(beta);\n    log_likelihood = ./model.lapis::prior(beta);".to_string(),
+                "`array[real] int k`: an array's length is an int, `array[N] ...`. help: or \
+                 write `array[] int k` to take the length from the data",
             ),
             (
-                "    data { int N; batch(0) { vector[N] y; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapkernel::prior(beta);\n    log_likelihood = ./model.lapkernel::prior(beta);".to_string(),
+                "    data { int N; batch(0) { vector[N] y; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapis::prior(beta);\n    log_likelihood = ./model.lapis::prior(beta);".to_string(),
                 "batch(0)",
             ),
             (
-                "    data { int N; batch(5) { vector[N] y; } batch(5) { vector[N] z; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapkernel::prior(beta);\n    log_likelihood = ./model.lapkernel::prior(beta);".to_string(),
+                "    data { int N; batch(5) { vector[N] y; } batch(5) { vector[N] z; } }\n    parameters { vector[1] beta; }\n    log_prior = ./model.lapis::prior(beta);\n    log_likelihood = ./model.lapis::prior(beta);".to_string(),
                 "`batch(n)` is given twice",
             ),
         ] {
             let errs = load(&d, &body).unwrap_err();
             assert!(errs.iter().any(|e| e.contains(want)), "{body}: {errs:?}");
         }
+    }
+
+    /// S11: optimizing reads the full density, which a batched target is
+    /// there to avoid; the message says so.
+    #[test]
+    fn a_batched_target_cannot_be_optimized_first() {
+        let d = dir("batched_optimize", BATCHED);
+        let src = format!(
+            "sampler s {{\n  target {{\n{BATCHED_BODY}\n  }}\n  init {{ optimize(method = lbfgs); }}\n  \
+             kernel {{ rest : sgld(); }}\n}}\n"
+        );
+        let errs = SamplerFile::from_source("s.lapsampler", src, &d).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| e.to_string().contains("needs the full log density")
+                    && e.to_string().contains("`--init <radius>`")),
+            "{errs:?}"
+        );
     }
 
     /// A `uses batches` kernel needs a batched target; sgld and sghmc
@@ -1072,7 +1331,7 @@ mod tests {
         for k in ["sgld()", "sghmc(noise = 0.05, friction = 2)"] {
             with(k, BATCHED_BODY).unwrap_or_else(|e| panic!("{k}: {e:#?}"));
         }
-        let unbatched = "    data { int<lower=1> N; vector[N] y; }\n    parameters { vector[1] beta; }\n    log_density = ./model.lapkernel::prior(beta);";
+        let unbatched = "    data { int<lower=1> N; vector[N] y; }\n    parameters { vector[1] beta; }\n    log_density = ./model.lapis::prior(beta);";
         for (k, body, want) in [
             (
                 "sgld()",

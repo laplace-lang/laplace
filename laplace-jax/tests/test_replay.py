@@ -48,7 +48,7 @@ def _rwm(draws_in_a_loop: bool = False):
         )
 
     return types.SimpleNamespace(
-        KERNEL="rw", SOURCE="rw.lapkernel", STEP_SIZE="eps", METRIC=None,
+        KERNEL="rw", SOURCE="rw.lapis", STEP_SIZE="eps", METRIC=None,
         METRIC_DENSE=False, STEP_OBJECTIVE=rt.Objective("accept", 0.3, False, 1.0),
         tuning_defaults=tuning_defaults, init=init, step=step,
     )

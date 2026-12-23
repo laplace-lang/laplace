@@ -3,7 +3,7 @@
 Custom samplers are **experimental** in laplace 0.3.0.
 
 An editor integration (the laplace language server in `laplace_tools`, for
-example) can report errors in `.lapkernel` and `.lapsampler` files as they
+example) can report errors in `.lapis` and `.lapsampler` files as they
 are typed, by calling one Rust library API. This document describes that
 API. It does not describe any LSP features: none are built here.
 
@@ -30,10 +30,10 @@ API. It does not describe any LSP features: none are built here.
 ## The API
 
 ```rust
-use laplace_sampler_syntax::editor::{check_lapkernel, check_lapsampler, Diagnostic, Project, Severity};
+use laplace_sampler_syntax::editor::{check_lapis, check_lapsampler, Diagnostic, Project, Severity};
 
-// A .lapkernel, as the editor holds it (unsaved text is fine).
-let ds: Vec<Diagnostic> = check_lapkernel("kernels/mala.lapkernel", &text, None);
+// A .lapis, as the editor holds it (unsaved text is fine).
+let ds: Vec<Diagnostic> = check_lapis("kernels/mala.lapis", &text, None);
 
 // A .lapsampler. `dir` is the file's directory (local kernel paths resolve
 // against it); `project` says where laplace.lock is and where packages are
@@ -49,9 +49,9 @@ and `~/.laplace/packages`.
 
 | Field | Meaning |
 | --- | --- |
-| `file` | The file the problem is in. Usually the path you passed. A `.lapsampler` diagnostic about a library kernel names it `<package>/kernels/<name>.lapkernel`, never a machine-specific cache path. |
+| `file` | The file the problem is in. Usually the path you passed. A `.lapsampler` diagnostic about a library kernel names it `<package>/kernels/<name>.lapis`, never a machine-specific cache path. |
 | `line`, `column` | 1-based; columns count characters (Unicode scalar values: not bytes, not UTF-16 code units, so an editor speaking LSP converts). Where the problem **starts**: a point, not a range. Highlight the token or line there. `0, 0` means the whole file (it could not be read). |
-| `severity` | `Error` or `Warning`. An `Error` means `laplace sample` would refuse the file. A `Warning` means it runs but something looks wrong. The one warning today (*experimental*, A4 review, Q33) is a write to a `@warmup` state field outside an `if`/`while` whose condition mentions `is_warmup`. `check_lapkernel` returns warnings beside errors, sorted together by position. In a `.lapsampler`, a local kernel's warnings are not reported (only its errors). |
+| `severity` | `Error` or `Warning`. An `Error` means `laplace sample` would refuse the file. A `Warning` means it runs but something looks wrong. The one warning today (*experimental*, A4 review, Q33) is a write to a `@warmup` state field outside an `if`/`while` whose condition mentions `is_warmup`. `check_lapis` returns warnings beside errors, sorted together by position. In a `.lapsampler`, a local kernel's warnings are not reported (only its errors). |
 | `message` | One line, apart from one case below. |
 
 **The multi-line case:** a `.lapsampler` that refers to a kernel file that
@@ -59,13 +59,13 @@ does not check gets one diagnostic at the reference. Its message is
 `<kernel> does not check:`, followed by that kernel's own diagnostics, one
 per indented line, each with its own `file:line:column`. An editor can show
 the first line at the reference and offer the rest as related information,
-or call `check_lapkernel` on that file directly.
+or call `check_lapis` on that file directly.
 
 Diagnostics come sorted by file and position.
 
 ### What is checked
 
-- **`check_lapkernel`:**
+- **`check_lapis`:**
   - syntax, where a syntax error stops parsing, so there is exactly one;
   - types;
   - names, including built-ins from the kernel context;
@@ -79,7 +79,7 @@ Diagnostics come sorted by file and position.
   - syntax and structure: duplicate sections, `rest` last, unique labels;
   - run settings;
   - built-in kernels and their settings;
-  - local `.lapkernel` files, read from disk relative to `dir` and checked;
+  - local `.lapis` files, read from disk relative to `dir` and checked;
   - library kernels: `import` resolved in `project`'s `laplace.lock`,
     exactly as `laplace sample` resolves them; a path dependency is
     re-synced into the cache;
@@ -106,7 +106,7 @@ for c in combinators() { /* name, signature, doc, settings, in_kernel_lines, exa
 let (kernels, problems) = kernel_index(&project, sampler_dir);
 ```
 
-- **`builtins()`:** every `.lapkernel` built-in, from the registry, in the
+- **`builtins()`:** every `.lapis` built-in, from the registry, in the
   checker's order.
   - `kind` is `Value` (`q`, `lp`, `grad`, `dim`, `metric`), `Function`, or
     `Terminal` (`propose`, `move`, which end a step).
@@ -122,15 +122,15 @@ let (kernels, problems) = kernel_index(&project, sampler_dir);
     `ARRAY_DOC` for the `array[] T` type. `array` is not a keyword: hover
     it only where `[]` follows.
 - **`shared_functions(path, source)`** (*experimental*, extensions A5):
-  the package-level shared functions a `.lapkernel` at `path` can call.
-  Those are the shared functions of every `.lapkernel` in its directory,
+  the package-level shared functions a `.lapis` at `path` can call.
+  Those are the shared functions of every `.lapis` in its directory,
   then its own file's.
   - Each entry has `name`, `signature` (`real half(real s)`), `file`,
     `line` and `column` (go-to-definition), and `doc` (the `//` lines just
     above the definition).
   - Offer them in completion inside that package only: they are private
     to it.
-  - `check_lapkernel` reads the same sibling files from disk. Only the
+  - `check_lapis` reads the same sibling files from disk. Only the
     edited file's text comes from the editor. An error inside a sibling's
     shared function is reported with that sibling's `file`.
 - **`combinators()`:** `seq`, `mix`, `repeat`, `adapt` and `on`.
@@ -181,16 +181,16 @@ let (kernels, problems) = kernel_index(&project, sampler_dir);
   - The kinds:
     - the built-ins, with their `.lapsampler` settings and defaults;
     - the kernels of each kernel package in `project`'s `laplace.lock`;
-    - the `.lapkernel` files under `project.dir` when it has a
+    - the `.lapis` files under `project.dir` when it has a
       `laplace.lock`, skipping hidden directories and `target`. Without a
       lock, only the nearby ones: those directly in `project.dir` (and in
       `from`) and under its `kernels/`, so a sampler saved in `~` doesn't
       scan the home directory.
   - `name` is what the sampler writes: `mala`, `langevin::mala`, or
-    `./kernels/mine.lapkernel`, relative to `from`.
-  - `file` is the `.lapkernel` to open. For a path dependency, it is the
+    `./kernels/mine.lapis`, relative to `from`.
+  - `file` is the `.lapis` to open. For a path dependency, it is the
     file in the package's own directory, not the cache copy that each
-    resolve overwrites. A built-in has no `.lapkernel`;
+    resolve overwrites. A built-in has no `.lapis`;
     `BuiltIn::source()` gives its Rust implementation.
   - `settings` are a built-in's settings or a kernel's tuning values, each
     with its declaration, default, `@adapt` tag and `//@param` text.
@@ -205,7 +205,7 @@ let (kernels, problems) = kernel_index(&project, sampler_dir);
 
 The supported surface:
 
-- `check_lapkernel` and `check_lapsampler`, with `Diagnostic`, `Severity`
+- `check_lapis` and `check_lapsampler`, with `Diagnostic`, `Severity`
   and `Project`;
 - `builtins`, `combinators` and `kernel_index`, with their types.
 

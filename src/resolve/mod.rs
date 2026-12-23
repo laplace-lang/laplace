@@ -64,6 +64,17 @@ pub enum ResolveError {
         what: &'static str,
     },
 
+    #[error(
+        "`{package}` is a {what} package and depends on `{dependency}`, which is a function \
+         library -- a .lapis file imports kernel and model packages; Stan functions are used \
+         from a .laplace model\n  help: remove `{dependency}` from `{package}`'s [dependencies]"
+    )]
+    LapisPackageDependsOnFunctions {
+        package: String,
+        dependency: String,
+        what: &'static str,
+    },
+
     #[error("failed to access {path}: {source}")]
     Io {
         path: PathBuf,
@@ -1108,10 +1119,21 @@ fn resolve_install_and_lock(
     }
 
     // Kernels are used from a .lapsampler; a function library cannot call
-    // one. (A kernel package has no [dependencies] at all: install_into.)
+    // one. And (S2) a .lapis file imports kernel and model packages only.
     for pkg in &packages {
         for dep in &pkg.dependencies {
             let dep_kind = packages.iter().find(|p| &p.name == dep).map(|p| p.kind);
+            if !pkg.kind.is_functions() && dep_kind.is_some_and(|k| k.is_functions()) {
+                return Err(ResolveError::LapisPackageDependsOnFunctions {
+                    package: pkg.name.clone(),
+                    dependency: dep.clone(),
+                    what: if pkg.kind.is_models() {
+                        "model"
+                    } else {
+                        "kernel"
+                    },
+                });
+            }
             if let Some(k) = dep_kind.filter(|k| pkg.kind.is_functions() && !k.is_functions()) {
                 return Err(ResolveError::FunctionLibraryDependsOnKernels {
                     package: pkg.name.clone(),

@@ -1,12 +1,12 @@
 # Level 4: run on JAX (GPU)
 
-> **Experimental in laplace 0.5.0.** Draft wiki page. The CPU backend (and
+> **Experimental.** Written for laplace 0.7. The CPU backend (and
 > Stan's NUTS through CmdStan) stays the default way to run a model.
 
 `laplace sample --backend jax` runs every chain at once in one compiled JAX
 program: the kernel, the log density and its gradient. On a GPU, tens of
 chains cost little more than a few; past that, the model's size decides. Kernels are the
-same `.lapkernel` files as on the CPU backend; the model is written in
+same `.lapis` files as on the CPU backend; the model is written in
 laplace's own language (a `target { }`), as a JAX function, or, for testing
 only, taken from a Stan model.
 
@@ -20,12 +20,12 @@ The JAX backend runs in Python: it needs JAX and the `laplace-jax` runtime
 at the compiler's version.
 
 ```sh
-pip install "laplace-jax==0.5.0" jax                 # CPU
-pip install "laplace-jax==0.5.0" "jax[cuda12]"       # NVIDIA GPU
+pip install "laplace-jax==0.7.0" jax                 # CPU
+pip install "laplace-jax==0.7.0" "jax[cuda12]"       # NVIDIA GPU
 ```
 
 Until the runtime is on PyPI, install it from the release tag:
-`pip install "laplace-jax @ git+https://github.com/laplace-lang/laplace@v0.5.0#subdirectory=laplace-jax"`.
+`pip install "laplace-jax @ git+https://github.com/laplace-lang/laplace@v0.7.0#subdirectory=laplace-jax"`.
 
 laplace runs `$LAPLACE_PYTHON` (else `python3`). With a virtual environment:
 
@@ -38,11 +38,12 @@ only more slowly.
 
 ## A model in laplace's language: `target { }`
 
-The model is an ordinary lapkernel function returning the log density, in a
-`.lapkernel` file that holds only functions:
+The model is an ordinary function returning the log density, written in
+Lapis (the language of kernels, [Level 3](Level-3-Write-kernels.md)), in a
+`.lapis` file that holds only functions:
 
-```lapkernel
-// regression.lapkernel
+```lapis
+// regression.lapis
 functions {
   real regression(matrix X, vector y, real alpha, vector beta, real sigma) {
     return normal_lpdf(y | X * beta + rep_vector(alpha, rows(X)), sigma)
@@ -59,7 +60,7 @@ sampler fit {
   target {
     data       { int<lower=1> N; int<lower=1> K; matrix[N, K] X; vector[N] y; }
     parameters { real alpha; vector[K] beta; real<lower=0> sigma; }
-    log_density = ./regression.lapkernel::regression(X, y, alpha, beta, sigma);
+    log_density = ./regression.lapis::regression(X, y, alpha, beta, sigma);
   }
   kernel { rest : mala(); }
 }
@@ -71,17 +72,29 @@ laplace sample --sampler fit.lapsampler --backend jax --data data.json --chains 
 
 - **Data** is CmdStan-style JSON (`cmdstanr::write_stan_json`), checked
   against the declarations before anything compiles. Types: `int`, `real`,
-  `vector[n]`, `matrix[r, c]` and `array[] T` of those. Sizes are int
-  expressions of earlier data.
+  `vector[n]`, `matrix[r, c]`, and arrays of those: `array[N] T`, or
+  `array[] T` to take the length from the data. Sizes are int
+  expressions of earlier data. For large data give `--data` an `.npz` or a
+  directory of `.npy` files ([Level 1](Level-1-Pick-a-sampler.md)): NumPy
+  loads them, so the numbers never pass through text, and a directory is
+  memory-mapped.
 - **Parameters** are `real`, `vector[n]` and `matrix[r, c]`, each with
   `<lower=...>`, `<upper=...>` or both. The transforms are Stan's, so the
   unconstrained scale, the log density and the CSV columns (`beta.1`,
   `m.1.2`) are those of the same model written in Stan.
+- **Non-centred parameters**: `vector<offset=mu, multiplier=tau>[J] theta;`
+  samples `(theta - mu) / tau`, while your function sees `theta`. An offset
+  or multiplier may use data and the real parameters declared before it.
+- **Constrained vectors and matrices**: `simplex[K]`, `ordered[K]` and
+  `positive_ordered[K]` reach the function as a `vector`, and
+  `cholesky_factor_corr[K]` as a `matrix`. The log Jacobians are added for
+  you. Their usual densities are built in: `dirichlet_lpdf(s | a)`,
+  `ordered_logistic_lpmf(y | eta, c)` and `lkj_corr_cholesky_lpdf(L | 2)`.
 - **`log_density = f(...)`** passes data and parameter names, nothing else.
-  `f` is in a local file (`./file.lapkernel::f`, which also sees the shared
+  `f` is in a local file (`./file.lapis::f`, which also sees the shared
   functions of the files beside it) or a model package (`pkg::f`, below).
 - **The kernel** is one line: `rest : <kernel>` or `rest : adapt(<kernel>,
-  ...)`, where the kernel is `rwm`, `mala`, or a `.lapkernel` marked `: jax`.
+  ...)`, where the kernel is `rwm`, `mala`, or a `.lapis` marked `: jax`.
   The built-ins adapt their step size and metric in warmup.
 
 ### What a target function may do
@@ -130,15 +143,19 @@ cd gp && laplace test                          # runs its tests on JAX
 
 ```text
 gp/
-  laplace.toml              kind = "models", laplace = ">=0.5"
-  models/gp_regression.lapkernel
+  laplace.toml              kind = "models", laplace = ">=0.7"
+  models/gp_regression.lapis
   tests/gp_regression.test.toml
   README.md
 ```
 
-- `models/*.lapkernel` hold functions only (a kernel there is an error:
-  kernels go in a kernel package). Every function of every file is
-  available as `gp::<function>`; a file's name is not part of it.
+- `models/*.lapis` hold functions only (a kernel there is an error:
+  kernels go in a kernel package). A function written `pub real f(...)`
+  is available as `gp::f`, whichever file it is in; the others are the
+  package's own helpers.
+- A model package can depend on other model and kernel packages (`laplace
+  add` inside it) and call their `pub` functions after `library { import
+  feats }` at the top of the file.
 - A project uses it with `laplace add gp ...` and
 
   ```lapsampler
@@ -152,14 +169,14 @@ gp/
   }
   ```
 
-- `laplace doc gp` lists its functions with the first line of their doc
+- `laplace doc gp` lists its `pub` functions with the first line of their doc
   comments; `laplace doc gp::gp_regression` shows one function's
   signature and comment.
-- A kernel package's shared functions can also be named by a target
+- A kernel package's `pub` functions can also be named by a target
   (`langevin::helper`), but a model belongs in a model package, where
   `laplace search` and `laplace doc` show it as one.
 - A Stan model cannot import a model package, and a Stan function library
-  cannot depend on one: their functions are lapkernel, not Stan.
+  cannot depend on one: their functions are Lapis, not Stan.
 
 ### Tests
 
@@ -212,6 +229,14 @@ name contains it.
 In a kernel package, `laplace test` runs each kernel's must-pass sampler
 tests (`laplace sampler test <kernel> --tier must-pass`).
 
+## Stacks of matrices
+
+A layer of a Bayesian neural network, or a model with one small matrix per
+group, multiplies many matrices at once. Over an `array[B] matrix[M, K]`,
+`batch_multiply(A, B)` gives every `A[i] * B[i]` as one batched product on
+the device; either side may be one matrix shared by all. `batch_crossprod`
+and `batch_transpose` do the same for `A[i]' * B[i]` and `A[i]'`.
+
 ## Big data: batched targets and stochastic gradients
 
 A model with very many observations can let a kernel read a random batch
@@ -227,8 +252,8 @@ sampler lr {
       batch(100) { matrix[N, D] X; vector[N] y; }
     }
     parameters { vector[D] beta; }
-    log_prior = ./model.lapkernel::prior(beta);
-    log_likelihood = ./model.lapkernel::lik(X, y, beta);
+    log_prior = ./model.lapis::prior(beta);
+    log_likelihood = ./model.lapis::lik(X, y, beta);
   }
   kernel { rest : sgld(); }
 }
@@ -270,7 +295,8 @@ chain is *approximate*.
   steps that shrink to the sampling step. It costs three batch gradients
   per step. Give it at least 1,000 iterations.
 - **`lp__`** in the CSV is the log density estimated on that step's batch,
-  not the exact one. `stepsize__` is empty: nothing is adapted by name.
+  not the exact one; the header says so (`# lp__ = batch estimate (50 of
+  2000)`). `stepsize__` is empty: nothing is adapted by name.
 
 ```sh
 laplace sample --sampler lr.lapsampler --backend jax --data lr.json \
@@ -440,11 +466,11 @@ cheap on a GPU, effective draws are not.
   differentiation). JAX runs on a CPU too.
 - One kernel line; no blocks of parameters with different kernels, no
   `population { }`, no `init { optimize }` with a target.
-- Parameter constraints: `lower`, `upper`, both. `simplex`,
-  `cholesky_factor_corr` (and with it `lkj_corr_cholesky`), `ordered` and
-  the covariance types come later.
+- Parameter constraints: those listed above. A bound reads data only.
+  `unit_vector`, `sum_to_zero_vector`, `corr_matrix`, `cov_matrix`,
+  `cholesky_factor_cov` and arrays of parameters come later.
 - NUTS does not run on the JAX backend yet; `rwm`, `mala` and `: jax`
-  `.lapkernel` kernels (HMC, MCLMC, ...) do.
+  `.lapis` kernels (HMC, MCLMC, ...) do.
 - Stochastic-gradient kernels run only on a batched `target { }`, and
   the reference suite cannot test them (its models are Stan models, with
   no batched data); they are checked on a known posterior instead.

@@ -181,3 +181,111 @@ def test_multiple_indexing_gathers_and_differentiates():
     assert bool(rt.multi_out_of_range(v, rt.GrowArray(jnp.array([0, 2]), 2)))
     g = jax.grad(lambda v: jnp.sum(rt.multi_get(v, idx)))(v)
     np.testing.assert_array_equal(g, [1.0, 0.0, 2.0])
+
+
+# ---- 0.7: fixed-size arrays, slices, `? :` (S6-S8) ----------------------------------
+
+
+def test_fixed_size_arrays_hold_exactly_their_length():
+    a = rt.array_full(3, jnp.zeros(2))
+    assert int(a.n) == 3 and rt.capacity(a) == 3
+    # A nested array[2] array[4] keeps the inner length too.
+    g = rt.array_full(2, rt.array_full(4, 0.0))
+    assert int(g.n) == 2 and [int(n) for n in g.buf.n] == [4, 4]
+    src = rt.array_full(2, jnp.ones(2))
+    _, wrong = rt.array_assign(a, src, exact=True)
+    assert bool(wrong)
+    _, grew_fine = rt.array_assign(a, src)
+    assert not bool(grew_fine)
+    _, ok = rt.array_assign(a, rt.array_full(3, jnp.ones(2)), exact=True)
+    assert not bool(ok)
+    # An element of a nested fixed array: its length is checked too.
+    _, wrong = rt.array_set(g, 1, rt.array_full(3, 1.0), exact=True)
+    assert bool(wrong)
+
+
+def test_array_slices_read_and_write():
+    a = rt.array_empty(5, 0.0)
+    for x in [1.0, 2.0, 3.0, 4.0]:
+        a, _ = rt.array_append(a, x)
+    s = rt.array_slice(a, 2, 3)
+    assert int(s.n) == 2 and list(map(float, s.buf)) == [2.0, 3.0]
+    assert not bool(rt.slice_out_of_range(a, 2, 3))
+    assert bool(rt.slice_out_of_range(a, 3, 5))  # past size(a) = 4
+    assert not bool(rt.slice_out_of_range(a, 5, 4))  # empty: fine anywhere
+    b, wrong = rt.array_set_slice(a, 2, 3, rt.array_full(2, 9.0))
+    assert not bool(wrong)
+    assert list(map(float, b.buf[: int(b.n)])) == [1.0, 9.0, 9.0, 4.0]
+    _, wrong = rt.array_set_slice(a, 2, 3, rt.array_full(3, 9.0))
+    assert bool(wrong)
+
+
+def test_where_takes_either_branch_of_any_shape():
+    assert float(rt.where(jnp.asarray(True), 1, 2.5)) == 1.0
+    v = rt.where(jnp.asarray(False), jnp.zeros(2), jnp.ones(2))
+    assert list(map(float, v)) == [1.0, 1.0]
+    t = rt.where(jnp.asarray(True), (1.0, jnp.zeros(2)), (2.0, jnp.ones(2)))
+    assert float(t[0]) == 1.0 and list(map(float, t[1])) == [0.0, 0.0]
+
+
+def test_two_argument_crossprod():
+    a = jnp.arange(6.0).reshape(3, 2)
+    c = jnp.arange(9.0).reshape(3, 3)
+    assert jnp.allclose(b.crossprod(a, c), a.T @ c)
+    assert jnp.allclose(b.tcrossprod(a, a), a @ a.T)
+    assert jnp.allclose(b.crossprod(a), a.T @ a)
+
+
+def test_batched_products():
+    # S10: one batched product each; capacities may differ, the padding past
+    # the length never reaches an element, and the result has the first
+    # array's length and capacity.
+    from laplace_jax import builtins as b
+    from laplace_jax import runtime as rt
+    key = jax.random.key(0)
+    a = jax.random.normal(key, (3, 2, 4))
+    c = jax.random.normal(jax.random.fold_in(key, 1), (3, 4, 5))
+    x = jax.random.normal(jax.random.fold_in(key, 2), (3, 4))
+    pad = jnp.full((2, 4, 5), jnp.nan)
+    ga, gc, gx = rt.GrowArray(a, 3), rt.GrowArray(jnp.concatenate([c, pad]), 3), rt.GrowArray(x, 3)
+    out = b.batch_multiply(ga, gc)
+    assert out.n == 3 and out.buf.shape == (3, 2, 5)
+    both = b.batch_crossprod(gc, gc)
+    assert both.buf.shape == (5, 5, 5)
+    longer = b.batch_multiply(b.batch_transpose(gc), b.batch_transpose(ga))
+    assert longer.n == 3 and longer.buf.shape == (5, 5, 2)
+    for i in range(3):
+        assert jnp.allclose(out.buf[i], a[i] @ c[i])
+        assert jnp.allclose(b.batch_multiply(ga, c[0]).buf[i], a[i] @ c[0])
+        assert jnp.allclose(b.batch_multiply(c[0].T, gc).buf[i], c[0].T @ c[i])
+        assert jnp.allclose(b.batch_multiply(ga, gx).buf[i], a[i] @ x[i])
+        assert jnp.allclose(both.buf[i], c[i].T @ c[i])
+        assert jnp.allclose(longer.buf[i], c[i].T @ a[i].T)
+    assert not bool(rt.lengths_differ(ga, gc))
+    assert bool(rt.lengths_differ(ga, rt.GrowArray(c, 2)))
+
+
+def test_a_fixed_arrays_length_stays_a_python_int():
+    # `array[N]`: a target may size things by it and loop over it, which
+    # JAX only differentiates with a static bound.
+    from laplace_jax import runtime as rt
+
+    def f(q):
+        h = rt.array_full(3, rt.real(0.0))
+        h = jax.lax.fori_loop(1, 4, lambda i, h: rt.array_set(h, i, i * q)[0], h)
+        g, over = rt.array_fit(3, h, exact=True)
+        s = rt.array_slice(g, 2, 3)
+        for a in (rt.array_full(3, q), g, s):
+            assert isinstance(a.n, int)
+        return jax.lax.fori_loop(1, s.n + 1, lambda i, t: t + rt.array_get(s, i), 0.0)
+
+    assert float(jax.jit(jax.grad(f))(1.5)) == 5.0
+    # Writing outside it changes nothing, with a Python int index too.
+    h = rt.array_full(2, rt.real(7.0))
+    for i in (0, 3):
+        assert bool(rt.out_of_range(h, i))
+        assert rt.array_set(h, i, 1.0)[0].buf.tolist() == [7.0, 7.0]
+    assert rt.array_set(h, 2, 1.0)[0].buf.tolist() == [7.0, 1.0]
+    # A source of another length is still an overflow.
+    assert bool(rt.array_fit(2, rt.array_full(3, rt.real(0.0)), exact=True)[1])
+    assert bool(rt.array_fit(4, rt.array_full(3, rt.real(0.0)), exact=True)[1])

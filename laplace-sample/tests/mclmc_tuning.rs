@@ -49,10 +49,7 @@ struct Run {
 }
 
 fn ours(sd: &[f64], seed: u64) -> Run {
-    let fixture = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/mclmc.lapkernel"
-    );
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mclmc.lapis");
     let t: Arc<dyn Target> = Arc::new(DiagGaussian {
         mu: vec![0.0; sd.len()],
         sd: sd.to_vec(),
@@ -88,10 +85,7 @@ fn ours(sd: &[f64], seed: u64) -> Run {
 /// default then and never again (the draws come from one fixed kernel).
 #[test]
 fn trajectory_length_is_set_once_at_the_end_of_warmup() {
-    let fixture = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/mclmc.lapkernel"
-    );
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mclmc.lapis");
     let t: Arc<dyn Target> = Arc::new(DiagGaussian::std_normal(4));
     let mut k = Sampler::from_arg(fixture, &[])
         .unwrap()

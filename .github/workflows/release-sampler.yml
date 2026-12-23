@@ -88,7 +88,7 @@ jobs:
         run: |
           exe="target/${{ matrix.target }}/release/laplace-sample"
           "$exe" --version
-          "$exe" sampler check laplace-sample/kernels/mala.lapkernel
+          "$exe" sampler check laplace-sample/kernels/mala.lapis
           "$exe" sampler list
       - name: Package
         shell: bash

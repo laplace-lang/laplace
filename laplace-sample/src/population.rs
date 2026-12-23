@@ -24,6 +24,7 @@
 //! records the error and skips its work until the next barrier, after which
 //! every worker sees the failure and stops.
 
+use std::ffi::CString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -39,14 +40,14 @@ use crate::combinators::{fold, Seq};
 use crate::csv::Header;
 use crate::kernel::ChainRng;
 use crate::kernel::{Kernel, Node, StepInfo};
-use crate::lapkernel::natives::PopulationContext;
-use crate::lapkernel::types::Value;
+use crate::lapis::natives::PopulationContext;
+use crate::lapis::types::Value;
 use crate::lapsampler::{
     ArchiveSize, PopulationAdapt, PopulationSettings, SamplerFile, SamplerRuntime,
 };
 use crate::model;
 use crate::runner::{chain_rng, gq_seed, initial_state, Init, Sampler};
-use crate::sample::{data_arg, model_params, ChainOutput, InitSpec, Layout, Run, SampleArgs};
+use crate::sample::{model_params, ChainOutput, InitSpec, Layout, Run, SampleArgs};
 use crate::state::{ChainState, Evaluator};
 use crate::suite::Cost;
 use crate::target::{BridgeStanTarget, Target};
@@ -208,6 +209,8 @@ struct Shared {
     costs: Vec<Mutex<[u64; 6]>>,
     /// Per member, with [`Sink::Memory`]: the kept constrained draws.
     kept: Vec<Mutex<Vec<Vec<f64>>>>,
+    /// Per member, with [`Sink::Chains`]: its finished output.
+    chains: Vec<Mutex<Option<crate::output::Chain>>>,
     /// The constrained quantity names (with [`Sink::Memory`]).
     names: Mutex<Vec<String>>,
     /// When worker 0 started the first sampling iteration.
@@ -237,8 +240,13 @@ impl Shared {
 
 /// Where members' draws go.
 pub(crate) enum Sink {
-    /// `<dir>/<stem>-<k>-<j>.csv`, as `laplace-sample sample` writes them.
-    Csv { dir: PathBuf, stem: String },
+    /// As `laplace-sample sample` writes them: `<dir>/<stem>-<k>-<j>.csv`,
+    /// or kept for one `.npz`.
+    Chains {
+        options: crate::output::Options,
+        dir: PathBuf,
+        stem: String,
+    },
     /// Constrained parameters and transformed parameters (no generated
     /// quantities), every `thin`-th draw, for `laplace sampler test`.
     Memory,
@@ -253,7 +261,7 @@ pub(crate) struct Inputs<'a> {
     pub init: &'a InitSpec,
     pub seed: u64,
     pub lib: &'a Arc<StanLibrary>,
-    pub data: Option<PathBuf>,
+    pub data: Option<CString>,
     pub parallel: Option<u64>,
     pub hessian: Option<model::HessianMode>,
     pub populations: u64,
@@ -262,8 +270,10 @@ pub(crate) struct Inputs<'a> {
     pub quiet: bool,
 }
 
-/// What a run returns besides its CSVs.
+/// What a run returns.
 pub(crate) struct Outcome {
+    /// With [`Sink::Chains`]: every member's, in (population, member) order.
+    pub chains: Vec<crate::output::Chain>,
     /// With [`Sink::Memory`]: `draws[k][j]` is member j+1 of population
     /// k+1's kept draws, each in `names` order.
     pub draws: Vec<Vec<Vec<Vec<f64>>>>,
@@ -290,7 +300,7 @@ struct Plan<'a> {
     init: &'a InitSpec,
     seed: u64,
     lib: &'a Arc<StanLibrary>,
-    data: Option<PathBuf>,
+    data: Option<CString>,
     hessian: Option<model::HessianMode>,
     sink: Sink,
     quiet: bool,
@@ -346,9 +356,9 @@ struct Member<'t> {
     cost: [u64; 6],
 }
 
-/// A member's draws: its CSV, or kept in memory.
+/// A member's draws: a chain's output, or only its parameters.
 enum Output {
-    Csv(ChainOutput),
+    Chain(Box<ChainOutput>),
     Memory {
         kept: Vec<Vec<f64>>,
         buf: Vec<f64>,
@@ -360,7 +370,7 @@ enum Output {
 impl Output {
     fn end_of_warmup(&mut self, seq: &Seq) -> anyhow::Result<()> {
         match self {
-            Output::Csv(c) => c.end_of_warmup(seq),
+            Output::Chain(c) => c.end_of_warmup(seq),
             Output::Memory { .. } => Ok(()),
         }
     }
@@ -374,7 +384,7 @@ impl Output {
         gq_rng: &mut bridgestan::Rng<Arc<StanLibrary>>,
     ) -> anyhow::Result<()> {
         match self {
-            Output::Csv(c) => c.draw(model, state, info, tuning, gq_rng),
+            Output::Chain(c) => c.draw(model, state, info, tuning, gq_rng),
             Output::Memory { kept, buf, i, thin } => {
                 if i.is_multiple_of(*thin) {
                     model.param_constrain::<&StanLibrary>(&state.q, true, false, buf, None)?;
@@ -388,8 +398,7 @@ impl Output {
 }
 
 /// `laplace-sample sample` for a sampler with `population { }`: K
-/// populations of N members; returns the CSV paths in (population, member)
-/// order.
+/// populations of N members, in (population, member) order.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sample(
     args: &SampleArgs,
@@ -399,10 +408,11 @@ pub(crate) fn sample(
     run: Run,
     init: &InitSpec,
     seed: u64,
+    data: Option<CString>,
     lib: &Arc<StanLibrary>,
     stem: &str,
     populations: u64,
-) -> anyhow::Result<Vec<PathBuf>> {
+) -> anyhow::Result<crate::output::Run> {
     if populations < 2 {
         eprintln!(
             "warning: --chains 1 runs one population: nested R-hat compares populations, so it \
@@ -418,11 +428,12 @@ pub(crate) fn sample(
         init,
         seed,
         lib,
-        data: args.data.clone(),
+        data,
         parallel: args.parallel_chains,
         hessian: args.hessian,
         populations,
-        sink: Sink::Csv {
+        sink: Sink::Chains {
+            options: args.output.clone(),
             dir: args.output_dir.clone(),
             stem: stem.to_string(),
         },
@@ -458,10 +469,17 @@ pub(crate) fn sample(
          laplace_population_summary() reports it per variable)",
         crate::diagnostics::NESTED_RHAT_GUIDANCE
     );
-    Ok((1..=populations)
-        .flat_map(|k| (1..=n).map(move |j| (k, j)))
-        .map(|(k, j)| args.output_dir.join(format!("{stem}-{k}-{j}.csv")))
-        .collect())
+    let suffixes: Vec<String> = (1..=populations)
+        .flat_map(|k| (1..=n).map(move |j| format!("{k}-{j}")))
+        .collect();
+    crate::output::Run::finish(
+        &args.output,
+        &args.output_dir,
+        stem,
+        &suffixes,
+        o.chains,
+        Some(populations as usize),
+    )
 }
 
 /// Run K populations (see the module docs).
@@ -502,6 +520,7 @@ pub(crate) fn run_population(inp: Inputs) -> anyhow::Result<Outcome> {
         waits: (0..plan.workers).map(|_| Mutex::new(0.0)).collect(),
         costs: (0..populations).map(|_| Mutex::new([0; 6])).collect(),
         kept: (0..members).map(|_| Mutex::default()).collect(),
+        chains: (0..members).map(|_| Mutex::default()).collect(),
         names: Mutex::default(),
         sampling: Mutex::new(None),
     };
@@ -544,7 +563,13 @@ pub(crate) fn run_population(inp: Inputs) -> anyhow::Result<Outcome> {
         hess: per_population.iter().map(|c| c[5]).sum(),
         secs: sampling_secs * plan.workers as f64,
     };
+    let chains = shared
+        .chains
+        .into_iter()
+        .filter_map(|c| c.into_inner().unwrap())
+        .collect();
     Ok(Outcome {
+        chains,
         draws,
         names: shared.names.into_inner().unwrap(),
         cost,
@@ -573,7 +598,7 @@ fn worker(w: usize, plan: &Plan, shared: &Shared) {
         .collect();
     // ---- setup ------------------------------------------------------------
     let setup = (|| -> anyhow::Result<_> {
-        let model = Model::new(plan.lib.clone(), data_arg(&plan.data)?, plan.seed as u32)?;
+        let model = Model::new(plan.lib.clone(), plan.data.clone(), plan.seed as u32)?;
         let param_names = crate::sample::names(model.param_names(true, true));
         let params = model_params(&model)?;
         let model_name = model.name()?.to_string();
@@ -808,12 +833,13 @@ fn worker(w: usize, plan: &Plan, shared: &Shared) {
         }
         let g = m.g;
         match m.output {
-            Output::Csv(c) => {
-                if let Err(e) = c.finish() {
+            Output::Chain(c) => match c.finish() {
+                Ok(chain) => *shared.chains[(g - 1) as usize].lock().unwrap() = Some(chain),
+                Err(e) => {
                     shared.fail(g, e);
                     return;
                 }
-            }
+            },
             Output::Memory { kept, .. } => *shared.kept[(g - 1) as usize].lock().unwrap() = kept,
         }
     }
@@ -1014,18 +1040,23 @@ fn new_member<'t>(
         init: init_lines,
         backend: None,
         target: None,
+        variables: None,
+        lp: crate::csv::LP_STAN.to_string(),
     };
     let output = match &plan.sink {
-        Sink::Csv { dir, stem } => Output::Csv(ChainOutput::create(
-            &dir.join(format!("{stem}-{k}-{j}.csv")),
-            &header,
+        Sink::Chains { options, dir, stem } => Output::Chain(Box::new(ChainOutput::create(
+            options,
+            dir,
+            stem,
+            &format!("{k}-{j}"),
+            header,
             layout,
             hess,
             plan.spec.adapts(),
             plan.run,
             plan.spec.stat_names(),
             param_names,
-        )?),
+        )?)),
         Sink::Memory => Output::Memory {
             kept: vec![],
             buf: vec![0.0; target.model.param_num(true, false)],

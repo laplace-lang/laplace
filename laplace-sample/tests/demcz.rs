@@ -1,6 +1,6 @@
 //! Extensions Phase A4.2: the reference kernel for warmup-only state,
 //! single-chain DE-MC-Z with an archive built in warmup and frozen after
-//! it (`tests/fixtures/demcz.lapkernel`).
+//! it (`tests/fixtures/demcz.lapis`).
 //!
 //! The analytic check runs by default. The must-pass suite and SBC need
 //! BridgeStan and are ignored:
@@ -26,7 +26,7 @@ fn fixture(name: &str) -> String {
 fn demcz_recovers_the_standard_normal() {
     let dim = 5;
     let t: Arc<dyn Target> = Arc::new(DiagGaussian::std_normal(dim));
-    let sampler = Sampler::from_arg(&fixture("demcz.lapkernel"), &[]).unwrap();
+    let sampler = Sampler::from_arg(&fixture("demcz.lapis"), &[]).unwrap();
     let (warmup, draws) = (2000, 20000);
     let mut xs: Vec<Vec<f64>> = vec![vec![]; dim];
     for chain in 1..=4 {
@@ -62,7 +62,7 @@ fn demcz_recovers_the_standard_normal() {
 #[test]
 #[ignore]
 fn demcz_passes_the_must_pass_suite() {
-    let path = fixture("demcz.lapkernel");
+    let path = fixture("demcz.lapis");
     let config_path = fixture("demcz.test.toml");
     let config = suite::TestConfig::parse(
         &config_path,
@@ -89,7 +89,7 @@ fn demcz_passes_the_must_pass_suite() {
 #[ignore]
 fn sbc_passes_demcz() {
     use laplace_sample::sbc::{render, run_sbc, SbcSettings};
-    let path = fixture("demcz.lapkernel");
+    let path = fixture("demcz.lapis");
     let sampler = Sampler::from_arg(&path, &[]).unwrap();
     let s = SbcSettings {
         warmup: 1000,

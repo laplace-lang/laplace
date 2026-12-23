@@ -6,6 +6,7 @@
 //! argument parsing, filesystem paths, and terminal output only. Anything a
 //! second frontend would need lives here.
 
+pub mod arrays;
 pub mod codegen;
 pub mod docs;
 pub mod expand;
@@ -21,6 +22,7 @@ pub mod registry;
 pub mod release;
 pub mod resolve;
 pub mod self_update;
+pub mod stan_data;
 pub mod testing;
 pub mod validate;
 pub mod version;

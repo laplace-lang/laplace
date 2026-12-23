@@ -2,7 +2,7 @@
 // (laplace sampler test; draw counts in stretch_suite.test.toml).
 sampler stretch_suite {
   kernel {
-    rest : ./stretch.lapkernel
+    rest : ./stretch.lapis
   }
   population { size = 20; }
 }

@@ -63,7 +63,7 @@ def _move_kernel(report_accept: bool):
         )
 
     return types.SimpleNamespace(
-        KERNEL="mv", SOURCE="mv.lapkernel", STEP_SIZE="eps", METRIC=None,
+        KERNEL="mv", SOURCE="mv.lapis", STEP_SIZE="eps", METRIC=None,
         METRIC_DENSE=False, STEP_OBJECTIVE=rt.Objective("accept", 0.5, False, 1.0),
         tuning_defaults=tuning_defaults, init=init, step=step,
     )
