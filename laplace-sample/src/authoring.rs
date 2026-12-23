@@ -344,7 +344,8 @@ fn package_manifest(pkg_name: &str, detected: &Detected, kind: PackageKind) -> S
     if let Some(repository) = &detected.repository {
         text.push_str(&format!("repository = {}\n", quote(repository)));
     }
-    let (_, requirement) = kind.since().expect("a kernel or model package");
+    // The scaffolded sources are Lapis, which older compilers cannot read.
+    let requirement = manifest::LAPIS_REQUIREMENT;
     let what = if kind == PackageKind::Models {
         "Model"
     } else {
@@ -748,7 +749,7 @@ mod tests {
              authors = ['A. \"Quoted\" Person']\nlicense = \"MIT\"\n\
              repository = \"https://github.com/someone/langevin\"\nkind = \"kernels\"\n\
              # Kernel packages need a compiler that knows them (older ones refuse it).\n\
-             laplace = \">=0.3\"\n"
+             laplace = \">=0.7\"\n"
         );
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("laplace.toml");

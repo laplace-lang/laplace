@@ -396,10 +396,11 @@ pub fn raised_requirement(
 /// in a `.lapis` package and cannot parse `pub`.
 pub const LAPIS_SINCE: semver::Version = semver::Version::new(0, 7, 0);
 
-/// The requirement `laplace release` adds for [`LAPIS_SINCE`].
+/// The requirement `laplace new kernel` and `laplace new model` write, and
+/// `laplace release` adds, for [`LAPIS_SINCE`].
 pub const LAPIS_REQUIREMENT: &str = ">=0.7";
 
-/// The requirement `laplace new kernel` writes.
+/// The least requirement a kernel package may have.
 pub const KERNEL_PACKAGES_REQUIREMENT: &str = ">=0.3";
 
 /// The first compiler that understands model packages (`kind = "models"`).
@@ -408,7 +409,7 @@ pub const KERNEL_PACKAGES_REQUIREMENT: &str = ">=0.3";
 /// compiler gate, with "self-update", before either.
 pub const MODEL_PACKAGES_SINCE: semver::Version = semver::Version::new(0, 5, 0);
 
-/// The requirement `laplace new model` writes.
+/// The least requirement a model package may have.
 pub const MODEL_PACKAGES_REQUIREMENT: &str = ">=0.5";
 
 /// Does `req` admit only versions at or above [`KERNEL_PACKAGES_SINCE`]?

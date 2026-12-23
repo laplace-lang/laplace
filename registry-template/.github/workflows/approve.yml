@@ -21,7 +21,7 @@ on:
 permissions: {}
 
 env:
-  LAPLACE_VERSION: v0.4.0
+  LAPLACE_VERSION: v0.7.0
   LAPLACE_TARGET: x86_64-unknown-linux-gnu
 
 jobs:

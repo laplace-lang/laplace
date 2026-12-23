@@ -7,7 +7,7 @@ project uses [Semantic Versioning](https://semver.org/).
 This file tracks *compiler* releases (the `laplace` binary). A Stan library's
 own versions are its business, tagged with `laplace release`.
 
-## [Unreleased] - 0.7.0
+## [0.7.0] - 2026-12-23
 
 The consistency release: the language changes 1.0 needs, so that 1.0
 itself changes only documentation.
@@ -147,6 +147,7 @@ itself changes only documentation.
   model package with no `pub` function, and raises a kernel or model
   package's `laplace` requirement to `>=0.7` (older compilers neither find
   `.lapis` files nor parse `pub`). `laplace new model` writes `pub`.
+  `laplace new kernel` and `laplace new model` write that requirement.
   `pub kernel` and `pub` on a kernel's own function are errors saying why;
   in project-local files `pub` is accepted and changes nothing.
 - **Lapis names start with a letter and do not contain `__`**, as in
@@ -877,7 +878,10 @@ published as a release; 0.2.0 is the first.
   and statement macros (`@macro`/`@expand`).
 - `laplace build --validate` (type-check with `stanc`) and `laplace init`.
 
-[Unreleased]: https://github.com/laplace-lang/laplace/compare/v0.4.0...main
+[Unreleased]: https://github.com/laplace-lang/laplace/compare/v0.7.0...main
+[0.7.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.7.0
+[0.6.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.6.0
+[0.5.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.5.0
 [0.4.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.4.0
 [0.3.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.3.0
 [0.2.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.2.0

@@ -889,7 +889,7 @@ A package can hold sampler kernels instead of functions. Its manifest says
 name = "langevin"
 version = "0.1.0"
 kind = "kernels"
-laplace = ">=0.3"   # required for kernel packages, see below
+laplace = ">=0.7"   # required for kernel packages, see below
 ```
 
 ```text
@@ -911,12 +911,14 @@ after `library { import pkg }` as `pkg::f(...)` (laplace 0.7); a Stan
 function library is refused. A manifest without `kind` is a function
 library, exactly as before.
 
-**Why `laplace = ">=0.3"` is required.** laplace 0.2 and older don't know
+**Why the `laplace` requirement.** laplace 0.7 is the first that reads
+`.lapis` files and `pub`, so `laplace new kernel` writes `>=0.7`. At least
+`>=0.3` is required of every kernel package: laplace 0.2 and older don't know
 `kind` and would quietly install a kernel package as an empty function
 library, and `laplace add`/`update` there would rewrite your lock without
 its `kind`. With the requirement, every command of an older compiler that
 touches the package (`install`, `add`, `update`, `doc`, and `build` of a
-model that imports it) stops with `requires laplace >=0.3 ... laplace
+model that imports it) stops with `requires laplace >=0.7 ... laplace
 self-update`, and the lock is never rewritten. Building a model that doesn't
 import the kernel package still works, and gives the same output. laplace
 refuses to lock a kernel package without the requirement.
