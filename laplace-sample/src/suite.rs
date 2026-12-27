@@ -783,7 +783,7 @@ pub struct Outcome {
 
 impl Outcome {
     pub fn ess_per_grad(&self) -> Option<f64> {
-        (self.cost.grads > 0).then(|| self.min_ess / self.cost.grads as f64)
+        (self.cost.grads > 0).then_some(self.min_ess / self.cost.grads as f64)
     }
     pub fn ess_per_s(&self) -> f64 {
         self.min_ess / self.cost.secs
@@ -1086,7 +1086,7 @@ pub fn render(name: &str, rows: &[Row]) -> String {
             Ok(o) => {
                 let nuts_grad = o
                     .nuts
-                    .and_then(|(e, c)| (c.grads > 0).then(|| e / c.grads as f64));
+                    .and_then(|(e, c)| (c.grads > 0).then_some(e / c.grads as f64));
                 let nuts_s = o.nuts.map(|(e, c)| e / c.secs);
                 out += &format!(
                     "{:<17} {:<12} {:<17} {:>6.2} {:>7} {:>7.0} {:>10} {:>10} {:>9} {:>9.0} {:>8} {:>8}\n",

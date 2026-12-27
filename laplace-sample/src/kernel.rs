@@ -282,35 +282,6 @@ pub fn mh_decide(log_alpha: f64, u: f64) -> (bool, f64) {
     (u.ln() < log_alpha, log_alpha.min(0.0).exp())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rand::SeedableRng;
-
-    #[test]
-    fn mh_accept_always_consumes_one_uniform() {
-        for la in [f64::NAN, -1e300, -0.5, 0.0, 3.0, f64::INFINITY] {
-            let mut a = ChainRng::seed_from_u64(1);
-            let mut b = ChainRng::seed_from_u64(1);
-            mh_accept(la, &mut a);
-            let _: f64 = b.random();
-            let x: f64 = a.random();
-            let y: f64 = b.random();
-            assert_eq!(x, y, "log_alpha = {la}");
-        }
-    }
-
-    #[test]
-    fn mh_accept_probability() {
-        let mut r = ChainRng::seed_from_u64(1);
-        assert_eq!(mh_accept(2.0, &mut r), (true, 1.0));
-        assert_eq!(mh_accept(f64::NAN, &mut r), (false, 0.0));
-        assert_eq!(mh_accept(f64::NEG_INFINITY, &mut r), (false, 0.0));
-        let (_, p) = mh_accept((0.25f64).ln(), &mut r);
-        assert!((p - 0.25).abs() < 1e-15);
-    }
-}
-
 /// Evaluation counters at the start of a step; [`Cost::since`] turns them
 /// into the step's `n_grad`/`n_logp`.
 #[derive(Clone, Copy, Debug)]
@@ -337,5 +308,34 @@ impl Cost {
             n_hess: ev.n_hess() - self.n_hess,
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+
+    #[test]
+    fn mh_accept_always_consumes_one_uniform() {
+        for la in [f64::NAN, -1e300, -0.5, 0.0, 3.0, f64::INFINITY] {
+            let mut a = ChainRng::seed_from_u64(1);
+            let mut b = ChainRng::seed_from_u64(1);
+            mh_accept(la, &mut a);
+            let _: f64 = b.random();
+            let x: f64 = a.random();
+            let y: f64 = b.random();
+            assert_eq!(x, y, "log_alpha = {la}");
+        }
+    }
+
+    #[test]
+    fn mh_accept_probability() {
+        let mut r = ChainRng::seed_from_u64(1);
+        assert_eq!(mh_accept(2.0, &mut r), (true, 1.0));
+        assert_eq!(mh_accept(f64::NAN, &mut r), (false, 0.0));
+        assert_eq!(mh_accept(f64::NEG_INFINITY, &mut r), (false, 0.0));
+        let (_, p) = mh_accept((0.25f64).ln(), &mut r);
+        assert!((p - 0.25).abs() < 1e-15);
     }
 }
