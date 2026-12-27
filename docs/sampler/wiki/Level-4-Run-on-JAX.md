@@ -465,15 +465,17 @@ cheap on a GPU, effective draws are not.
 Most of a short run's time is JAX compiling the kernel and the model. The
 compiled programs are kept between runs (in `~/.laplace/cache/jax/compiled`,
 at most 512 MB), so the same kernel on the same model, data shapes and
-number of chains starts in a second or two the next time.
+number of chains starts in a second or two the next time, also with other
+numbers of warmup iterations and draws.
 `JAX_COMPILATION_CACHE_DIR` moves the cache, and
 `JAX_ENABLE_COMPILATION_CACHE=false` turns it off.
 
 ## Limits in this release
 
-- An index out of range, a value outside its declared bounds and an integer
-  division by zero stop the run, as on the CPU, but not in a `while`
-  condition or in a target's functions.
+- In a target's functions, an index out of range and an integer division
+  by zero are looked for at each chain's starting point and every 100
+  iterations, not in every one. (An index almost always comes from the
+  data, so the start finds it.) In a kernel every one stops the run.
 - A target runs only on the JAX backend (the CPU backend has no automatic
   differentiation). JAX runs on a CPU too.
 - One kernel line; no blocks of parameters with different kernels, no

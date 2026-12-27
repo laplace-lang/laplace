@@ -433,7 +433,7 @@ pub const TIMING_LINES: [&str; 5] = [
 ];
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// E1: CmdStan's layouts. Diagonal: one line. Dense (`metric=dense_e`):
@@ -529,7 +529,7 @@ mod tests {
         );
     }
 
-    fn header() -> Header {
+    pub(crate) fn header() -> Header {
         Header {
             model: "m_model".into(),
             chain_id: 2,

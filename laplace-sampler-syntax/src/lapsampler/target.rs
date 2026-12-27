@@ -865,6 +865,38 @@ mod tests {
         );
     }
 
+    /// Functions that index get a second copy that reports; the ones JAX
+    /// differentiates stay as they are, and so do the others.
+    #[test]
+    fn a_target_that_indexes_has_a_checked_copy() {
+        let model = "functions {\n  real at(vector b, int g) { return b[g]; }\n  \
+                     real sq(real x) { return x * x; }\n  \
+                     real m(array[] int g, vector b) {\n    real s = 0;\n    \
+                     for (n in 1:size(g)) s += sq(at(b, g[n]));\n    return -s;\n  }\n}\n";
+        let d = dir("checked", model);
+        let f = load(
+            &d,
+            "    data { int N; int K; array[N] int g; }
+    parameters { vector[K] b; }
+    log_density = ./model.lapis::m(g, b);",
+        )
+        .unwrap();
+        let t = f.target.unwrap();
+        let py = emit_target(&t.checked, &Registry::standard(), &t.label, &t.entry).unwrap();
+        for want in [
+            "\ndef at(b, g):\n    return _rt.real(b[g - 1])\n",
+            "\ndef _checked_at(_err, b, g):\n    _err = _rt.fail(_err, _rt.outside(b, g), 100)\n",
+            " = _checked_at(_err, b, ",
+            "\nTARGET = m\n",
+            "\nTARGET_CHECKED = _checked_m\n",
+            "model.lapis:2:",
+        ] {
+            assert!(py.contains(want), "missing {want:?} in\n{py}");
+        }
+        assert_eq!(py.matches("def sq(").count(), 1, "{py}");
+        assert!(!py.contains("_checked_sq"), "{py}");
+    }
+
     #[test]
     fn declarations_are_checked_where_they_are_written() {
         let d = dir("decls", MODEL);
@@ -1117,9 +1149,10 @@ mod tests {
         )
         .unwrap();
         assert!(py.contains("_rt.multi_get(a, g)"), "{py}");
-        // A target has no run-time checks: the data's bounds
-        // (`<lower=1, upper=J>`) are what keeps the indices in range.
-        assert!(!py.contains("multi_out_of_range"), "{py}");
+        // What JAX differentiates has no run-time checks; its copy has.
+        let (plain, checked) = py.split_once("def _checked_m").expect("a checked copy");
+        assert!(!plain.contains("multi_out_of_range"), "{py}");
+        assert!(checked.contains("_rt.multi_out_of_range(a, g)"), "{py}");
 
         let assign = dir(
             "multi_assign",

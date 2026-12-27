@@ -492,6 +492,71 @@ impl DataCheck<'_> {
     }
 }
 
+impl DataCheck<'_> {
+    /// [`DataCheck::value`] for many numbers: written to `out` (f64 or i64,
+    /// little-endian), returning their shape. None when anything is not as
+    /// declared, for `value` to say what; and for an array of arrays, or an
+    /// empty one, which go as JSON.
+    fn pack(
+        &self,
+        shape: &Shape,
+        v: &Value,
+        env: &HashMap<String, Num>,
+        out: &mut Vec<u8>,
+    ) -> Option<Vec<usize>> {
+        let inside =
+            |x: f64| self.lower.is_none_or(|a| x >= a) && self.upper.is_none_or(|b| x <= b);
+        let mut reals = |v: &Value, n: usize| -> Option<()> {
+            let xs = v.as_array().filter(|xs| xs.len() == n)?;
+            for x in xs {
+                let x = real_of(x).filter(|x| x.is_nan() || inside(*x))?;
+                out.extend(x.to_le_bytes());
+            }
+            Some(())
+        };
+        match shape {
+            Shape::Int => {
+                let i = v.as_i64().filter(|i| inside(*i as f64))?;
+                out.extend(i.to_le_bytes());
+                Some(vec![])
+            }
+            Shape::Real => {
+                let x = real_of(v).filter(|x| x.is_nan() || inside(*x))?;
+                out.extend(x.to_le_bytes());
+                Some(vec![])
+            }
+            Shape::Vector(n) => {
+                let n = size(n, env, "").ok()?;
+                reals(v, n)?;
+                Some(vec![n])
+            }
+            Shape::Matrix(r, c) => {
+                let (r, c) = (size(r, env, "").ok()?, size(c, env, "").ok()?);
+                let rows = v.as_array().filter(|rows| rows.len() == r)?;
+                rows.iter().try_for_each(|row| reals(row, c))?;
+                Some(vec![r, c])
+            }
+            Shape::Array(e, len) => {
+                let xs = v.as_array().filter(|xs| !xs.is_empty())?;
+                if let Some(n) = len {
+                    (size(n, env, "").ok()? == xs.len()).then_some(())?;
+                }
+                if matches!(**e, Shape::Array(..)) {
+                    return None;
+                }
+                let mut shape = vec![xs.len()];
+                for (i, x) in xs.iter().enumerate() {
+                    let inner = self.pack(e, x, env, out)?;
+                    if i == 0 {
+                        shape.extend(inner);
+                    }
+                }
+                Some(shape)
+            }
+        }
+    }
+}
+
 fn short(v: &Value) -> String {
     let s = v.to_string();
     if s.len() > 40 {
@@ -570,6 +635,8 @@ fn array_shape(
 pub struct Prepared {
     /// `cfg["lapis_target"]`.
     pub config: Value,
+    /// The numbers `config` refers to, sent after it.
+    pub data: Vec<u8>,
     pub layout: Layout,
     /// A batched target's batch size and number of observations.
     pub batch: Option<(u64, u64)>,
@@ -622,6 +689,7 @@ pub fn prepare_with(
         .ok_or_else(|| anyhow::anyhow!("--data must be a JSON object of name: value"))?;
     let mut env: HashMap<String, Num> = HashMap::new();
     let mut values = serde_json::Map::new();
+    let mut bytes: Vec<u8> = vec![];
     // Batched data: every variable's first axis, which must agree.
     let mut lengths: Vec<(&str, usize)> = vec![];
     for d in &spec.data {
@@ -663,9 +731,22 @@ pub fn prepare_with(
             }
             None => {
                 let v = obj.get(&d.name).ok_or_else(missing)?;
-                let value = check.value(&d.shape, v, &env, "")?;
-                let n = value.as_array().map_or(0, Vec::len);
-                (value, n)
+                let at = bytes.len();
+                match check.pack(&d.shape, v, &env, &mut bytes) {
+                    Some(shape) if !shape.is_empty() => {
+                        values.insert(
+                            d.name.clone(),
+                            json!({"kind": kind(&d.shape), "at": at, "shape": shape}),
+                        );
+                        (Value::Null, shape[0])
+                    }
+                    _ => {
+                        bytes.truncate(at);
+                        let value = check.value(&d.shape, v, &env, "")?;
+                        let n = value.as_array().map_or(0, Vec::len);
+                        (value, n)
+                    }
+                }
             }
         };
         if spec
@@ -791,6 +872,7 @@ pub fn prepare_with(
     });
     Ok(Prepared {
         config,
+        data: bytes,
         layout,
         batch: batched,
     })
@@ -1045,6 +1127,42 @@ mod tests {
 
     /// S12: data as arrays. Scalars are read here, the rest stays in its
     /// file, its type and shape checked against the declaration.
+    /// Numbers go as bytes; what is not as declared goes the slow way, which
+    /// says what is wrong with it.
+    #[test]
+    fn numbers_are_packed() {
+        let env = HashMap::new();
+        let check = DataCheck {
+            name: "x",
+            lower: Some(0.0),
+            upper: None,
+        };
+        let pack = |shape: &Shape, v: Value| {
+            let mut out = vec![];
+            let shape = check.pack(shape, &v, &env, &mut out)?;
+            Some((shape, out))
+        };
+        let reals = |xs: &[f64]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+        let array = |e: Shape| Shape::Array(Box::new(e), None);
+        assert_eq!(
+            pack(&array(Shape::Real), json!([1, 2.5, "inf"])),
+            Some((vec![3], reals(&[1.0, 2.5, f64::INFINITY])))
+        );
+        assert_eq!(
+            pack(&array(Shape::Int), json!([7, 0])),
+            Some((vec![2], [7i64.to_le_bytes(), 0i64.to_le_bytes()].concat()))
+        );
+        for (shape, v) in [
+            (array(Shape::Real), json!([1, -1])),
+            (array(Shape::Int), json!([1.5])),
+            (array(Shape::Int), json!([])),
+            (array(array(Shape::Int)), json!([[1], [2]])),
+            (array(Shape::Real), json!(3)),
+        ] {
+            assert_eq!(pack(&shape, v.clone()), None, "{v}");
+        }
+    }
+
     #[test]
     fn array_data_is_checked_and_left_in_its_file() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,7 +1,8 @@
 """The process `laplace-sample sample --backend jax` runs:
 `python -m laplace_jax.cli`.
 
-It reads one JSON line of settings on stdin, samples, and writes frames to
+It reads one JSON line of settings on stdin, then the target's data (the
+line's `data_bytes` bytes: little-endian f64 and i64), samples, and writes frames to
 stdout, which laplace-sample turns into the same CmdStan-style CSV files the
 Rust backend writes (one writer for both backends, so the format cannot
 drift). A frame is one type byte, the payload's length as a little-endian
@@ -44,6 +45,10 @@ import numpy as np
 
 #: The most f64 values one `D` frame holds (64 MiB).
 FRAME_VALUES = 1 << 23
+
+#: Iterations per stretch. Run lengths are usually multiples of it: the end
+#: of a last, partial stretch is computed and thrown away.
+BLOCK = 100
 
 
 class TargetError(ValueError):
@@ -143,7 +148,7 @@ def run(cfg: dict, frames: Frames) -> None:
         # and compiled the functions; the draws go back unconstrained.
         from .target import build
 
-        fn, names = build(cfg["lapis_target"])
+        fn, names = build(cfg["lapis_target"], cfg.get("data", b""))
     else:
         fn, names = load_target(cfg["target"])
     dim = len(names)
@@ -172,14 +177,17 @@ def run(cfg: dict, frames: Frames) -> None:
         cfg.get("init_radius", 2.0),
     )
     carry = runner.start(inits)
-    rows = max(1, FRAME_VALUES // (chains * (dim + 5 + len(kernel.STATS))))
+    # The most iterations in a stretch. The program is compiled for this
+    # many whatever the run's length, so another --draws needs no compiling.
+    rows = max(1, min(BLOCK, FRAME_VALUES // (chains * (dim + 5 + len(kernel.STATS)))))
 
     # Warmup: nothing saved, but errors are found a stretch at a time.
     start = 0
     while start < warmup:
         n = min(rows, warmup - start)
-        carry, errors = runner.advance(carry, start, n, record=False)
-        runner.check(errors, start)
+        carry, errors = runner.advance(carry, start, n, record=False, block=rows)
+        runner.check(np.asarray(errors)[:, :n], start)
+        runner.check_target(runner.target_errors(carry))
         start += n
 
     values = carry[1].values  # the adapted ones, with a chains axis
@@ -199,8 +207,10 @@ def run(cfg: dict, frames: Frames) -> None:
 
     since = np.zeros((chains, 3))  # counts since the last saved row
 
-    def emit(begin: int, out) -> None:
+    def emit(begin: int, n: int, out, target_errors) -> None:
         nonlocal since
+        runner.check_target(target_errors)
+        out = jax.tree_util.tree_map(lambda a: np.asarray(a)[:, :n], out)
         qs, lps, acc, stats, counts, errors = out
         runner.check(errors, begin)
         k = np.arange(begin, begin + qs.shape[1]) - warmup
@@ -226,10 +236,10 @@ def run(cfg: dict, frames: Frames) -> None:
     end = warmup + draws
     while start < end:
         n = min(rows, end - start)
-        carry, out = runner.advance(carry, start, n)  # dispatched, not waited for
+        carry, out = runner.advance(carry, start, n, block=rows)  # dispatched, not waited for
         if pending is not None:
             emit(*pending)  # copies the previous stretch while this one runs
-        pending = (start, out)
+        pending = (start, n, out, runner.target_errors(carry))
         start += n
     if pending is not None:
         emit(*pending)
@@ -248,7 +258,8 @@ def main() -> int:
     os.dup2(2, 1)
     sys.stdout = sys.stderr
     try:
-        cfg = json.loads(sys.stdin.readline())
+        cfg = json.loads(sys.stdin.buffer.readline())
+        cfg["data"] = sys.stdin.buffer.read(cfg.get("data_bytes", 0))
         run(cfg, frames)
         return 0
     except Exception as e:  # noqa: BLE001 - reported to laplace-sample

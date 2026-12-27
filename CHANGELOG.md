@@ -9,6 +9,29 @@ own versions are its business, tagged with `laplace release`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A target's functions are checked on the JAX backend.** A wrong index
+  in one (`b[group[n]]` with a group the model does not have) read the
+  nearest element, and the draws were wrong with no error. Now it stops
+  the run and names the line, and so does an integer division by zero.
+  The checks run at each chain's starting point and every 100 iterations,
+  apart from the density JAX differentiates, so sampling is as fast as
+  before. `laplace test` runs them too.
+- A kernel's `while` condition is checked on the JAX backend, and an error
+  in a `while` loop ends it.
+
+### Changed
+
+- **A run's files have their names only when the run is done.** Until then
+  they are `<name>.csv.partial`, and stay so when it fails or is stopped,
+  so half a run is not taken for a result. An earlier run's files of the
+  same name are removed at the start, as they were before.
+- **JAX runs start faster on a lot of data**: it goes to Python as bytes.
+  A regression with 50,000 rows of JSON data takes 3 s instead of 8.
+- **Another `--draws` or `--warmup` no longer compiles the kernel again**:
+  about 2 s less on a GPU.
+
 ## [0.7.1] - 2026-12-27
 
 Fixes and speed. No new syntax. **Update `laplace-jax` together with the

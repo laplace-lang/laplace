@@ -92,3 +92,31 @@ def test_a_per_chain_target_gives_each_chain_its_own():
     r = sample(_rwm(), ld, jnp.zeros((3, 2)), seed=2, num_warmup=300, num_draws=3000)
     got = np.asarray(r.draws).mean(axis=(1, 2))
     np.testing.assert_allclose(got, means, atol=0.25)
+
+
+def test_a_padded_block_is_the_same_run():
+    """`block` compiles for a fixed number of iterations: however a run is
+    cut, its draws and last state are the same, and they are those of the
+    exact length (up to rounding: it is another program)."""
+    from laplace_jax.run import Runner
+
+    ld = lambda x: -0.5 * jnp.sum(x * x)  # noqa: E731
+
+    def run(lengths, block):
+        r = Runner(_rwm(), ld, 2, 2, seed=5, num_warmup=7, num_draws=9)
+        carry, at, out = r.start(jnp.zeros((2, 2))), 0, []
+        for n in lengths:
+            warm = at < 7
+            carry, x = r.advance(carry, at, n, record=not warm, block=block)
+            at += n
+            if not warm:
+                out.append(np.asarray(x[0])[:, :n])
+        return np.concatenate(out, axis=1), np.asarray(carry[0].q)
+
+    want = run([7, 9], 10)
+    for lengths in ([4, 3, 9], [1, 6, 5, 4], [7, 1, 8]):
+        for a, b in zip(want, run(lengths, 10)):
+            np.testing.assert_array_equal(a, b)
+    for other in (run([7, 9], None), run([4, 3, 4, 4, 1], 4)):
+        for a, b in zip(want, other):
+            np.testing.assert_allclose(a, b, rtol=1e-12)

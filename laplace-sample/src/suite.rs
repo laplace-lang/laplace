@@ -511,7 +511,7 @@ pub fn run_jax(
         .as_ref()
         .map(|p| std::path::absolute(p).map(|p| p.to_string_lossy().into_owned()))
         .transpose()?;
-    let cfg = kernel.config(
+    let mut cfg = kernel.config(
         (
             "stan",
             serde_json::json!({ "library": m.library, "data": data, "seed": seed as u32 }),
@@ -526,7 +526,7 @@ pub fn run_jax(
         2.0,
         &kernel.precision,
     );
-    let c = crate::jax::collect(&cfg)?;
+    let c = crate::jax::collect(&mut cfg)?;
     let data = crate::sample::data_arg(&m.data)?;
     let model = Model::new(m.lib.clone(), data, seed as u32)?;
     let names: Vec<String> = model

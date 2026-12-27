@@ -374,3 +374,58 @@ def test_offset_and_multiplier_read_earlier_parameters():
     for tau in (-0.5, -2.0):
         lj = parameter(p, u, [jnp.array(3.0), jnp.array(tau)])[1]
         assert not np.isfinite(float(lj)) and not float(lj) > 0
+
+
+def test_data_sent_as_bytes_is_the_data(tmp_path):
+    cfg = _batched(tmp_path, 2)
+    q = jnp.array([0.3])
+    want = float(build(cfg)[0](q))
+    data = b""
+    for name in ("X", "y"):
+        d = cfg["data"][name]
+        a = np.array(d["value"], dtype="<f8")
+        cfg["data"][name] = {"kind": d["kind"], "at": len(data), "shape": list(a.shape)}
+        data += a.tobytes()
+    assert float(build(cfg, data)[0](q)) == want
+
+
+CHECKED = """
+import jax.numpy as jnp
+import laplace_jax.runtime as _rt
+
+def f(g, b):
+    return -jnp.sum((b[g.buf - 1]) ** 2)
+
+def _checked_f(_err, g, b):
+    _err = _rt.fail(_err, _rt.multi_out_of_range(b, g), 100)
+    return f(g, b), _err
+
+TARGET = f
+TARGET_CHECKED = _checked_f
+SITES = {100: "m.lapis:2:3: `b`: index out of range"}
+"""
+
+
+def test_a_targets_own_checks_stop_the_run(tmp_path):
+    from laplace_jax.run import ChainError, Runner
+    from test_replay import _rwm
+    p = tmp_path / "target.py"
+    p.write_text(CHECKED)
+
+    def target(g):
+        return build({
+            "module": str(p),
+            "data": {"g": {"kind": ["array", "int"], "value": g}},
+            "parameters": [{"name": "b", "shape": [2],
+                            "transform": {"kind": "bounds", "lower": None, "upper": None}}],
+            "args": [{"data": "g"}, {"param": 0}],
+            "names": ["b.1", "b.2"],
+        })[0]
+
+    def start(g):
+        r = Runner(_rwm(), target(g), 3, 2, seed=1, num_warmup=0, num_draws=1)
+        return r.start(jnp.ones((3, 2)))
+
+    start([1, 2, 1])
+    with pytest.raises(ChainError, match="the target, chain 1: m.lapis:2:3: `b`: index"):
+        start([1, 3, 1])
