@@ -99,7 +99,7 @@ line, never the warnings.
 
   ```text
   # laplace_sampler = mala (sha256: ...)
-  # laplace_kernel_rest = mala 0.7.0 sha256:...
+  # laplace_kernel_rest = mala 0.7.1 sha256:...
   # laplace_settings = adapt:true step_size:1 target_accept:0.574
   # lp__ = stan (constants dropped by ~)
   ```

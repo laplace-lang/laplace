@@ -244,6 +244,22 @@ struct Hello {
     precision: String,
 }
 
+impl Hello {
+    /// The runtime checks a kernel's version at import, but 0.7.0 does not
+    /// look at the patch version, and lacks functions 0.7.1 kernels call.
+    fn check_runtime(&self) -> anyhow::Result<()> {
+        let parts = |v: &str| -> Vec<u64> { v.split('.').map_while(|p| p.parse().ok()).collect() };
+        anyhow::ensure!(
+            parts(&self.runtime_version) >= parts(crate::VERSION),
+            "laplace-jax {} is older than laplace-sample {}. help: {}",
+            self.runtime_version,
+            crate::VERSION,
+            install_help()
+        );
+        Ok(())
+    }
+}
+
 /// Each chain's tuning after warmup.
 #[derive(serde::Deserialize)]
 struct Adapted {
@@ -976,6 +992,7 @@ pub fn collect(cfg: &serde_json::Value) -> anyhow::Result<Collected> {
             started = true;
             match frame {
                 Frame::Hello(h) => {
+                    h.check_runtime()?;
                     c.dim = h.dim;
                     first = 5 + h.stats.len();
                 }
@@ -1075,6 +1092,7 @@ fn consume(
         started = true;
         match frame {
             Frame::Hello(h) => {
+                h.check_runtime()?;
                 anyhow::ensure!(
                     h.param_names.len() == h.dim,
                     "laplace-jax sent {} names for {} parameters",
@@ -1281,6 +1299,25 @@ fn consume(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_runtime_is_refused() {
+        let hello = |v: &str| Hello {
+            dim: 1,
+            param_names: vec!["a".into()],
+            stats: vec![],
+            jax_version: "0.1".into(),
+            runtime_version: v.into(),
+            device: "cpu".into(),
+            precision: "float64".into(),
+        };
+        assert!(hello(crate::VERSION).check_runtime().is_ok());
+        let e = hello("0.7.0").check_runtime().unwrap_err().to_string();
+        assert!(
+            e.contains("laplace-jax 0.7.0 is older") && e.contains("pip install"),
+            "{e}"
+        );
+    }
 
     /// The files used longest ago go first, down to half the limit.
     #[test]

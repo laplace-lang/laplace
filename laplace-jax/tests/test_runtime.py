@@ -13,10 +13,12 @@ def test_x64_is_on():
     assert jnp.asarray(1.0).dtype == jnp.float64
 
 
-def test_require_checks_major_minor():
+def test_require_checks_the_version():
     laplace_jax.require(laplace_jax.__version__)
     major, minor, _ = laplace_jax.__version__.split(".")
-    laplace_jax.require(f"{major}.{minor}.99")
+    laplace_jax.require(f"{major}.{minor}.0")
+    with pytest.raises(ImportError, match="pip install"):
+        laplace_jax.require(f"{major}.{minor}.99")
     with pytest.raises(ImportError, match="pip install"):
         laplace_jax.require(f"{major}.{int(minor) + 1}.0")
 

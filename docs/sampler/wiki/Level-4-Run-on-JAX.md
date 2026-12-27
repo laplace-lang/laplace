@@ -20,12 +20,12 @@ The JAX backend runs in Python: it needs JAX and the `laplace-jax` runtime
 at the compiler's version.
 
 ```sh
-pip install "laplace-jax==0.7.0" jax                 # CPU
-pip install "laplace-jax==0.7.0" "jax[cuda12]"       # NVIDIA GPU
+pip install "laplace-jax==0.7.1" jax                 # CPU
+pip install "laplace-jax==0.7.1" "jax[cuda12]"       # NVIDIA GPU
 ```
 
 Until the runtime is on PyPI, install it from the release tag:
-`pip install "laplace-jax @ git+https://github.com/laplace-lang/laplace@v0.7.0#subdirectory=laplace-jax"`.
+`pip install "laplace-jax @ git+https://github.com/laplace-lang/laplace@v0.7.1#subdirectory=laplace-jax"`.
 
 laplace runs `$LAPLACE_PYTHON` (else `python3`). With a virtual environment:
 
@@ -460,8 +460,20 @@ few chains, on the CPU backend. Check a float32 run against a short
 float64 one once. Quote ESS per second, never draws per second: draws are
 cheap on a GPU, effective draws are not.
 
+### Start-up
+
+Most of a short run's time is JAX compiling the kernel and the model. The
+compiled programs are kept between runs (in `~/.laplace/cache/jax/compiled`,
+at most 512 MB), so the same kernel on the same model, data shapes and
+number of chains starts in a second or two the next time.
+`JAX_COMPILATION_CACHE_DIR` moves the cache, and
+`JAX_ENABLE_COMPILATION_CACHE=false` turns it off.
+
 ## Limits in this release
 
+- An index out of range, a value outside its declared bounds and an integer
+  division by zero stop the run, as on the CPU, but not in a `while`
+  condition or in a target's functions.
 - A target runs only on the JAX backend (the CPU backend has no automatic
   differentiation). JAX runs on a CPU too.
 - One kernel line; no blocks of parameters with different kernels, no
