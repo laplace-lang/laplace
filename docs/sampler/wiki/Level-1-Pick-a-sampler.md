@@ -1,6 +1,6 @@
 # Level 1: pick a sampler
 
-> **Experimental.** Written for laplace 0.7. Stan's NUTS through
+> **Experimental.** Written for laplace 1.0. Stan's NUTS through
 > CmdStan stays the default way to run a model.
 
 Run a laplace model with a sampler other than CmdStan's, without writing
@@ -99,7 +99,7 @@ line, never the warnings.
 
   ```text
   # laplace_sampler = mala (sha256: ...)
-  # laplace_kernel_rest = mala 0.7.2 sha256:...
+  # laplace_kernel_rest = mala 1.0.0 sha256:...
   # laplace_settings = adapt:true step_size:1 target_accept:0.574
   # lp__ = stan (constants dropped by ~)
   ```

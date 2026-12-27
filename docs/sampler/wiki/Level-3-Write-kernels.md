@@ -1,6 +1,6 @@
 # Level 3: write kernels
 
-> **Experimental.** Written for laplace 0.7.
+> **Experimental.** Written for laplace 1.0.
 
 A `.lapis` file is one MCMC transition, written in **Lapis**, laplace's
 small Stan-like language. (Before laplace 0.7 the extension was

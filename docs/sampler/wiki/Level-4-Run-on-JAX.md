@@ -1,6 +1,6 @@
 # Level 4: run on JAX (GPU)
 
-> **Experimental.** Written for laplace 0.7. The CPU backend (and
+> **Experimental.** Written for laplace 1.0. The CPU backend (and
 > Stan's NUTS through CmdStan) stays the default way to run a model.
 
 `laplace sample --backend jax` runs every chain at once in one compiled JAX
@@ -20,12 +20,12 @@ The JAX backend runs in Python: it needs JAX and the `laplace-jax` runtime
 at the compiler's version.
 
 ```sh
-pip install "laplace-jax==0.7.2" jax                 # CPU
-pip install "laplace-jax==0.7.2" "jax[cuda12]"       # NVIDIA GPU
+pip install "laplace-jax==1.0.0" jax                 # CPU
+pip install "laplace-jax==1.0.0" "jax[cuda12]"       # NVIDIA GPU
 ```
 
 Until the runtime is on PyPI, install it from the release tag:
-`pip install "laplace-jax @ git+https://github.com/laplace-lang/laplace@v0.7.2#subdirectory=laplace-jax"`.
+`pip install "laplace-jax @ git+https://github.com/laplace-lang/laplace@v1.0.0#subdirectory=laplace-jax"`.
 
 laplace runs `$LAPLACE_PYTHON` (else `python3`). With a virtual environment:
 

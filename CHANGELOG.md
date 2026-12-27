@@ -9,12 +9,33 @@ own versions are its business, tagged with `laplace release`.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-27
+
+The first stable release. Apart from one old file name that is no longer
+read, it is laplace 0.7.2. **Update `laplace-jax` together with the
+compiler.**
+
+### What 1.0 means
+
+- `.laplace`, `.laplacelib` and `.laplacetest` files, `laplace.toml`,
+  `laplace.lock` and the `laplace` commands follow semantic versioning:
+  what works in 1.0 keeps working in every 1.x.
+- **Still experimental:** custom samplers (`.lapis`, `.lapsampler`, `laplace
+  sample` and `laplace sampler`) and the JAX backend. They may change in a
+  minor release, and the changelog says so when they do.
+
 ### Removed
 
 - **`.lapkernel` files are no longer read** (breaking, announced in 0.7).
   Rename them to `.lapis`; nothing inside them changes. Every place that
   meets one, a command, a `.lapsampler`, a package, says so and names the
   new file.
+
+### Upgrading
+
+- A `laplace.toml` whose `laplace` requirement ends before 1.0, such as
+  `laplace = "0.7"` or `"^0.7"`, is refused, and the message says what to
+  write. `">=0.7"` keeps working.
 
 ## [0.7.2] - 2026-12-27
 
@@ -981,7 +1002,8 @@ published as a release; 0.2.0 is the first.
   and statement macros (`@macro`/`@expand`).
 - `laplace build --validate` (type-check with `stanc`) and `laplace init`.
 
-[Unreleased]: https://github.com/laplace-lang/laplace/compare/v0.7.2...main
+[Unreleased]: https://github.com/laplace-lang/laplace/compare/v1.0.0...main
+[1.0.0]: https://github.com/laplace-lang/laplace/releases/tag/v1.0.0
 [0.7.2]: https://github.com/laplace-lang/laplace/releases/tag/v0.7.2
 [0.7.1]: https://github.com/laplace-lang/laplace/releases/tag/v0.7.1
 [0.7.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.7.0
