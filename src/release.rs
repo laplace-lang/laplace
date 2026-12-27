@@ -559,10 +559,6 @@ fn validate_package(
                     .to_string(),
             );
         }
-        // 0.7: `.lapkernel` became `.lapis`; 1.0 stops reading the old name.
-        for f in package::legacy_lapis_files(dir) {
-            warnings.extend(package::legacy_extension_warning(&f));
-        }
     }
     if let Err(err) = package::load_with_manifest(dir, &pkg_manifest.name, pkg_manifest) {
         problems.push(err.to_string());

@@ -366,59 +366,43 @@ pub const KERNELS_DIR: &str = "kernels";
 /// The extension of a Lapis source file (kernels and model functions).
 pub const LAPIS_EXTENSION: &str = "lapis";
 /// The extension Lapis files had before 0.7 (the language was called
-/// "lapkernel"). Still read, with a warning, until 1.0 drops it.
-pub const LEGACY_LAPIS_EXTENSION: &str = "lapkernel";
+/// "lapkernel"). No longer read since 1.0: kept to say so.
+pub const OLD_LAPIS_EXTENSION: &str = "lapkernel";
 
-/// Is `ext` (without the dot) a Lapis file's extension, current or legacy?
-pub fn is_lapis_extension(ext: &str) -> bool {
-    ext == LAPIS_EXTENSION || ext == LEGACY_LAPIS_EXTENSION
+fn has_extension(path: &Path, ext: &str) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some(ext)
 }
 
-/// Is `path` named like a Lapis file (`.lapis`, or the legacy `.lapkernel`)?
+/// Is `path` named like a Lapis file (`.lapis`)?
 pub fn is_lapis_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(is_lapis_extension)
+    has_extension(path, LAPIS_EXTENSION)
 }
 
 /// Does `spec` (a command-line argument or a path in a `.lapsampler`) name a
-/// Lapis file?
+/// Lapis file? True for the old `.lapkernel` too, so that it is read as a
+/// file name, and loading it gives [`old_extension_error`] rather than
+/// "unknown sampler".
 pub fn is_lapis_spec(spec: &str) -> bool {
-    is_lapis_path(Path::new(spec))
+    let p = Path::new(spec);
+    is_lapis_path(p) || has_extension(p, OLD_LAPIS_EXTENSION)
 }
 
-/// `dir/<stem>.lapis`, or `dir/<stem>.lapkernel` when only the legacy file
-/// exists. A package written before 0.7 keeps working; new files are
-/// `.lapis`.
+/// `dir/<stem>.lapis`.
 pub fn lapis_file(dir: &Path, stem: &str) -> PathBuf {
-    let current = dir.join(format!("{stem}.{LAPIS_EXTENSION}"));
-    let legacy = dir.join(format!("{stem}.{LEGACY_LAPIS_EXTENSION}"));
-    if !current.exists() && legacy.exists() {
-        legacy
-    } else {
-        current
-    }
+    dir.join(format!("{stem}.{LAPIS_EXTENSION}"))
 }
 
-/// The warning for a file still named `.lapkernel`, or `None`. Callers
-/// report it (the library never prints).
-pub fn legacy_extension_warning(path: &str) -> Option<String> {
-    legacy_extension_message(path).map(|m| format!("{path}: {m}"))
-}
-
-/// [`legacy_extension_warning`] without the leading path, for messages that
-/// carry their file separately (a checker diagnostic).
-pub fn legacy_extension_message(path: &str) -> Option<String> {
-    let p = Path::new(path);
-    if p.extension().and_then(|e| e.to_str()) != Some(LEGACY_LAPIS_EXTENSION) {
+/// Why a file still named `.lapkernel` is not read, or `None` for any other
+/// name. Without the path, which the caller has.
+pub fn old_extension_error(path: &Path) -> Option<String> {
+    if !has_extension(path, OLD_LAPIS_EXTENSION) {
         return None;
     }
-    let renamed = p.with_extension(LAPIS_EXTENSION);
+    let renamed = path.with_extension(LAPIS_EXTENSION);
     let renamed = renamed.file_name().unwrap_or_default().to_string_lossy();
     Some(format!(
-        "the .{LEGACY_LAPIS_EXTENSION} extension is renamed .{LAPIS_EXTENSION} (the language is \
-         now called Lapis); laplace 1.0 will no longer read .{LEGACY_LAPIS_EXTENSION} files. \
-         help: rename the file to {renamed}"
+        "laplace 1.0 no longer reads .{OLD_LAPIS_EXTENSION} files; the extension is now \
+         .{LAPIS_EXTENSION}. help: rename the file to {renamed}"
     ))
 }
 
@@ -449,9 +433,6 @@ fn lapis_stems(dir: &Path) -> std::io::Result<Vec<String>> {
         .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
         .collect();
     names.sort();
-    // `mala.lapis` beside a leftover `mala.lapkernel` is one kernel:
-    // `lapis_file` reads the `.lapis` one.
-    names.dedup();
     Ok(names)
 }
 
@@ -484,17 +465,17 @@ pub fn lapis_public_function_count(package_dir: &Path) -> usize {
         .sum()
 }
 
-/// A kernel or model package's files still named `.lapkernel`, as paths
-/// relative to the package (`kernels/mala.lapkernel`), sorted.
-pub fn legacy_lapis_files(package_dir: &Path) -> Vec<String> {
+/// A kernel or model package's files still named `.lapkernel`, which are
+/// not read, as paths relative to the package (`kernels/mala.lapkernel`),
+/// sorted.
+pub fn old_lapis_files(package_dir: &Path) -> Vec<String> {
     let mut out = vec![];
     for sub in [KERNELS_DIR, MODELS_DIR] {
         let Ok(rd) = fs::read_dir(package_dir.join(sub)) else {
             continue;
         };
         for p in rd.filter_map(|e| e.ok()).map(|e| e.path()) {
-            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some(LEGACY_LAPIS_EXTENSION)
-            {
+            if p.is_file() && has_extension(&p, OLD_LAPIS_EXTENSION) {
                 if let Some(n) = p.file_name() {
                     out.push(format!("{sub}/{}", n.to_string_lossy()));
                 }
@@ -513,6 +494,20 @@ pub fn check_package_kind(package_dir: &Path, m: &PackageManifest) -> Result<(),
         manifest::PackageKind::Kernels => check_kernel_package(package_dir, m),
         manifest::PackageKind::Models => check_model_package(package_dir, m),
     }
+}
+
+/// Refuse a package with files still named `.lapkernel`: skipping them would
+/// lose a kernel or its shared functions without a word.
+fn check_no_old_lapis_files(package_dir: &Path) -> Result<(), String> {
+    let old = old_lapis_files(package_dir);
+    if old.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "has .{OLD_LAPIS_EXTENSION} files, which laplace 1.0 no longer reads: {}. help: rename \
+         them to .{LAPIS_EXTENSION} (in the package itself, if it is somebody else's)",
+        old.join(", ")
+    ))
 }
 
 /// What kernel and model packages share: no function sources and no
@@ -542,6 +537,7 @@ fn check_lapis_package(package_dir: &Path, m: &PackageManifest, what: &str) -> R
 /// parse them.
 pub fn check_model_package(package_dir: &Path, m: &PackageManifest) -> Result<(), String> {
     let io = |e: std::io::Error| format!("cannot be read: {e}");
+    check_no_old_lapis_files(package_dir)?;
     if model_files(package_dir).map_err(io)?.is_empty() {
         return Err(format!(
             "is a model package with no {MODELS_DIR}/*.{LAPIS_EXTENSION} files"
@@ -563,6 +559,7 @@ pub fn check_model_package(package_dir: &Path, m: &PackageManifest) -> Result<()
 /// check`, which can parse them; the compiler never does.
 pub fn check_kernel_package(package_dir: &Path, m: &PackageManifest) -> Result<(), String> {
     let io = |e: std::io::Error| format!("cannot be read: {e}");
+    check_no_old_lapis_files(package_dir)?;
     let names = kernel_names(package_dir).map_err(io)?;
     if names.is_empty() {
         return Err(format!(
@@ -726,44 +723,46 @@ mod tests {
         body.to_string()
     }
 
-    // ---- 0.7: `.lapkernel` renamed `.lapis` ----
+    // ---- 1.0: `.lapkernel` is no longer read ----
 
     #[test]
-    fn both_extensions_name_a_lapis_file_until_1_0() {
+    fn an_old_lapkernel_name_is_a_file_that_is_not_read() {
         assert!(is_lapis_spec("./k/mala.lapis"));
         assert!(is_lapis_spec("./k/mala.lapkernel"));
         assert!(!is_lapis_spec("./k/mala.lapsampler"));
         assert!(!is_lapis_spec("model.laplace"));
-        assert_eq!(legacy_extension_warning("a/mala.lapis"), None);
-        let w = legacy_extension_warning("a/mala.lapkernel").unwrap();
-        assert!(
-            w.starts_with("a/mala.lapkernel: the .lapkernel extension is renamed .lapis"),
-            "{w}"
-        );
-        assert!(w.ends_with("help: rename the file to mala.lapis"), "{w}");
+        assert!(is_lapis_path(Path::new("k/mala.lapis")));
+        assert!(!is_lapis_path(Path::new("k/mala.lapkernel")));
+        assert_eq!(old_extension_error(Path::new("a/mala.lapis")), None);
+        let e = old_extension_error(Path::new("a/mala.lapkernel")).unwrap();
+        assert!(e.contains("no longer reads .lapkernel files"), "{e}");
+        assert!(e.ends_with("help: rename the file to mala.lapis"), "{e}");
     }
 
     #[test]
-    fn a_package_written_before_0_7_still_finds_its_kernels() {
-        let tmp = tempfile::tempdir().unwrap();
-        let kernels = tmp.path().join(KERNELS_DIR);
-        fs::create_dir_all(&kernels).unwrap();
-        write(&kernels, "old.lapkernel", "kernel old { }\n");
-        write(&kernels, "new.lapis", "kernel new { }\n");
-        // Both, renamed half way: one kernel, read from the `.lapis` file.
-        write(&kernels, "both.lapis", "kernel both { }\n");
-        write(&kernels, "both.lapkernel", "kernel both { }\n");
-        assert_eq!(kernel_names(tmp.path()).unwrap(), ["both", "new", "old"]);
-        assert_eq!(lapis_file(&kernels, "old"), kernels.join("old.lapkernel"));
-        assert_eq!(lapis_file(&kernels, "both"), kernels.join("both.lapis"));
-        assert_eq!(
-            lapis_file(&kernels, "missing"),
-            kernels.join("missing.lapis")
-        );
-        assert_eq!(
-            legacy_lapis_files(tmp.path()),
-            ["kernels/both.lapkernel", "kernels/old.lapkernel"]
-        );
+    fn a_package_with_lapkernel_files_is_refused_by_name() {
+        for (sub, kind) in [
+            (KERNELS_DIR, manifest::PackageKind::Kernels),
+            (MODELS_DIR, manifest::PackageKind::Models),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join(sub);
+            fs::create_dir_all(&dir).unwrap();
+            write(&dir, "old.lapkernel", "");
+            let m = PackageManifest {
+                kind,
+                ..PackageManifest::new("p", "0.1.0", vec![])
+            };
+            // Alone, and beside a `.lapis` file that would hide it.
+            for _ in 0..2 {
+                let err = check_package_kind(tmp.path(), &m).unwrap_err();
+                assert!(err.contains(&format!("{sub}/old.lapkernel")), "{err}");
+                assert!(err.contains("rename them to .lapis"), "{err}");
+                write(&dir, "new.lapis", "");
+            }
+            fs::remove_file(dir.join("old.lapkernel")).unwrap();
+            check_package_kind(tmp.path(), &m).unwrap();
+        }
     }
 
     #[test]

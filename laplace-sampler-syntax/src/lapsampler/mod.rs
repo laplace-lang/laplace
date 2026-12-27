@@ -911,14 +911,6 @@ impl SamplerFile {
 
         // C2 (E7): population kernels and `population { }` go together.
         let mut warnings: Vec<LapError> = set_note.into_iter().collect();
-        // 0.7: a local kernel file (or a file beside it that it reads) still
-        // named `.lapkernel`. Not an installed package's: that is its
-        // author's to rename, and `laplace release` tells them.
-        for (key, f) in &kernels {
-            if laplace::package::is_lapis_spec(key) {
-                warnings.extend(f.legacy_extension_warnings());
-            }
-        }
         // Rough edge 51: `--sampler rwm` learns its step size, `rwm()` in a
         // sampler file does not -- say so. Not for a `target { }`, which
         // runs only on JAX, where the built-ins do adapt.

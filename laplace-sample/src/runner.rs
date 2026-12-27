@@ -334,16 +334,13 @@ impl Sampler {
             let f = crate::lapsampler::SamplerFile::load_with_sets(std::path::Path::new(arg), sets)
                 .map_err(crate::lapsampler::errors)?;
             // A file's other warnings belong to `sampler check`; these are
-            // about the command line, or (0.7) about a file that 1.0 will no
-            // longer read, which nobody should first learn from `check`.
+            // about the command line.
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 for w in &f.warnings {
                     let text = w.to_string();
                     if text.contains("--set applies") {
                         eprintln!("note: {w}");
-                    } else if text.contains("extension is renamed .lapis") {
-                        eprintln!("warning: {w}");
                     }
                 }
             });
@@ -356,12 +353,6 @@ impl Sampler {
             )?));
         }
         let file = Arc::new(LapisFile::load(std::path::Path::new(arg))?);
-        static SAID_LEGACY: std::sync::Once = std::sync::Once::new();
-        SAID_LEGACY.call_once(|| {
-            for w in file.legacy_extension_warnings() {
-                eprintln!("warning: {w}");
-            }
-        });
         anyhow::ensure!(
             !file.uses_population(),
             "{arg} is a population kernel (`uses population`): run it from a .lapsampler with \

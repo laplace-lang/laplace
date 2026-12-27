@@ -130,6 +130,16 @@ impl KernelPackage {
             }
             return Ok(file);
         }
+        // Installed by a laplace before 1.0.
+        let old = file.with_extension(laplace::package::OLD_LAPIS_EXTENSION);
+        if old.is_file() {
+            return Err(format!(
+                "`{}::{name}` is in {KERNELS_DIR}/{name}.lapkernel, and laplace 1.0 no longer \
+                 reads .lapkernel files. help: update the package to a version that has \
+                 {KERNELS_DIR}/{name}.lapis",
+                self.name
+            ));
+        }
         Err(format!(
             "`{}` {} has no kernel `{name}`; its kernels are: {}",
             self.name,

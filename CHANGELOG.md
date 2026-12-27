@@ -9,6 +9,13 @@ own versions are its business, tagged with `laplace release`.
 
 ## [Unreleased]
 
+### Removed
+
+- **`.lapkernel` files are no longer read** (breaking, announced in 0.7).
+  Rename them to `.lapis`; nothing inside them changes. Every place that
+  meets one, a command, a `.lapsampler`, a package, says so and names the
+  new file.
+
 ## [0.7.2] - 2026-12-27
 
 Faster starts on JAX, and wrong runs that no longer look right. No new

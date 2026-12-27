@@ -309,7 +309,7 @@ fn main() -> ExitCode {
         Command::Sampler {
             action: SamplerAction::Check { file, model, data },
         } => {
-            if laplace::package::is_lapis_path(&file) {
+            if laplace::package::is_lapis_spec(&file.to_string_lossy()) {
                 report(authoring::check_kernel(&file))
             } else {
                 report(check_sampler(&file, model.as_deref(), data.as_deref()))

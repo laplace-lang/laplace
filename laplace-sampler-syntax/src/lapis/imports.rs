@@ -352,7 +352,7 @@ fn load_package(
     errors
 }
 
-/// The `.lapis` (and legacy `.lapkernel`) file names in `dir`, sorted.
+/// The `.lapis` file names in `dir`, sorted.
 pub fn lapis_files(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {

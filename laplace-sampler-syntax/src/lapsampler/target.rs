@@ -710,6 +710,10 @@ fn density_functions(
         DensitySource::Path(p) => {
             let path = dir.join(p.strip_prefix("./").unwrap_or(p));
             let shown = path.display().to_string();
+            if let Some(m) = laplace::package::old_extension_error(&path) {
+                c.err(den.span, format!("{shown}: {m}"));
+                return None;
+            }
             if !path.is_file() {
                 c.err(den.span, format!("{shown} does not exist"));
                 return None;
@@ -721,10 +725,6 @@ fn density_functions(
                     return None;
                 }
             };
-            if let Some(m) = laplace::package::legacy_extension_message(&shown) {
-                c.warnings
-                    .push(LapError::new(&shown, Span { line: 1, col: 1 }, m));
-            }
             // Parsed here, checked by check_target: an error in the
             // file is reported at its own line.
             match crate::lapis::parse::parse(&shown, &src) {
