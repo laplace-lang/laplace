@@ -9,6 +9,11 @@ own versions are its business, tagged with `laplace release`.
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-27
+
+Faster starts on JAX, and wrong runs that no longer look right. No new
+syntax. **Update `laplace-jax` together with the compiler.**
+
 ### Fixed
 
 - **A target's functions are checked on the JAX backend.** A wrong index
@@ -969,7 +974,8 @@ published as a release; 0.2.0 is the first.
   and statement macros (`@macro`/`@expand`).
 - `laplace build --validate` (type-check with `stanc`) and `laplace init`.
 
-[Unreleased]: https://github.com/laplace-lang/laplace/compare/v0.7.1...main
+[Unreleased]: https://github.com/laplace-lang/laplace/compare/v0.7.2...main
+[0.7.2]: https://github.com/laplace-lang/laplace/releases/tag/v0.7.2
 [0.7.1]: https://github.com/laplace-lang/laplace/releases/tag/v0.7.1
 [0.7.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.7.0
 [0.6.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.6.0

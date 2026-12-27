@@ -20,12 +20,12 @@ The JAX backend runs in Python: it needs JAX and the `laplace-jax` runtime
 at the compiler's version.
 
 ```sh
-pip install "laplace-jax==0.7.1" jax                 # CPU
-pip install "laplace-jax==0.7.1" "jax[cuda12]"       # NVIDIA GPU
+pip install "laplace-jax==0.7.2" jax                 # CPU
+pip install "laplace-jax==0.7.2" "jax[cuda12]"       # NVIDIA GPU
 ```
 
 Until the runtime is on PyPI, install it from the release tag:
-`pip install "laplace-jax @ git+https://github.com/laplace-lang/laplace@v0.7.1#subdirectory=laplace-jax"`.
+`pip install "laplace-jax @ git+https://github.com/laplace-lang/laplace@v0.7.2#subdirectory=laplace-jax"`.
 
 laplace runs `$LAPLACE_PYTHON` (else `python3`). With a virtual environment:
 
