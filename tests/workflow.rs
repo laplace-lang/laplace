@@ -1534,15 +1534,18 @@ fn the_compiler_gate_keeps_an_existing_upper_bound() {
     let mut env = setup();
     stats_and_dist(&mut env);
     let project = env.dir("project");
-    write(&project.join("laplace.toml"), "laplace = \">=0.2, <0.9\"\n");
+    write(
+        &project.join("laplace.toml"),
+        "laplace = \">=0.2, <99.0\"\n",
+    );
     let out = env.run_in(&project, &["add", "stats"]);
     assert!(out.status.success(), "{}", all_output(&out));
     assert!(
-        stdout(&out).contains("(was \">=0.2, <0.9\")"),
+        stdout(&out).contains("(was \">=0.2, <99.0\")"),
         "{}",
         stdout(&out)
     );
-    assert!(read(&project.join("laplace.toml")).contains("laplace = \">=0.2, <0.9, >=0.4\""));
+    assert!(read(&project.join("laplace.toml")).contains("laplace = \">=0.2, <99.0, >=0.4\""));
     // Already high enough: left alone.
     let out = env.run_in(&project, &["update", "stats"]);
     assert!(!stdout(&out).contains("now requires"), "{}", stdout(&out));

@@ -1611,7 +1611,7 @@ mod tests {
             "",
             "laplace = \">=0.2\"\n",
             "laplace = \"*\"\n",
-            "laplace = \"<1.0\"\n",
+            "laplace = \"<99.0\"\n",
         ] {
             fs::write(
                 &path,

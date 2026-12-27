@@ -1,6 +1,6 @@
 # Level 2: compose kernels
 
-> **Experimental.** Written for laplace 0.7.
+> **Experimental.** Written for laplace 1.0.
 
 A `.lapsampler` file says which kernel updates which parameters:
 
