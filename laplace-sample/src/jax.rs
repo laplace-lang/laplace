@@ -37,7 +37,7 @@ use bridgestan::{Model, StanLibrary};
 use laplace_sampler_syntax::lapis::builtins::Registry;
 use laplace_sampler_syntax::lapis::jax_emit;
 
-use crate::csv::{lp_batch, num, Header, KernelLine, LP_PYTHON, LP_STAN, LP_TARGET};
+use crate::csv::{lp_batch, num, stat_columns, Header, KernelLine, LP_PYTHON, LP_STAN, LP_TARGET};
 use crate::kernel::{InvMetric, Kernel, Tuning};
 use crate::lapis::kernel::InterpretedKernel;
 use crate::output::{self, Chain, ChainSink};
@@ -100,6 +100,95 @@ pub fn python() -> String {
     std::env::var("LAPLACE_PYTHON").unwrap_or_else(|_| "python3".to_string())
 }
 
+/// The most the compiled programs kept between runs may take.
+const COMPILED_MAX: u64 = 512 << 20;
+
+/// JAX's own cache of compiled programs, in a folder of ours: a run of a
+/// kernel and target that ran before starts without compiling. Empty (no
+/// cache) when the user chose a folder, or when ours cannot be private:
+/// what is in it is run.
+fn compile_cache() -> Vec<(&'static str, std::ffi::OsString)> {
+    const DIR: &str = "JAX_COMPILATION_CACHE_DIR";
+    if std::env::var_os(DIR).is_some() {
+        return vec![];
+    }
+    let Some(dir) = cache_root().ok().and_then(|r| compiled_dir(&r)) else {
+        return vec![];
+    };
+    prune(&dir, COMPILED_MAX);
+    let mut vars = vec![(DIR, dir.into_os_string())];
+    // Keep every program: by default only those that took a second.
+    let least = "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS";
+    if std::env::var_os(least).is_none() {
+        vars.push((least, "0".into()));
+    }
+    vars
+}
+
+/// `<root>/compiled/<processor>`, readable by its owner only. A program is
+/// compiled for one processor, and a home folder may be shared by several.
+#[cfg(unix)]
+fn compiled_dir(root: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let cpu = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let cpu: Vec<&str> = cpu
+        .lines()
+        .filter(|l| {
+            l.starts_with("model name") || l.starts_with("flags") || l.starts_with("Features")
+        })
+        .take(2)
+        .collect();
+    let root = std::path::absolute(root).ok()?;
+    let compiled = root.join("compiled");
+    let dir = compiled.join(&crate::sha256_hex(cpu.join("\n").as_bytes())[..16]);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .ok()?;
+    let private = std::fs::Permissions::from_mode(0o700);
+    // Fails for a folder of another user, which is then not used.
+    std::fs::set_permissions(&compiled, private.clone()).ok()?;
+    std::fs::set_permissions(&dir, private).ok()?;
+    Some(dir)
+}
+
+#[cfg(not(unix))]
+fn compiled_dir(root: &Path) -> Option<PathBuf> {
+    let dir = std::path::absolute(root).ok()?.join("compiled");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// Over `max` bytes, delete the files of `dir` used longest ago until half
+/// of that is left. A run that loses a file compiles again.
+fn prune(dir: &Path, max: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok().filter(|m| m.is_file())?;
+            let used = m.modified().ok()?.max(m.accessed().ok()?);
+            Some((used, m.len(), e.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    if total <= max {
+        return;
+    }
+    files.sort();
+    for (_, len, path) in files {
+        if total <= max / 2 {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            total -= len;
+        }
+    }
+}
+
 fn write_if_changed(path: &Path, text: &str) -> anyhow::Result<()> {
     if std::fs::read_to_string(path).ok().as_deref() != Some(text) {
         if let Some(dir) = path.parent() {
@@ -146,6 +235,9 @@ fn kernel_path(sampler: &str) -> anyhow::Result<String> {
 struct Hello {
     dim: usize,
     param_names: Vec<String>,
+    /// What the kernel reports with `stat()`, in the order of the columns.
+    #[serde(default)]
+    stats: Vec<String>,
     jax_version: String,
     runtime_version: String,
     device: String,
@@ -823,6 +915,7 @@ fn drive<T>(
     let py = python();
     let mut child = Command::new(&py)
         .args(["-m", "laplace_jax.cli"])
+        .envs(compile_cache())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -872,6 +965,7 @@ pub fn collect(cfg: &serde_json::Value) -> anyhow::Result<Collected> {
         };
         let mut started = false;
         let mut since = None;
+        let mut first = 5;
         loop {
             let Some(frame) = read_frame(out)? else {
                 if !started {
@@ -881,7 +975,10 @@ pub fn collect(cfg: &serde_json::Value) -> anyhow::Result<Collected> {
             };
             started = true;
             match frame {
-                Frame::Hello(h) => c.dim = h.dim,
+                Frame::Hello(h) => {
+                    c.dim = h.dim;
+                    first = 5 + h.stats.len();
+                }
                 Frame::Adapted(_) => since = Some(std::time::Instant::now()),
                 Frame::Draws {
                     chains,
@@ -889,7 +986,7 @@ pub fn collect(cfg: &serde_json::Value) -> anyhow::Result<Collected> {
                     cols,
                     values,
                 } => {
-                    anyhow::ensure!(cols == 5 + c.dim, "laplace-jax sent {cols} columns");
+                    anyhow::ensure!(cols == first + c.dim, "laplace-jax sent {cols} columns");
                     if c.draws.is_empty() {
                         c.draws = vec![vec![]; chains];
                     }
@@ -899,7 +996,7 @@ pub fn collect(cfg: &serde_json::Value) -> anyhow::Result<Collected> {
                             c.grads += row[2] as u64;
                             c.logps += row[3] as u64;
                             c.hess += row[4] as u64;
-                            chain.push(row[5..].to_vec());
+                            chain.push(row[first..].to_vec());
                         }
                     }
                 }
@@ -966,6 +1063,8 @@ fn consume(
     let mut adapted_seen = false;
     let mut dim = 0;
     let mut single = false;
+    // Where the parameters start in a row of draws.
+    let mut first = 5;
     loop {
         let Some(frame) = read_frame(out)? else {
             if !started {
@@ -983,6 +1082,7 @@ fn consume(
                     h.dim
                 );
                 dim = h.dim;
+                first = 5 + h.stats.len();
                 let target_columns;
                 let columns = match &stan {
                     Constrain::No => &h.param_names,
@@ -1047,11 +1147,12 @@ fn consume(
                         variables: None,
                         lp: names.lp.clone(),
                     };
-                    let block_cols = if hess {
+                    let mut block_cols = if hess {
                         vec!["n_hess__".to_string()]
                     } else {
                         vec![]
                     };
+                    block_cols.extend(stat_columns(&h.stats));
                     writers.push(ChainSink::create(
                         options,
                         &args.output_dir,
@@ -1110,9 +1211,10 @@ fn consume(
                     adapted_seen && n == writers.len(),
                     "laplace-jax sent draws out of order"
                 );
-                // lp, accept, three counts, then the parameters.
+                // lp, accept, three counts, the stat() values, then the
+                // parameters.
                 anyhow::ensure!(
-                    cols == 5 + dim,
+                    cols == first + dim,
                     "laplace-jax sent {cols} columns for {dim} parameters (laplace-jax and \
                      laplace-sample are different versions?)"
                 );
@@ -1135,15 +1237,16 @@ fn consume(
                         if hess {
                             sampler.push(count(row[4]));
                         }
+                        sampler.extend(row[5..first].iter().map(|&x| num(x)));
                         match &mut stan {
-                            Constrain::No => w.row(&sampler, &row[5..])?,
+                            Constrain::No => w.row(&sampler, &row[first..])?,
                             Constrain::Target(l, out) => {
-                                l.constrain(&row[5..], out);
+                                l.constrain(&row[first..], out);
                                 w.row(&sampler, out)?;
                             }
                             Constrain::Stan(s) => {
                                 s.model.param_constrain(
-                                    &row[5..],
+                                    &row[first..],
                                     true,
                                     true,
                                     &mut s.out,
@@ -1178,6 +1281,40 @@ fn consume(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The files used longest ago go first, down to half the limit.
+    #[test]
+    fn compiled_programs_are_pruned_by_last_use() {
+        let root = std::env::temp_dir().join(format!("laplace-prune-{}", std::process::id()));
+        let dir = compiled_dir(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        let now = std::time::SystemTime::now();
+        for (name, age) in [("old", 300), ("mid", 200), ("new", 100)] {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            f.set_len(100).unwrap();
+            let t = now - std::time::Duration::from_secs(age);
+            f.set_times(std::fs::FileTimes::new().set_accessed(t).set_modified(t))
+                .unwrap();
+        }
+        let left = || {
+            let mut v: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            v.sort();
+            v
+        };
+        prune(&dir, 300);
+        assert_eq!(left(), ["mid", "new", "old"]);
+        prune(&dir, 250);
+        assert_eq!(left(), ["new"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
         let mut v = vec![kind];

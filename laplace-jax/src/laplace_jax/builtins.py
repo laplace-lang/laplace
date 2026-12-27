@@ -877,7 +877,7 @@ def log1m_exp(x):
 
 
 def inv_logit(x):
-    return jax.nn.sigmoid(x)
+    return jax.nn.sigmoid(jnp.asarray(x, float))
 
 
 def logit(p):
@@ -898,7 +898,7 @@ def round(x):  # noqa: A001
 
 
 def Phi(x):
-    return jss.ndtr(x)
+    return jss.ndtr(jnp.asarray(x, float))
 
 
 def Phi_approx(x):

@@ -189,8 +189,11 @@ def or_(a, b):
 
 def idiv(a, b):
     """Integer division rounding toward zero, as in Stan and Rust (Python's
-    `//` rounds down). Python ints stay Python ints, so sizes stay static."""
+    `//` rounds down). Python ints stay Python ints, so sizes stay static.
+    Dividing by zero is reported by the check before it (`is_zero`)."""
     if isinstance(a, int) and isinstance(b, int):
+        if b == 0:
+            return 0
         q = abs(a) // abs(b)
         return q if (a >= 0) == (b >= 0) else -q
     return lax.div(integer(a), integer(b))
@@ -362,7 +365,45 @@ def no_error():
 
 def fail(err, cond, code: int):
     """`err`, or `code` if `cond` holds and nothing failed before."""
+    if cond is False:  # known when compiling: nothing to compute in the run
+        return err
     return jnp.where((err == 0) & jnp.asarray(cond), code, err).astype(int)
+
+
+def all_of(*conds):
+    """Do all of `conds` hold? False when one is known not to."""
+    if any(c is False for c in conds):
+        return False
+    out = jnp.asarray(True)
+    for c in conds:
+        out = out & jnp.asarray(c, bool)
+    return out
+
+
+def outside(x, *idx):
+    """Is a 1-based index of the vector or matrix `x` out of range? Each is
+    an int or an inclusive range `(lo, hi)` (`hi` None: to the end); an empty
+    range never is. A Python bool when all are known when compiling."""
+    out = False
+    for i, n in zip(idx, jnp.shape(x)):
+        lo, hi = i if isinstance(i, tuple) else (i, i)
+        hi = n if hi is None else hi
+        out = out | ((hi >= lo) & ((lo < 1) | (hi > n)))
+    return out
+
+
+def below(x, bound):
+    """Is an element of `x` less than `bound`, or NaN?"""
+    return ~jnp.all(jnp.asarray(x) >= bound)
+
+
+def above(x, bound):
+    """Is an element of `x` more than `bound`, or NaN?"""
+    return ~jnp.all(jnp.asarray(x) <= bound)
+
+
+def is_zero(n):
+    return n == 0
 
 
 # ---- growable arrays ---------------------------------------------------------------
@@ -421,8 +462,8 @@ def array_append(a: GrowArray, x):
     cap = capacity(a)
     x, over = _conform(_first(a.buf), x)
     ok = a.n < cap
+    # `drop` leaves a full buffer as it is, and the others are not copied.
     buf = _tree_map(lambda b, v: b.at[a.n].set(v, mode="drop"), a.buf, x)
-    buf = _tree_map(lambda new, old: jnp.where(ok, new, old), buf, a.buf)
     return GrowArray(buf, jnp.where(ok, a.n + 1, a.n)), (~ok) | over
 
 

@@ -40,6 +40,17 @@ own versions are its business, tagged with `laplace release`.
 - A Lapis function that calls itself without end is an error naming the
   function; it used to abort the process with every chain in it. Recursion
   can also go about four times as deep as before.
+- **The JAX backend checks what the CPU backend checks.** An index of a
+  vector or matrix out of range was moved to the nearest element, and a
+  value outside its declared `<lower=, upper=>` was accepted, so a wrong
+  kernel gave wrong draws with no error. Both now stop the run and name
+  the place in the kernel, in functions too. So does integer division by
+  zero. **A kernel with such a mistake, which ran on JAX before, now
+  stops.** Not checked: the condition of a `while`, and the functions of
+  a `target { }`.
+- `stat("name", x)` writes its `stat_name__` column on the JAX backend
+  too.
+- `inv_logit` and `Phi` take an integer on the JAX backend.
 
 ### Changed
 
@@ -49,6 +60,11 @@ own versions are its business, tagged with `laplace release`.
   for loops over the parameters, more with a dense metric, and nearly 10x
   for a kernel that keeps a long archive. Reading `q[i]` or assigning
   `v[i]` no longer copies the variables around it.
+- **A JAX run that was done before starts without compiling**: 2 s
+  instead of 6 for a short run. The compiled programs are kept in
+  laplace's cache folder, readable only by you and at most 512 MB. Set
+  `JAX_COMPILATION_CACHE_DIR` for a folder of your own, or
+  `JAX_ENABLE_COMPILATION_CACHE=false` for none.
 - **Writing a CSV is about twice as fast**, with the same bytes.
 - Clearer errors for `lib.f(x)` (write `lib::f(x)`), for a `[package]`
   header in laplace.toml, and for a copy of a higher-order function whose
