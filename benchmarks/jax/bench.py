@@ -180,6 +180,8 @@ def main() -> int:
     ap.add_argument("--work", default=str(HERE / "work"))
     args = ap.parse_args()
     work = Path(args.work)
+    # Programs compiled by an earlier benchmark would make "first" too fast.
+    shutil.rmtree(work / "jax-cache", ignore_errors=True)
     if not (HERE / "data").is_dir():
         subprocess.run([sys.executable, str(HERE / "make_data.py")], check=True)
     results = []
@@ -188,7 +190,10 @@ def main() -> int:
         run(model, CONFIGS[1], 10, 10, work)
         for cfg in CONFIGS:
             label, backend, kernel, chains, py, draws, precision = cfg
-            overhead, _ = run(model, cfg, 10, 10, work)
+            # Twice: the first compiles the JAX program, the second finds it
+            # in the cache, as the full run does.
+            first, _ = run(model, cfg, 10, 10, work)
+            again, _ = run(model, cfg, 10, 10, work)
             wall, out = run(model, cfg, 1000, draws, work)
             ess, rhat = diagnostics(read_draws(out))
             shutil.rmtree(out, ignore_errors=True)
@@ -199,10 +204,12 @@ def main() -> int:
                 "chains": chains,
                 "draws": draws,
                 "wall_s": round(wall, 2),
-                "overhead_s": round(overhead, 2),
+                "first_s": round(first, 2),
+                "again_s": round(again, 2),
                 "min_ess": round(ess, 1),
                 "max_rhat": round(rhat, 4),
                 "ess_per_s": round(ess / wall, 1),
+                "ess_per_s_first": round(ess / (wall + first - again), 1),
             }
             print(json.dumps(r), flush=True)
             results.append(r)
