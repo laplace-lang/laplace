@@ -1006,48 +1006,47 @@ fn check_summarizes_a_target() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// 0.7 renamed `.lapkernel` to `.lapis`: a sampler naming an old file (a
-/// kernel line, or a target's function file) still loads, and says so once
-/// per file.
+/// 1.0 reads `.lapis` only: a sampler naming a `.lapkernel` file (a kernel
+/// line, or a target's function file) is refused with the new name, and so
+/// is the file on its own.
 #[test]
-fn a_lapkernel_file_still_loads_with_a_rename_warning() {
+fn a_lapkernel_file_is_refused_with_its_new_name() {
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::copy(
-        format!("{}/rwm.lapis", kernels_dir()),
-        tmp.path().join("old.lapkernel"),
-    )
-    .unwrap();
-    std::fs::write(
-        tmp.path().join("m.lapkernel"),
-        "functions {\n  real f(vector y, real mu) { return normal_lpdf(y | mu, 1); }\n}\n",
-    )
-    .unwrap();
-    let warnings = |src: &str| -> Vec<String> {
-        SamplerFile::from_source("s.lapsampler", src.to_string(), tmp.path())
-            .unwrap_or_else(|es| panic!("{es:?}"))
-            .warnings
-            .iter()
-            .map(|w| w.to_string())
-            .filter(|w| w.contains("renamed .lapis"))
-            .collect()
+    let old = tmp.path().join("old.lapkernel");
+    std::fs::copy(format!("{}/rwm.lapis", kernels_dir()), &old).unwrap();
+    let refused = |src: &str| {
+        let Err(es) = SamplerFile::from_source("s.lapsampler", src.to_string(), tmp.path()) else {
+            panic!("a .lapkernel file was read");
+        };
+        let text: Vec<String> = es.iter().map(|e| e.to_string()).collect();
+        let text = text.join("\n");
+        assert!(text.contains("s.lapsampler:"), "{text}");
+        assert!(text.contains("rename the file to old.lapis"), "{text}");
     };
-    let kernel = warnings("sampler s {\n  kernel { rest : ./old.lapkernel }\n}\n");
-    // The kernel, and the file beside it whose shared functions it reads.
-    assert_eq!(kernel.len(), 2, "{kernel:#?}");
-    assert!(
-        kernel[0].ends_with("help: rename the file to old.lapis"),
-        "{kernel:#?}"
-    );
-    assert!(
-        kernel[1].ends_with("help: rename the file to m.lapis"),
-        "{kernel:#?}"
-    );
-    let target = warnings(
+    refused("sampler s {\n  kernel { rest : ./old.lapkernel }\n}\n");
+    refused(
         "sampler s {\n  kernel { rest : rwm() }\n  target {\n    data { int N; vector[N] y; }\n    \
-         parameters { real mu; }\n    log_density = ./m.lapkernel::f(y, mu);\n  }\n}\n",
+         parameters { real mu; }\n    log_density = ./old.lapkernel::f(y, mu);\n  }\n}\n",
     );
-    assert_eq!(target.len(), 1, "{target:#?}");
-    assert!(target[0].contains("m.lapkernel:1:1: the .lapkernel extension is renamed .lapis"));
+    let e = crate::runner::Sampler::from_arg(old.to_str().unwrap(), &[])
+        .err()
+        .unwrap();
+    assert!(
+        e.to_string().contains("rename the file to old.lapis"),
+        "{e}"
+    );
+    // A kernel that needs the functions of an old file beside it.
+    let k = tmp.path().join("k.lapis");
+    std::fs::write(
+        &k,
+        "kernel k {\n  step {\n    vector[dim] z = shift(q);\n    propose(z);\n  }\n}\n",
+    )
+    .unwrap();
+    let e = crate::runner::Sampler::from_arg(k.to_str().unwrap(), &[])
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(e.contains("old.lapkernel (rename it to .lapis)"), "{e}");
 }
 
 /// S3: `laplace doc` shows what a model package exports: its `pub`

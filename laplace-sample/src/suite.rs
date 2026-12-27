@@ -386,7 +386,7 @@ pub fn conventional_config(kernel_file: &Path) -> PathBuf {
 pub fn config_hint(name: &str) -> String {
     let path = Path::new(name);
     match path.extension().and_then(|e| e.to_str()) {
-        Some(e) if laplace::package::is_lapis_extension(e) || e == "lapsampler" => {
+        Some("lapis" | "lapsampler") => {
             let config = conventional_config(path);
             // `kernels/../tests/x.test.toml` reads better without the `..`.
             let shown = config.to_string_lossy().replace("kernels/../", "");

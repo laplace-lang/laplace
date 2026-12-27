@@ -78,6 +78,15 @@ pub fn package_functions(
             Err(_) => out.skipped.push(l),
         }
     }
+    // Files 1.0 no longer reads: named if a function turns out missing.
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut old: Vec<String> = entries
+        .filter(|e| laplace::package::old_extension_error(&e.path()).is_some())
+        .map(|e| label(&e.file_name().to_string_lossy()))
+        .map(|l| format!("{l} (rename it to .lapis)"))
+        .collect();
+    old.sort();
+    out.skipped.extend(old);
     out
 }
 
@@ -111,6 +120,9 @@ impl LapisFile {
 
     /// [`LapisFile::load`], with imports resolved in `scope`.
     pub fn load_in(path: &Path, scope: Option<&ImportScope>) -> anyhow::Result<Self> {
+        if let Some(m) = laplace::package::old_extension_error(path) {
+            anyhow::bail!("{}: {m}", path.display());
+        }
         let source = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
@@ -188,10 +200,6 @@ impl LapisFile {
             dim,
             &Registry::standard(),
         )
-        .map(|mut checked| {
-            checked.warnings.extend(self.legacy_extension_warnings());
-            checked
-        })
         .map_err(|es| {
             if self.package_skipped.is_empty() {
                 return errors(es);
@@ -203,19 +211,6 @@ impl LapisFile {
                 self.package_skipped.join(", ")
             )
         })
-    }
-
-    /// 0.7 renamed `.lapkernel` to `.lapis`: one warning for this file and
-    /// one for each package file it reads that still has the old name.
-    pub fn legacy_extension_warnings(&self) -> Vec<super::LapError> {
-        let start = super::ast::Span { line: 1, col: 1 };
-        std::iter::once(self.path.as_str())
-            .chain(self.package_sources.iter().map(|(label, _)| label.as_str()))
-            .filter_map(|f| {
-                laplace::package::legacy_extension_message(f)
-                    .map(|m| super::LapError::new(f, start, m))
-            })
-            .collect()
     }
 
     /// A kernel, or (A5) a file of shared functions only.

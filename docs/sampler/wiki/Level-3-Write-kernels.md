@@ -4,7 +4,7 @@
 
 A `.lapis` file is one MCMC transition, written in **Lapis**, laplace's
 small Stan-like language. (Before laplace 0.7 the extension was
-`.lapkernel`. Those files still run, with a warning, until laplace 1.0.)
+`.lapkernel`. Laplace 1.0 no longer reads those files: rename them.)
 laplace-sample interprets it, and BridgeStan supplies the model's log
 density and gradient. Every kernel you run is readable source, and its hash
 is recorded in the CSV of every run that used it.
