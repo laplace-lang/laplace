@@ -169,6 +169,11 @@ pub trait Kernel {
     ) -> anyhow::Result<StepInfo>;
 
     fn tuning(&self) -> Tuning;
+    /// `tuning().step_size`, for the callers that ask before every step. A
+    /// kernel with a metric implements it, so the metric is not copied.
+    fn step_size(&self) -> Option<f64> {
+        self.tuning().step_size
+    }
     fn set_tuning(&mut self, tuning: &Tuning) -> anyhow::Result<()>;
 
     /// True when the kernel runs its own warmup adaptation (nuts-rs) and the

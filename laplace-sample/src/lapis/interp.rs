@@ -11,6 +11,7 @@
 //! scalar-vector arithmetic applies the scalar to each element, and `x ^ 2`
 //! with a literal integer 2 is `x * x` (other exponents use `powf`).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -45,7 +46,73 @@ enum Flow {
     Continue,
 }
 
-type Scope = HashMap<String, Value>;
+/// The names one block declares. A scope holds a handful, so a scan beats
+/// hashing. Names and tuning values are borrowed for as long as the step
+/// runs: a dense metric is never copied to be read.
+#[derive(Default)]
+pub(crate) struct Scope<'k>(Vec<(&'k str, Cow<'k, Value>)>);
+
+impl<'k> Scope<'k> {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, name: &str) -> Option<&Value> {
+        self.0.iter().find(|(n, _)| *n == name).map(|(_, v)| &**v)
+    }
+
+    fn get_mut(&mut self, name: &str) -> Option<&mut Value> {
+        self.0
+            .iter_mut()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v.to_mut())
+    }
+
+    fn insert(&mut self, name: &'k str, value: Value) {
+        match self.get_mut(name) {
+            Some(slot) => *slot = value,
+            None => self.0.push((name, Cow::Owned(value))),
+        }
+    }
+
+    fn take(&mut self, name: &str) -> Option<Value> {
+        let at = self.0.iter().position(|(n, _)| *n == name)?;
+        Some(self.0.swap_remove(at).1.into_owned())
+    }
+}
+
+/// The innermost variable called `name`.
+fn find<'s>(scopes: &'s [Scope<'_>], name: &str) -> Option<&'s Value> {
+    scopes.iter().rev().find_map(|s| s.get(name))
+}
+
+/// A number written out or held by a variable, read where it is: most
+/// operands and nearly every index.
+fn plain_number(e: &Expr, scopes: &[Scope<'_>]) -> Option<Value> {
+    match &e.kind {
+        ExprKind::Int(i) => Some(Value::Int(*i)),
+        ExprKind::Real(x) => Some(Value::Real(*x)),
+        ExprKind::Var(name) => match find(scopes, name)? {
+            Value::Int(i) => Some(Value::Int(*i)),
+            Value::Real(x) => Some(Value::Real(*x)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+thread_local! {
+    /// How much of this thread's stack nested user-function calls may take,
+    /// in bytes: by default half of what a Rust thread has. Running out ends
+    /// the whole process, not just the chain. Counting calls instead would
+    /// not do: how much one takes depends on its body and on the build.
+    static CALL_STACK: std::cell::Cell<usize> = const { std::cell::Cell::new(1 << 20) };
+}
+
+/// Let nested user-function calls take `bytes` of this thread's stack.
+pub(crate) fn allow_call_stack(bytes: usize) {
+    CALL_STACK.set(bytes);
+}
 
 pub struct Interp {
     pub checked: Arc<Checked>,
@@ -58,6 +125,8 @@ pub struct Interp {
     /// How deep in user-function calls the interpreter is: a function sees
     /// only its parameters, so only at depth 0 is `scopes[1]` the state.
     fn_depth: std::cell::Cell<usize>,
+    /// Where on the stack the outermost user-function call started.
+    stack_base: std::cell::Cell<usize>,
     /// The file of each user function being run, innermost last: `Some`
     /// for a shared function from another file (A5).
     fn_files: std::cell::RefCell<Vec<Option<String>>>,
@@ -83,6 +152,7 @@ impl Interp {
             funs,
             stats: Default::default(),
             fn_depth: Default::default(),
+            stack_base: Default::default(),
             fn_files: Default::default(),
             draws: Default::default(),
         }
@@ -155,7 +225,7 @@ impl Interp {
                     )
                 }
             };
-            scopes[0].insert(d.name.clone(), v.clone());
+            scopes[0].insert(&d.name, v.clone());
             out.push(v);
         }
         Ok(out)
@@ -183,29 +253,15 @@ impl Interp {
         Ok(v)
     }
 
-    fn base_scopes(&self, tuning: &[Value], state: &[Value]) -> Vec<Scope> {
-        let k = &self.checked.kernel;
-        let t: Scope = k
-            .tuning
+    /// The tuning values (borrowed) and an empty scope for the state.
+    fn base_scopes<'k>(&'k self, tuning: &'k [Value]) -> Vec<Scope<'k>> {
+        let declared = &self.checked.kernel.tuning;
+        let tuning = declared
             .iter()
             .zip(tuning)
-            .map(|(d, v)| (d.name.clone(), v.clone()))
+            .map(|(d, v)| (d.name.as_str(), Cow::Borrowed(v)))
             .collect();
-        let s: Scope = k
-            .state
-            .iter()
-            .zip(state)
-            .map(|(d, v)| (d.name.clone(), v.clone()))
-            .collect();
-        vec![t, s]
-    }
-
-    fn save_state(&self, scopes: &[Scope], state: &mut [Value]) {
-        for (d, slot) in self.checked.kernel.state.iter().zip(state.iter_mut()) {
-            if let Some(v) = scopes[1].get(&d.name) {
-                *slot = v.clone();
-            }
-        }
+        vec![Scope(tuning), Scope::new()]
     }
 
     /// Initial state variables (their initializers, then `init { }`).
@@ -217,7 +273,7 @@ impl Interp {
         tuning: &[Value],
     ) -> Result<Vec<Value>, LapError> {
         let k = &self.checked.kernel;
-        let mut scopes = self.base_scopes(tuning, &[]);
+        let mut scopes = self.base_scopes(tuning);
         for d in &k.state {
             let v = match &d.init {
                 Some(e) => {
@@ -226,18 +282,18 @@ impl Interp {
                 }
                 None => self.zero(&d.ty, &mut scopes, ctx, d.span)?,
             };
-            scopes[1].insert(d.name.clone(), v);
+            scopes[1].insert(&d.name, v);
         }
-        let mut state: Vec<Value> = k.state.iter().map(|d| scopes[1][&d.name].clone()).collect();
         if let Some(b) = &k.init {
-            scopes = self.base_scopes(tuning, &state);
             match self.block(b, &mut scopes, ctx)? {
                 Flow::Normal => {}
                 _ => unreachable!("checked: no return/terminal in init"),
             }
-            self.save_state(&scopes, &mut state);
         }
-        Ok(state)
+        Ok(k.state
+            .iter()
+            .map(|d| scopes[1].take(&d.name).expect("declared above"))
+            .collect())
     }
 
     /// Run `step { }` once. State variables are updated in place.
@@ -251,14 +307,14 @@ impl Interp {
         let step = k.step.as_ref().expect("checked: has step");
         // The state moves into the step's scope and back, never copied: a
         // growable archive (E4) can be large.
-        let mut scopes = self.base_scopes(tuning, &[]);
+        let mut scopes = self.base_scopes(tuning);
         for (d, slot) in k.state.iter().zip(state.iter_mut()) {
-            scopes[1].insert(d.name.clone(), std::mem::replace(slot, Value::Void));
+            scopes[1].insert(&d.name, std::mem::replace(slot, Value::Void));
         }
         self.stats.borrow_mut().clear();
         let flow = self.block(step, &mut scopes, ctx);
         for (d, slot) in k.state.iter().zip(state.iter_mut()) {
-            if let Some(v) = scopes[1].remove(&d.name) {
+            if let Some(v) = scopes[1].take(&d.name) {
                 *slot = v;
             }
         }
@@ -275,10 +331,10 @@ impl Interp {
 
     // ---- statements ------------------------------------------------------------
 
-    fn block(
+    fn block<'k>(
         &self,
-        b: &Block,
-        scopes: &mut Vec<Scope>,
+        b: &'k Block,
+        scopes: &mut Vec<Scope<'k>>,
         ctx: &mut Ctx<'_, '_>,
     ) -> Result<Flow, LapError> {
         scopes.push(Scope::new());
@@ -300,10 +356,10 @@ impl Interp {
         Ok(out)
     }
 
-    fn scoped(
+    fn scoped<'k>(
         &self,
-        s: &Stmt,
-        scopes: &mut Vec<Scope>,
+        s: &'k Stmt,
+        scopes: &mut Vec<Scope<'k>>,
         ctx: &mut Ctx<'_, '_>,
     ) -> Result<Flow, LapError> {
         scopes.push(Scope::new());
@@ -312,10 +368,10 @@ impl Interp {
         r
     }
 
-    fn stmt(
+    fn stmt<'k>(
         &self,
-        s: &Stmt,
-        scopes: &mut Vec<Scope>,
+        s: &'k Stmt,
+        scopes: &mut Vec<Scope<'k>>,
         ctx: &mut Ctx<'_, '_>,
     ) -> Result<Flow, LapError> {
         match s {
@@ -330,7 +386,7 @@ impl Interp {
                 if d.init.is_some() {
                     self.check_bounds(&d.bounds, &v, scopes, ctx, &d.name)?;
                 }
-                scopes.last_mut().unwrap().insert(d.name.clone(), v);
+                scopes.last_mut().unwrap().insert(&d.name, v);
                 Ok(Flow::Normal)
             }
             Stmt::Block(b) => self.block(b, scopes, ctx),
@@ -455,7 +511,7 @@ impl Interp {
                     match t {
                         DestructTarget::Declare(ty, name, sp) => {
                             let v = self.conform(ty, v, scopes, ctx, *sp, name)?;
-                            scopes.last_mut().unwrap().insert(name.clone(), v);
+                            scopes.last_mut().unwrap().insert(name, v);
                         }
                         DestructTarget::Existing(name, sp) => {
                             let lv = LValue::plain(name.clone(), *sp);
@@ -482,7 +538,7 @@ impl Interp {
                 let lo = self.int(lo, scopes, ctx)?;
                 let hi = self.int(hi, scopes, ctx)?;
                 for i in lo..=hi {
-                    scopes.push(Scope::from([(var.clone(), Value::Int(i))]));
+                    scopes.push(Scope(vec![(var, Cow::Owned(Value::Int(i)))]));
                     let f = self.stmt(body, scopes, ctx);
                     scopes.pop();
                     match f? {
@@ -548,12 +604,11 @@ impl Interp {
         &self,
         lv: &LValue,
         v: Value,
-        scopes: &mut [Scope],
+        scopes: &mut Vec<Scope<'_>>,
         ctx: &mut Ctx<'_, '_>,
     ) -> Result<(), LapError> {
         if let Some(slice) = &lv.slice {
-            let mut sc = scopes.to_vec();
-            let idx = self.slice_indices(slice, &mut sc, ctx)?;
+            let idx = self.slice_indices(slice, scopes, ctx)?;
             self.warmup_guard(&lv.name, scopes, ctx, lv.span)?;
             let slot = scopes
                 .iter_mut()
@@ -565,8 +620,7 @@ impl Interp {
         let idx = if lv.index.is_empty() {
             vec![]
         } else {
-            let mut sc = scopes.to_vec();
-            self.indices(&lv.index, &mut sc, ctx)?
+            self.indices(&lv.index, scopes, ctx)?
         };
         self.warmup_guard(&lv.name, scopes, ctx, lv.span)?;
         let slot = scopes
@@ -645,7 +699,7 @@ impl Interp {
     fn warmup_guard(
         &self,
         name: &str,
-        scopes: &[Scope],
+        scopes: &[Scope<'_>],
         ctx: &Ctx<'_, '_>,
         span: Span,
     ) -> Result<(), LapError> {
@@ -655,7 +709,7 @@ impl Interp {
         {
             return Ok(());
         }
-        let holder = scopes.iter().rposition(|s| s.contains_key(name));
+        let holder = scopes.iter().rposition(|s| s.get(name).is_some());
         if holder == Some(1) && scopes.len() >= 2 {
             return Err(self.err(
                 span,
@@ -692,7 +746,7 @@ impl Interp {
     fn runtime_ty(
         &self,
         t: &TypeExpr,
-        scopes: &mut Vec<Scope>,
+        scopes: &mut Vec<Scope<'_>>,
         ctx: &mut Ctx<'_, '_>,
     ) -> Result<Ty, LapError> {
         Ok(match t {
@@ -738,7 +792,7 @@ impl Interp {
         &self,
         e: &Expr,
         what: &str,
-        scopes: &mut Vec<Scope>,
+        scopes: &mut Vec<Scope<'_>>,
         ctx: &mut Ctx<'_, '_>,
     ) -> Result<usize, LapError> {
         let n = self.int(e, scopes, ctx)?;
@@ -809,7 +863,7 @@ impl Interp {
     fn size_of(
         &self,
         e: &Expr,
-        scopes: &mut Vec<Scope>,
+        scopes: &mut Vec<Scope<'_>>,
         ctx: &mut Ctx<'_, '_>,
     ) -> Result<usize, LapError> {
         let n = self.int(e, scopes, ctx)?;
@@ -821,7 +875,7 @@ impl Interp {
         &self,
         ty: &TypeExpr,
         v: Value,
-        scopes: &mut Vec<Scope>,
+        scopes: &mut Vec<Scope<'_>>,
         ctx: &mut Ctx<'_, '_>,
         span: Span,
         name: &str,
@@ -890,7 +944,7 @@ impl Interp {
     fn zero(
         &self,
         ty: &TypeExpr,
-        scopes: &mut Vec<Scope>,
+        scopes: &mut Vec<Scope<'_>>,
         ctx: &mut Ctx<'_, '_>,
         span: Span,
     ) -> Result<Value, LapError> {
@@ -936,7 +990,7 @@ impl Interp {
         &self,
         b: &Bounds,
         v: &Value,
-        scopes: &mut Vec<Scope>,
+        scopes: &mut Vec<Scope<'_>>,
         ctx: &mut Ctx<'_, '_>,
         name: &str,
     ) -> Result<(), LapError> {
@@ -965,11 +1019,11 @@ impl Interp {
     fn lookup(
         &self,
         name: &str,
-        scopes: &[Scope],
+        scopes: &[Scope<'_>],
         ctx: &mut Ctx<'_, '_>,
         span: Span,
     ) -> Result<Value, LapError> {
-        if let Some(v) = scopes.iter().rev().find_map(|s| s.get(name)) {
+        if let Some(v) = find(scopes, name) {
             return Ok(v.clone());
         }
         match self.natives.get(name) {
@@ -995,7 +1049,7 @@ impl Interp {
     fn truthy(
         &self,
         e: &Expr,
-        scopes: &mut Vec<Scope>,
+        scopes: &mut Vec<Scope<'_>>,
         ctx: &mut Ctx<'_, '_>,
     ) -> Result<bool, LapError> {
         Ok(self.real(e, scopes, ctx)? != 0.0)
@@ -1004,9 +1058,12 @@ impl Interp {
     fn real(
         &self,
         e: &Expr,
-        scopes: &mut Vec<Scope>,
+        scopes: &mut Vec<Scope<'_>>,
         ctx: &mut Ctx<'_, '_>,
     ) -> Result<f64, LapError> {
+        if let Some(x) = plain_number(e, scopes).and_then(|v| v.as_real()) {
+            return Ok(x);
+        }
         let v = self.eval(e, scopes, ctx)?;
         v.as_real()
             .ok_or_else(|| self.err(e.span, format!("expected a number, got {}", v.type_name())))
@@ -1015,9 +1072,12 @@ impl Interp {
     fn int(
         &self,
         e: &Expr,
-        scopes: &mut Vec<Scope>,
+        scopes: &mut Vec<Scope<'_>>,
         ctx: &mut Ctx<'_, '_>,
     ) -> Result<i64, LapError> {
+        if let Some(x) = plain_number(e, scopes).and_then(|v| v.as_int()) {
+            return Ok(x);
+        }
         let v = self.eval(e, scopes, ctx)?;
         v.as_int()
             .ok_or_else(|| self.err(e.span, format!("expected an int, got {}", v.type_name())))
@@ -1026,7 +1086,7 @@ impl Interp {
     fn indices(
         &self,
         idx: &[Expr],
-        scopes: &mut Vec<Scope>,
+        scopes: &mut Vec<Scope<'_>>,
         ctx: &mut Ctx<'_, '_>,
     ) -> Result<Vec<i64>, LapError> {
         idx.iter().map(|e| self.int(e, scopes, ctx)).collect()
@@ -1051,7 +1111,7 @@ impl Interp {
         b: &Expr,
         idx: &[Expr],
         base: Option<&Value>,
-        scopes: &mut Vec<Scope>,
+        scopes: &mut Vec<Scope<'_>>,
         ctx: &mut Ctx<'_, '_>,
         span: Span,
     ) -> Result<Option<Value>, LapError> {
@@ -1062,11 +1122,7 @@ impl Interp {
         let ExprKind::Var(name) = &i.kind else {
             return Ok(None);
         };
-        let is_array = scopes
-            .iter()
-            .rev()
-            .find_map(|s| s.get(name))
-            .is_some_and(|v| matches!(v, Value::Array { .. }));
+        let is_array = find(scopes, name).is_some_and(|v| matches!(v, Value::Array { .. }));
         if !is_array {
             return Ok(None);
         }
@@ -1117,7 +1173,7 @@ impl Interp {
     fn slice_indices(
         &self,
         idx: &[Idx],
-        scopes: &mut Vec<Scope>,
+        scopes: &mut Vec<Scope<'_>>,
         ctx: &mut Ctx<'_, '_>,
     ) -> Result<Vec<RtIdx>, LapError> {
         idx.iter()
@@ -1306,7 +1362,7 @@ impl Interp {
     fn args(
         &self,
         args: &[Expr],
-        scopes: &mut Vec<Scope>,
+        scopes: &mut Vec<Scope<'_>>,
         ctx: &mut Ctx<'_, '_>,
     ) -> Result<Vec<Value>, LapError> {
         args.iter().map(|a| self.eval(a, scopes, ctx)).collect()
@@ -1315,7 +1371,7 @@ impl Interp {
     pub(crate) fn eval(
         &self,
         e: &Expr,
-        scopes: &mut Vec<Scope>,
+        scopes: &mut Vec<Scope<'_>>,
         ctx: &mut Ctx<'_, '_>,
     ) -> Result<Value, LapError> {
         match &e.kind {
@@ -1338,12 +1394,18 @@ impl Interp {
                         return Ok(found);
                     }
                     let idx = self.indices(idx, scopes, ctx)?;
-                    if let Some(v) = scopes.iter().rev().find_map(|s| s.get(n)) {
+                    if let Some(v) = find(scopes, n) {
                         return self.index(v, &idx, e.span);
                     }
                     // C3: `others[i, j]`, `shared_archive[...]` in place.
                     if let Some(v) = ctx.population.and_then(|p| p.get(n)) {
                         return self.index(v, &idx, e.span);
+                    }
+                    if let ("metric", Some(m)) = (n.as_str(), ctx.metric) {
+                        return self.index(m, &idx, e.span);
+                    }
+                    if let (Some(xs), [i]) = (ctx.context_vector(n), &idx[..]) {
+                        return Ok(Value::Real(xs[self.pos(*i, xs.len(), e.span)?]));
                     }
                     let base = self.eval(b, scopes, ctx)?;
                     return self.index(&base, &idx, e.span);
@@ -1368,18 +1430,18 @@ impl Interp {
                 } else {
                     self.eval(b, scopes, ctx)?
                 };
-                let file = match self.fn_files.borrow().last() {
-                    Some(Some(f)) => f.clone(),
-                    _ => self.checked.file.clone(),
-                };
                 match v {
-                    Value::Int(i)
-                        if self
-                            .checked
-                            .real_conds
-                            .contains(&(file, e.span.line, e.span.col)) =>
-                    {
-                        Ok(Value::Real(i as f64))
+                    Value::Int(i) => {
+                        let file = match self.fn_files.borrow().last() {
+                            Some(Some(f)) => f.clone(),
+                            _ => self.checked.file.clone(),
+                        };
+                        let at = (file, e.span.line, e.span.col);
+                        Ok(if self.checked.real_conds.contains(&at) {
+                            Value::Real(i as f64)
+                        } else {
+                            v
+                        })
                     }
                     v => Ok(v),
                 }
@@ -1471,9 +1533,7 @@ impl Interp {
                 ) = (name.as_str(), &args[..])
                 {
                     if !self.funs.contains_key("size") {
-                        if let Some(Value::Array { items, .. }) =
-                            scopes.iter().rev().find_map(|s| s.get(n))
-                        {
+                        if let Some(Value::Array { items, .. }) = find(scopes, n) {
                             return Ok(Value::Int(items.len() as i64));
                         }
                     }
@@ -1509,8 +1569,24 @@ impl Interp {
         ctx: &mut Ctx<'_, '_>,
         span: Span,
     ) -> Result<Value, LapError> {
+        // The address of a local is how far down the stack this call is.
+        let marker = 0u8;
+        let here = std::ptr::from_ref(&marker).addr();
+        if self.fn_depth.get() == 0 {
+            self.stack_base.set(here);
+        } else if self.stack_base.get().abs_diff(here) > CALL_STACK.get() {
+            return Err(self.err(
+                span,
+                format!(
+                    "function `{}` calls itself too deeply: {} calls are nested here. help: give \
+                     the recursion a case that returns, or write a loop",
+                    f.name,
+                    self.fn_depth.get()
+                ),
+            ));
+        }
         // A function sees its parameters, other functions and built-ins.
-        let scope: Scope = f
+        let params = f
             .params
             .iter()
             .zip(vals)
@@ -1519,10 +1595,10 @@ impl Interp {
                     (TypeExpr::Real, Value::Int(i)) => Value::Real(i as f64),
                     (_, v) => v,
                 };
-                (n.clone(), v)
+                (n.as_str(), Cow::Owned(v))
             })
             .collect();
-        let mut scopes = vec![scope];
+        let mut scopes = vec![Scope(params)];
         self.fn_depth.set(self.fn_depth.get() + 1);
         self.fn_files.borrow_mut().push(f.origin.clone());
         let flow = self.block(&f.body, &mut scopes, ctx);

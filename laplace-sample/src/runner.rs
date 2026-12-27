@@ -102,6 +102,24 @@ pub fn initial_state(
     }
 }
 
+/// The stack of a thread that runs chains: room for a kernel's recursive
+/// functions. Only the part that is used takes memory.
+const CHAIN_STACK: usize = 16 << 20;
+
+/// Start a thread that runs chains (every command's chains run in one).
+pub(crate) fn spawn_chains<'scope, T: Send + 'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    run: impl FnOnce() -> T + Send + 'scope,
+) -> std::thread::ScopedJoinHandle<'scope, T> {
+    std::thread::Builder::new()
+        .stack_size(CHAIN_STACK)
+        .spawn_scoped(scope, || {
+            crate::lapis::interp::allow_call_stack(CHAIN_STACK / 2);
+            run()
+        })
+        .expect("the system can start another thread")
+}
+
 /// What a finished chain reports beyond its draws.
 #[derive(Clone, Debug)]
 pub struct ChainSummary {
@@ -137,12 +155,21 @@ pub fn run_chain(
     let (mut warmup_grads, mut draw_grads) = (0, 0);
     let (mut warmup_logps, mut draw_logps) = (0, 0);
     let (mut warmup_hess, mut draw_hess) = (0, 0);
+    let mut tuning: Option<Tuning> = None;
     for it in 0..warmup + draws {
         if it == warmup {
             kernel.end_warmup()?;
             on_end_of_warmup(&*kernel)?;
         }
-        let tuning = kernel.tuning();
+        // The tuning a saved step uses. It is frozen after warmup, and a
+        // dense metric is large, so it is read once; nuts() settles on its
+        // final step size in the first saved step, hence the comparison.
+        if it >= warmup {
+            let step_size = kernel.step_size();
+            if tuning.as_ref().is_none_or(|t| t.step_size != step_size) {
+                tuning = Some(kernel.tuning());
+            }
+        }
         let info = kernel.step(&mut state, &mut ev, rng)?;
         if it < warmup {
             warmup_grads += info.n_grad;
@@ -152,7 +179,7 @@ pub fn run_chain(
             draw_grads += info.n_grad;
             draw_logps += info.n_logp;
             draw_hess += info.n_hess;
-            on_draw(&state, &info, &tuning)?;
+            on_draw(&state, &info, tuning.as_ref().expect("read above"))?;
         }
     }
     if draws == 0 {

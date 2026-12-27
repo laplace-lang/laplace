@@ -735,6 +735,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "toml",
+ "zmij",
 ]
 
 [[package]]

@@ -120,6 +120,15 @@ impl Default for Phase {
 }
 
 impl<'a, 't> Ctx<'a, 't> {
+    /// `q` or `grad` in place, to read one element without copying them all.
+    pub fn context_vector(&self, name: &str) -> Option<&'a [f64]> {
+        match name {
+            "q" => self.state.map(|s| s.q.as_slice()),
+            "grad" => self.state.and_then(|s| s.grad.as_deref()),
+            _ => None,
+        }
+    }
+
     fn state(&self) -> Result<&ChainState, String> {
         self.state
             .ok_or_else(|| "needs a running chain".to_string())

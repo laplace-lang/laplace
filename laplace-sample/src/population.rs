@@ -528,7 +528,7 @@ pub(crate) fn run_population(inp: Inputs) -> anyhow::Result<Outcome> {
     std::thread::scope(|s| {
         for w in 0..plan.workers {
             let (plan, shared) = (&plan, &shared);
-            s.spawn(move || worker(w, plan, shared));
+            crate::runner::spawn_chains(s, move || worker(w, plan, shared));
         }
     });
     if let Some((g, e)) = shared.error.into_inner().unwrap() {

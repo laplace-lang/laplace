@@ -885,6 +885,9 @@ impl Kernel for Adapt {
     fn tuning(&self) -> Tuning {
         self.inner.tuning()
     }
+    fn step_size(&self) -> Option<f64> {
+        self.inner.step_size()
+    }
     fn set_tuning(&mut self, t: &Tuning) -> anyhow::Result<()> {
         self.inner.set_tuning(t)
     }

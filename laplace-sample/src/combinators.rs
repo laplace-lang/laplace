@@ -130,7 +130,7 @@ impl Kernel for On {
         );
         let mut bs = self.block_state(state);
         let old = bs.q.clone();
-        let step_size = self.inner.tuning().step_size;
+        let step_size = self.inner.step_size();
         ev.set_view(Some(self.view(state)));
         let r = self.inner.step(&mut bs, ev, rng);
         ev.set_view(None);
@@ -174,6 +174,9 @@ impl Kernel for On {
 
     fn tuning(&self) -> Tuning {
         self.inner.tuning()
+    }
+    fn step_size(&self) -> Option<f64> {
+        self.inner.step_size()
     }
     fn set_tuning(&mut self, t: &Tuning) -> anyhow::Result<()> {
         self.inner.set_tuning(t)
@@ -455,6 +458,9 @@ impl Kernel for Repeat {
     }
     fn tuning(&self) -> Tuning {
         self.inner.tuning()
+    }
+    fn step_size(&self) -> Option<f64> {
+        self.inner.step_size()
     }
     fn set_tuning(&mut self, t: &Tuning) -> anyhow::Result<()> {
         self.inner.set_tuning(t)

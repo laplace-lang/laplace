@@ -448,7 +448,7 @@ pub fn run_sbc(
     let results: Vec<anyhow::Result<Vec<Ranked>>> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..workers)
             .map(|_| {
-                sc.spawn(|| -> anyhow::Result<Vec<Ranked>> {
+                crate::runner::spawn_chains(sc, || -> anyhow::Result<Vec<Ranked>> {
                     let mut mine = vec![];
                     loop {
                         let r = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -214,6 +214,29 @@ pub fn num(x: f64) -> String {
     }
 }
 
+/// [`num`], appended to `out` without allocating: most of the time a run
+/// with thousands of generated quantities takes is spent here. The bytes are
+/// those of `num`: the fast formatter differs from Rust's in writing `1.0`
+/// for `1` and an exponent for the very large and very small, and in ties.
+fn push_num(out: &mut Vec<u8>, x: f64) {
+    if !x.is_finite() {
+        out.extend_from_slice(num(x).as_bytes());
+        return;
+    }
+    let mut buffer = zmij::Buffer::new();
+    let s = buffer.format_finite(x);
+    // Two shortest decimals can be equally close to `x`, and the formatters
+    // choose differently. That needs an `x` whose last binary digit is just
+    // below the last decimal one, at most 23 places after the point here,
+    // and not a whole number (their doubles are too far apart for it).
+    let may_tie = x.fract() != 0.0 && (x * (1u64 << 23) as f64).fract() == 0.0;
+    if may_tie || s.contains('e') {
+        out.extend_from_slice(num(x).as_bytes());
+    } else {
+        out.extend_from_slice(s.strip_suffix(".0").unwrap_or(s).as_bytes());
+    }
+}
+
 fn opt_f(x: Option<f64>) -> String {
     x.map(num).unwrap_or_else(|| "NaN".to_string())
 }
@@ -337,6 +360,8 @@ pub fn sampler_values(lp: f64, info: &StepInfo, tuning: &Tuning) -> Vec<String> 
 
 pub struct Writer<W: Write> {
     out: W,
+    /// The row being built, kept for its capacity.
+    line: Vec<u8>,
 }
 
 impl<W: Write> Writer<W> {
@@ -359,7 +384,7 @@ impl<W: Write> Writer<W> {
         cols.extend(block_cols.iter().cloned());
         cols.extend(param_names.iter().cloned());
         writeln!(out, "{}", cols.join(","))?;
-        Ok(Self { out })
+        Ok(Self { out, line: vec![] })
     }
 
     pub fn comment_lines(&mut self, lines: &[String]) -> std::io::Result<()> {
@@ -370,19 +395,19 @@ impl<W: Write> Writer<W> {
     }
 
     pub fn row(&mut self, sampler: &[String], params: &[f64]) -> std::io::Result<()> {
-        let mut first = true;
-        for v in sampler {
-            if !first {
-                self.out.write_all(b",")?;
+        self.line.clear();
+        for (i, v) in sampler.iter().enumerate() {
+            if i > 0 {
+                self.line.push(b',');
             }
-            first = false;
-            self.out.write_all(v.as_bytes())?;
+            self.line.extend_from_slice(v.as_bytes());
         }
         for p in params {
-            self.out.write_all(b",")?;
-            self.out.write_all(num(*p).as_bytes())?;
+            self.line.push(b',');
+            push_num(&mut self.line, *p);
         }
-        self.out.write_all(b"\n")
+        self.line.push(b'\n');
+        self.out.write_all(&self.line)
     }
 
     /// CmdStan's timing block closes the file. CmdStanPy counts the draws
@@ -413,6 +438,62 @@ mod tests {
 
     /// E1: CmdStan's layouts. Diagonal: one line. Dense (`metric=dense_e`):
     /// `# Elements of inverse mass matrix:` and one line per row.
+    #[test]
+    fn the_fast_formatter_writes_the_same_bytes() {
+        use rand::{RngExt, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        let special = [
+            0.0,
+            -0.0,
+            1.0,
+            -3.0,
+            0.1,
+            1e15,
+            1e16,
+            1e17,
+            1e21,
+            1e-4,
+            1e-5,
+            1e-7,
+            1e300,
+            f64::MIN_POSITIVE,
+            5e-324,
+            f64::MAX,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            9007199254740993.0,
+        ];
+        let random = (0..600_000).map(|i| match i % 4 {
+            // Whole numbers and multiples of a small power of two: the ties.
+            3 => {
+                let bits: u32 = rng.random_range(1..=53);
+                (rng.random::<u64>() >> (64 - bits)) as f64
+                    / (1u64 << rng.random_range(0..40)) as f64
+            }
+            0 => f64::from_bits(rng.random()),
+            1 => rng.random::<f64>() * 20.0 - 10.0,
+            _ => (rng.random::<f64>() * 1e6).round() / 1e3,
+        });
+        let mut out = vec![];
+        let mut ties = 0;
+        for x in special.into_iter().chain(random) {
+            out.clear();
+            push_num(&mut out, x);
+            if x.is_finite() {
+                let fast = zmij::Buffer::new().format_finite(x).to_string();
+                ties += usize::from(!fast.contains('e') && fast.trim_end_matches(".0") != num(x));
+            }
+            assert_eq!(
+                std::str::from_utf8(&out).unwrap(),
+                num(x),
+                "{:?}",
+                x.to_bits()
+            );
+        }
+        assert!(ties > 10, "the ties are covered: {ties}");
+    }
+
     #[test]
     fn adaptation_block_for_both_metrics() {
         let diag = Tuning {

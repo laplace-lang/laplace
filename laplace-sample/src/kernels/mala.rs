@@ -115,6 +115,10 @@ impl Kernel for Mala {
         }
     }
 
+    fn step_size(&self) -> Option<f64> {
+        Some(self.step_size)
+    }
+
     fn set_tuning(&mut self, t: &Tuning) -> anyhow::Result<()> {
         if let Some(eps) = t.step_size {
             check_step_size(eps)?;

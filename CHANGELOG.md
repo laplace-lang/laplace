@@ -34,11 +34,22 @@ own versions are its business, tagged with `laplace release`.
   `lib::ap(lib::h(x), g)`, was left as written, which stanc rejects.
 - A package function can return a `tuple(...)`.
 - A UTF-8 byte-order mark at the start of a file no longer reaches stanc.
+- **`CXXFLAGS=-march=native` no longer crashes the sampler** ("double free
+  or corruption"): each set of compiler flags gets its own copy of the
+  object every model links. A changed `STANCFLAGS` rebuilds the model.
+- A Lapis function that calls itself without end is an error naming the
+  function; it used to abort the process with every chain in it. Recursion
+  can also go about four times as deep as before.
 
 ### Changed
 
 - **Large builds are faster**: a package of 1,600 functions builds in
   50 ms instead of 2 s. The compiled Stan is the same.
+- **`.lapis` kernels run faster on the CPU**, with the same draws: about 2x
+  for loops over the parameters, more with a dense metric, and nearly 10x
+  for a kernel that keeps a long archive. Reading `q[i]` or assigning
+  `v[i]` no longer copies the variables around it.
+- **Writing a CSV is about twice as fast**, with the same bytes.
 - Clearer errors for `lib.f(x)` (write `lib::f(x)`), for a `[package]`
   header in laplace.toml, and for a copy of a higher-order function whose
   name another function already has.

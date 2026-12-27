@@ -355,6 +355,10 @@ impl Kernel for Nuts {
         }
     }
 
+    fn step_size(&self) -> Option<f64> {
+        self.step_size
+    }
+
     fn set_tuning(&mut self, t: &Tuning) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.chain.is_none(),

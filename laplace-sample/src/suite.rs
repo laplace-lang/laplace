@@ -569,7 +569,7 @@ pub fn run(m: &Compiled, sampler: &Sampler, n: Counts, seed: u64) -> anyhow::Res
     let per_chain: Vec<anyhow::Result<ChainDraws>> = std::thread::scope(|s| {
         let hs: Vec<_> = (1..=n.chains)
             .map(|chain| {
-                s.spawn(move || -> anyhow::Result<_> {
+                crate::runner::spawn_chains(s, move || -> anyhow::Result<_> {
                     let data = m
                         .data
                         .as_ref()
