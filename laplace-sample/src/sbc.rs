@@ -490,7 +490,7 @@ pub fn run_sbc_jax(kernel: &crate::jax::JaxKernel, s: SbcSettings) -> anyhow::Re
     let (prepared, lib) = compile_model(s.hessian.unwrap_or_default())?;
     let replicates: Vec<Draw> = (0..s.replicates).map(|r| prior_draw(s.seed, r)).collect();
     let data: Vec<String> = replicates.iter().map(|d| data_json(&d.y)).collect();
-    let cfg = kernel.config(
+    let mut cfg = kernel.config(
         (
             "stan",
             serde_json::json!({
@@ -509,7 +509,7 @@ pub fn run_sbc_jax(kernel: &crate::jax::JaxKernel, s: SbcSettings) -> anyhow::Re
         2.0,
         &kernel.precision,
     );
-    let c = crate::jax::collect(&cfg)?;
+    let c = crate::jax::collect(&mut cfg)?;
     anyhow::ensure!(
         c.draws.len() == s.replicates && c.draws.iter().all(|d| d.len() == L),
         "laplace-jax kept the wrong number of draws for SBC"

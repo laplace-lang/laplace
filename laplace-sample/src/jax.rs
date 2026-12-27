@@ -534,6 +534,7 @@ pub fn sample(
     // The target: a Python function, or a compiled Stan model.
     let mut output = args.output.clone();
     let mut lp = LP_TARGET.to_string();
+    let mut data = vec![];
     let (stem, model_name, stan, target_cfg) = match target {
         JaxTarget::Python(t) => {
             lp = LP_PYTHON.to_string();
@@ -559,6 +560,7 @@ pub fn sample(
             if let (true, Some((size, of))) = (checked.uses_batches, prepared.batch) {
                 lp = lp_batch(size, of);
             }
+            data = prepared.data;
             let stem = Path::new(&args.sampler)
                 .file_stem()
                 .map_or("target".into(), |s| s.to_string_lossy().into_owned());
@@ -618,7 +620,7 @@ pub fn sample(
             )
         }
     };
-    let cfg = kernel.config(
+    let mut cfg = kernel.config(
         target_cfg,
         &RunCounts {
             chains,
@@ -630,7 +632,7 @@ pub fn sample(
         init_radius,
         precision,
     );
-    drive(&cfg, |out| {
+    drive(&mut cfg, &data, |out| {
         consume(
             out,
             args,
@@ -925,7 +927,8 @@ pub fn for_test(sampler: &Sampler, sets: &[String]) -> anyhow::Result<JaxKernel>
 /// `consume`, which returns `Ok(None)` if the child said nothing at all
 /// (it could not start). The child is always waited for.
 fn drive<T>(
-    cfg: &serde_json::Value,
+    cfg: &mut serde_json::Value,
+    data: &[u8],
     consume: impl FnOnce(&mut BufReader<std::process::ChildStdout>) -> anyhow::Result<Option<T>>,
 ) -> anyhow::Result<T> {
     let py = python();
@@ -939,7 +942,13 @@ fn drive<T>(
         .map_err(|e| anyhow::anyhow!("cannot run `{py}` ({e}). help: {}", install_help()))?;
     {
         let mut stdin = child.stdin.take().expect("piped");
-        writeln!(stdin, "{cfg}")?;
+        cfg["data_bytes"] = data.len().into();
+        // A child that could not start has closed its end: `consume` finds
+        // no frame, which says more than "broken pipe".
+        match writeln!(stdin, "{cfg}").and_then(|()| stdin.write_all(data)) {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => return Err(e.into()),
+            _ => {}
+        }
     }
     let mut out = BufReader::with_capacity(1 << 20, child.stdout.take().expect("piped"));
     let result = consume(&mut out);
@@ -969,8 +978,8 @@ pub struct Collected {
 }
 
 /// Run `cfg` and keep every saved draw in memory.
-pub fn collect(cfg: &serde_json::Value) -> anyhow::Result<Collected> {
-    drive(cfg, |out| {
+pub fn collect(cfg: &mut serde_json::Value) -> anyhow::Result<Collected> {
+    drive(cfg, &[], |out| {
         let mut c = Collected {
             dim: 0,
             draws: vec![],

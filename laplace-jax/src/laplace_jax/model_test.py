@@ -45,6 +45,7 @@ jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 
+from . import runtime as _rt  # noqa: E402
 from .target import _load_module, _value  # noqa: E402
 
 #: Finite-difference directions per case.
@@ -109,6 +110,10 @@ def run_case(case: dict) -> dict:
         fn = module.TARGET
         kinds = [a["kind"] for a in case["args"]]
         args = [_value(a["kind"], a["value"]) for a in case["args"]]
+        if hasattr(module, "TARGET_CHECKED"):
+            code = int(module.TARGET_CHECKED(_rt.no_error(), *args)[1])
+            if code:
+                return {"error": module.SITES[code]}
         value = float(fn(*args))
         out = {"value": _num(value)}
         if case.get("gradient") and math.isfinite(value):

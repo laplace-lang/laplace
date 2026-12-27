@@ -18,6 +18,7 @@ from typing import Any, Callable, NamedTuple, Optional
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 
 from . import adapt as _adapt
@@ -142,6 +143,8 @@ class Runner:
         self.flags = _adapt.schedule_flags(
             _adapt.stan_schedule(num_warmup - self.stage), num_warmup + num_draws, self.stage
         )
+        checks = getattr(logdensity_fn, "checks", None)
+        self._checks = None if checks is None else jax.jit(jax.vmap(checks))
         self._init = jax.jit(jax.vmap(self._init_one))  # key, position, chain
         self._advance = jax.jit(jax.vmap(self._advance_one, in_axes=(0, None, None, None)),
                                 static_argnums=(2, 3))
@@ -169,15 +172,14 @@ class Runner:
         a_state = _adapt.start(self.adapter, self.tun, self.dim, self.stage)
         return (state, a_state, k_run, chain), error
 
-    def _advance_one(self, carry, start, length: int, record: bool):
+    def _advance_one(self, carry, xs: dict, record: bool, whole: bool):
         state, a_state, k_run, chain = carry
-        tun, num_warmup = self.tun, self.num_warmup
+        tun = self.tun
         target = self._target(chain)
 
-        def body(c, it):
+        def body(c, x):
             state, a_state = c
-            fl = {name: v[it] for name, v in self.flags.items()}
-            is_warmup = (it < num_warmup).astype(int)
+            it, is_warmup, fl = x["it"], x["is_warmup"], x["flags"]
             current = {**tun, **a_state.values}
             k = jax.random.fold_in(k_run, it)
             # A batch kernel's target for this step: one batch, from its
@@ -195,8 +197,15 @@ class Runner:
                 return (state, a_state), out
             return (state, a_state), error
 
-        its = start + jnp.arange(length)
-        (state, a_state), out = lax.scan(body, (state, a_state), its)
+        def padded(c, x):
+            # Past the end of a block the step runs and is thrown away. A
+            # `lax.cond` would save it, but costs a GPU more in every step
+            # than the few steps at the end of a run are worth.
+            new, out = body(c, x)
+            pick = lambda a, b: jnp.where(x["live"], a, b)  # noqa: E731
+            return jax.tree_util.tree_map(pick, new, c), out
+
+        (state, a_state), out = lax.scan(body if whole else padded, (state, a_state), xs)
         return (state, a_state, k_run, chain), out
 
     # ---- all chains ----
@@ -206,12 +215,29 @@ class Runner:
         keys = jax.random.split(jax.random.key(self.seed), self.chains)
         carry, errors = self._init(keys, jnp.asarray(initial_positions, float),
                                    jnp.arange(self.chains))
+        # First: what a wrong index read is no reason for a bad start.
+        self.check_target(self.target_errors(carry))
         self._raise_bad_start(errors)
         _raise_init_errors(self.kernel, errors)
         return carry
 
+    def target_errors(self, carry):
+        """Per chain, what the target's own checks (an index out of range,
+        an integer division by zero) find at its current point; None for a
+        target without any. For `check_target`."""
+        return None if self._checks is None else self._checks(carry[0].q)
+
+    def check_target(self, errors) -> None:
+        """Raise the first error in `target_errors`' output."""
+        errors = np.zeros(0, int) if errors is None else np.asarray(errors)
+        bad = np.flatnonzero(errors)
+        if bad.size:
+            chain = int(bad[0])
+            raise ChainError(f"the target, chain {chain + 1}: "
+                             f"{self.logdensity_fn.sites[int(errors[chain])]}")
+
     def _raise_bad_start(self, errors) -> None:
-        bad = jnp.flatnonzero(errors == BAD_START)
+        bad = np.flatnonzero(np.asarray(errors) == BAD_START)
         if bad.shape[0]:
             fn = self.logdensity_fn
             raise ChainError(
@@ -221,13 +247,28 @@ class Runner:
                 "closer to 0 (--init <radius>), or check the target"
             )
 
-    def advance(self, carry, start: int, length: int, record: bool = True):
+    def advance(self, carry, start: int, length: int, record: bool = True,
+                block: Optional[int] = None):
         """Iterations `start .. start + length` (warmup first, then draws,
         counted together). Returns the new carry and, per chain and
         iteration, `(q, lp, accept_prob, stats, counts, error)` (`record`), else only
         the error codes. Dispatches without waiting: call `check` on the
-        output when it is needed."""
-        return self._advance(carry, jnp.asarray(start, int), int(length), bool(record))
+        output when it is needed.
+
+        `block`: run a program for `block >= length` iterations, of which
+        the last `block - length` change nothing: ignore their output. The
+        numbers of iterations are then inputs of the program, so one
+        compiled for a run serves runs of any length."""
+        at = start + np.arange(length if block is None else block)
+        live = at < start + length
+        last = np.minimum(at, start + length - 1)
+        xs = {
+            "it": last,
+            "live": live,
+            "is_warmup": (at < self.num_warmup).astype(int),
+            "flags": {name: v[last] for name, v in self.flags.items()},
+        }
+        return self._advance(carry, xs, bool(record), block is None)
 
     def check(self, errors, start: int) -> None:
         """Raise the first error in a stretch that began at `start`."""
@@ -266,6 +307,7 @@ def sample(
         r.check(errors, 0)
     carry, (qs, lps, acc, stats, counts, errors) = r.advance(carry, num_warmup, num_draws)
     r.check(errors, num_warmup)
+    r.check_target(r.target_errors(carry))
     return Result(draws=qs, lp=lps, accept_prob=acc, stats=stats, counts=counts,
                   tuning=r.tuning(carry))
 
@@ -278,7 +320,8 @@ def explain(kernel: ModuleType, code: int) -> str:
 
 
 def _raise_init_errors(kernel: ModuleType, errors) -> None:
-    bad = jnp.argwhere(errors != 0)
+    errors = np.asarray(errors)
+    bad = np.argwhere(errors != 0)
     if bad.shape[0] == 0:
         return
     chain = int(bad[0][0])
@@ -289,7 +332,8 @@ def _raise_init_errors(kernel: ModuleType, errors) -> None:
 
 
 def _raise_errors(kernel: ModuleType, errors, num_warmup: int, start: int = 0) -> None:
-    bad = jnp.argwhere(errors != 0)
+    errors = np.asarray(errors)
+    bad = np.argwhere(errors != 0)
     if bad.shape[0] == 0:
         return
     chain, k = (int(x) for x in bad[0])

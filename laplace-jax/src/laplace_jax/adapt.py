@@ -82,13 +82,13 @@ def schedule_flags(s: Schedule, total: int, stage: int = 0) -> dict:
     it = np.arange(total)
     warmup = s.warmup + stage
     return {
-        "active": jnp.asarray(it < s.warmup),
-        "slow": jnp.asarray((it >= s.init_buffer) & (it < s.warmup - s.term_buffer)),
-        "ends": jnp.asarray(np.isin(it + 1, np.array(s.window_ends, dtype=np.int64))),
-        "last": jnp.asarray(it + 1 == s.warmup),
-        "collect": jnp.asarray((it >= s.warmup) & (it < warmup)),
-        "row": jnp.asarray(np.clip(it - s.warmup, 0, max(stage - 1, 0))),
-        "length_end": jnp.asarray(it + 1 == warmup),
+        "active": np.asarray(it < s.warmup),
+        "slow": np.asarray((it >= s.init_buffer) & (it < s.warmup - s.term_buffer)),
+        "ends": np.asarray(np.isin(it + 1, np.array(s.window_ends, dtype=np.int64))),
+        "last": np.asarray(it + 1 == s.warmup),
+        "collect": np.asarray((it >= s.warmup) & (it < warmup)),
+        "row": np.asarray(np.clip(it - s.warmup, 0, max(stage - 1, 0))),
+        "length_end": np.asarray(it + 1 == warmup),
     }
 
 

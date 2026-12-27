@@ -1,6 +1,6 @@
 """The runtime's version, and the check an emitted kernel module makes."""
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"
 
 
 def _parts(v: str) -> tuple[int, int, int]:

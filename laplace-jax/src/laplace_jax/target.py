@@ -84,18 +84,22 @@ class DataError(ValueError):
     """`--data` does not fit the target's declarations."""
 
 
-def _array(name: str, d: dict):
-    """A data value laplace left in its NumPy file (it checked the type and
-    shape): an `.npz`'s `key`, or an `.npy`, memory-mapped. The bounds are
-    checked here."""
-    if d["key"] is None:
+def _array(name: str, d: dict, data: bytes):
+    """A data value laplace did not write out as JSON: numbers in `data`
+    (`at` bytes in, all checked), or left in its NumPy file (it checked the
+    type and shape), an `.npz`'s `key` or an `.npy`, memory-mapped, whose
+    bounds are checked here."""
+    if "at" in d:
+        dtype = "<i8" if d["kind"] == ["array", "int"] else "<f8"
+        v = np.frombuffer(data, dtype, math.prod(d["shape"]), d["at"]).reshape(d["shape"])
+    elif d["key"] is None:
         v = np.load(d["file"], mmap_mode="r", allow_pickle=False)
     else:
         with np.load(d["file"], allow_pickle=False) as z:
             v = z[d["key"]]
     for bound, word, bad in (
-        (d["lower"], "below its lower", np.less),
-        (d["upper"], "above its upper", np.greater),
+        (d.get("lower"), "below its lower", np.less),
+        (d.get("upper"), "above its upper", np.greater),
     ):
         if bound is None or v.size == 0:
             continue
@@ -269,12 +273,15 @@ class BatchedTarget:
         return fn
 
 
-def build(cfg: dict):
-    """`cfg` (laplace's `lapis_target`) -> `(logdensity_fn, names)`;
-    the function is a `BatchedTarget` when `cfg` has a `batch`."""
+def build(cfg: dict, data_bytes: bytes = b""):
+    """`cfg` (laplace's `lapis_target`) and the data it refers to ->
+    `(logdensity_fn, names)`; the function is a `BatchedTarget` when `cfg`
+    has a `batch`. When the target's functions index or divide integers, it
+    has `checks`, `q` -> the code of the first error (0: none), and `sites`,
+    what each code means."""
     module = _load_module(cfg["module"])
     data = {
-        n: _array(n, d) if "file" in d else _value(d["kind"], d["value"])
+        n: _value(d["kind"], d["value"]) if "value" in d else _array(n, d, data_bytes)
         for n, d in cfg["data"].items()
     }
     params = cfg["parameters"]
@@ -294,6 +301,21 @@ def build(cfg: dict):
     def call(fn, fn_args, values, d):
         return fn(*[values[a["param"]] if "param" in a else d[a["data"]] for a in fn_args])
 
+    def with_checks(target, *parts):
+        """`target` with the checks of `parts`, `(module constant, args)`."""
+        parts = [(getattr(module, n + "_CHECKED", None), a) for n, a in parts]
+        parts = [(f, a) for f, a in parts if f is not None]
+        if parts:
+            def checks(q):
+                values, _ = unpack(q)
+                err = _rt.no_error()
+                for f, a in parts:
+                    err = call(lambda *x, f=f, err=err: f(err, *x), a, values, data)[1]
+                return err
+
+            target.checks, target.sites = checks, module.SITES
+        return target
+
     def finite(lp):
         return jnp.where(jnp.isnan(lp), -jnp.inf, lp)
 
@@ -309,7 +331,7 @@ def build(cfg: dict):
             values, lj = unpack(q)
             return finite(call(fn, args, values, data) + lj)
 
-        return logdensity, names
+        return with_checks(logdensity, ("TARGET", args)), names
 
     prior, likelihood = module.PRIOR, module.LIKELIHOOD
     lik_args = batch["likelihood_args"]
@@ -328,4 +350,5 @@ def build(cfg: dict):
         lik = call(likelihood, lik_args, values, d)
         return finite(call(prior, args, values, data) + scale * lik + lj)
 
-    return BatchedTarget(full, estimate, n_all, n), names
+    target = BatchedTarget(full, estimate, n_all, n)
+    return with_checks(target, ("PRIOR", args), ("LIKELIHOOD", lik_args)), names

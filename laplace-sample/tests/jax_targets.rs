@@ -338,7 +338,7 @@ import jax, jax.numpy as jnp
 from laplace_jax.target import build
 out = []
 for c in json.load(open(sys.argv[1])):
-    fn, names = build(c["config"])
+    fn, names = build(c["config"], bytes(c["data"]))
     vg = jax.jit(jax.value_and_grad(fn))
     lps, grads = [], []
     for x in c["points"]:
@@ -449,7 +449,7 @@ fn targets_agree_with_the_same_model_in_stan() {
                 );
             }
         }
-        inputs.push(json!({"config": prepared.config, "points": pts}));
+        inputs.push(json!({"config": prepared.config, "data": prepared.data, "points": pts}));
         stan_side.push((c.name, lps, grads));
     }
 
@@ -1060,7 +1060,7 @@ fn builtin_runs(precision: &str) -> (Vec<(Vec<f64>, Vec<Vec<f64>>)>, Vec<serde_j
             lps.push(model.log_density_gradient(x, false, true, &mut g).unwrap());
             grads.push(g);
         }
-        inputs.push(json!({"config": prepared.config, "points": pts}));
+        inputs.push(json!({"config": prepared.config, "data": prepared.data, "points": pts}));
         stan_side.push((lps, grads));
     }
     let file = dir.join("cases.json");
@@ -1159,4 +1159,68 @@ fn target_builtins_in_float32() {
         "past {FLOAT32_TOLERANCE:e}:\n{}",
         wrong.join("\n")
     );
+}
+
+/// An index in the data that no parameter has: the run stops and names the
+/// line of the model, and what it had written is not taken for a result.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn a_wrong_index_in_a_target_stops_the_run() {
+    let d = target_dir("index");
+    std::fs::write(
+        d.join("g.lapis"),
+        "functions {\n  real one(vector b, int g) {\n    return b[g];\n  }\n  \
+         real m(array[] int g, vector b) {\n    real s = 0;\n    \
+         for (n in 1:size(g)) s += normal_lpdf(one(b, g[n]) | 0, 1);\n    return s;\n  }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("g.lapsampler"),
+        "sampler fit {\n  target {\n    data { int N; int K; array[N] int g; }\n    \
+         parameters { vector[K] b; }\n    log_density = ./g.lapis::m(g, b);\n  }\n  \
+         kernel { rest : mala(); }\n}\n",
+    )
+    .unwrap();
+    for (name, g, ok) in [("good", "[1, 2, 2]", true), ("bad", "[1, 3, 2]", false)] {
+        let data = format!("{name}.json");
+        let json = format!("{{\"N\": 3, \"K\": 2, \"g\": {g}}}");
+        std::fs::write(d.join(&data), json).unwrap();
+        let (done, _, err) = cli(
+            &d,
+            &[
+                "sample",
+                "--sampler",
+                "g.lapsampler",
+                "--backend",
+                "jax",
+                "--data",
+                &data,
+                "--chains",
+                "2",
+                "--warmup",
+                "20",
+                "--draws",
+                "20",
+                "--seed",
+                "1",
+                "--output-dir",
+                name,
+            ],
+        );
+        assert_eq!(done, ok, "{name}: {err}");
+        let mut files: Vec<String> = std::fs::read_dir(d.join(name))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        if ok {
+            assert_eq!(files, ["g-1.csv", "g-2.csv"]);
+        } else {
+            assert_eq!(files, ["g-1.csv.partial", "g-2.csv.partial"]);
+            assert!(
+                err.contains("the target, chain 1: g.lapis:3:12: `b`: index out of range"),
+                "{err}"
+            );
+        }
+    }
 }

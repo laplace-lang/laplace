@@ -228,7 +228,12 @@ impl ChainSink {
         let path = csv_path(dir, stem, suffix);
         let csv = match options.format {
             Format::Csv => {
-                let file = BufWriter::new(std::fs::File::create(&path)?);
+                // An earlier run's file must not pass for this one's.
+                match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
+                }
+                let file = BufWriter::new(std::fs::File::create(partial(&path))?);
                 Some(Writer::with_block_columns(
                     file,
                     &header,
@@ -331,6 +336,14 @@ pub fn csv_path(dir: &Path, stem: &str, suffix: &str) -> PathBuf {
     dir.join(format!("{stem}-{suffix}.csv"))
 }
 
+/// Where `path` is written until every chain of the run is done, so that
+/// what a failed or stopped run leaves is not taken for its result.
+fn partial(path: &Path) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".partial");
+    p.into()
+}
+
 /// A finished run.
 #[derive(Debug)]
 pub struct Run {
@@ -343,7 +356,8 @@ pub struct Run {
 }
 
 impl Run {
-    /// Every chain is done: for `npz`, write the file now. `suffixes` are
+    /// Every chain is done: give the CSV files their names, or, for `npz`,
+    /// write the file now. `suffixes` are
     /// the chains' ([`ChainSink::create`]).
     pub fn finish(
         options: &Options,
@@ -354,10 +368,19 @@ impl Run {
         populations: Option<usize>,
     ) -> anyhow::Result<Self> {
         let files = match options.format {
-            Format::Csv => suffixes.iter().map(|s| csv_path(dir, stem, s)).collect(),
+            Format::Csv => {
+                let files: Vec<PathBuf> = suffixes.iter().map(|s| csv_path(dir, stem, s)).collect();
+                for f in &files {
+                    std::fs::rename(partial(f), f)?;
+                }
+                files
+            }
             Format::Npz => {
                 let path = dir.join(format!("{stem}.npz"));
-                write_npz(BufWriter::new(std::fs::File::create(&path)?), &chains)?;
+                let out = BufWriter::new(std::fs::File::create(partial(&path))?);
+                // Closed before it is renamed.
+                drop(write_npz(out, &chains)?.into_inner()?);
+                std::fs::rename(partial(&path), &path)?;
                 vec![path]
             }
         };
@@ -472,6 +495,29 @@ fn provenance(chains: &[Chain]) -> Value {
 mod tests {
     use super::*;
     use laplace::arrays::{Arrays, Values};
+
+    /// A run's files have their names only once every chain is done, and an
+    /// earlier run's do not stand in for them.
+    #[test]
+    fn unfinished_files_are_partial() {
+        let dir = std::env::temp_dir().join(format!("laplace-partial-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m-1.csv"), "an earlier run's").unwrap();
+        let options = Options::default();
+        let header = crate::csv::tests::header();
+        let mut sink =
+            ChainSink::create(&options, &dir, "m", "1", header, &[], &strings(&["x"])).unwrap();
+        sink.row(&vec!["1".to_string(); SAMPLER_COLUMNS.len()], &[0.5])
+            .unwrap();
+        let there = |f: &str| dir.join(f).exists();
+        assert!(!there("m-1.csv") && there("m-1.csv.partial"));
+        let chain = sink.finish().unwrap();
+        assert!(!there("m-1.csv"));
+        let run = Run::finish(&options, &dir, "m", &strings(&["1"]), vec![chain], None).unwrap();
+        assert_eq!(run.files, [dir.join("m-1.csv")]);
+        assert!(there("m-1.csv") && !there("m-1.csv.partial"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn strings(s: &[&str]) -> Vec<String> {
         s.iter().map(|s| s.to_string()).collect()
