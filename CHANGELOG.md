@@ -7,6 +7,74 @@ project uses [Semantic Versioning](https://semver.org/).
 This file tracks *compiler* releases (the `laplace` binary). A Stan library's
 own versions are its business, tagged with `laplace release`.
 
+## [Unreleased]
+
+## [0.7.1] - 2026-12-27
+
+Fixes and speed. No new syntax. **Update `laplace-jax` together with the
+compiler**: 0.7.1 kernels need the 0.7.1 runtime, and say so.
+
+### Fixed
+
+- **A higher-order function could be compiled with the wrong function in
+  it, with no error.** `lib::ap(x, g, f)`, for `ap(x, f, g)`, became
+  `f(x) - f(x)`; and a function of yours that shares its name with a
+  private one of the package was replaced by the package's. A template's
+  or macro's `expr` argument had the same fault: `shift(2)` called the
+  package's `shift` instead of yours. Names now resolve where they were
+  written: in an `expr` argument, name the package (`lib::shift(2)`) to
+  call its function. If you relied on the old behaviour, the build now
+  stops with stanc's "function not found".
+- **`/* ... */` comments are comments everywhere.** A quote, a brace, a
+  URL or a `pkg::f(` in one could break the build.
+- **Functions passed to Stan's own solvers** are renamed with the rest:
+  `ode_rk45(rhs, ...)` and `reduce_sum(part_lpmf, ...)` inside a package,
+  and `ode_rk45(lib::rhs, ...)` in a model.
+- **A package's own density after `~`** (`y ~ my(m)` inside the package
+  that defines `my_lpdf`), and `_lupdf` and `_lupmf` of a package's
+  density, inside it and as `lib::my_lupdf(...)`.
+- Higher-order functions ending in `_rng`, `_lp` or `_jacobian` keep the
+  suffix on their copies, so stanc accepts them.
+- A package call among a higher-order call's arguments,
+  `lib::ap(lib::h(x), g)`, was left as written, which stanc rejects.
+- A package function can return a `tuple(...)`.
+- A UTF-8 byte-order mark at the start of a file no longer reaches stanc.
+- **`CXXFLAGS=-march=native` no longer crashes the sampler** ("double free
+  or corruption"): each set of compiler flags gets its own copy of the
+  object every model links. A changed `STANCFLAGS` rebuilds the model.
+- A Lapis function that calls itself without end is an error naming the
+  function; it used to abort the process with every chain in it. Recursion
+  can also go about four times as deep as before.
+- **The JAX backend checks what the CPU backend checks.** An index of a
+  vector or matrix out of range was moved to the nearest element, and a
+  value outside its declared `<lower=, upper=>` was accepted, so a wrong
+  kernel gave wrong draws with no error. Both now stop the run and name
+  the place in the kernel, in functions too. So does integer division by
+  zero. **A kernel with such a mistake, which ran on JAX before, now
+  stops.** Not checked: the condition of a `while`, and the functions of
+  a `target { }`.
+- `stat("name", x)` writes its `stat_name__` column on the JAX backend
+  too.
+- `inv_logit` and `Phi` take an integer on the JAX backend.
+
+### Changed
+
+- **Large builds are faster**: a package of 1,600 functions builds in
+  50 ms instead of 2 s. The compiled Stan is the same.
+- **`.lapis` kernels run faster on the CPU**, with the same draws: about 2x
+  for loops over the parameters, more with a dense metric, and nearly 10x
+  for a kernel that keeps a long archive. Reading `q[i]` or assigning
+  `v[i]` no longer copies the variables around it.
+- **A JAX run that was done before starts without compiling**: 2 s
+  instead of 6 for a short run. The compiled programs are kept in
+  laplace's cache folder, readable only by you and at most 512 MB. Set
+  `JAX_COMPILATION_CACHE_DIR` for a folder of your own, or
+  `JAX_ENABLE_COMPILATION_CACHE=false` for none.
+- **Writing a CSV is about twice as fast**, with the same bytes.
+- Clearer errors for `lib.f(x)` (write `lib::f(x)`), for a `[package]`
+  header in laplace.toml, and for a copy of a higher-order function whose
+  name another function already has.
+
 ## [0.7.0] - 2026-12-23
 
 The consistency release: the language changes 1.0 needs, so that 1.0
@@ -878,7 +946,8 @@ published as a release; 0.2.0 is the first.
   and statement macros (`@macro`/`@expand`).
 - `laplace build --validate` (type-check with `stanc`) and `laplace init`.
 
-[Unreleased]: https://github.com/laplace-lang/laplace/compare/v0.7.0...main
+[Unreleased]: https://github.com/laplace-lang/laplace/compare/v0.7.1...main
+[0.7.1]: https://github.com/laplace-lang/laplace/releases/tag/v0.7.1
 [0.7.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.7.0
 [0.6.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.6.0
 [0.5.0]: https://github.com/laplace-lang/laplace/releases/tag/v0.5.0

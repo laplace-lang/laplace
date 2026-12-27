@@ -988,7 +988,7 @@ fn cmd_build(
 ) -> Result<(), CliError> {
     warn_unknown_manifest_keys();
     manifest::check_project_compiler_requirement(Path::new("laplace.toml"))?;
-    let source = fs::read_to_string(file)?;
+    let source = laplace::parser::brace_match::without_bom(fs::read_to_string(file)?);
     let library_block = parse_library_block(&source)?;
     let imports: &[ImportStatement] = library_block
         .as_ref()

@@ -44,6 +44,9 @@ rand_distr = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
+# Shortest round-trip decimals for the CSV, about three times as fast as
+# `format!`. Pure Rust, and already in the tree through serde_json.
+zmij = "1"
 # tests/<kernel>.test.toml (laplace sampler test, Phase 5.1)
 toml = "0.8"
 

@@ -185,7 +185,10 @@ class Runner:
             step_target = target.on_batch(jax.random.fold_in(k, BATCH_KEY)) if self.batches \
                 else target
             state, info = self.kernel.step(k, state, step_target, current, is_warmup)
-            a_state, a_error = _adapt.update(self.adapter, a_state, fl, state.q, info)
+            if record:
+                a_error = 0  # sampling: the adaptation is over
+            else:
+                a_state, a_error = _adapt.update(self.adapter, a_state, fl, state.q, info)
             error = jnp.where(info.error != 0, info.error, a_error)
             if record:
                 out = (state.q, state.lp, info.accept_prob, info.stats, info.counts, error)

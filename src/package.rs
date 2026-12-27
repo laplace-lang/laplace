@@ -180,6 +180,7 @@ pub fn read_package_sources_as(
             path: path.clone(),
             source,
         })?;
+        let text = crate::parser::brace_match::without_bom(text);
         // The file name alone: provenance comments and error messages must
         // not leak the machine-specific cache path, or build output would
         // stop being reproducible across machines.

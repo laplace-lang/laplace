@@ -7,14 +7,16 @@ Rust backend writes (one writer for both backends, so the format cannot
 drift). A frame is one type byte, the payload's length as a little-endian
 u64, and the payload:
 
-- `H` (JSON): the target's dimension and column names, and the JAX version,
+- `H` (JSON): the target's dimension and column names, the names the kernel
+  reports with `stat()`, and the JAX version,
   device and precision, for the CSV header;
 - `A` (JSON): each chain's tuning after warmup (the adapted step size and
   metric, and the trajectory length), for CmdStan's adaptation block and
   the `laplace_trajectory_length` line;
 - `D` (binary): saved draws: u32 chains, u32 rows, u32 columns, then
   little-endian f64 values in (chain, row, column) order; the columns are
-  `lp__`, `accept_stat__`, `n_grad__`, `n_logp__`, `n_hess__`, then the
+  `lp__`, `accept_stat__`, `n_grad__`, `n_logp__`, `n_hess__`, then what
+  the kernel reports with `stat()` (in the order of `H`'s `stats`), then the
   parameters. The counts cover every iteration since the previous saved
   row, so they add up to the run's cost whatever `thin` is (as on the CPU
   backend);
@@ -150,6 +152,7 @@ def run(cfg: dict, frames: Frames) -> None:
     frames.json(b"H", {
         "dim": dim,
         "param_names": names,
+        "stats": list(kernel.STATS),
         "jax_version": jax.__version__,
         "runtime_version": laplace_jax.__version__,
         "device": f"{device.platform} ({device.device_kind})",
@@ -169,7 +172,7 @@ def run(cfg: dict, frames: Frames) -> None:
         cfg.get("init_radius", 2.0),
     )
     carry = runner.start(inits)
-    rows = max(1, FRAME_VALUES // (chains * (dim + 5)))
+    rows = max(1, FRAME_VALUES // (chains * (dim + 5 + len(kernel.STATS))))
 
     # Warmup: nothing saved, but errors are found a stretch at a time.
     start = 0
@@ -198,7 +201,7 @@ def run(cfg: dict, frames: Frames) -> None:
 
     def emit(begin: int, out) -> None:
         nonlocal since
-        qs, lps, acc, _stats, counts, errors = out
+        qs, lps, acc, stats, counts, errors = out
         runner.check(errors, begin)
         k = np.arange(begin, begin + qs.shape[1]) - warmup
         keep = np.flatnonzero(k % thin == 0)
@@ -210,7 +213,8 @@ def run(cfg: dict, frames: Frames) -> None:
             before[:, 0, :] = 0.0
             block = np.concatenate(
                 [np.asarray(lps)[:, keep, None], np.asarray(acc)[:, keep, None],
-                 at - before, np.asarray(qs)[:, keep, :]],
+                 at - before, *(np.asarray(stats[s])[:, keep, None] for s in kernel.STATS),
+                 np.asarray(qs)[:, keep, :]],
                 axis=2,
             )
             frames.draws(block)

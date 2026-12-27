@@ -230,7 +230,7 @@ impl Kernel for InterpretedKernel {
     ) -> anyhow::Result<StepInfo> {
         let before = Cost::now(ev);
         self.phase.iteration += 1;
-        let metric = self.metric_value();
+        let metric = self.interp.checked.metric.map(|i| &self.tuning[i]);
         if self.interp.checked.uses_grad {
             state.grad(ev)?;
         }
@@ -240,7 +240,7 @@ impl Kernel for InterpretedKernel {
                 state: Some(&*state),
                 ev: Some(&mut *ev),
                 rng: Some(&mut *rng),
-                metric: metric.as_ref(),
+                metric,
                 phase: self.phase,
                 population: self.population.as_deref(),
             };
@@ -308,16 +308,19 @@ impl Kernel for InterpretedKernel {
 
     fn tuning(&self) -> Tuning {
         Tuning {
-            step_size: self
-                .checked()
-                .step_size
-                .and_then(|i| self.tuning[i].as_real()),
+            step_size: self.step_size(),
             inv_metric: self.metric_value().and_then(|m| match m {
                 Value::Vector(v) => Some(InvMetric::Diag(v.iter().copied().collect())),
                 Value::Matrix(m) => Some(InvMetric::Dense(m)),
                 _ => None,
             }),
         }
+    }
+
+    fn step_size(&self) -> Option<f64> {
+        self.checked()
+            .step_size
+            .and_then(|i| self.tuning[i].as_real())
     }
 
     fn trajectory_length(&self) -> Option<f64> {

@@ -299,14 +299,18 @@ pub fn expand(
                 bindings.push((param.name.clone(), binding));
             }
 
-            let substituted =
+            let (substituted, foreign) =
                 substitute(&def.body, &bindings).map_err(|error| MacroExpandError::Argument {
                     location: location.clone(),
                     help: error.help(),
                     error: Box::new(error),
                 })?;
-            let mangled =
-                mangle_fragment(&substituted, &source_macro.package, &source_macro.functions);
+            let mangled = mangle_fragment(
+                &substituted,
+                &source_macro.package,
+                &source_macro.functions,
+                &foreign,
+            );
             repetitions.push_str(&reindent(trim_blank_lines(&mangled), statement.indent));
         }
 

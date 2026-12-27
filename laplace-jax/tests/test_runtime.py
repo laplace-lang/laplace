@@ -13,10 +13,12 @@ def test_x64_is_on():
     assert jnp.asarray(1.0).dtype == jnp.float64
 
 
-def test_require_checks_major_minor():
+def test_require_checks_the_version():
     laplace_jax.require(laplace_jax.__version__)
     major, minor, _ = laplace_jax.__version__.split(".")
-    laplace_jax.require(f"{major}.{minor}.99")
+    laplace_jax.require(f"{major}.{minor}.0")
+    with pytest.raises(ImportError, match="pip install"):
+        laplace_jax.require(f"{major}.{minor}.99")
     with pytest.raises(ImportError, match="pip install"):
         laplace_jax.require(f"{major}.{int(minor) + 1}.0")
 
@@ -289,3 +291,26 @@ def test_a_fixed_arrays_length_stays_a_python_int():
     # A source of another length is still an overflow.
     assert bool(rt.array_fit(2, rt.array_full(3, rt.real(0.0)), exact=True)[1])
     assert bool(rt.array_fit(4, rt.array_full(3, rt.real(0.0)), exact=True)[1])
+
+
+def test_checks_of_indices_bounds_and_division():
+    v, m = jnp.zeros(3), jnp.zeros((2, 3))
+    assert rt.outside(v, 3) is False and rt.outside(v, 4) is True and rt.outside(v, 0) is True
+    assert rt.outside(m, 2, 3) is False and rt.outside(m, 3, 1) is True
+    # A range is inclusive; an empty one is never outside; None: to the end.
+    assert rt.outside(v, (2, 3)) is False and rt.outside(v, (2, 4)) is True
+    assert rt.outside(v, (5, 4)) is False and rt.outside(v, (2, None)) is False
+    assert bool(jax.jit(rt.outside)(v, 4)) and not bool(jax.jit(rt.outside)(v, 1))
+    assert not rt.below(v, 0) and rt.below(v, 1) and rt.below(jnp.array([jnp.nan]), 0)
+    assert not rt.above(v, 0) and rt.above(v, -1) and rt.above(jnp.nan, 0)
+    # A constant zero is reported by the check, not a Python exception.
+    assert rt.idiv(3, 0) == 0 and rt.imod(3, 0) == 3 and rt.is_zero(0)
+    # A check counts only where its value is used.
+    assert rt.all_of(True, False) is False
+    assert not rt.all_of(jnp.asarray(False), True) and rt.all_of(jnp.asarray(True), True)
+    err = rt.no_error()
+    assert rt.fail(err, False, 100) is err and int(rt.fail(err, True, 100)) == 100
+
+
+def test_builtins_take_integers():
+    assert float(b.inv_logit(0)) == 0.5 and float(b.Phi(0)) == 0.5

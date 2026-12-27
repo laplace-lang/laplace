@@ -1864,3 +1864,18 @@ fn fixed_size_arrays() {
         "{e}"
     );
 }
+
+/// A recursion with no end used to overflow the stack, which aborts the
+/// process and every other chain with it.
+#[test]
+fn endless_recursion_is_an_error() {
+    let deep = |n: i64| {
+        format!(
+            "functions {{ real f(int n) {{ if (n > 0) {{ if (n > 0) {{ return 1 + (2 * (f(n - 1) + 1)); }} }} return 0; }} }} \
+             kernel k {{ step {{ real x = f({n}); propose(q, 0); }} }}"
+        )
+    };
+    let e = run_err(&deep(1_000_000));
+    assert!(e.contains("function `f` calls itself too deeply: "), "{e}");
+    run(&deep(4), 1, 1);
+}

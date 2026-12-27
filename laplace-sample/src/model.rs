@@ -197,17 +197,48 @@ pub fn sources(stan: &Path) -> anyhow::Result<Vec<(String, String)>> {
 
 /// The toolchain settings that shape the build: the chosen compiler,
 /// `CXXFLAGS`, and the BridgeStan tree's `make/local` (empty strings when
-/// unset or absent).
+/// unset or absent), then `STANCFLAGS` when it is set.
 pub fn toolchain(compiler: &Compiler) -> Vec<String> {
     let local = bridgestan_src::location()
         .ok()
         .and_then(|d| std::fs::read_to_string(d.join("make").join("local")).ok())
         .unwrap_or_default();
-    vec![
+    let mut fields = vec![
         compiler.key(),
         std::env::var("CXXFLAGS").unwrap_or_default(),
         local,
-    ]
+    ];
+    fields.extend(
+        std::env::var("STANCFLAGS")
+            .ok()
+            .filter(|flags| !flags.trim().is_empty())
+            .map(|flags| format!("STANCFLAGS={flags}")),
+    );
+    fields
+}
+
+/// The make argument that gives a non-default `CXXFLAGS` or `make/local`
+/// its own copy of BridgeStan's object file, which every model links.
+///
+/// make builds that file once and does not notice a change of flags. A model
+/// built with `-march=native` then shared Eigen's memory with an object
+/// built without it, whose alignment differs, and the run ended in "double
+/// free or corruption".
+fn bridge_object(toolchain: &[String]) -> Option<String> {
+    let flags = &toolchain[1..3];
+    if flags.iter().all(|f| f.trim().is_empty()) {
+        return None;
+    }
+    let mut h = Sha256::new();
+    for field in &toolchain[..3] {
+        h.update((field.len() as u64).to_le_bytes());
+        h.update(field.as_bytes());
+    }
+    let tag: String = h.finalize()[..6]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Some(format!("BRIDGE_O=$(SRC)bridgestan$(STAN_FLAGS)_{tag}.o"))
 }
 
 /// The cache key for a `.stan` file under the current toolchain.
@@ -358,6 +389,7 @@ pub fn prepare_in(stan: &Path, cache: &Path, hessian: HessianMode) -> anyhow::Re
             make_args.push(format!("CXX={cxx}"));
         }
         make_args.extend(hessian.key_fields());
+        make_args.extend(bridge_object(&tools));
         let make_args: Vec<&str> = make_args.iter().map(String::as_str).collect();
         Ok(bridgestan::compile_model(
             &bs,
@@ -450,6 +482,18 @@ mod tests {
         )
         .unwrap();
         assert_ne!(k1, cache_key(&stan).unwrap());
+    }
+
+    #[test]
+    fn other_compiler_flags_get_their_own_bridge_object() {
+        let tools = |flags: &str, local: &str| {
+            bridge_object(&["g++".into(), flags.to_string(), local.to_string()])
+        };
+        assert_eq!(tools("", ""), None, "the default keeps BridgeStan's own");
+        let native = tools("-march=native", "").unwrap();
+        assert!(native.starts_with("BRIDGE_O=$(SRC)bridgestan$(STAN_FLAGS)_"));
+        assert_ne!(Some(native.clone()), tools("-O2", ""));
+        assert_ne!(Some(native), tools("", "CXXFLAGS=-march=native"));
     }
 
     #[test]

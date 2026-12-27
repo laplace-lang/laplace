@@ -206,7 +206,7 @@ pub fn sample(args: &SampleArgs) -> anyhow::Result<output::Run> {
         Mutex::new((0..chains).map(|_| None).collect());
     std::thread::scope(|s| {
         for _ in 0..parallel {
-            s.spawn(|| loop {
+            crate::runner::spawn_chains(s, || loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 if i as u64 >= chains {
                     break;

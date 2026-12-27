@@ -766,6 +766,163 @@ fn the_jax_cli_reports_errors_from_the_run() {
     );
 }
 
+/// What stops a run on the CPU backend stops it on JAX, at the same place:
+/// indices, declared bounds, integer division by zero.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn the_jax_cli_checks_what_the_cpu_backend_checks() {
+    let d = cli_dir("checks");
+    let run = |name: &str, kernel: &str| {
+        std::fs::write(d.join(format!("{name}.lapis")), kernel).unwrap();
+        cli(
+            &d,
+            &[
+                "sample",
+                "--backend",
+                "jax",
+                "--target",
+                "gauss.py:logdensity",
+                "--sampler",
+                &format!("{name}.lapis"),
+                "--chains",
+                "1",
+                "--warmup",
+                "2",
+                "--draws",
+                "2",
+                "--output-dir",
+                name,
+            ],
+        )
+    };
+    for (name, body, want) in [
+        (
+            "read",
+            "real s = q[n]; move(q + s);",
+            "1:71: `q`: index out of range",
+        ),
+        (
+            "write",
+            "vector[dim] v = q; v[n] = 1; move(v);",
+            "1:81: `v`: index out of range",
+        ),
+        (
+            "slice",
+            "real s = sum(q[2:n]); move(q + s);",
+            "1:75: `q`: index out of range",
+        ),
+        ("func", "move(q + pick(q, n));", "`v`: index out of range"),
+        (
+            "bound",
+            "real<lower=0> s = -1.0 * n; move(q + s);",
+            "`s` must be >= 0",
+        ),
+        (
+            "divide",
+            "int h = dim / (n - 3); move(q + h);",
+            "integer division by zero",
+        ),
+        (
+            "literal",
+            "int h = dim / 0; move(q + h);",
+            "integer division by zero",
+        ),
+    ] {
+        let k = if name == "func" {
+            format!(
+                "kernel {name} : jax {{ functions {{ real pick(vector v, int i) {{ return v[i]; }} }} \
+                 tuning {{ int n = 3; }} step {{ {body} }} }}\n"
+            )
+        } else {
+            let head = format!("kernel {name} : jax {{ tuning {{ int n = 3; }} step {{ ");
+            format!("{head:<61}{body} }} }}\n")
+        };
+        let (ok, _, err) = run(name, &k);
+        let last = err.lines().last().unwrap_or_default();
+        assert!(
+            !ok && last.contains("iteration 1 (warmup)"),
+            "{name}: {err}"
+        );
+        assert!(last.contains(want), "{name}: {last}");
+    }
+    // What is not used is not checked, as on the CPU, where the other side
+    // of `&&` or `? :` is not evaluated.
+    let (ok, _, err) = run(
+        "unused",
+        "kernel unused : jax { tuning { int n = 3; } step { real s = n <= dim && q[n] > 0; \
+         s += n <= dim ? q[n] : 0; if (n <= dim) s += q[n]; vector[dim] z = q; z[2:1] = q[2:1]; \
+         move(z * 0.5 + 0 * s); } }\n",
+    );
+    assert!(ok, "{err}");
+}
+
+/// `stat()` values are columns after the diagnostics, NaN where a step
+/// reported none, and a second run uses the first one's compiled programs.
+#[test]
+#[ignore = "needs LAPLACE_PYTHON with jax"]
+fn the_jax_cli_writes_stat_columns_and_keeps_compiled_programs() {
+    let d = cli_dir("stats");
+    std::fs::write(
+        d.join("st.lapis"),
+        "kernel st : jax { step { stat(\"two\", inv_logit(0) + 1.5); \
+         if (iteration % 2 == 0) stat(\"even\", iteration); move(q * 0.5); } }\n",
+    )
+    .unwrap();
+    let run = |out: &str| {
+        let (ok, _, err) = cli(
+            &d,
+            &[
+                "sample",
+                "--backend",
+                "jax",
+                "--target",
+                "gauss.py:logdensity",
+                "--sampler",
+                "st.lapis",
+                "--chains",
+                "1",
+                "--warmup",
+                "2",
+                "--draws",
+                "2",
+                "--seed",
+                "1",
+                "--output-dir",
+                out,
+            ],
+        );
+        assert!(ok, "{err}");
+        std::fs::read_to_string(d.join(out).join("gauss-1.csv")).unwrap()
+    };
+    let compiled = || {
+        let mut names = vec![];
+        for cpu in std::fs::read_dir(d.join("cache/compiled")).unwrap() {
+            for f in std::fs::read_dir(cpu.unwrap().path()).unwrap() {
+                names.push(f.unwrap().file_name());
+            }
+        }
+        names.sort();
+        names
+    };
+    let text = run("a");
+    assert!(
+        text.contains(",n_grad__,n_logp__,stat_even__,stat_two__,a,b\n"),
+        "{text}"
+    );
+    let rows: Vec<Vec<&str>> = text
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .skip(1)
+        .map(|l| l.split(',').collect())
+        .collect();
+    assert_eq!(rows[0][9..11], ["NaN", "2"]);
+    assert_eq!(rows[1][9..11], ["4", "2"]);
+    let first = compiled();
+    assert!(!first.is_empty());
+    assert_eq!(run("b"), text);
+    assert_eq!(compiled(), first, "the second run compiled again");
+}
+
 /// `n_grad__` / `n_logp__` / `n_hess__`: every kernel costs, per saved
 /// iteration, what it costs on the Rust backend. The CPU backend's cache
 /// makes a second evaluation at a point it has seen free; the JAX emitter

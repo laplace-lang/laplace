@@ -215,9 +215,16 @@ pub fn check_argument(decl: &PlaceholderDecl, argument: &str) -> Result<Binding,
 /// `ident` value is pasted as a name (and may be joined to surrounding
 /// identifier characters); an `expr` value is parenthesized unless it is
 /// already a single primary expression.
-pub fn substitute(body: &str, bindings: &[(String, Binding)]) -> Result<String, ExpandError> {
+///
+/// Also returned: the ranges of the result that `expr` values fill. That
+/// text is the caller's, so the names in it are not the package's.
+pub fn substitute(
+    body: &str,
+    bindings: &[(String, Binding)],
+) -> Result<(String, Vec<Range<usize>>), ExpandError> {
     let uses = find_uses(body)?;
     let mut out = String::with_capacity(body.len());
+    let mut foreign = Vec::new();
     let mut cursor = 0usize;
 
     for use_ in &uses {
@@ -254,11 +261,14 @@ pub fn substitute(body: &str, bindings: &[(String, Binding)]) -> Result<String, 
         };
 
         out.push_str(&body[cursor..use_.range.start]);
+        if binding.kind == PlaceholderKind::Expr {
+            foreign.push(out.len()..out.len() + replacement.len());
+        }
         out.push_str(&replacement);
         cursor = use_.range.end;
     }
     out.push_str(&body[cursor..]);
-    Ok(out)
+    Ok((out, foreign))
 }
 
 /// Whether `text` is one self-contained Stan expression, as far as
@@ -607,7 +617,8 @@ mod tests {
                 ("name", PlaceholderKind::Ident, "theta"),
             ]),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(out, "vector[K] theta;");
     }
 
@@ -621,7 +632,8 @@ mod tests {
                 ("name", PlaceholderKind::Ident, "theta"),
             ]),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(out, "vector[K] theta_raw;\ntheta_raw ~ std_normal();");
     }
 
@@ -636,7 +648,8 @@ mod tests {
                 ("sigma", PlaceholderKind::Expr, "sigma"),
             ]),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         // Exactly the spec's worked example.
         assert_eq!(out, "y ~ lognormal((mu + theta), sigma);");
     }
@@ -650,7 +663,8 @@ mod tests {
                 ("dist", PlaceholderKind::Expr, "normal(0, 1)"),
             ]),
         )
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(out, "alpha ~ normal(0, 1);");
     }
 
@@ -691,7 +705,7 @@ mod tests {
     #[test]
     fn a_body_with_no_placeholders_comes_back_unchanged() {
         let body = "theta_raw ~ std_normal();";
-        assert_eq!(substitute(body, &bind(&[])).unwrap(), body);
+        assert_eq!(substitute(body, &bind(&[])).unwrap().0, body);
     }
 
     #[test]
