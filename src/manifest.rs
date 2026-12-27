@@ -451,11 +451,13 @@ pub enum ManifestError {
         source: std::io::Error,
     },
 
-    #[error("failed to parse {path}: {source}")]
+    #[error("failed to parse {path}: {source}{hint}")]
     Parse {
         path: PathBuf,
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
+        /// A `help:` line for a mistake laplace recognises, or nothing.
+        hint: String,
     },
 
     #[error("failed to serialize manifest for {path}: {source}")]
@@ -549,7 +551,11 @@ impl ManifestError {
         let p = path.to_path_buf();
         match self {
             Io { source, .. } => Io { path: p, source },
-            Parse { source, .. } => Parse { path: p, source },
+            Parse { source, hint, .. } => Parse {
+                path: p,
+                source,
+                hint,
+            },
             Serialize { source, .. } => Serialize { path: p, source },
             CompilerTooOld {
                 required, running, ..
@@ -728,9 +734,24 @@ fn parse_checked<T: serde::de::DeserializeOwned>(
                 .and_then(|table| table.get("laplace"))
                 .and_then(|value| value.as_str());
             check_compiler_requirement(path, required)?;
+            // The header Cargo, uv and others have, and laplace does not.
+            let hint = ["package", "project"]
+                .into_iter()
+                .find(|key| {
+                    raw.as_ref()
+                        .is_some_and(|t| t.get(*key).is_some_and(|v| v.is_table()))
+                })
+                .map(|key| {
+                    format!(
+                        "  help: laplace.toml has no `[{key}]` header; write `name = ...` and \
+                         `version = ...` at the top of the file"
+                    )
+                })
+                .unwrap_or_default();
             Err(ManifestError::Parse {
                 path: path.to_path_buf(),
-                source,
+                source: Box::new(source),
+                hint,
             })
         }
     }
@@ -1012,6 +1033,19 @@ mod tests {
         )
         .unwrap_err()
         .to_string()
+    }
+
+    #[test]
+    fn a_cargo_style_header_is_named_in_the_error() {
+        let text = "[package]\nname = \"x\"\nversion = \"0.1.0\"\n";
+        let error = parse_checked::<PackageManifest>(Path::new("laplace.toml"), text, |m| {
+            m.laplace.as_deref()
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("has no `[package]` header"),
+            "{error}"
+        );
     }
 
     #[test]

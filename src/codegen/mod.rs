@@ -73,7 +73,9 @@ use crate::parser::origin::{line_col, PackageOrigin};
 use crate::parser::signatures::FunctionSig;
 use crate::parser::template::LocatedTemplate;
 use crate::parser::visibility::Visibility;
-use rename::{find_qualified_calls, mangle, rename_identifier_calls, QualifiedCall};
+use rename::{
+    find_qualified_calls, mangle, normalized_density, QualifiedCall, Renames, DENSITY_SUFFIXES,
+};
 
 /// A resolved, installed package ready for codegen: its raw source (every
 /// function it defines, exported or private, with any `library { }` block
@@ -735,11 +737,6 @@ fn generate_impl(
         let mut edits: Vec<Edit> = Vec::new();
 
         for call in find_qualified_calls(&pkg.source) {
-            // A call the monomorphizer is replacing wholesale: it emits
-            // the mangled name itself, so renaming here would conflict.
-            if plan.covers(unit_index, &call.range) {
-                continue;
-            }
             if !pkg.dependencies.iter().any(|d| d == &call.package) {
                 return Err(CodegenError::UndeclaredPackageReference {
                     in_package: pkg.name.clone(),
@@ -751,6 +748,12 @@ fn generate_impl(
                 .get(call.package.as_str())
                 .expect("dependency presence was checked above");
             check_exported(target, &call, || package_location(pkg, call.range.start))?;
+            // A call the monomorphizer is replacing wholesale: it emits
+            // the mangled name itself, so renaming here would conflict. A
+            // call among the arguments it keeps is renamed below.
+            if plan.covers(unit_index, &call.range) {
+                continue;
+            }
             edits.push(Edit {
                 range: call.range.clone(),
                 replacement: mangle(&call.package, &call.func),
@@ -789,11 +792,9 @@ fn generate_impl(
             });
         }
 
-        let mut text = apply_edits(&pkg.source, edits).0;
-
-        for name in pkg.defined_names() {
-            text = rename_identifier_calls(&text, name, &mangle(&pkg.name, name));
-        }
+        let text = apply_edits(&pkg.source, edits).0;
+        let names = pkg.defined_names();
+        let text = Renames::in_package(&pkg.name, &names).apply(&text, &[]);
 
         rewritten.insert(pkg.name.as_str(), text);
     }
@@ -829,10 +830,7 @@ fn generate_impl(
             }
         }
 
-        if plan.covers(project_unit, &call.range)
-            || expansion.covers(&call.range)
-            || macro_expansion.covers(&call.range)
-        {
+        if expansion.covers(&call.range) || macro_expansion.covers(&call.range) {
             continue;
         }
 
@@ -851,6 +849,9 @@ fn generate_impl(
             let (line, column) = line_col(source, call.range.start);
             format!("{}:{line}:{column}", options.display_name())
         })?;
+        if plan.covers(project_unit, &call.range) {
+            continue;
+        }
 
         edits.push(Edit {
             range: call.range.clone(),
@@ -865,7 +866,8 @@ fn generate_impl(
     for edit in plan.edits_for(project_unit) {
         edits.push(Edit {
             range: edit.range.clone(),
-            replacement: edit.replacement.clone(),
+            // `lib::ap(lib::h(x), g)` keeps `lib::h(x)` as written.
+            replacement: Renames::default().apply(&edit.replacement, &[]),
             splice_offset: None,
             generated: false,
         });
@@ -962,6 +964,7 @@ fn generate_impl(
 
     // Each output line maps through its first non-blank byte; generated
     // and package lines map to nothing.
+    let newlines: Vec<usize> = source.match_indices('\n').map(|(at, _)| at).collect();
     let mut source_lines = Vec::new();
     let mut start = 0;
     for line in text.split_inclusive('\n') {
@@ -972,7 +975,7 @@ fn generate_impl(
             source_map
                 .map(start + indent)
                 .filter(|&o| o < source.len())
-                .map(|o| line_at(source, o))
+                .map(|o| newlines.partition_point(|&n| n < o) + 1)
         };
         source_lines.push(mapped);
         start += line.len();
@@ -996,10 +999,6 @@ fn generate_impl(
     ))
 }
 
-/// Suffixes Stan appends when it resolves `y ~ dist(...)`. The mangled call
-/// keeps the base name (`pkg__dist`), so Stan finds `pkg__dist_lpdf` itself.
-const DENSITY_SUFFIXES: [&str; 2] = ["_lpdf", "_lpmf"];
-
 /// A `pkg::func(` call site is valid if `func` is public -- or, on the
 /// right of a `~`, if `func_lpdf`/`func_lpmf` is.
 ///
@@ -1014,7 +1013,8 @@ fn check_exported(
     location: impl FnOnce() -> String,
 ) -> Result<(), CodegenError> {
     let exports = |name: &str| target.exported.iter().any(|e| e == name);
-    if exports(&call.func) {
+    let normalized = normalized_density(&call.func);
+    if exports(&call.func) || normalized.as_deref().is_some_and(exports) {
         return Ok(());
     }
     let density = DENSITY_SUFFIXES
@@ -1035,6 +1035,7 @@ fn check_exported(
 
     let defines = |name: &str| target.signatures.iter().any(|s| s.name == name);
     let private = defines(&call.func)
+        || normalized.as_deref().is_some_and(defines)
         || (call.after_tilde
             && DENSITY_SUFFIXES
                 .iter()
@@ -1588,6 +1589,147 @@ matrix rbf_cov(vector x, real alpha, real rho) {
             templates: Vec::new(),
             macros: Vec::new(),
         }
+    }
+
+    // ---- names resolve where they were written ---------------------------
+
+    /// `model` compiled against one package `lib`, whose functions that
+    /// start with `pub_` or are named in `exported` are public.
+    fn with_lib(lib: &str, exported: &[&str], model: &str) -> String {
+        let model = format!("library {{\n  import lib\n}}\n{model}");
+        let block = parse_library_block(&model).unwrap();
+        generate(
+            &model,
+            block.as_ref(),
+            &[lib_package("lib", lib, exported, &[])],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn functions_bound_to_each_others_parameter_names_are_not_mixed_up() {
+        let lib = "real ap(real x, func(real) -> real f, func(real) -> real g) {\n  return f(x) - g(x);\n}\n";
+        let out = with_lib(
+            lib,
+            &["ap"],
+            "functions {\n  real f(real x) { return x; }\n  real g(real x) { return 2 * x; }\n}\nmodel { target += lib::ap(1, g, f); }\n",
+        );
+        assert!(out.contains("return g(x) - f(x);"), "{out}");
+    }
+
+    #[test]
+    fn a_bound_function_is_not_taken_for_the_packages_own() {
+        let lib = "real helper(real x) {\n  return 1;\n}\nreal ap(real x, func(real) -> real f) {\n  return f(x) + helper(x);\n}\n";
+        let out = with_lib(
+            lib,
+            &["ap"],
+            "functions {\n  real helper(real x) { return 2 * x; }\n}\nmodel { target += lib::ap(1, helper); }\n",
+        );
+        assert!(out.contains("return helper(x) + lib__helper(x);"), "{out}");
+    }
+
+    #[test]
+    fn a_function_passed_to_a_stan_solver_is_mangled() {
+        let lib = "vector rhs(real t, vector y) {\n  return y;\n}\narray[] vector go(vector y0, array[] real ts) {\n  real rhs_ = 1;\n  return ode_rk45( rhs, y0, 0, ts);\n}\n";
+        let out = with_lib(
+            lib,
+            &["go", "rhs"],
+            "model { array[1] vector[1] y = ode_rk45(lib::rhs, y0, 0, ts); }\n",
+        );
+        assert!(out.contains("ode_rk45( lib__rhs, y0, 0, ts)"), "{out}");
+        assert!(out.contains("ode_rk45(lib__rhs, y0, 0, ts)"), "{out}");
+    }
+
+    #[test]
+    fn a_variable_that_shares_a_functions_name_is_left_alone() {
+        let lib = "real mu(real x) {\n  return x;\n}\nreal go(real mu) {\n  return fmax(mu, 1) + ode_like(mu) + reduce_sum(part_lpmf, mu, 1);\n}\nreal ode_like(real x) {\n  return x;\n}\n";
+        let out = with_lib(lib, &["go"], "model { target += lib::go(1); }\n");
+        assert!(
+            out.contains("fmax(mu, 1) + lib__ode_like(mu) + reduce_sum(part_lpmf, mu, 1)"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_packages_own_density_works_after_a_tilde_and_unnormalized() {
+        let lib = "real my_lpdf(real y, real m) {\n  return -square(y - m);\n}\nreal part_lpmf(array[] int s, int a, int b) {\n  return 0;\n}\nreal go_lp(real y) {\n  y ~ my(0);\n  return my_lupdf(y | 0) + reduce_sum(part_lupmf, s, 1);\n}\n";
+        let out = with_lib(
+            lib,
+            &["my_lpdf"],
+            "parameters { real y; }\nmodel { target += lib::my_lupdf(y | 0); y ~ lib::my(1); }\n",
+        );
+        for expected in [
+            "y ~ lib__my(0);",
+            "lib__my_lupdf(y | 0) + reduce_sum(lib__part_lupmf, s, 1)",
+            "target += lib__my_lupdf(y | 0); y ~ lib__my(1);",
+        ] {
+            assert!(out.contains(expected), "{expected}\n{out}");
+        }
+    }
+
+    #[test]
+    fn a_copy_keeps_the_suffix_that_allows_what_its_body_does() {
+        for suffix in ["_rng", "_lp", "_jacobian"] {
+            let lib =
+                format!("real ap{suffix}(real x, func(real) -> real f) {{\n  return f(x);\n}}\n");
+            let out = with_lib(
+                &lib,
+                &[&format!("ap{suffix}")],
+                &format!("functions {{\n  real g(real x) {{ return x; }}\n}}\nmodel {{ target += lib::ap{suffix}(1, g); }}\n"),
+            );
+            assert!(out.contains(&format!("lib__ap__g{suffix}(1)")), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_package_call_among_a_higher_order_calls_arguments_is_renamed_and_checked() {
+        let lib = "real ap(real x, func(real) -> real f) {\n  return f(x);\n}\nreal t(real x) {\n  return x;\n}\n";
+        let model = "functions {\n  real g(real x) { return x; }\n}\nmodel { target += lib::ap(lib::t(1), g); }\n";
+        let out = with_lib(lib, &["ap", "t"], model);
+        assert!(out.contains("lib__ap__g(lib__t(1))"), "{out}");
+
+        let model = format!("library {{\n  import lib\n}}\n{model}");
+        let block = parse_library_block(&model).unwrap();
+        let err = generate(
+            &model,
+            block.as_ref(),
+            &[lib_package("lib", lib, &["ap"], &[])],
+        )
+        .unwrap_err();
+        assert!(matches!(err, CodegenError::ItemIsPrivate { .. }), "{err}");
+    }
+
+    #[test]
+    fn a_copy_that_would_take_a_packages_name_is_an_error() {
+        let model = "library {\n  import lib\n}\nfunctions {\n  real f(real x) { return x; }\n  real lib(real x, func(real) -> real g) { return g(x); }\n}\nmodel { target += lib(1, f); }\n";
+        let block = parse_library_block(model).unwrap();
+        let err = generate(
+            model,
+            block.as_ref(),
+            &[lib_package(
+                "lib",
+                "real f(int x) {\n  return x;\n}\n",
+                &["f"],
+                &[],
+            )],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("would be called `lib__f`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn code_in_a_block_comment_is_not_code() {
+        let lib = "/** It's `{`, \" and https://x.y/z: calls other::h(1). */\nreal h(real x) {\n  /* } h(x) */\n  return h(x);\n}\n";
+        let out = with_lib(
+            lib,
+            &["h"],
+            "/* functions { } nolib::f(1) */\nmodel { target += lib::h(1); }\n",
+        );
+        assert!(out.contains("/* } h(x) */\n  return lib__h(x);"), "{out}");
+        assert!(out.contains("/* functions { } nolib::f(1) */"), "{out}");
     }
 
     // ---- existing single-level behaviour (must not regress) -------------

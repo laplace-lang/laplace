@@ -7,6 +7,42 @@ project uses [Semantic Versioning](https://semver.org/).
 This file tracks *compiler* releases (the `laplace` binary). A Stan library's
 own versions are its business, tagged with `laplace release`.
 
+## [Unreleased]
+
+### Fixed
+
+- **A higher-order function could be compiled with the wrong function in
+  it, with no error.** `lib::ap(x, g, f)`, for `ap(x, f, g)`, became
+  `f(x) - f(x)`; and a function of yours that shares its name with a
+  private one of the package was replaced by the package's. A template's
+  or macro's `expr` argument had the same fault: `shift(2)` called the
+  package's `shift` instead of yours. Names now resolve where they were
+  written: in an `expr` argument, name the package (`lib::shift(2)`) to
+  call its function. If you relied on the old behaviour, the build now
+  stops with stanc's "function not found".
+- **`/* ... */` comments are comments everywhere.** A quote, a brace, a
+  URL or a `pkg::f(` in one could break the build.
+- **Functions passed to Stan's own solvers** are renamed with the rest:
+  `ode_rk45(rhs, ...)` and `reduce_sum(part_lpmf, ...)` inside a package,
+  and `ode_rk45(lib::rhs, ...)` in a model.
+- **A package's own density after `~`** (`y ~ my(m)` inside the package
+  that defines `my_lpdf`), and `_lupdf` and `_lupmf` of a package's
+  density, inside it and as `lib::my_lupdf(...)`.
+- Higher-order functions ending in `_rng`, `_lp` or `_jacobian` keep the
+  suffix on their copies, so stanc accepts them.
+- A package call among a higher-order call's arguments,
+  `lib::ap(lib::h(x), g)`, was left as written, which stanc rejects.
+- A package function can return a `tuple(...)`.
+- A UTF-8 byte-order mark at the start of a file no longer reaches stanc.
+
+### Changed
+
+- **Large builds are faster**: a package of 1,600 functions builds in
+  50 ms instead of 2 s. The compiled Stan is the same.
+- Clearer errors for `lib.f(x)` (write `lib::f(x)`), for a `[package]`
+  header in laplace.toml, and for a copy of a higher-order function whose
+  name another function already has.
+
 ## [0.7.0] - 2026-12-23
 
 The consistency release: the language changes 1.0 needs, so that 1.0

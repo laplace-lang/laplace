@@ -208,7 +208,7 @@ pub fn expand(
         }
 
         for piece in &def.pieces {
-            let substituted =
+            let (substituted, foreign) =
                 substitute(&piece.body, &bindings).map_err(|error| BlockExpandError::Argument {
                     location: location.clone(),
                     help: error.help(),
@@ -220,6 +220,7 @@ pub fn expand(
                 &substituted,
                 &source_template.package,
                 &source_template.functions,
+                &foreign,
             );
             // The piece came from between a block's braces, so it
             // opens and closes with the newlines that hugged them.

@@ -1,16 +1,12 @@
 //! Shared comment/string-aware brace matching, used anywhere a shallow scan
 //! needs to find a top-level `{ ... }` block without being confused by a
-//! stray brace inside a `//` comment or a `"..."` string literal.
+//! stray brace inside a comment or a `"..."` string literal.
 //!
 //! Used by both `signatures.rs` (finding function bodies) and `codegen`
 //! (finding the `functions { }` block and `pkg::func(` call sites).
 
 /// Marks which byte offsets in a source string are "real code" as opposed to
-/// inside a `//` line comment or a `"..."` string literal.
-///
-/// Block comments (`/* ... */`) are not handled -- the `// @laplace` doc
-/// comment convention this tool cares about is line-comment-only, and Stan
-/// source in the wild overwhelmingly uses `//` as well.
+/// inside a comment (`//` or `/* ... */`) or a `"..."` string literal.
 pub struct CodeMask(Vec<bool>);
 
 impl CodeMask {
@@ -43,6 +39,12 @@ impl CodeMask {
                 in_line_comment = true;
                 mask[i] = false;
                 i += 1;
+            } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                let end = source[i + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |close| i + 2 + close + 2);
+                mask[i..end].fill(false);
+                i = end;
             } else if b == b'"' {
                 in_string = true;
                 mask[i] = false;
@@ -83,6 +85,16 @@ impl CodeMask {
         }
         None
     }
+}
+
+/// Drop a leading UTF-8 byte-order mark, which some editors write. Package
+/// text is spliced in front of the source, where a mark is an invalid
+/// character to stanc.
+pub fn without_bom(mut text: String) -> String {
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
+    text
 }
 
 pub fn is_ident_char(b: u8) -> bool {

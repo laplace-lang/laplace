@@ -4,6 +4,8 @@
 //!
 //! - spaces around `::` (`curves :: logistic(x)`), in `.laplace` and
 //!   `.laplacelib` sources -- the call is not recognised with them;
+//! - `lib.f(x)` for `lib::f(x)`: Stan has no such call, and reported it as
+//!   "Invalid character found";
 //! - `pub`, `@template` and `@macro` in a `.laplace` model, where they mean
 //!   nothing: they belong in a `.laplacelib`;
 //! - a near miss for `pub` in front of a `.laplacelib` function (`public`,
@@ -149,6 +151,23 @@ pub fn check(source: &str, dialect: Dialect) -> Result<(), Misplaced> {
                 i += 2;
                 continue;
             }
+            b'.' if i > 0 && is_ident_char(bytes[i - 1]) => {
+                let start = source[..i]
+                    .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .map_or(0, |p| p + 1);
+                let (package, item) = (&source[start..i], word_at(i + 1));
+                let is_name = |s: &str| s.starts_with(|c: char| c.is_ascii_alphabetic());
+                if is_name(package)
+                    && is_name(item)
+                    && bytes.get(skip_space(i + 1 + item.len())) == Some(&b'(')
+                {
+                    return Err(Misplaced {
+                        message: format!("`{package}.{item}(` is not a call into a package"),
+                        help: format!("write `{package}::{item}(`"),
+                        offset: start,
+                    });
+                }
+            }
             b'@' if dialect == Dialect::Model => {
                 let word = word_at(i + 1);
                 if word == "template" || word == "macro" {
@@ -213,6 +232,18 @@ mod tests {
     fn message(source: &str, dialect: Dialect) -> String {
         let e = check(source, dialect).unwrap_err();
         format!("{} | {} | {}", e.message, e.help, e.offset)
+    }
+
+    #[test]
+    fn a_dotted_call_is_pointed_at_the_double_colon() {
+        for dialect in [Dialect::Model, Dialect::Library] {
+            let error = check("real a = lib.f(1);", dialect).unwrap_err();
+            assert_eq!(error.help, "write `lib::f(`");
+            assert_eq!(error.offset, 9);
+        }
+        for fine in ["real a = t.1 + (2.e5) + x.*(y) + 1.0;", "// see lib.f(1)\n"] {
+            assert_eq!(check(fine, Dialect::Model), Ok(()), "{fine}");
+        }
     }
 
     #[test]

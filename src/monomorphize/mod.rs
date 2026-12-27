@@ -54,7 +54,7 @@ use std::ops::Range;
 
 use thiserror::Error;
 
-use crate::codegen::rename::{find_qualified_calls, mangle, rename_identifier_calls};
+use crate::codegen::rename::{mangle, Renames};
 use crate::parser::brace_match::CodeMask;
 use crate::parser::functional::{find_wait_uses, FunctionalError, FunctionalParam};
 use crate::parser::origin::{line_col, PackageOrigin};
@@ -460,6 +460,13 @@ pub enum MonomorphizeError {
     },
 
     #[error(
+        "the copy of a higher-order function made here would be called `{name}`, which another \
+         function already is\n  --> {location}\n  help: rename the higher-order function, or the \
+         function passed to it"
+    )]
+    SpecializedNameTaken { name: String, location: String },
+
+    #[error(
         "`{name}` is a Stan built-in, and built-ins cannot be bound in this version\n  --> \
          {location}\n  help: wrap it in a function of your own and bind that, e.g. \
          `real {name}_(real x) {{ return {name}(x); }}`"
@@ -654,6 +661,22 @@ pub fn run(units: &[Unit]) -> Result<Plan, MonomorphizeError> {
         }
     }
 
+    // A project's `lib` bound to `f` is `lib__f`, and so is `f` of a package
+    // named `lib`.
+    let mut taken: BTreeSet<&str> = table
+        .symbols
+        .iter()
+        .map(|s| s.output_name.as_str())
+        .collect();
+    for instance in instances.values() {
+        if !taken.insert(&instance.name) {
+            return Err(MonomorphizeError::SpecializedNameTaken {
+                name: instance.name.clone(),
+                location: instance.location.clone(),
+            });
+        }
+    }
+
     for instance in instances.values() {
         let hof = &table.hofs[instance.hof];
         let unit = &units[hof.unit];
@@ -752,7 +775,14 @@ impl InstanceKey {
     fn specialized_name(&self) -> String {
         // A density keeps its suffix last, or Stan would not accept the
         // `|` call form: `ev_lpdf` bound to `g` is `ev__g_lpdf`.
-        let suffix = density_suffix(&self.hof).unwrap_or("");
+        // `_rng`, `_lp` and `_jacobian` likewise decide what a body may do.
+        let suffix = density_suffix(&self.hof)
+            .or_else(|| {
+                ["_rng", "_lp", "_jacobian"]
+                    .into_iter()
+                    .find(|s| self.hof.ends_with(s) && self.hof.len() > s.len())
+            })
+            .unwrap_or("");
         let mut name = self.hof[..self.hof.len() - suffix.len()].to_string();
         for bound in &self.bound {
             name.push_str("__");
@@ -1132,7 +1162,7 @@ impl SymbolTable {
             .zip(&instance.bound)
             .map(|(param, bound)| (param.name.clone(), bound.return_shape()))
             .collect();
-        let mut body = wait::substitute(&hof.source_name, body, &shapes).map_err(|error| {
+        let body = wait::substitute(&hof.source_name, body, &shapes).map_err(|error| {
             MonomorphizeError::Wait {
                 location: instance.location.clone(),
                 help: error.help(),
@@ -1140,13 +1170,19 @@ impl SymbolTable {
             }
         })?;
 
-        for (param, bound) in hof.functional_params.iter().zip(&instance.bound) {
-            body = rename_identifier_calls(&body, &param.name, &bound.output_name);
-        }
-
         // The copy is emitted outside its unit's text, so the unit's own
-        // mangling has to be applied here instead of by codegen.
-        let body = self.mangle_body(&body, unit, hof.unit);
+        // mangling has to be applied here instead of by codegen, and in the
+        // same pass as the bound names: either can spell the other's.
+        let mut renames = match &unit.origin {
+            UnitOrigin::Package { name, .. } => {
+                Renames::in_package(name, &self.unit_names[hof.unit])
+            }
+            _ => Renames::default(),
+        };
+        for (param, bound) in hof.functional_params.iter().zip(&instance.bound) {
+            renames.bind(&param.name, &bound.output_name);
+        }
+        let body = renames.apply(&body, &[]);
         let body = dedent(&body, hof.indent);
 
         let mut out = String::new();
@@ -1156,27 +1192,6 @@ impl SymbolTable {
         out.push_str(&body);
         out.push('\n');
         Ok(out)
-    }
-
-    /// Apply a unit's own name mangling to a piece of its code.
-    fn mangle_body(&self, body: &str, unit: &Unit, index: usize) -> String {
-        // `dep::func(` -> `dep__func(`.
-        let mut out = String::with_capacity(body.len());
-        let mut cursor = 0usize;
-        for call in find_qualified_calls(body) {
-            out.push_str(&body[cursor..call.range.start]);
-            out.push_str(&mangle(&call.package, &call.func));
-            cursor = call.range.end;
-        }
-        out.push_str(&body[cursor..]);
-
-        // The unit's own names, if it mangles them at all.
-        if let UnitOrigin::Package { name, .. } = &unit.origin {
-            for func in &self.unit_names[index] {
-                out = rename_identifier_calls(&out, func, &mangle(name, func));
-            }
-        }
-        out
     }
 
     /// Resolve every functional argument of one call.

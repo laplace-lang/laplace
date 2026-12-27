@@ -199,7 +199,7 @@ fn parse_function_header(pre: &str, base: usize) -> Option<FunctionSig> {
     let header = header_lines.join(" ");
     let header = header.trim();
 
-    let open_paren = header.find('(')?;
+    let open_paren = parameter_list_open(header)?;
     let close_paren = find_matching_paren(header, open_paren)?;
     if !header[close_paren + 1..].trim().is_empty() {
         return None;
@@ -267,6 +267,23 @@ fn parse_function_header(pre: &str, base: usize) -> Option<FunctionSig> {
     })
 }
 
+/// The `(` that opens the parameter list: the first one that does not
+/// belong to a `tuple(...)` return type.
+fn parameter_list_open(header: &str) -> Option<usize> {
+    let mut from = 0;
+    loop {
+        let open = from + header[from..].find('(')?;
+        let before = header[..open].trim_end();
+        let is_tuple = before
+            .strip_suffix("tuple")
+            .is_some_and(|b| !b.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_'));
+        if !is_tuple {
+            return Some(open);
+        }
+        from = find_matching_paren(header, open)? + 1;
+    }
+}
+
 /// Byte range, within `pre`, of the `[...]` on a return type whose
 /// header starts at `header_start`.
 ///
@@ -276,7 +293,7 @@ fn parse_function_header(pre: &str, base: usize) -> Option<FunctionSig> {
 fn return_size_span(pre: &str, header_start: usize) -> Option<Range<usize>> {
     let after = &pre[header_start..];
     // The return type ends where the parameter list begins.
-    let params_at = after.find('(')?;
+    let params_at = parameter_list_open(after)?;
     let open = after[..params_at].find('[')?;
     let close = types::matching_bracket(after, open)?;
     Some(header_start + open..header_start + close + 1)
@@ -614,6 +631,19 @@ fn append_str(field: &mut String, extra: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tuple_return_type_is_not_the_parameter_list() {
+        let sigs = extract_signatures(
+            "tuple(real, tuple(int, real)) f(tuple(real, real) x, int n) {\n}\narray[] tuple(int, real) g(real x) {\n}\n",
+        );
+        let names: Vec<_> = sigs
+            .iter()
+            .map(|s| (s.name.as_str(), s.params.len()))
+            .collect();
+        assert_eq!(names, [("f", 2), ("g", 1)]);
+        assert_eq!(sigs[0].return_type, "tuple(real, tuple(int, real))");
+    }
 
     #[test]
     fn a_block_doc_comment_documents_like_line_comments() {
